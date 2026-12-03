@@ -9,6 +9,10 @@
 #include "d/d_cc_d.h"
 #include "d/actor/d_a_player.h"
 #include "d/d_s_play.h"
+#if defined(DUSK_TARGET_3DS)
+#include "m_Do/m_Do_lib.h"
+#include <cmath>
+#endif
 #include <cstring>
 
 enum Joint {
@@ -234,6 +238,19 @@ void daObjKaisou_c::setBaseMtx() {
 }
 
 int daObjKaisou_c::Draw() {
+#if defined(DUSK_TARGET_3DS)
+    // Including all three rotating joints and both envelopes, the furthest
+    // vertex is within 272 model units (test_seaweed_bounds.py). setBaseMtx
+    // applies uniform scale; its first column includes that scale at draw time.
+    const auto base = mpModel->getBaseTRMtx();
+    const Vec center{base[0][3], base[1][3], base[2][3]};
+    const f32 modelScale = std::sqrt(base[0][0] * base[0][0] + base[1][0] * base[1][0] +
+                                     base[2][0] * base[2][0]);
+    if (mDoLib_clipper::withFar(dComIfGd_getView()->far_).clip(
+            j3dSys.getViewMtx(), center, 280.0f * modelScale)) {
+        return 1;
+    }
+#endif
     g_env_light.settingTevStruct(0, &current.pos, &tevStr);
     g_env_light.setLightTevColorType_MAJI(mpModel, &tevStr);
     dComIfGd_setListBG();

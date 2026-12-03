@@ -213,6 +213,9 @@ public:
     bool setPath(int, int, int, cXyz*, bool);
     bool checkPoint(cXyz, f32);
     bool checkPathEnd(cXyz, f32);
+#if defined(DUSK_TARGET_3DS)
+    unsigned nativeDepartureOpacity(const cXyz& position, float speed) const;
+#endif
     void getTargetPoint(Vec*);
     void setAvoidPoint();
     void setNextPoint();
@@ -294,6 +297,18 @@ public:
     /* 0xAC2 */ s16 field_0xac2;
     /* 0xAC4 */ s16 field_0xac4;
     /* 0xAC6 */ u8 mIsDarkWorld;
+#if defined(DUSK_TARGET_3DS)
+    // features::crowdJoints (d/d_native_crowd.h): the walkers that derive
+    // from this class call these where the original makes the joints.
+    bool nativeRestJoints(int i_type);
+    void nativeJointsMade();
+    void nativeJointsForDraw(int i_type);
+    void nativeJointsBeforeExecute();
+    u8 mNativeJoints = 0;
+    u8 mNativeVerifyTick = 0;
+    u8 mNativeArrivalTicks = 0;
+    cXyz mNativeEyeLocal;
+#endif
 };
 
 #endif /* A_NPC_D_A_NPC_CD2_H */

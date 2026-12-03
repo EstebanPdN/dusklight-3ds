@@ -14,7 +14,14 @@ public:
     void draw(f32*, f32, f32, f32, f32, f32, u8);
     void draw(f32*, f32, f32, f32, f32, f32, f32, JUtility::TColor,
                              JUtility::TColor);
+#if defined(DUSK_TARGET_3DS)
+    enum class GlyphPass { standalone, continueRun, finishRun };
+    bool canGroupGlyphs() const;
+    void drawGlyph(f32*, f32, f32, f32, f32, f32, u8, GlyphPass);
+    void drawCommon(f32, f32, f32, f32, f32, GlyphPass = GlyphPass::standalone);
+#else
     void drawCommon(f32, f32, f32, f32, f32);
+#endif
 
     virtual ~dMsgScrnLight_c();
 

@@ -314,6 +314,7 @@ void dBgS_Acch::LineCheck(dBgS& bgs) {
 #include "d/d_bg_w.h"
 #include "d/d_native_logic.h"
 #include "f_pc/f_pc_name.h"
+#include "../../platforms/3ds/runtime/perf_features.hpp"
 #include <cstring>
 
 // Native New 3DS (logic.txt crrskip): a door (DOOR20), a carried object
@@ -345,14 +346,23 @@ struct SkipImage {
     csXyz angle, shapeAngle;
 };
 
-struct SkipEntry {
-    const dBgS_Acch* key;
+struct SkipSlot {
     bool valid;
     u32 clock;
     int end;
     u32 mask[8];
     SkipImage in;
     SkipImage out;
+};
+
+// The acch's last two calls (2026-12-02): an actor that settles on the
+// ground every other tick (a waiting E_RB sinks 3 units, lands, then the
+// ground "goes away" on the next call) repeats its input every second call,
+// never the call before. Each slot is served under the same conditions.
+struct SkipEntry {
+    const dBgS_Acch* key;
+    u8 newest;
+    SkipSlot slot[2];
 };
 
 SkipEntry l_skip[kSkipEntries];
@@ -370,11 +380,23 @@ u32 l_skipBlockers[0x100];
 
 // The kept profiles. Each is accepted on its own verify evidence (crrskip=2):
 // eligible calls and checks/mismatches of the census window, and the checks
-// and mismatches since the start.
+// and mismatches since the start. From kSkipVillagers on (Alpha 23,
+// features::crrStore): Ordon's villagers, who stand or idle in place most of
+// the time and paid a full CrrPos every tick (0.12 to 0.19 ms per picture
+// each on the console, Alpha 22 dumps 009-011). Their evidence: two walks
+// through the village with Epona there, 0 mismatches in 174,549 checks
+// (77,580 pumpkin, 51,706 item, about 3,170 per villager in the second walk
+// alone); a villager not met there (Talo, Jaggle) is not kept.
 const s16 kSkipProfiles[] = {fpcNm_DOOR20_e, fpcNm_Obj_Carry_e, fpcNm_OBJ_PUMPKIN_e, fpcNm_Obj_GpTaru_e,
-                             fpcNm_ITEM_e};
-const char* const kSkipProfileNames[] = {"DOOR20", "Obj_Carry", "OBJ_PUMPKIN", "Obj_GpTaru", "ITEM"};
-enum { kSkipProfileCount = sizeof(kSkipProfiles) / sizeof(kSkipProfiles[0]) };
+                             fpcNm_ITEM_e,
+                             fpcNm_NPC_MOI_e, fpcNm_NPC_URI_e, fpcNm_NPC_SEIRA_e, fpcNm_NPC_HANJO_e,
+                             fpcNm_NPC_BESU_e, fpcNm_NPC_KOLIN_e, fpcNm_NPC_BOU_e};
+const char* const kSkipProfileNames[] = {"DOOR20", "Obj_Carry", "OBJ_PUMPKIN", "Obj_GpTaru", "ITEM",
+                                         "NPC_MOI", "NPC_URI", "NPC_SEIRA", "NPC_HANJO",
+                                         "NPC_BESU", "NPC_KOLIN", "NPC_BOU"};
+enum { kSkipProfileCount = sizeof(kSkipProfiles) / sizeof(kSkipProfiles[0]), kSkipVillagers = 5 };
+static_assert(sizeof(kSkipProfileNames) / sizeof(kSkipProfileNames[0]) == kSkipProfileCount,
+              "one name per kept profile");
 struct SkipProfileCount {
     u32 eligible, checks, mismatches;
     u32 totalChecks, totalMismatches;
@@ -384,6 +406,9 @@ SkipProfileCount l_skipProfiles[kSkipProfileCount];
 int skipProfileIndex(s16 prof) {
     for (int i = 0; i < kSkipProfileCount; i++) {
         if (kSkipProfiles[i] == prof) {
+            if (i >= kSkipVillagers && !dusk::native::features::on(dusk::native::features::Id::crrStore)) {
+                return -1;
+            }
             return i;
         }
     }
@@ -400,6 +425,55 @@ void skipCount(SkipCount* table, int size, const char* name) {
     }
 }
 
+// The horse's state reaches a CrrPos only through a pass check that asks for
+// it (ChkHorse: the special walls of dBgW::ChkPolyThrough and
+// dBgWKCol::ChkPolyThrough), and every query of CrrPos takes this acch's pass
+// check (SetExtChk, m_gnd, m_roof, m_wtr). The kept profiles' acchs never ask
+// (only dBgS_HorseAcch does), so with Epona in the village their calls are
+// still answered from the store (features::crrStore; off: any horse in play
+// refuses, as before). A stored call was made under the same rule, so it
+// never read the horse either.
+bool skipHorseMatters(dBgS_Acch& acch) {
+    if (dComIfGp_getHorseActor() == NULL) {
+        return false;
+    }
+    if (!dusk::native::features::on(dusk::native::features::Id::crrStore)) {
+        return true;
+    }
+    cBgS_PolyPassChk* pass = acch.GetPolyPassChk();
+    return pass == NULL || static_cast<dBgS_PolyPassChk*>(pass)->ChkHorse();
+}
+
+// Rule crrall: every profile not in the kept list, each with its own
+// evidence. The first kOtherWarmup stored hits of a profile are made and
+// compared, then one in kOtherSample; a profile whose output differs once is
+// banned for the rest of the run (its calls go the original way).
+enum { kOtherProfiles = 48, kOtherWarmup = 8, kOtherSample = 16 };
+struct OtherProfile {
+    bool used, banned;
+    s16 prof;
+    u32 hits;
+    u32 eligible, skipped;
+    u32 totalChecks, totalMismatches;
+};
+OtherProfile l_other[kOtherProfiles];
+
+OtherProfile* otherProfile(s16 prof) {
+    for (int i = 0; i < kOtherProfiles; i++) {
+        OtherProfile& o = l_other[i];
+        if (o.used && o.prof == prof) {
+            return &o;
+        }
+        if (!o.used) {
+            o = OtherProfile();
+            o.used = true;
+            o.prof = prof;
+            return &o;
+        }
+    }
+    return NULL;  // table full: the original call
+}
+
 SkipEntry* skipFind(const dBgS_Acch* acch, bool create) {
     const unsigned home = (unsigned)((uintptr_t)acch >> 4) % kSkipEntries;
     for (unsigned k = 0; k < kSkipEntries; k++) {
@@ -412,7 +486,8 @@ SkipEntry* skipFind(const dBgS_Acch* acch, bool create) {
                 return NULL;
             }
             e.key = acch;
-            e.valid = false;
+            e.newest = 0;
+            e.slot[0].valid = e.slot[1].valid = false;
             return &e;
         }
     }
@@ -422,7 +497,8 @@ SkipEntry* skipFind(const dBgS_Acch* acch, bool create) {
     // Full: the home entry is taken over (exactness never depends on a hit).
     SkipEntry& e = l_skip[home];
     e.key = acch;
-    e.valid = false;
+    e.newest = 0;
+    e.slot[0].valid = e.slot[1].valid = false;
     return &e;
 }
 
@@ -606,14 +682,26 @@ static void duskAcchReportMismatch(const dBgS_Acch* acch, const SkipImage& store
 
 // Census lines (f_pc_executor.cpp endPicture), then a reset.
 void dBgS_Acch_NativeReportSkip(f32 perPicture) {
+    // Five profiles a line: OSReport cuts a line at 255 characters (and its
+    // newline with it).
     char line[320];
-    int at = std::snprintf(line, sizeof(line),
-                           "Native logic crrskip by profile (eligible per picture, verify checks/mismatches of the "
-                           "window, since start):");
+    int at = 0;
     for (int i = 0; i < kSkipProfileCount; i++) {
+        if (i % 5 == 0) {
+            if (i != 0) {
+                OSReport("%s\n", line);
+            }
+            at = std::snprintf(line, sizeof(line), "%s",
+                               i == 0 ? "Native logic crrskip by profile (eligible per picture, verify checks/"
+                                        "mismatches of the window, since start):"
+                                      : "Native logic crrskip by profile, more:");
+        }
         SkipProfileCount& c = l_skipProfiles[i];
-        at += std::snprintf(line + at, sizeof(line) - at, " %s %.1f %u/%u %u/%u", kSkipProfileNames[i],
-                            c.eligible * perPicture, c.checks, c.mismatches, c.totalChecks, c.totalMismatches);
+        if (at < (int)sizeof(line) - 48) {
+            at += std::snprintf(line + at, sizeof(line) - at, " %s %.1f %u/%u %u/%u", kSkipProfileNames[i],
+                                c.eligible * perPicture, c.checks, c.mismatches, c.totalChecks,
+                                c.totalMismatches);
+        }
         c.eligible = c.checks = c.mismatches = 0;
     }
     OSReport("%s\n", line);
@@ -657,24 +745,58 @@ void dBgS_Acch_NativeReportSkip(f32 perPicture) {
     for (int i = 0; i < 0x100; i++) {
         l_skipBlockers[i] = 0;
     }
+    // crrall: the six profiles with the most eligible calls in the window.
+    at = std::snprintf(line, sizeof(line),
+                       "Native logic crrall by profile (eligible/served per picture, checks/mismatches since start):");
+    bool shown[kOtherProfiles] = {};
+    for (int rank = 0; rank < 6 && at < (int)sizeof(line) - 40; rank++) {
+        int best = -1;
+        for (int i = 0; i < kOtherProfiles; i++) {
+            if (l_other[i].used && !shown[i] && l_other[i].eligible != 0 &&
+                (best < 0 || l_other[i].eligible > l_other[best].eligible)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        shown[best] = true;
+        const OtherProfile& o = l_other[best];
+        at += std::snprintf(line + at, sizeof(line) - at, " %d=%.1f/%.1f %u/%u%s", (int)o.prof,
+                            o.eligible * perPicture, o.skipped * perPicture, o.totalChecks, o.totalMismatches,
+                            o.banned ? "x" : "");
+    }
+    OSReport("%s\n", line);
+    for (int i = 0; i < kOtherProfiles; i++) {
+        l_other[i].eligible = l_other[i].skipped = 0;
+    }
 }
 
 void dBgS_Acch::CrrPos(dBgS& bgs) {
-    const unsigned mode = dNativeLogic::config().crrSkip;
+    unsigned mode = dNativeLogic::config().crrSkip;
     if (mode == dNativeLogic::Off || (m_flags & 1) || m_my_ac == NULL) {
         CrrPosOriginal(bgs);
         return;
     }
-    const int kept = skipProfileIndex(fopAcM_GetProfName(m_my_ac));
+    const s16 prof = fopAcM_GetProfName(m_my_ac);
+    const int kept = skipProfileIndex(prof);
+    OtherProfile* other = NULL;
     if (kept < 0) {
-        CrrPosOriginal(bgs);
-        return;
+        // Rule crrall: any other profile, with the horse rule of crrStore.
+        mode = dNativeLogic::config().crrAll;
+        if (mode != dNativeLogic::Off && dusk::native::features::on(dusk::native::features::Id::crrStore)) {
+            other = otherProfile(prof);
+        }
+        if (other == NULL || other->banned) {
+            CrrPosOriginal(bgs);
+            return;
+        }
     }
     // A kept profile: the census says why a call is not eligible.
     const char* notEligible = pm_out_poly_info != NULL               ? "out poly info"
                               : m_tbl_size > kSkipCircles             ? "wall circles"
                               : pm_pos == NULL || pm_old_pos == NULL  ? "no position"
-                              : dComIfGp_getHorseActor() != NULL      ? "horse in play"
+                              : skipHorseMatters(*this)               ? "horse in play"
                                                                        : NULL;
     if (notEligible != NULL) {
         skipCount(l_skipReasons, 8, notEligible);
@@ -683,11 +805,26 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     }
     dNativeLogic::Census& census = dNativeLogic::census;
     census.crrEligible++;
-    l_skipProfiles[kept].eligible++;
+    if (other != NULL) {
+        other->eligible++;
+    } else {
+        l_skipProfiles[kept].eligible++;
+    }
 
     SkipImage now;  // on the stack: CrrPos may run inside another CrrPos (ride callbacks)
     duskAcchCapture(this, now);
-    SkipEntry* e = skipFind(this, true);
+    SkipEntry* entry = skipFind(this, true);
+    SkipSlot* e = &entry->slot[entry->newest];
+    {
+        SkipSlot* older = &entry->slot[entry->newest ^ 1];
+        if (!(e->valid && std::memcmp(&e->in, &now, sizeof(SkipImage)) == 0) && older->valid &&
+            std::memcmp(&older->in, &now, sizeof(SkipImage)) == 0) {
+            e = older;
+        }
+    }
+    // A slot whose input is this call's: refreshed in place; otherwise the
+    // call replaces the older slot.
+    const bool matched = e->valid && std::memcmp(&e->in, &now, sizeof(SkipImage)) == 0;
     bool hit = false;
     if (!e->valid) {
         skipCount(l_skipReasons, 8, "no stored call");
@@ -712,9 +849,18 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     }
     if (hit) {
         census.crrHits++;
-        if (mode == dNativeLogic::On) {
+        bool serve = mode == dNativeLogic::On;
+        if (other != NULL && serve) {
+            // Warm-up, then a sample: those hits are made and compared below.
+            other->hits++;
+            serve = other->hits > kOtherWarmup && other->hits % kOtherSample != 0;
+        }
+        if (serve) {
             duskAcchRestore(this, e->out);
             census.crrSkipped++;
+            if (other != NULL) {
+                other->skipped++;
+            }
             return;
         }
     }
@@ -729,12 +875,21 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     if (hit) {
         // Verify: the stored output against the real one, every byte.
         census.crrChecks++;
-        l_skipProfiles[kept].checks++;
-        l_skipProfiles[kept].totalChecks++;
+        if (other != NULL) {
+            other->totalChecks++;
+        } else {
+            l_skipProfiles[kept].checks++;
+            l_skipProfiles[kept].totalChecks++;
+        }
         if (std::memcmp(&e->out, &out, sizeof(SkipImage)) != 0) {
             census.crrMismatches++;
-            l_skipProfiles[kept].mismatches++;
-            l_skipProfiles[kept].totalMismatches++;
+            if (other != NULL) {
+                other->totalMismatches++;
+                other->banned = true;  // never served again
+            } else {
+                l_skipProfiles[kept].mismatches++;
+                l_skipProfiles[kept].totalMismatches++;
+            }
             if (l_skipMismatchLogs++ < 8) {
                 duskAcchReportMismatch(this, e->out, out);
             }
@@ -742,12 +897,14 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     }
 
     // Keep this call (only when the world did not change during it).
-    e->valid = dBgS_NativeClock() == clockBefore && !movingBefore;
-    if (e->valid) {
-        e->in = now;
-        e->out = out;
-        e->clock = clockBefore;
-        dBgS_NativeTouchMask(bgs, duskAcchColumn(this, now, out), e->mask, &e->end);
+    SkipSlot* store = matched ? e : &entry->slot[entry->newest ^ 1];
+    store->valid = dBgS_NativeClock() == clockBefore && !movingBefore;
+    if (store->valid) {
+        store->in = now;
+        store->out = out;
+        store->clock = clockBefore;
+        dBgS_NativeTouchMask(bgs, duskAcchColumn(this, now, out), store->mask, &store->end);
+        entry->newest = (u8)(store - entry->slot);
     }
 }
 

@@ -1,5 +1,8 @@
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_b_ob.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
 #include "SSystem/SComponent/c_math.h"
@@ -279,16 +282,28 @@ static int daB_OB_Draw(b_ob_class* i_this) {
 
     g_env_light.settingTevStruct(0, &a_this->current.pos, &a_this->tevStr);
     BOOL var_r28 = true;
+#if defined(DUSK_TARGET_3DS)
+    unsigned headOpacity = 255;
+#endif
 
     if (i_this->mFishBattleMode == 2) {
         camera_class* camera = (camera_class*)dComIfGp_getCamera(0);
         var_r28 = false;
 
+#if defined(DUSK_TARGET_3DS)
+        const bool fadeParts = dNativeLod::actorTransitionEnabled(a_this);
+#endif
         for (int i = 0; i < 19; i++) {
             if (!i_this->mBodyParts[i].mHide) {
-                if ((i_this->mBodyParts[i].mPos - camera->view.lookat.eye).abs() >
-                    i_this->mBodyParts[i].mSize * (JREG_F(17) + 500.0f))
-                {
+                const float distance = (i_this->mBodyParts[i].mPos - camera->view.lookat.eye).abs();
+                const float limit = i_this->mBodyParts[i].mSize * (JREG_F(17) + 500.0f);
+                if (distance > limit) {
+#if defined(DUSK_TARGET_3DS)
+                    const unsigned opacity = fadeParts && limit > 0.f ? dNativeLod::risingOpacity(
+                        distance, limit, limit * (1.f + dNativeLod::config().actorFade)) : 255;
+                    const dNativeLod::ScopedActorOpacity nearFade(opacity);
+                    if (i == 0) headOpacity = opacity;
+#endif
                     g_env_light.setLightTevColorType_MAJI(i_this->mBodyParts[i].mpMorf->getModel(),
                                                           &a_this->tevStr);
                     dark(i_this->mBodyParts[i].mpMorf->getModel()->getModelData(),
@@ -341,6 +356,9 @@ static int daB_OB_Draw(b_ob_class* i_this) {
     }
 
     if (i_this->mCoreBattleMode != 0 && var_r28) {
+#if defined(DUSK_TARGET_3DS)
+        const dNativeLod::ScopedActorOpacity coreFade(i_this->mHideCore ? headOpacity : 255);
+#endif
         g_env_light.setLightTevColorType_MAJI(i_this->mpCoreMorf->getModel(), &a_this->tevStr);
 
         if (i_this->mAction == OB_ACTION_CORE_START || i_this->mAction == OB_ACTION_CORE_HAND_MOVE)
@@ -373,6 +391,9 @@ static int daB_OB_Draw(b_ob_class* i_this) {
         g_env_light.settingTevStruct(0, &a_this->home.pos, &a_this->tevStr);
         g_env_light.setLightTevColorType_MAJI(i_this->mBodyParts[0].mpMorf->getModel(),
                                               &a_this->tevStr);
+#if defined(DUSK_TARGET_3DS)
+        const dNativeLod::ScopedActorOpacity headFade(headOpacity);
+#endif
         i_this->mBodyParts[0].mpMorf->entryDL();
     }
 

@@ -5,6 +5,9 @@
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_npc_passer.h"
 #include "d/d_s_play.h"
 
@@ -103,6 +106,12 @@ cPhs_Step daNpcPasser_c::create() {
 }
 
 int daNpcPasser_c::execute() {
+#if defined(DUSK_TARGET_3DS)
+    if (mNativeArrivalTicks < dNativeLod::walkerArrivalTicks) ++mNativeArrivalTicks;
+#endif
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsBeforeExecute();
+#endif
     mAcchCir.SetWallH(Cd2_HIO_chkWallH(m_type));
     mAcchCir.SetWallR(Cd2_HIO_chkWallR(m_type));
     callExecute();
@@ -121,7 +130,40 @@ int daNpcPasser_c::execute() {
     return 1;
 }
 
+#if defined(DUSK_TARGET_3DS)
+unsigned daNpcPasser_c::nativeExitOpacity() {
+    if (!m_path.isPath() || !m_path.mPath->m_num) return 255;
+    if (mActionIdx == MODE_1) return m_path.nativeDepartureOpacity(current.pos, speedF);
+    if (mActionIdx != MODE_0) return 255;
+
+    // A terminal waypoint may keep a citizen talking or waiting indefinitely.
+    // For a timed action fade only during its last animation loop.
+    const int last = m_path.getLastPointNum();
+    const int sequence = s8(m_path.mPath->m_points[last].mArg0);
+    if (sequence < 0 || sequence >= 28 || sequence == 0 || sequence == 1 || sequence == 4 || sequence == 14)
+        return m_path.nativeDepartureOpacity(current.pos, speedF);
+    if (m_path.field_0x20 != last || sequence == 27) return 255;
+    if (mPathMode == 2) return 0;
+    if (mPathMode != 1 || field_0xb22 || m_funcTbl[sequence][field_0xb23 + 1] ||
+        field_0xaa0 > 1 || mpMorf->getPlaySpeed() <= 0.f) return 255;
+    const float ticks = field_0xaa0 == 0 ? 0.f :
+        (mpMorf->getEndFrame() - mpMorf->getFrame()) / mpMorf->getPlaySpeed();
+    return dNativeLod::risingOpacity(ticks, 0.f, dNativeLod::walkerArrivalTicks);
+}
+#endif
+
 int daNpcPasser_c::draw() {
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsForDraw(m_type);
+#endif
+#if defined(DUSK_TARGET_3DS)
+    unsigned opacity = 255;
+    if (dNativeLod::actorTransitionEnabled(this)) {
+        opacity = dNativeLod::risingOpacity(mNativeArrivalTicks, 0, dNativeLod::walkerArrivalTicks);
+        opacity = std::min(opacity, nativeExitOpacity());
+    }
+    const dNativeLod::ScopedActorOpacity lifetimeFade(opacity);
+#endif
     drawNpc();
     drawObj(m_objNum, mpModel, Cd2_HIO_objScale(m_type));
     drawShadow(40.0f);
@@ -763,8 +805,16 @@ void daNpcPasser_c::setBaseMtx() {
     mDoMtx_stack_c::transS(current.pos.x, mPosY, current.pos.z);
     mDoMtx_stack_c::YrotM(shape_angle.y);
     mpMorf->getModel()->setBaseTRMtx(mDoMtx_stack_c::get());
+#if defined(DUSK_TARGET_3DS)
+    if (nativeRestJoints(m_type)) {
+        return;
+    }
+#endif
     mpMorf->modelCalc();
     setAttention(m_type);
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsMade();
+#endif
 }
 
 void daNpcPasser_c::initCollision() {

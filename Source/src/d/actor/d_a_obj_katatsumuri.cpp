@@ -607,6 +607,10 @@ int daObjKAT_c::Execute() {
 }
 
 void daObjKAT_c::Z_BufferChk() {
+    if (!needsParticleDepth(field_0x808)) {
+        return;
+    }
+
     cXyz projected;
     cXyz curWithOff;
     curWithOff = current.pos;

@@ -31,6 +31,7 @@
 #include "../../platforms/3ds/runtime/gx_stream.hpp"
 #include "JSystem/J3DGraphBase/J3DShapeMtx.h"
 #include "d/d_native_lod.h"
+#include "helpers/native_paint_label.h"
 #include "../../platforms/3ds/runtime/model_lod.hpp"
 #include "../../platforms/3ds/runtime/perf_features.hpp"
 #include "JSystem/J3DGraphBase/J3DNativeInstances.h"
@@ -408,7 +409,7 @@ void lodModelPlace(J3DModel* i_model, LodModelPlace& o_place) {
     o_place.rootOffset = std::sqrt(rx * rx + ry * ry + rz * rz);
 }
 bool lodShapeBound(J3DModel* i_model, J3DModelData* data, J3DShape* shape, LodModelPlace& place, MtxP view,
-                   f32& o_radius, f32& o_depth, f32& o_scale) {
+                   f32& o_radius, f32& o_depth, f32& o_scale, bool radial = false) {
     const Vec& mn = *shape->getMin();
     const Vec& mx = *shape->getMax();
     const f32 dx = mx.x - mn.x, dy = mx.y - mn.y, dz = mx.z - mn.z;
@@ -447,7 +448,14 @@ bool lodShapeBound(J3DModel* i_model, J3DModelData* data, J3DShape* shape, LodMo
     const f32 wx = at[0][0] * center.x + at[0][1] * center.y + at[0][2] * center.z + at[0][3];
     const f32 wy = at[1][0] * center.x + at[1][1] * center.y + at[1][2] * center.z + at[1][3];
     const f32 wz = at[2][0] * center.x + at[2][1] * center.y + at[2][2] * center.z + at[2][3];
-    o_depth = -(view[2][0] * wx + view[2][1] * wy + view[2][2] * wz + view[2][3]) - o_radius - slack;
+    const f32 z = view[2][0] * wx + view[2][1] * wy + view[2][2] * wz + view[2][3];
+    if (radial) {
+        const f32 x = view[0][0] * wx + view[0][1] * wy + view[0][2] * wz + view[0][3];
+        const f32 y = view[1][0] * wx + view[1][1] * wy + view[1][2] * wz + view[1][3];
+        o_depth = std::sqrt(x*x + y*y + z*z) - o_radius - slack;
+    } else {
+        o_depth = -z - o_radius - slack;
+    }
     return true;
 }
 
@@ -455,7 +463,7 @@ bool lodShapeBound(J3DModel* i_model, J3DModelData* data, J3DShape* shape, LodMo
 // returns how many, their indices in o_hidden.
 int lodHideParts(J3DModel* i_model, u16* o_hidden, int i_capacity) {
     const dNativeLod::Config& cfg = dNativeLod::config();
-    if (cfg.partPixels <= 0.0f || i_model->getMtxCalcMode() != 0 || !lodOwnerEligible()) {
+    if (cfg.partPixels <= 0.0f || dNativeLod::drawOwnerName == fpcNm_BG_e) {
         return 0;
     }
     J3DModelData* data = i_model->getModelData();
@@ -463,12 +471,21 @@ int lodHideParts(J3DModel* i_model, u16* o_hidden, int i_capacity) {
     if (shapeNum == 0 || shapeNum > i_capacity || data->getJointNum() == 0) {
         return 0;
     }
+    const bool eligible = i_model->getMtxCalcMode() == 0 && lodOwnerEligible();
+    const bool fadeParts = dusk::native::features::on(dusk::native::features::Id::fade) && cfg.actorFade > 0.f;
     MtxP view = j3dSys.getViewMtx();
     const f32 unitPixels = l_lodPicture.unitPixels;
     LodModelPlace place;
-    lodModelPlace(i_model, place);
+    if (eligible) lodModelPlace(i_model, place);
     int hidden = 0;
     for (u16 i = 0; i < shapeNum; i++) {
+        // Actor and room models own separate shape packets. Reuse their detail
+        // opacity byte so every GX route receives the same per-instance value.
+        J3DShapePacket* packet = i_model->getShapePacket(i);
+        if (packet->mRoomDetail != J3DShapePacket::originalRoomDetail) continue;
+        const unsigned previous = packet->mRoomOpacity;
+        packet->mRoomOpacity = 255;
+        if (!eligible) continue;
         J3DShape* shape = data->getShapeNodePointer(i);
         if (shape == NULL || shape->checkFlag(J3DShpFlag_Visible) || shape->checkFlag(J3DShpFlag_NoMtx) ||
             shape->getMtxGroupNum() == 0)
@@ -476,10 +493,15 @@ int lodHideParts(J3DModel* i_model, u16* o_hidden, int i_capacity) {
             continue;
         }
         f32 radius, depth, scale;
-        if (!lodShapeBound(i_model, data, shape, place, view, radius, depth, scale)) {
+        if (!lodShapeBound(i_model, data, shape, place, view, radius, depth, scale, fadeParts)) {
             continue;
         }
-        if (dNativeLod::partTooSmall(radius, depth, unitPixels, cfg.partPixels)) {
+        if (fadeParts && radius > 0.f && depth > 1.f) {
+            const float limit = radius * unitPixels / cfg.partPixels;
+            const unsigned opacity = unsigned(255.f * dNativeLod::fadeRamp(depth, limit, cfg.actorFade) + .5f);
+            packet->mRoomOpacity = u8(dNativeLod::fadeWithHysteresis(opacity, previous));
+        }
+        if (fadeParts ? packet->mRoomOpacity == 0 : dNativeLod::partTooSmall(radius, depth, unitPixels, cfg.partPixels)) {
             shape->hide();
             o_hidden[hidden++] = i;
             dNativeLod::census.partShapes++;
@@ -487,6 +509,36 @@ int lodHideParts(J3DModel* i_model, u16* o_hidden, int i_capacity) {
         }
     }
     return hidden;
+}
+
+// Census of rule "levels": the indices of a shape with levels as entered,
+// and what its coarsest level within 0.75, 1.5 and 3 pixels would save (the
+// limit's own choice, no hysteresis), for the log's "levels" line.
+unsigned lodSavedIndices(const dusk::native::model_lod::Shape& lod, unsigned level) {
+    unsigned saved = 0;
+    for (unsigned g = 0; level != 0 && g < lod.groups; g++) {
+        for (unsigned b = 0; b < lod.group[g].batches; b++) {
+            const dusk::native::model_lod::Batch& batch = lod.group[g].batch[b];
+            if (batch.count[level - 1] != 0 && batch.count[level - 1] < batch.fullIndices) {
+                saved += batch.fullIndices - batch.count[level - 1];
+            }
+        }
+    }
+    return saved;
+}
+void lodCountLevels(const dusk::native::model_lod::Shape& lod, f32 unitPixels, int owner) {
+    static const f32 limits[3] = {0.75f, 1.5f, 3.0f};
+    unsigned full = 0;
+    for (unsigned g = 0; g < lod.groups; g++) {
+        for (unsigned b = 0; b < lod.group[g].batches; b++) {
+            full += lod.group[g].batch[b].fullIndices;
+        }
+    }
+    dNativeLod::census.levelIndices[owner] += full;
+    for (int l = 0; l < 3; l++) {
+        const unsigned level = dNativeLod::chooseLevel(lod.error.data(), lod.levels, unitPixels, limits[l], lod.levels);
+        dNativeLod::census.levelSaved[owner][l] += lodSavedIndices(lod, level);
+    }
 }
 
 // Rules "levels" and "shadowlevels" (d_native_lod.h): the shape packets of
@@ -508,14 +560,19 @@ void lodChooseLevels(J3DModel* i_model) {
     const dNativeLod::Config& cfg = dNativeLod::config();
     const LodPicture& p = l_lodPicture;
     const void* owner = dNativeLod::drawOwner;
-    // Never Link; an actor not during an event; room models always.
-    const bool eligible = scene && cfg.levelPixels > 0.0f && i_model->getMtxCalcMode() == 0 && owner != p.player &&
+    const bool demo = owner != NULL && p.event && dNativeLod::drawOwnerName == fpcNm_DEMO00_e;
+    const bool mirrorLink = features::mirrorChamber && !p.event && owner != NULL && owner == p.player;
+    const bool mirrorChain = features::mirrorChamber && !p.event && dNativeLod::drawOwnerName == fpcNm_Obj_MirrorChain_e;
+    const float limit = demo ? cfg.demoLevelPixels : cfg.levelPixels * (mirrorChain ? 2.0f : 1.0f);
+    const bool eligible = scene && limit > 0.0f && i_model->getMtxCalcMode() == 0 && (owner != p.player || mirrorLink) &&
                           (dNativeLod::drawOwnerName == fpcNm_BG_e ||
-                           (owner != NULL && !p.event && fopAc_IsActor(const_cast<void*>(owner))));
+                           (owner != NULL && (demo || !p.event) && fopAc_IsActor(const_cast<void*>(owner))));
     MtxP view = j3dSys.getViewMtx();
     LodModelPlace place;
     lodModelPlace(i_model, place);
     model_lod::Counters& counted = model_lod::counters();
+    // Census: room models, ordinary actors, Link or an actor during an event.
+    const int censusOwner = dNativeLod::drawOwnerName == fpcNm_BG_e ? 0 : eligible && !demo ? 1 : 2;
     for (u16 i = 0; i < levels->shapes; i++) {
         J3DShapePacket* packet = i_model->getShapePacket(i);
         const model_lod::Shape& lod = levels->shape[i];
@@ -527,9 +584,14 @@ void lodChooseLevels(J3DModel* i_model) {
         packet->mNativeLodPhase = dNativeLod::drawPhase;
         unsigned level = 0;
         f32 radius, depth, scale;
-        if (eligible && lodShapeBound(i_model, data, shape, place, view, radius, depth, scale) && depth > 1.0f) {
+        const bool bound = (eligible || cfg.census) && lodShapeBound(i_model, data, shape, place, view, radius, depth, scale) &&
+                           depth > 1.0f;
+        if (eligible && bound) {
             level = dNativeLod::chooseLevel(lod.error.data(), lod.levels, scale * p.unitPixels / depth,
-                                            cfg.levelPixels, packet->mNativeLod);
+                                            limit, packet->mNativeLod);
+        }
+        if (cfg.census && bound) {
+            lodCountLevels(lod, scale * p.unitPixels / depth, censusOwner);
         }
         packet->mNativeLod = u8(level);
         counted.shapesSeen++;
@@ -575,7 +637,40 @@ static bool mDoExt_entry(J3DModel* i_model) {
     if (dNativeLod::config().census) {
         lodCountEntered(i_model, false);
     }
-    i_model->entry();
+    // Rule "fade": a model drawn with an opacity under 255 goes to the
+    // translucent list of the list it was meant for, whose packets are drawn
+    // back to front after every opaque list, the water and the shadows: it
+    // blends over what lies behind it, and its depth (kept, so its own faces
+    // hide each other) cuts nothing drawn later behind it.
+    const unsigned fade = dNativeLod::drawOwnerFade == 255 && i_model->mNativeFade == 255 ?
+                              255u : dNativeLod::fadeWithHysteresis(dNativeLod::drawOwnerFade, i_model->mNativeFade);
+    i_model->mNativeFade = u8(fade);
+    if (dNativeLod::drawOwnerName == fpcNm_NPC_ZRA_e && lodOwnerEligible() &&
+        dusk::native::features::on(dusk::native::features::Id::modelLod)) {
+        // The original Zora is 230 units tall. Use the near side of its
+        // 330-unit bounding sphere, including the actor's model scale.
+        const auto base = i_model->getBaseTRMtx();
+        const auto& viewZ = j3dSys.getViewMtx()[2];
+        const float depth = -(viewZ[0]*base[0][3] + viewZ[1]*base[1][3] + viewZ[2]*base[2][3] + viewZ[3]);
+        const Vec& scale = *i_model->getBaseScale();
+        const float size = std::sqrt(lodColumnScale2(base)) *
+                           std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
+        const float edge = depth - 330.0f * size;
+        const float threshold = i_model->mNativeFarSheen ? 26.0f : 22.0f;
+        i_model->mNativeFarSheen = size > 0 && edge * threshold > 230.0f * size * l_lodPicture.unitPixels;
+    } else {
+        i_model->mNativeFarSheen = false;
+    }
+    i_model->mNativeFadePhase = dNativeLod::drawPhase;
+    if (fade != 255) {
+        dNativeLod::census.fadedModels++;
+        J3DDrawBuffer* const opaque = j3dSys.getDrawBuffer(0);
+        j3dSys.setDrawBuffer(j3dSys.getDrawBuffer(1), 0);
+        i_model->entry();
+        j3dSys.setDrawBuffer(opaque, 0);
+    } else {
+        i_model->entry();
+    }
     J3DModelData* data = i_model->getModelData();
     for (int i = 0; i < count; i++) {
         data->getShapeNodePointer(hidden[i])->show();
@@ -829,6 +924,19 @@ void dNativeLod::beginDrawPhase() {
              c.actorGroups * n,
              (c.shadowKept + c.shadowBlobs) * n, c.shadowBlobs * n, c.foliageTested * n,
              c.foliageHidden * n, skinDone * n, skinDeferred * n, skinLate * n, c.eventPictures);
+    OSReport("Native LOD bg rule, per picture: room shapes tested %.1f, left out by size %.1f (%.1f of them not by the "
+             "other measure, depth or distance); far plane: actors faded %.2f, left out %.2f\n",
+             c.bgTested * n, c.bgHidden * n, c.bgOtherMeasure * n, c.farFaded * n, c.farHidden * n);
+    OSReport("Native LOD levels, per picture: indices of shapes with levels room %.0f actors %.0f Link/event %.0f; "
+             "saved at 0.75/1.5/3 px: room %.0f/%.0f/%.0f actors %.0f/%.0f/%.0f Link/event %.0f/%.0f/%.0f\n",
+             c.levelIndices[0] * n, c.levelIndices[1] * n, c.levelIndices[2] * n, c.levelSaved[0][0] * n,
+             c.levelSaved[0][1] * n, c.levelSaved[0][2] * n, c.levelSaved[1][0] * n, c.levelSaved[1][1] * n,
+             c.levelSaved[1][2] * n, c.levelSaved[2][0] * n, c.levelSaved[2][1] * n, c.levelSaved[2][2] * n);
+    // A line of its own: OSReport cuts a line past its buffer.
+    if (c.fadingActors != 0 || c.fadedModels != 0 || c.fadedShadows != 0) {
+        OSReport("Native LOD fade, per picture: fading actors %.1f, models %.1f, shadows made faded blobs %.1f\n",
+                 c.fadingActors * n, c.fadedModels * n, c.fadedShadows * n);
+    }
     char line[256];
     int at = std::snprintf(line, sizeof(line), "Native LOD groups by process (f_pc_name.h ids):");
     for (int rank = 0; rank < 14 && at < int(sizeof(line)) - 16; rank++) {
@@ -1724,14 +1832,31 @@ void mDoExt_MtxCalcAnmBlendTbl::calc() {
 
 
 void mDoExt_MtxCalcAnmBlendTblOld::calc() {
-    u16 jntNo = getJoint()->getJntNo();
+    J3DJoint* joint = getJoint();
+    u16 jntNo = joint->getJntNo();
     j3dSys.setCurrentMtxCalc(this);
     J3DModelData* modelData = j3dSys.getModel()->getModelData();
+#if defined(DUSK_TARGET_3DS)
+    const u16 jointCount = modelData->getJointNum();
+    auto sample = [joint, jntNo, jointCount](J3DAnmTransform* animation, J3DTransformInfo& pose) {
+        // A shorter clip cannot describe this rig. Its owner can still sample
+        // its root motion independently. Use the model's authored local pose.
+        if (animation->field_0x1e < jointCount) {
+            pose = joint->getTransformInfo();
+        } else {
+            animation->getTransform(jntNo, &pose);
+        }
+    };
+#endif
     J3DTransformInfo info1;
     Quaternion quat1;
     Quaternion quat2;
     Quaternion quat3;
+#if defined(DUSK_TARGET_3DS)
+    sample(mAnmRatio->getAnmTransform(), info1);
+#else
     mAnmRatio->getAnmTransform()->getTransform(jntNo, &info1);
+#endif
     JMAEulerToQuat(info1.mRotation.x, info1.mRotation.y, info1.mRotation.z, &quat1);
     f32 var_f31;
     f32 var_f30 = mAnmRatio[0].getRatio();
@@ -1739,7 +1864,11 @@ void mDoExt_MtxCalcAnmBlendTblOld::calc() {
     for (int i = 1; i < mNum; i++) {
         if (mAnmRatio[i].getAnmTransform()) {
             J3DTransformInfo info2;
+#if defined(DUSK_TARGET_3DS)
+            sample(mAnmRatio[i].getAnmTransform(), info2);
+#else
             mAnmRatio[i].getAnmTransform()->getTransform(jntNo, &info2);
+#endif
             var_f31 = mAnmRatio[i].getRatio();
             var_f30 = 1.0f - var_f31;
             JMAEulerToQuat(info2.mRotation.x, info2.mRotation.y, info2.mRotation.z, &quat2);
@@ -2381,6 +2510,76 @@ void mDoExt_McaMorfSO::modelCalc() {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+// The pose calc() keeps outside a blend (its second branch; the first, without
+// an animation, keeps the joint's own transform), joint by joint.
+bool mDoExt_McaMorfSO::nativePose(J3DTransformInfo* o_info, Quaternion* o_quat, u16 i_capacity) {
+    if (mpModel == NULL || o_info == NULL || o_quat == NULL || nativeHasCallbacks() ||
+        mpModel->getModelData()->getJointNum() > i_capacity)
+    {
+        return false;
+    }
+    if (mpAnm != NULL) {
+        mpAnm->setFrame(mFrameCtrl.getFrame());
+    }
+    J3DModelData* data = mpModel->getModelData();
+    const u16 joints = data->getJointNum();
+    for (u16 jnt = 0; jnt < joints; jnt++) {
+        J3DTransformInfo* info = &o_info[jnt];
+        if (mpAnm == NULL) {
+            *info = data->getJointNodePointer(jnt)->getTransformInfo();
+        } else {
+            getTransform(jnt, info);
+        }
+        JMAEulerToQuat(info->mRotation.x, info->mRotation.y, info->mRotation.z, &o_quat[jnt]);
+    }
+    return true;
+}
+
+bool mDoExt_McaMorfSO::nativeModelCalcPartial(unsigned long long visit) {
+    if (mpModel == NULL || mpAnm == NULL || nativeHasCallbacks() || mCurMorf < 1.0f) {
+        return false;
+    }
+    mpAnm->setFrame(mFrameCtrl.getFrame());
+    mpModel->getModelData()->getJointNodePointer(0)->setMtxCalc(this);
+    return mpModel->nativeCalcPartial(visit);
+}
+
+void mDoExt_McaMorfSO::nativeCalcAs(J3DAnmTransform* anm, f32 frame) {
+    J3DAnmTransform* const anmNow = mpAnm;
+    const f32 frameNow = mFrameCtrl.getFrame();
+    const f32 curNow = mCurMorf;
+    const f32 prevNow = mPrevMorf;
+    mpAnm = anm;
+    mFrameCtrl.setFrame(frame);
+    mCurMorf = 1.0f;
+    modelCalc();
+    mpAnm = anmNow;
+    mFrameCtrl.setFrame(frameNow);
+    mCurMorf = curNow;
+    mPrevMorf = prevNow;
+}
+
+void mDoExt_McaMorfSO::nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned long long mask) {
+    if (mpModel == NULL || mpTransformInfo == NULL || mpQuat == NULL || anm == NULL) {
+        return;
+    }
+    J3DAnmTransform* const anmNow = mpAnm;
+    mpAnm = anm;
+    anm->setFrame(frame);
+    const u16 joints = mpModel->getModelData()->getJointNum();
+    for (u16 jnt = 0; jnt < joints && jnt < 64; jnt++) {
+        if ((mask >> jnt) & 1) {
+            // calc()'s branch outside a blend, without the matrix.
+            J3DTransformInfo* info = &mpTransformInfo[jnt];
+            getTransform(jnt, info);
+            JMAEulerToQuat(info->mRotation.x, info->mRotation.y, info->mRotation.z, &mpQuat[jnt]);
+        }
+    }
+    mpAnm = anmNow;
+}
+#endif
+
 void mDoExt_McaMorfSO::getTransform(u16 param_0, J3DTransformInfo* param_1) {
     mpAnm->getTransform(param_0, param_1);
     if (mTranslate) {
@@ -2958,12 +3157,11 @@ ATTRIBUTE_ALIGN(32) static u8 l_matDL[132] = {
 // next one starts on an even place of the strip and keeps its winding.
 // Written in blocks: the GX vertex calls cost a call chain per value (2,100
 // vertices of lines took 8 ms of a picture in Ordon Spring through them).
+// The second painter (platforms/3ds/runtime/gx_front_wrap.cpp): raw
+// command bytes, written for its front thread or into the stream at once.
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
 static void nativeLineStrip(const cXyz* pos, const mDoExt_3Dline_field_0x10_c* nrm, const cXy* tex, int vertices,
                             bool joinBefore, bool joinAfter) {
-    auto* stream = dusk::native::gx::commandStream();
-    if (stream == NULL) {
-        OSPanic(__FILE__, __LINE__, "Native 3D line stream unavailable");
-    }
     u8 bytes[23 * 48];
     unsigned used = 0;
     const int last = vertices + (joinAfter ? 1 : 0);
@@ -2974,9 +3172,7 @@ static void nativeLineStrip(const cXyz* pos, const mDoExt_3Dline_field_0x10_c* n
         const float st[2] = {tex != NULL ? tex[j].x : 0.0f, tex != NULL ? tex[j].y : 0.0f};
         used += dusk::native::gx::lineVertexWire(bytes + used, position, normal, tex != NULL ? st : NULL);
         if (used + 23 > sizeof(bytes) || k + 1 == last) {
-            if (!stream->write({bytes, used})) {
-                OSPanic(__FILE__, __LINE__, "Native 3D line stream failed");
-            }
+            duskNativeStreamWrite(bytes, used);
             used = 0;
         }
     }
@@ -3542,6 +3738,12 @@ mDoExt_3DlineMat_c* mDoExt_3DlineMat1_c::nativeDrawRun() {
 #endif
 
 void mDoExt_3DlineMat1_c::update(int param_0, f32 param_1, GXColor& param_2, u16 param_3, dKy_tevstr_c* param_4) {
+#if defined(DUSK_TARGET_3DS)
+    // Scale the generated ribbon only. Keep source widths, UVs and physics intact.
+    const float widthScale = dNativeLod::drawOwnerFade / 255.f;
+#else
+    constexpr float widthScale = 1.f;
+#endif
     mColor = param_2;
     this->mpTevStr = param_4;
     if (param_0 < 0) {
@@ -3622,7 +3824,7 @@ void mDoExt_3DlineMat1_c::update(int param_0, f32 param_1, GXColor& param_2, u16
         local_r28->y = -local_r30->y;
         local_r28->z = -local_r30->z;
 
-        sp_130 *= local_f29;
+        sp_130 *= local_f29 * widthScale;
         *sp_28++ = *local_r27 + sp_130;
         *sp_28++ = *local_r27 - sp_130;
         local_r27++;
@@ -3660,7 +3862,7 @@ void mDoExt_3DlineMat1_c::update(int param_0, f32 param_1, GXColor& param_2, u16
             local_r28->y = -local_r30->y;
             local_r28->z = -local_r30->z;
 
-            sp_130 *= local_f29;
+            sp_130 *= local_f29 * widthScale;
             sp_124 += *local_r27 + sp_130;
             sp_118 += *local_r27 - sp_130;
             *sp_28++ = sp_124 * 0.5f;
@@ -3722,6 +3924,12 @@ void mDoExt_3DlineMat2_c::setMaterial() {
 }
 
 void mDoExt_3DlineMat1_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* param_4) {
+#if defined(DUSK_TARGET_3DS)
+    // Scale the generated ribbon only. Keep source widths, UVs and physics intact.
+    const float widthScale = dNativeLod::drawOwnerFade / 255.f;
+#else
+    constexpr float widthScale = 1.f;
+#endif
     mColor = param_2;
     this->mpTevStr = param_4;
     if (param_0 < 0) {
@@ -3781,7 +3989,7 @@ void mDoExt_3DlineMat1_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* pa
         local_r28->x = -local_r30->x;
         local_r28->y = -local_r30->y;
         local_r28->z = -local_r30->z;
-        sp_130 *= *size_p;
+        sp_130 *= *size_p * widthScale;
         *sp_28++ = local_r27[0] + sp_130;
         *sp_28++ = local_r27[0] - sp_130;
         local_r27++;
@@ -3805,7 +4013,7 @@ void mDoExt_3DlineMat1_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* pa
             local_r28->x = -local_r30->x;
             local_r28->y = -local_r30->y;
             local_r28->z = -local_r30->z;
-            sp_130 *= *size_p;
+            sp_130 *= *size_p * widthScale;
             sp_124 += local_r27[0] + sp_130;
             sp_118 += local_r27[0] - sp_130;
             *sp_28++ = sp_124 * 0.5f;
@@ -3887,6 +4095,7 @@ void mDoExt_3DlineMatSortPacket::setMat(mDoExt_3DlineMat_c* i_3DlineMat) {
 }
 
 void mDoExt_3DlineMatSortPacket::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelLines);
     mp3DlineMat->setMaterial();
     mDoExt_3DlineMat_c* lineMat = mp3DlineMat;
 #if defined(DUSK_TARGET_3DS)

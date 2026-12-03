@@ -172,8 +172,29 @@ dMsgScrnLight_c::~dMsgScrnLight_c() {
     mpParent_c = NULL;
 }
 
+#if defined(DUSK_TARGET_3DS)
+bool dMsgScrnLight_c::canGroupGlyphs() const {
+    // The retail halo layout is a transparent screen, a plain root and one picture.
+    // A different layout can set other GX state between glyphs.
+    J2DPane* root = mpScreen->getFirstChildPane();
+    J2DPane* picture = mpParent_c->getPanePtr();
+    return !mpScreen->mScissor && mpScreen->mColor.a == 0 && root &&
+           root->getKind() == 'PAN2' && !root->getNextChildPane() &&
+           root->getFirstChildPane() == picture && picture->getKind() == 'PIC2' &&
+           !picture->getNextChildPane() && !picture->getFirstChildPane();
+}
+#endif
+
 void dMsgScrnLight_c::draw(f32* i_anmFrame, f32 i_posX, f32 i_posY, f32 i_scaleX, f32 i_scaleY,
                            f32 i_alpha, u8 i_colorType) {
+#if defined(DUSK_TARGET_3DS)
+    drawGlyph(i_anmFrame, i_posX, i_posY, i_scaleX, i_scaleY, i_alpha, i_colorType,
+              GlyphPass::standalone);
+}
+
+void dMsgScrnLight_c::drawGlyph(f32* i_anmFrame, f32 i_posX, f32 i_posY, f32 i_scaleX,
+                                f32 i_scaleY, f32 i_alpha, u8 i_colorType, GlyphPass pass) {
+#endif
     if (g_MsgScrnLight_HIO_c.mDebugON) {
         if (i_colorType < dMsgScrnLight_HIO_c::COLOR_MAX_e) {
             mpParent_c->setBlackWhite(JUtility::TColor(g_MsgScrnLight_HIO_c.mBlackR[i_colorType],
@@ -215,7 +236,11 @@ void dMsgScrnLight_c::draw(f32* i_anmFrame, f32 i_posX, f32 i_posY, f32 i_scaleX
         mBpkFrame = *i_anmFrame;
     }
 
+#if defined(DUSK_TARGET_3DS)
+    drawCommon(i_posX, i_posY, i_scaleX, i_scaleY, i_alpha, pass);
+#else
     drawCommon(i_posX, i_posY, i_scaleX, i_scaleY, i_alpha);
+#endif
 }
 
 void dMsgScrnLight_c::draw(f32* i_anmFrame, f32 i_posX, f32 i_posY, f32 i_scaleX, f32 i_scaleY,
@@ -236,9 +261,20 @@ void dMsgScrnLight_c::draw(f32* i_anmFrame, f32 i_posX, f32 i_posY, f32 i_scaleX
     drawCommon(i_posX, i_posY, i_scaleX, i_scaleY, i_alpha);
 }
 
+#if defined(DUSK_TARGET_3DS)
+void dMsgScrnLight_c::drawCommon(f32 i_posX, f32 i_posY, f32 i_scaleX, f32 i_scaleY, f32 i_alpha,
+                                 GlyphPass pass) {
+#else
 void dMsgScrnLight_c::drawCommon(f32 i_posX, f32 i_posY, f32 i_scaleX, f32 i_scaleY, f32 i_alpha) {
+#endif
     J2DGrafContext* graf_ctx = dComIfGp_getCurrentGrafPort();
+#if defined(DUSK_TARGET_3DS)
+    if (pass == GlyphPass::standalone) {
+        graf_ctx->setup2D();
+    }
+#else
     graf_ctx->setup2D();
+#endif
 
     f32 alpha_rate = mpParent_c->getAlphaRate();
 
@@ -270,7 +306,16 @@ void dMsgScrnLight_c::drawCommon(f32 i_posX, f32 i_posY, f32 i_scaleX, f32 i_sca
     f32 init_scale_x = mpParent_c->getInitScaleX();
     f32 init_scale_y = mpParent_c->getInitScaleY();
     mpParent_c->scale(init_scale_x * i_scaleX, init_scale_y * i_scaleY);
-    mpScreen->draw(0.0f, 0.0f, graf_ctx);
+#if defined(DUSK_TARGET_3DS)
+    if (pass == GlyphPass::continueRun) {
+        // The caller set up 2D before the run. Keep drawing the animated pane
+        // tree, then let the last screen draw restore the standard GX state.
+        mpScreen->J2DPane::draw(0.0f, 0.0f, graf_ctx, false, true);
+    } else
+#endif
+    {
+        mpScreen->draw(0.0f, 0.0f, graf_ctx);
+    }
 
     if (i_alpha != 1.0f) {
         mpParent_c->setAlphaRate(alpha_rate);

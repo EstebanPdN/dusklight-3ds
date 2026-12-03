@@ -607,6 +607,8 @@ s32 fopAcM_cullingCheck(const fopAc_ac_c* i_actor);
 // Native level of detail, rule "actor": the actor is drawn too small to enter
 // its models (f_op_actor_mng.cpp). Its draw method still runs.
 bool fopAcM_nativeLodTiny(const fopAc_ac_c* i_actor);
+// Rule "fade" (d_native_lod.h): the actor's opacity, 255 when it is exempt.
+u8 fopAcM_nativeLodOpacity(const fopAc_ac_c* i_actor);
 #endif
 s32 fopAcM_orderTalkEvent(fopAc_ac_c* i_actorA, fopAc_ac_c* i_actorB, u16 i_priority, u16 i_flag);
 s32 fopAcM_orderTalkItemBtnEvent(u16 i_eventType, fopAc_ac_c* i_actorA, fopAc_ac_c* i_actorB,

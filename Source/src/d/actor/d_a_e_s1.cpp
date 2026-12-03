@@ -12,8 +12,15 @@
 #include "d/d_com_inf_game.h"
 #include "d/d_path.h"
 #include "d/d_s_play.h"
+#include "d/d_tick_profile.h"
 #include "f_op/f_op_actor_enemy.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+#include "../../../platforms/3ds/runtime/perf_features.hpp"
+#include "../../../platforms/3ds/runtime/gx_leaf_wire.hpp"
+#include <cmath>
+#include <iterator>
+#endif
 #include <cstring>
 
 class daE_S1_HIO_c {
@@ -99,6 +106,65 @@ static void anm_init(e_s1_class* i_this, int i_resNo, f32 i_morf, u8 i_attr, f32
     i_this->mAnm = i_resNo;
 }
 
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+extern "C" void duskNativeStreamWrite(const void*, unsigned);
+
+void e_s1_class::DistantHair::setMaterial() {
+    beast->mLineMat.setMaterial();
+}
+
+void e_s1_class::DistantHair::draw() {
+    // Sample both fans of the animated mane, including their outside strands and tips.
+    static constexpr u8 strands[] = {0, 2, 4, 6, 9, 10, 13, 15, 18, 21};
+    static constexpr u8 knots[] = {0, 2, 5, 8, 11, 13, 15};
+    constexpr unsigned points = std::size(knots);
+    constexpr unsigned lines = std::size(strands);
+    constexpr unsigned vertexBytes = 3 * sizeof(float) + 3 * sizeof(s8);
+    const cXyz& eye = dComIfGd_getView()->lookat.eye;
+    GXSetTevColor(GX_TEVREG2, color);
+    dKy_Global_amb_set(&beast->tevStr);
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_NRM, GX_DIRECT);
+    GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, lines * 2 * points + 2 * (lines - 1));
+    for (unsigned line = 0; line < lines; ++line) {
+        const cXyz* positions = beast->mLineMat.getPos(strands[line]);
+        const f32* widths = beast->mLineMat.getSize(strands[line]);
+        u8 bytes[vertexBytes * (points * 2 + 2)];
+        unsigned used = 0;
+        for (unsigned j = 0; j < points; ++j) {
+            const unsigned k = knots[j];
+            const unsigned before = knots[j == 0 ? j : j - 1];
+            const unsigned after = knots[j + 1 == points ? j : j + 1];
+            cXyz side = (positions[after] - positions[before]).outprod(positions[k] - eye);
+            side.normalizeZP();
+            for (unsigned edge = 0; edge < 2; ++edge) {
+                const f32 sign = edge == 0 ? 1.f : -1.f;
+                const cXyz p = positions[k] + side * (sign * widths[k] * 1.18f);
+                const float xyz[] = {p.x, p.y, p.z};
+                const s8 normal[] = {s8(sign * 64 * side.x), s8(sign * 64 * side.y), s8(sign * 64 * side.z)};
+                unsigned n = dusk::native::gx::lineVertexWire(bytes + used, xyz, normal, nullptr);
+                used += n;
+                // Two coincident vertices join consecutive strips without a visible triangle.
+                if ((j == 0 && edge == 0 && line != 0) ||
+                    (j + 1 == points && edge == 1 && line + 1 != lines)) {
+                    std::memcpy(bytes + used, bytes + used - n, n);
+                    used += n;
+                }
+            }
+        }
+        duskNativeStreamWrite(bytes, used);
+    }
+    GXEnd();
+}
+
+static bool useDistantHair(e_s1_class* beast) {
+    return dComIfGp_roomControl_getStayNo() == 4 && !strcmp(dComIfGp_getStartStageName(), "F_SP125") &&
+           !dComIfGp_event_runCheck() && beast->mAction != ACT_FIGHT && beast->mAction != ACT_WOLFBITE &&
+           beast->mAction != ACT_SHOUT && beast->current.pos.abs2(dComIfGd_getView()->lookat.eye) > 400.f * 400.f &&
+           dComIfGp_getAttention()->LockonTarget(0) != beast;
+}
+#endif
+
 static int daE_S1_Draw(e_s1_class* i_this) {
     if (i_this->field_0x306c != 0) {
         return 1;
@@ -129,8 +195,18 @@ static int daE_S1_Draw(e_s1_class* i_this) {
     line_color.b = JREG_S(2) + 10;
     line_color.a = 0xFF;
 
-    i_this->mLineMat.update(16, line_color, &i_this->tevStr);
-    dComIfGd_set3DlineMatDark(&i_this->mLineMat);
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+    if (useDistantHair(i_this)) {
+        auto& packet = i_this->mDistantHair;
+        packet.beast = i_this;
+        packet.color = line_color;
+        dComIfGd_set3DlineMatDark(&packet);
+    } else
+#endif
+    {
+        i_this->mLineMat.update(16, line_color, &i_this->tevStr);
+        dComIfGd_set3DlineMatDark(&i_this->mLineMat);
+    }
 
     dComIfGd_setList();
     return 1;
@@ -1208,31 +1284,40 @@ static void e_s1_warpappear(e_s1_class* i_this) {
     }
 }
 
-static void ke_control(e_s1_class* i_this, s1_ke_s* i_ke, int i_no, f32 i_posZ) {
-    cXyz sp4C;
+static void ke_control(e_s1_class* i_this, s1_ke_s* i_ke, f32 i_posZ
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+                       , const cXy* wind, bool normalizeDirection
+#endif
+) {
     cXyz sp40;
     int i;
 
     cXyz* var_r31 = &i_ke->field_0x0[1];
     cXyz* var_r30 = &i_ke->field_0xc0[1];
 
-    sp4C.x = 0.0f;
-    sp4C.y = 0.0f;
-    sp4C.z = i_posZ;
+#if !defined(DUSK_TARGET_3DS)
+    cXyz sp4C(0.0f, 0.0f, i_posZ);
+#endif
 
     cXyz sp34;
     f32 sp28 = -12.0f + JREG_F(0);
+#if !defined(DUSK_TARGET_3DS) || ENABLE_REGHIO
     s16 sp14 = cM_rndF2(65536.0f);
-
     f32 temp_f26 = 3.0f + JREG_F(8);
+#endif
     f32 sp2C;
     f32 var_f29;
     f32 temp_f25 = JREG_F(5) + (3.0f + i_this->mAcch.GetGroundH());
     f32 temp_f27 = 0.8f + JREG_F(17);
 
     for (i = 1; i < 16; i++, var_r31++, var_r30++) {
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+        f32 sp24 = wind[i - 1].x;
+        f32 sp20 = wind[i - 1].y;
+#else
         f32 sp24 = temp_f26 * cM_ssin((s16)(sp14 + (i * 7000)));
         f32 sp20 = temp_f26 * cM_ssin((s16)(sp14 + 10000 + (i * 6000)));
+#endif
         f32 temp_f28 = (16 - i) * 0.1f;
 
         sp34.x = var_r30->x + (sp24 + (i_ke->field_0x180.x * temp_f28));
@@ -1250,12 +1335,33 @@ static void ke_control(e_s1_class* i_this, s1_ke_s* i_ke, int i_no, f32 i_posZ) 
         }
 
         temp_f31 = var_f29 - var_r31[-1].y;
-        s16 sp18 = (s16)-cM_atan2s(temp_f31, temp_f30);
-        s16 sp16 = (s16)cM_atan2s(sp2C, JMAFastSqrt((temp_f31 * temp_f31) + (temp_f30 * temp_f30)));
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+        // The two rotations orient a segment along this vector. In the
+        // Mirror Chamber only, normalize it directly for the cosmetic
+        // ribbons. Near zero, retain the angle path and its axis rules.
+        const f32 magnitude2 = (sp2C * sp2C + temp_f31 * temp_f31) + temp_f30 * temp_f30;
+        if (normalizeDirection && magnitude2 > 0.0001f && magnitude2 < 1e12f) {
+            const f32 scale = i_posZ / std::sqrt(magnitude2);
+            sp40.set(sp2C * scale, temp_f31 * scale, temp_f30 * scale);
+        } else
+#endif
+        {
+            const s16 sp18 = (s16)-cM_atan2s(temp_f31, temp_f30);
+            const s16 sp16 = cM_atan2s(sp2C, JMAFastSqrt((temp_f31 * temp_f31) + (temp_f30 * temp_f30)));
 
-        cMtx_XrotS(*calc_mtx, sp18);
-        cMtx_YrotM(*calc_mtx, sp16);
-        MtxPosition(&sp4C, &sp40);
+#if defined(DUSK_TARGET_3DS)
+            // The segment is (0, 0, length). Only column Z of Rx * Ry
+            // contributes to its position.
+            const f32 cosY = cM_scos(sp16);
+            sp40.x = cM_ssin(sp16) * i_posZ + 0.0f;
+            sp40.y = (-cM_ssin(sp18) * cosY) * i_posZ + 0.0f;
+            sp40.z = (cM_scos(sp18) * cosY) * i_posZ + 0.0f;
+#else
+            cMtx_XrotS(*calc_mtx, sp18);
+            cMtx_YrotM(*calc_mtx, sp16);
+            MtxPosition(&sp4C, &sp40);
+#endif
+        }
         *var_r30 = *var_r31;
 
         var_r31->x = var_r31[-1].x + sp40.x;
@@ -1268,22 +1374,14 @@ static void ke_control(e_s1_class* i_this, s1_ke_s* i_ke, int i_no, f32 i_posZ) 
     }
 }
 
-static void ke_move(e_s1_class* i_this, mDoExt_3DlineMat0_c* i_line, s1_ke_s* i_ke, int i_no,
-                    f32 i_posZ) {
-    ke_control(i_this, i_ke, i_no, i_posZ);
-
-    cXyz* ppos = i_line->getPos(i_no);
-    f32* psize = i_line->getSize(i_no);
-
-    for (int i = 0; i < 16; i++, ppos++, psize++) {
-        *ppos = i_ke->field_0x0[i];
-
+static void ke_set_widths(f32* widths) {
+    for (int i = 0; i < 16; i++) {
         if (i == JREG_S(7) + 14) {
-            *psize = (JREG_S(8) + 6) * 0.1f;
+            widths[i] = (JREG_S(8) + 6) * 0.1f;
         } else if (i < 5) {
-            *psize = 3.5f;
+            widths[i] = 3.5f;
         } else {
-            *psize = cM_rndF2(1.0f) + 1.8f;
+            widths[i] = cM_rndF2(1.0f) + 1.8f;
         }
     }
 }
@@ -1364,6 +1462,7 @@ static void e_s1_wolfbite(e_s1_class* i_this) {
 }
 
 static void action(e_s1_class* i_this) {
+    DUSK_TICK_PROFILE(action_timer, "e_s1.action");
     fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
     cXyz mae;
     cXyz ato;
@@ -1542,43 +1641,73 @@ static void action(e_s1_class* i_this) {
     }
 }
 
+static void ke_strand_parameters(int strand, s16& pitch, f32& length, f32& x, f32& z) {
+    pitch = ZREG_S(1) + (int)cM_rndF2(2000.0f) + 3000;
+    if (strand < 10) {
+        length = cM_rndF2(2.25f) + 7.5f;
+        x = cM_rndF2(10.0f) - 5.0f;
+        z = cM_rndF2(20.0f) - 10.0f;
+    } else {
+        length = cM_rndF2(3.0f) + 8.0f;
+        x = cM_rndF2(20.0f) - 10.0f;
+        z = cM_rndF2(30.0f) - 15.0f;
+    }
+}
+
 static void ke_set(e_s1_class* i_this) {
+    DUSK_TICK_PROFILE(hair_timer, "e_s1.hair");
     fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
     cXyz mae;
-    cXyz spC;
+    static const s16 ke_za[] = {
+        -0x0320, -0x0190, 0x0000, 0x0190, 0x0320, -0x0320, -0x0190,
+        0x0000, 0x0190, 0x0320, -0x0320, -0x0190, 0x0000, 0x0190,
+        0x0320, 0x04B0, -0x0320, -0x0190, 0x0000, 0x0190, 0x0320,
+        0x04B0,
+    };
 
+    const MtxP head = i_this->mpMorf->getModel()->getAnmMtx(4);
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+    const bool initialize = !i_this->mHairSetupReady;
+    const bool normalizeDirection = dusk::native::features::mirrorChamber && !dComIfGp_event_runCheck();
+    if (initialize) {
+        cM_initRnd2(12, 123, (fopAcM_GetID(a_this) * 2) + 50);
+    }
+    // The same Y rotation is used by every strand.
+    Mtx root;
+    MTXCopy(head, root);
+    cMtx_YrotM(root, (ZREG_S(0) + 0x4000));
+#else
     cM_initRnd2(12, 123, (fopAcM_GetID(a_this) * 2) + 50);
-
-    MTXCopy(i_this->mpMorf->getModel()->getAnmMtx(4), *calc_mtx);
+#endif
 
     for (int i = 0; i < 22; i++) {
-        MtxPush();
-        cMtx_YrotM(*calc_mtx, (ZREG_S(0) + 0x4000));
-        cMtx_XrotM(*calc_mtx, (ZREG_S(1) + (int)cM_rndF2(2000.0f) + 3000));
-
-        static s16 ke_za[] = {
-            -0x0320, -0x0190, 0x0000, 0x0190, 0x0320, -0x0320, -0x0190,
-            0x0000, 0x0190, 0x0320, -0x0320, -0x0190, 0x0000, 0x0190,
-            0x0320, 0x04B0, -0x0320, -0x0190, 0x0000, 0x0190, 0x0320,
-            0x04B0,
-        };
-
+        s16 pitch;
         f32 z_pos;
         f32 x_offset;
         f32 z_offset;
-        if (i < 10) {
-            cMtx_ZrotM(*calc_mtx, (ZREG_S(2) + 5) * ke_za[i]);
-
-            z_pos = cM_rndF2(2.25f) + 7.5f;
-            x_offset = cM_rndF2(10.0f) - 5.0f;
-            z_offset = cM_rndF2(20.0f) - 10.0f;
-        } else {
-            cMtx_ZrotM(*calc_mtx, ((ZREG_S(2) + 5) * ke_za[i]) + 0x8000);
-
-            z_pos = cM_rndF2(3.0f) + 8.0f;
-            x_offset = cM_rndF2(20.0f) - 10.0f;
-            z_offset = cM_rndF2(30.0f) - 15.0f;
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+        auto& setup = i_this->mHairSetup[i];
+        if (initialize) {
+            ke_strand_parameters(i, setup.pitch, setup.length, setup.x, setup.z);
+            const s16 phase = s16(u16(cM_rndF2(65536.0f)));
+            for (int j = 1; j < 16; j++) {
+                setup.wind[j - 1] = {3.0f * cM_ssin(s16(phase + j * 7000)),
+                                     3.0f * cM_ssin(s16(phase + 10000 + j * 6000))};
+            }
+            ke_set_widths(i_this->mLineMat.getSize(i));
         }
+        z_pos = setup.length;
+        x_offset = setup.x;
+        z_offset = setup.z;
+        pitch = setup.pitch;
+        MTXCopy(root, *calc_mtx);
+#else
+        ke_strand_parameters(i, pitch, z_pos, x_offset, z_offset);
+        MTXCopy(head, *calc_mtx);
+        cMtx_YrotM(*calc_mtx, (ZREG_S(0) + 0x4000));
+#endif
+        cMtx_XrotM(*calc_mtx, pitch);
+        cMtx_ZrotM(*calc_mtx, (ZREG_S(2) + 5) * ke_za[i] + (i < 10 ? 0 : 0x8000));
 
         mae.set(x_offset, 15.0f + ZREG_F(1), z_offset + ZREG_F(2));
         MtxPosition(&mae, &i_this->mKe[i].field_0x0[0]);
@@ -1587,10 +1716,26 @@ static void ke_set(e_s1_class* i_this) {
         MtxPosition(&mae, &i_this->mKe[i].field_0x180);
 
         i_this->mKe[i].field_0x180 -= i_this->mKe[i].field_0x0[0];
-        ke_move(i_this, &i_this->mLineMat, &i_this->mKe[i], i, z_pos);
-
-        MtxPull();
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+        ke_control(i_this, &i_this->mKe[i], z_pos, setup.wind, normalizeDirection);
+#else
+        ke_control(i_this, &i_this->mKe[i], z_pos);
+        ke_set_widths(i_this->mLineMat.getSize(i));
+#endif
+        std::memcpy(i_this->mLineMat.getPos(i), i_this->mKe[i].field_0x0, sizeof(i_this->mKe[i].field_0x0));
     }
+    MTXCopy(head, *calc_mtx);
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+    if (initialize) {
+        int state[6];
+        cM_rndState(state);
+        std::memcpy(i_this->mHairRndEnd, state + 3, sizeof(i_this->mHairRndEnd));
+        i_this->mHairSetupReady = true;
+    } else {
+        const int* end = i_this->mHairRndEnd;
+        cM_initRnd2(end[0], end[1], end[2]);
+    }
+#endif
 }
 
 static void demo_camera(e_s1_class* i_this) {

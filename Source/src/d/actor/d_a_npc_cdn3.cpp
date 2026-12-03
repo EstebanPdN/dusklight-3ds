@@ -5,6 +5,9 @@
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_npc_cdn3.h"
 #include "d/d_msg_object.h"
 #include "d/d_s_play.h"
@@ -1374,8 +1377,14 @@ daNpcCdn3_c::~daNpcCdn3_c() {
 }
 
 int daNpcCdn3_c::execute() {
+#if defined(DUSK_TARGET_3DS)
+    if (mNativeArrivalTicks < dNativeLod::walkerArrivalTicks) ++mNativeArrivalTicks;
+#endif
     mAcchCir.SetWallH(Cd2_HIO_chkWallH(m_type));
     mAcchCir.SetWallR(Cd2_HIO_chkWallR(m_type));
+#if defined(DUSK_TARGET_3DS)
+    if (field_0xb95 != 0) mNativeArrivalTicks = 0;
+#endif
     checkTimeSchedule();
     if (field_0xb95 != 0) {
         fopAcM_OnStatus(this, fopAcStts_UNK_0x8000000_e);
@@ -1486,6 +1495,19 @@ inline int daNpcCdn3_c::draw() {
     if (field_0xb95 != 0) {
         return 1;
     }
+#if defined(DUSK_TARGET_3DS)
+    unsigned opacity = 255;
+    if (dNativeLod::actorTransitionEnabled(this)) {
+        opacity = dNativeLod::risingOpacity(mNativeArrivalTicks, 0, dNativeLod::walkerArrivalTicks);
+        const bool scheduleExit = mMode == MODE_PATH && m_path.isPath() &&
+            ((getGroupID() == 0xff && !m_path.isClose()) ||
+             (getGroupID() != 0xff && mTagSched && mTagSched->getStartEnd() == 1));
+        if (scheduleExit || (mMode == MODE_ESCAPSE && field_0xb68 == 1)) {
+            opacity = std::min(opacity, m_path.nativeDepartureOpacity(current.pos, speedF));
+        }
+    }
+    const dNativeLod::ScopedActorOpacity lifetimeFade(opacity);
+#endif
     drawNpc();
     drawObj(mObjNum, field_0xac8, Cd2_HIO_objScale(m_type));
     if (field_0xacc != NULL) {

@@ -5,6 +5,9 @@
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_obj_kanban2.h"
 #include "d/d_com_inf_game.h"
 #include "d/actor/d_a_player.h"
@@ -230,7 +233,19 @@ daObj_Kanban2_HIO_c::daObj_Kanban2_HIO_c() {
     base_size = 1.0f;
 }
 
+static const float signPartDeleteDistance = 2500.0f;
+
 int daObj_Kanban2_c::draw() {
+#if defined(DUSK_TARGET_3DS)
+    unsigned opacity = 255;
+    if (field_0x620 > 1 && (mAction == ACTION_PART_e || mAction == ACTION_FLOAT_e) &&
+        daPy_getPlayerActorClass() && dNativeLod::actorTransitionEnabled(this)) {
+        opacity = unsigned(255.f * dNativeLod::fadeRamp(
+            current.pos.abs(daPy_getPlayerActorClass()->current.pos), signPartDeleteDistance,
+            dNativeLod::config().actorFade) + .5f);
+    }
+    const dNativeLod::ScopedActorOpacity debrisFade(opacity);
+#endif
     cXyz sp8;
     g_env_light.settingTevStruct(0x10, &current.pos, &tevStr);
 
@@ -569,7 +584,7 @@ bool daObj_Kanban2_c::deletePart() {
     if (field_0x620 <= 1) {
         if (fopAcM_CheckCondition(this, 4)) {
             f32 player_dist = current.pos.abs(daPy_getPlayerActorClass()->current.pos);
-            if (player_dist > 2500.0f) {
+            if (player_dist > signPartDeleteDistance) {
                 fopAcM_delete(this);
                 return true;
             } else if (player_dist > 500.0f && (mPartFlags & 0x1EE55)) {
@@ -577,7 +592,7 @@ bool daObj_Kanban2_c::deletePart() {
                 return true;
             }
         }
-    } else if (current.pos.abs(daPy_getPlayerActorClass()->current.pos) > 2500.0f) {
+    } else if (current.pos.abs(daPy_getPlayerActorClass()->current.pos) > signPartDeleteDistance) {
         fopAcM_delete(this);
         return true;
     }

@@ -10,6 +10,9 @@
 
 #include "d/actor/d_a_npc_lf.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 
 daNPC_LF_HIO_c::daNPC_LF_HIO_c() {
     field_0x04 = -1;
@@ -41,9 +44,15 @@ static int nodeCallBack(J3DJoint* i_joint, int param_1) {
     return 1;
 }
 
+static constexpr float fishRange = 1500.f;
+
 static int daNPC_LF_Draw(npc_lf_class* i_this) {
     lf_s* fish = i_this->mFish;
     s8 j = 0;
+#if defined(DUSK_TARGET_3DS)
+    const bool fade = dNativeLod::actorTransitionEnabled(i_this);
+    const cXyz& eye = dComIfGp_getCamera(0)->view.lookat.eye;
+#endif
 
     for (int i = 0; i < i_this->mIter; i++, fish++) {
         if (fish->field_0x17 == 0) {
@@ -57,6 +66,10 @@ static int daNPC_LF_Draw(npc_lf_class* i_this) {
             }
 
             g_env_light.setLightTevColorType_MAJI(fish->mpModel, &i_this->tevStr);
+#if defined(DUSK_TARGET_3DS)
+            dNativeLod::ScopedActorOpacity scope(fade ? unsigned(255.f * dNativeLod::fadeRamp(
+                fish->mPos.absXZ(eye), fishRange, dNativeLod::config().actorFade) + .5f) : 255u);
+#endif
             mDoExt_modelUpdateDL(fish->mpModel);
         }
     }
@@ -212,7 +225,7 @@ static int daNPC_LF_Execute(npc_lf_class* i_this2) {
         pos.x = fish->mPos.x - camera->view.lookat.eye.x;
         pos.z = fish->mPos.z - camera->view.lookat.eye.z;
 
-        if (JMAFastSqrt((pos.x * pos.x) + (pos.z * pos.z)) < 1500.0f) {
+        if (JMAFastSqrt((pos.x * pos.x) + (pos.z * pos.z)) < fishRange) {
             fish->field_0x17 = 0;
             action(i_this, fish);
         } else {

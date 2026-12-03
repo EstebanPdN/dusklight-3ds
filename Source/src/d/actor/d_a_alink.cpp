@@ -9,6 +9,9 @@
 
 #include "d/actor/d_a_alink.h"
 #include "d/actor/d_a_alink_platform.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#endif
 #include "JSystem/J2DGraph/J2DAnmLoader.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
 #include "JSystem/J3DGraphLoader/J3DAnmLoader.h"
@@ -5077,6 +5080,12 @@ int daAlink_c::create() {
     J3DAnmTransform* underBck;
     J3DAnmTransform* upperBck;
     getUnderUpperAnime(ANM_WAIT, &underBck, &upperBck, 0, 0x2C00);
+#if defined(DUSK_TARGET_3DS)
+    // Cache the full-body clawshot clip while the room is still loading.
+    if (!checkWolf() && checkStageName("F_SP125")) {
+        daPy_anmHeap_c::primeNativeCache(dRes_ID_ALANM_BCK_HSSHOOT_e, 0x10800);
+    }
+#endif
     mNowAnmPackUnder[0].setAnmTransform(underBck);
 
     if (upperBck != NULL) {
@@ -18324,7 +18333,13 @@ int daAlink_c::execute() {
         checkLightSwordMtrl();
         {
             DUSK_TICK_PROFILE(proc_profile, "alink.proc");
+#if defined(DUSK_TARGET_3DS)
+            const unsigned long long hot_start = dNativeLogic::hotClock();
+#endif
             (this->*mpProcFunc)();
+#if defined(DUSK_TARGET_3DS)
+            dNativeLogic::noteHot("alink.proc", mProcID, dNativeLogic::hotClock() - hot_start);
+#endif
         }
 
         if (!checkEndResetFlg0(ERFLG0_UNK_2000) && checkWindDashAnime()) {

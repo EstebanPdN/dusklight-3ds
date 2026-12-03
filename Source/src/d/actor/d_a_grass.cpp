@@ -17,8 +17,10 @@
 #include "../../../platforms/3ds/runtime/gx_stream.hpp"
 #include "../../../platforms/3ds/runtime/gx_state.hpp"
 #include "../../../platforms/3ds/runtime/gx_leaf_wire.hpp"
+extern "C" void duskNativeDrawFade(unsigned opacity);
 #endif
 
+extern "C" void duskNativeGrassImageToken(void);
 static void callGrassMaterialDisplayList(const void* data, u32 size) {
     GXCallDisplayList(data, size);
 #if defined(DUSK_TARGET_3DS)
@@ -26,18 +28,14 @@ static void callGrassMaterialDisplayList(const void* data, u32 size) {
     // address (zero in the local asset). GXLoadTexObj already selected and
     // retained the correct grass image; restore only its native address token,
     // leaving the list's sampler, dimensions and material state intact.
-    dusk::native::gx::Texture texture;
-    u32 token = 0;
-    auto* stream = dusk::native::gx::commandStream();
-    if (!stream || !dusk::native::gx::textureBinding(0, texture) ||
-        !dusk::native::gx::textureCommandToken(texture.image.data(), token) ||
-        !stream->writeBp(0xfe, 0xffffff) || !stream->writeBp(0x94, token)) {
-        OSPanic(__FILE__, __LINE__, "Native grass material texture binding unavailable");
-    }
+    // The second painter (platforms/3ds/runtime/gx_front_wrap.cpp) makes this
+    // on its front thread, in its place among the calls.
+    duskNativeGrassImageToken();
 #endif
 }
 
 #include "helpers/native_effects.h"
+#include "helpers/native_paint_label.h"
 #include "d/actor/d_grass.inc" // IWYU pragma: keep
 #include "d/actor/d_flower.inc"
 

@@ -977,6 +977,12 @@ void dMenu_Collect2D_c::screenSet() {
         for (int j = 0; j < 6; j++) {
             if (getItemTag(i, j, true)) {
                 mpSelPm[i][j] = JKR_NEW CPaneMgr(mpScreen, getItemTag(i, j, true), 0, NULL);
+#if defined(DUSK_TARGET_3DS)
+                // Each cell changes scale independently when the selection moves.
+                if (J2DPane* group = mpSelPm[i][j]->getPanePtr()->getParentPane()) {
+                    group->isolateNativeAnimation();
+                }
+#endif
                 if (!bVar18) {
                     i_copy = i;
                     j_copy = j;
@@ -1009,6 +1015,11 @@ void dMenu_Collect2D_c::screenSet() {
     mLinkGlobalCenterPos.z = -1000.0f;
     mpMaskPm = JKR_NEW CPaneMgr(mpScreen, MULTI_CHAR('kamen_n'), 0, NULL);
     mpModelBg = JKR_NEW CPaneMgr(mpScreen, MULTI_CHAR('modelbgn'), 2, NULL);
+#if defined(DUSK_TARGET_3DS)
+    // The six scrolling smoke textures share this parent. The surrounding
+    // equipment, frame and labels can already be retained on the first opening.
+    mpModelBg->getPanePtr()->isolateNativeAnimation();
+#endif
     mpHeartParent = JKR_NEW CPaneMgr(mpScreen, MULTI_CHAR('heart_n'), 0, NULL);
     mpHeartPiece = JKR_NEW CPaneMgr(mpScreen, MULTI_CHAR('heart_kn'), 0, NULL);
     setAButtonString(mCurrentAString);

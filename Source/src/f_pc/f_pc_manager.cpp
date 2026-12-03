@@ -2,6 +2,9 @@
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 // Provided by the native game loop; absent in link-only probe configurations.
 extern "C" void duskNativePainterDone() __attribute__((weak));
+// The second painter (platforms/3ds/runtime/gx_front.hpp): the painter's GX
+// calls go to its front thread from here on.
+extern "C" void duskFrontPainterBegin() __attribute__((weak));
 // Real-speed scheduling (game_startup.cpp): one picture can carry several
 // original logic ticks. Only the first tick paints (the lists of the previous
 // picture) and only the last one enters the draw lists; each phase runs with
@@ -160,7 +163,14 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
             #if defined(DUSK_TARGET_3DS)
             if (nativeTickPaints()) {
                 dusk::game_clock::set_presentation_frames(nativePaintTicks());
+                // logic.txt calcwait (J3DModel::calc): calcs from here on are
+                // calcs after this picture's painter.
+                J3DModel::sNativePaintSerial++;
                 { dusk::native::GxProfileScope profile(dusk::native::GxProfilePart::gamePaint, true);
+                // Measured dump: the painter's time outside its passes has a
+                // label too (gx_profile.hpp GxPainterPassScope).
+                dusk::native::GxPainterPassScope painterScope(~0u);
+                if (duskFrontPainterBegin) duskFrontPainterBegin();
 #endif
                 cAPIGph_Painter();
 #if defined(DUSK_TARGET_3DS)
@@ -211,6 +221,10 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
                 // Level of detail "skin": a tick whose picture is not drawn
                 // leaves the skin matrices to the draw (J3DModel::calc).
                 J3DModel::sNativeDeferEnvelope = dNativeLod::config().skin && !nativeTickDraws();
+                J3DModel::sNativeTickNoDraw = !nativeTickDraws();
+                static const unsigned executeDraw = dusk::native::registerGxNamedProfile("tick.execute.draw");
+                static const unsigned executeNoDraw = dusk::native::registerGxNamedProfile("tick.execute.nodraw");
+                dusk::native::GxNamedProfileScope executeProfile(nativeTickDraws() ? executeDraw : executeNoDraw);
                 if (dNativeLogic::g_split) {
                     // The cost of one section timer on this machine: 32 empty
                     // pairs per tick ("profile.emptyPair", ms / calls).
@@ -223,6 +237,7 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
                 fpcEx_Handler((fpcLnIt_QueueFunc)fpcM_Execute);
 #if defined(DUSK_TARGET_3DS)
                 J3DModel::sNativeDeferEnvelope = false;
+                J3DModel::sNativeTickNoDraw = false;
                 }
 #endif
 #if DUSK_GX_TRACE

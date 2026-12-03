@@ -2,6 +2,9 @@
 
 #include "d/actor/d_a_npc_cd.h"
 #include "d/actor/d_a_player.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_crowd.h"
+#endif
 #include <cstring>
 
 static int jntNodeCallBack(J3DJoint* i_jnt, int param_1) {
@@ -437,9 +440,27 @@ void daNpcCd_c::animation() {
 void daNpcCd_c::setAnm(J3DAnmTransformKey* i_anm, f32 i_rate, f32 i_morf, int i_attr, int i_start,
                        int i_end) {
     if (i_anm != (J3DAnmTransformKey*)mpMorf->getAnm()) {
+#if defined(DUSK_TARGET_3DS)
+        dNativeCrowd::beforeSetAnm(this);
+#endif
         mpMorf->setAnm(i_anm, i_attr, i_morf, i_rate, i_start, i_end);
     }
 }
+
+#if defined(DUSK_TARGET_3DS)
+bool daNpcCd_c::nativeRestJoints(int i_type) {
+    return dNativeCrowd::rest(this, i_type);
+}
+void daNpcCd_c::nativeJointsMade() {
+    dNativeCrowd::made(this);
+}
+void daNpcCd_c::nativeJointsBeforeExecute() {
+    dNativeCrowd::beforeExecute(this);
+}
+void daNpcCd_c::nativeJointsForDraw(int i_type) {
+    dNativeCrowd::forDraw(this, i_type);
+}
+#endif
 
 int daNpcCd_c::drawObj(int idx, J3DModel* i_model, f32 i_scale) {
     static s32 const a_jntNumTbl[9] = {

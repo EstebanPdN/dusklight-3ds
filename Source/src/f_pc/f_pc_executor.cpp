@@ -5,6 +5,7 @@
 
 #if defined(DUSK_TARGET_3DS)
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
+#include "../../platforms/3ds/runtime/clock.hpp"
 #include "../../platforms/3ds/runtime/perf_features.hpp"
 #endif
 #include "f_pc/f_pc_executor.h"
@@ -24,6 +25,7 @@
 
 void dBgS_NativeReportChanges(f32 perPicture);
 void dBgS_Acch_NativeReportSkip(f32 perPicture);
+void daPy_NativeAnmCacheReport(f32 perPicture);
 
 namespace dNativeLogic {
 
@@ -74,15 +76,77 @@ const Config& config() {
         dusk_native_gd_bytewise = l_config.gdWrite == Off;
         static const char* const names[3] = {"off", "on", "verify"};
         OSReport("Native logic procindex=%s actorindex=%s envelope=%s frsqrte=%s fmaf=%s rnd=%s kytag12=%s "
-                 "ccpre=%s crrskip=%s gdwrite=%s census=%s split=%s%s%s (SD switch logic.txt: none, verify, key=0|1|2)\n",
+                 "ccpre=%s crrskip=%s gdwrite=%s drawcalc=%s anmcache=%s anmheap=%s calcwait=%s rdjoints=%s crowd=%s census=%s split=%s%s%s (SD switch logic.txt: none, verify, key=0|1|2)\n",
                  names[l_config.procIndex], names[l_config.actorIndex], names[l_config.envelope],
                  names[l_config.frsqrte], names[l_config.fmaf], names[l_config.rnd],
                  names[l_config.kytag12], names[l_config.ccPre], names[l_config.crrSkip], names[l_config.gdWrite],
+                 names[l_config.drawCalc], names[l_config.anmCache], names[l_config.anmHeap],
+                 names[l_config.calcWait], names[l_config.rdJoints],
+                 l_config.crowdVerify == Verify ? "verify" : "features",
                  l_config.census ? "on" : "off",
                  l_config.split ? "on" : "off",
                  present ? "" : "; no logic.txt", refused ? "; words refused in logic.txt" : "");
     }
     return l_config;
+}
+
+namespace {
+struct HotEntry {
+    const char* tag;
+    int id;
+    unsigned long long ticks;
+    unsigned calls;
+};
+HotEntry l_hot[48];
+unsigned l_hotDropped;
+void reportHot(float n) {
+    HotEntry* order[48];
+    unsigned count = 0;
+    for (HotEntry& e : l_hot) {
+        if (e.tag != NULL) order[count++] = &e;
+    }
+    for (unsigned i = 1; i < count; i++) {
+        for (unsigned j = i; j > 0 && order[j]->ticks > order[j - 1]->ticks; j--) {
+            HotEntry* t = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = t;
+        }
+    }
+    if (count != 0) {
+        char line[512];
+        int at = std::snprintf(line, sizeof(line), "Native logic hot, ms per picture (calls):");
+        for (unsigned i = 0; i < count && i < 10 && at < int(sizeof(line)) - 48; i++) {
+            at += std::snprintf(line + at, sizeof(line) - at, " %s#%d %.3f (%.1f)", order[i]->tag, order[i]->id,
+                                order[i]->ticks * 1000.0 / dusk::native::nativeTickFrequency * n,
+                                order[i]->calls * n);
+        }
+        OSReport("%s%s\n", line, l_hotDropped ? " (table full)" : "");
+    }
+    for (HotEntry& e : l_hot) e = HotEntry{};
+    l_hotDropped = 0;
+}
+}  // namespace
+
+unsigned long long hotClock() {
+    return dusk::native::gxProfileTick();
+}
+
+void noteHot(const char* tag, int id, unsigned long long ticks) {
+    if (!l_config.census) {
+        return;
+    }
+    for (HotEntry& e : l_hot) {
+        if (e.tag == tag && e.id == id) {
+            e.ticks += ticks;
+            e.calls++;
+            return;
+        }
+        if (e.tag == NULL) {
+            e = HotEntry{tag, id, ticks, 1};
+            return;
+        }
+    }
+    l_hotDropped++;
 }
 
 void endPicture() {
@@ -166,6 +230,28 @@ void endPicture() {
              "logic=%d)\n",
              c.farCandidates * n, c.farRested * n,
              int(dusk::native::features::on(dusk::native::features::Id::farLogic)));
+    OSReport("Native logic crowd joints, per picture: made in execute %.1f, waited %.1f, made in draw %.1f, "
+             "poses kept %.1f (features crowd=%d)\n",
+             c.crowdMade * n - c.crowdMadeInDraw * n, c.crowdRested * n, c.crowdMadeInDraw * n,
+             c.crowdPosesKept * n, int(dusk::native::features::on(dusk::native::features::Id::crowdJoints)));
+    OSReport("Native logic drawcalc, per picture: face calcs left out of the execute %.1f, made in the draw "
+             "method %.1f; verify checks %u mismatches %u\n",
+             c.faceDeferred * n, c.faceMadeInDraw * n, c.faceChecks, c.faceMismatches);
+    daPy_NativeAnmCacheReport(n);
+    OSReport("Native logic calcwait, per picture: calcs of models with CPU-written arrays first after the painter "
+             "%.1f (no wait), again %.1f (wait as before); verify checks %u mismatches %u\n",
+             c.calcFirst * n, c.calcAgain * n, c.calcChecks, c.calcMismatches);
+    OSReport("Native logic rdjoints, per picture: partial calcs %.1f, whole on undrawn ticks %.1f, poses kept %.2f, "
+             "whole calcs owed to a draw %.2f; verify joints %u/%u poses %u/%u draw calcs %u/%u (checks/mismatches)\n",
+             c.rdPartial * n, c.rdWhole * n, c.rdPoseKept * n, c.rdCatchUp * n, c.rdChecks, c.rdMismatches,
+             c.rdPoseChecks, c.rdPoseMismatches, c.rdCatchChecks, c.rdCatchMismatches);
+    if (l_config.crowdVerify == Verify) {
+        OSReport("Native logic crowd joints verify, window: checks %u mismatches %u; eye estimates %u, error mean %.2f "
+                 "max %.2f units\n",
+                 c.crowdChecks, c.crowdMismatches, c.crowdEyeChecks,
+                 c.crowdEyeChecks ? c.crowdEyeErrorSum / c.crowdEyeChecks : 0.0f, c.crowdEyeErrorMax);
+    }
+    reportHot(n);
     census = Census{};
     l_pictures = 0;
 }

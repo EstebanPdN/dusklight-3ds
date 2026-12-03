@@ -11,11 +11,63 @@
 #include <os.h>
 #include <cstring>
 #include "d/actor/d_a_set_bgobj.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_hylia_tunnel.h"
+#include "JSystem/J3DGraphBase/J3DDrawBuffer.h"
+#endif
 #include "d/d_s_play.h"
 #include "SSystem/SComponent/c_math.h"
 
 #if TARGET_PC
 #include "helpers/string.hpp"
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+namespace dHyliaTunnel {
+static daBgObj_c* rock;
+bool rockClosed() {
+    return rock && rock->field_0xcc8 == 0 && rock->mAction == 0 &&
+           !fopAcM_isSwitch(rock, daBgObj_prm::getSwBit(rock));
+}
+
+class WaterBacking final : public J3DPacket {
+public:
+    void draw() override {
+        j3dSys.reinitGX();
+        GXClearVtxDesc();
+        GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+        GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+        GXSetNumChans(1);
+        GXSetChanCtrl(GX_COLOR0A0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+        GXSetNumTexGens(0);
+        GXSetNumIndStages(0);
+        GXSetNumTevStages(1);
+        GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+        GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+        GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+        GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+        GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+        GXSetCullMode(GX_CULL_NONE);
+        GXSetFog(GX_FOG_NONE, 0.f, 0.f, 0.f, 0.f, GXColor{});
+        GXLoadPosMtxImm(j3dSys.getViewMtx(), GX_PNMTX0);
+        GXSetCurrentMtx(GX_PNMTX0);
+        // Deep-water colours sampled above and below the intact boulder.
+        GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+        GXPosition3f32(left, top, backZ); GXColor4u8(98, 124, 118, 255);
+        GXPosition3f32(right, top, backZ); GXColor4u8(98, 124, 118, 255);
+        GXPosition3f32(right, bottom, backZ); GXColor4u8(78, 93, 88, 255);
+        GXPosition3f32(left, bottom, backZ); GXColor4u8(78, 93, 88, 255);
+        GXEnd();
+        J3DShape::resetVcdVatCache();
+    }
+};
+void drawRockBacking() {
+    static WaterBacking water;
+    dComIfGd_getOpaListBG()->entryImm(&water, 0);
+}
+}
 #endif
 
 static const char* getBmdName(int param_0, int param_1) {
@@ -483,6 +535,15 @@ int daBgObj_c::CreateInitType1() {
     }
 
     initAtt();
+#if defined(DUSK_TARGET_3DS)
+    // The lake uses @bg0027 three times. Switch 39 controls the tunnel door.
+    if (fopAcM_GetParam(this) == 0x1fe00027 && daBgObj_prm::getSwBit(this) == 39 &&
+        fopAcM_GetRoomNo(this) == 0 && !strcmp(dComIfGp_getStartStageName(), "F_SP115") &&
+        current.pos.x == -93374.515625f && current.pos.y == -31808.166015625f &&
+        current.pos.z == 36438.2265625f && shape_angle.y == 0 && field_0x5a8[0][0]) {
+        dHyliaTunnel::rock = this;
+    }
+#endif
     return 1;
 }
 
@@ -519,6 +580,28 @@ DUSK_GAME_DATA createInitFunc daBgObj_c::mCreateInitFunc[] = {
 };
 
 int daBgObj_c::Create() {
+#if defined(DUSK_TARGET_3DS) && defined(DUSK_GAME_DIAGNOSTICS)
+    // Each run suppresses one named layer in the thawed pool for visual attribution.
+    if ((fopAcM_GetParam(this) & 0xffff) == 0x19 && !std::strcmp(dComIfGp_getStartStageName(), "F_SP113")) {
+        if (auto* probe = std::fopen("sdmc:/3ds/DuskLight/zora-water-layer.txt", "rb")) {
+            char name[48]{};
+            const bool read = std::fscanf(probe, "%47s", name) == 1;
+            std::fclose(probe);
+            if (read) {
+                for (auto* model : field_0x5a8[0]) {
+                    if (!model) continue;
+                    auto* data = model->getModelData();
+                    for (u16 i = 0; i < data->getMaterialNum(); ++i) {
+                        if (!std::strcmp(data->getMaterialName()->getName(i), name)) {
+                            data->getMaterialNodePointer(i)->getShape()->hide();
+                            OSReport("Native Zora water probe omitted %s\n", name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     return (this->*mCreateInitFunc[mSpecData.mSpecType])();
 }
 
@@ -1335,6 +1418,9 @@ void daBgObj_c::indirectProc(J3DModel* i_model) {
 }
 
 int daBgObj_c::Delete() {
+#if defined(DUSK_TARGET_3DS)
+    if (dHyliaTunnel::rock == this) dHyliaTunnel::rock = NULL;
+#endif
     release(mpBgW2);
     dComIfG_resDelete(&mPhase, daSetBgObj_c::getArcName(this));
     return 1;

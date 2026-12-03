@@ -14,6 +14,9 @@
 #include "d/d_path.h"
 #include "Z2AudioLib/Z2Instances.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include <cstring>
 
 
@@ -132,6 +135,16 @@ static bool daObj_Brg_nativeInstances(obj_brg_class* i_this) {
 }
 #endif
 
+static f32 bridgeCullDistance(const obj_brg_class* i_this) {
+    if (i_this->field_0xb1ed == 2) {
+        return 5500.0f;
+    } else if (i_this->field_0xb1ed == 1) {
+        return 4000.0f;
+    } else {
+        return 2000.0f;
+    }
+}
+
 static int daObj_Brg_Draw(obj_brg_class* i_this) {
     fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
     g_env_light.settingTevStruct(0x10, &a_this->current.pos, &a_this->tevStr);
@@ -141,7 +154,17 @@ static int daObj_Brg_Draw(obj_brg_class* i_this) {
     }
 
 #if defined(DUSK_TARGET_3DS)
-    const bool nativeInstances = daObj_Brg_nativeInstances(i_this);
+    unsigned opacity = 255;
+    if (dNativeLod::actorTransitionEnabled(a_this)) {
+        const auto& look = dComIfGp_getCamera(0)->view.lookat;
+        const cXyz offset = a_this->current.pos - look.eye;
+        const s16 yaw = cM_atan2s(look.center.x - look.eye.x, look.center.z - look.eye.z);
+        const float forward = offset.x * cM_ssin(yaw) + offset.z * cM_scos(yaw);
+        opacity = dNativeLod::rearDistanceOpacity(offset.abs(), forward, bridgeCullDistance(i_this),
+                                                  dNativeLod::config().actorFade);
+    }
+    dNativeLod::ScopedActorOpacity scope(opacity);
+    const bool nativeInstances = dNativeLod::drawOwnerFade == 255 && daObj_Brg_nativeInstances(i_this);
 #endif
     br_s* br_p = i_this->mBr;
 
@@ -973,14 +996,7 @@ static int daObj_Brg_Execute(obj_brg_class* i_this) {
         i_this->field_0xb1ef--;
     }
 
-    f32 sp1BC;
-    if (i_this->field_0xb1ed == 2) {
-        sp1BC = 5500.0f;
-    } else if (i_this->field_0xb1ed == 1) {
-        sp1BC = 4000.0f;
-    } else {
-        sp1BC = 2000.0f;
-    }
+    const f32 sp1BC = bridgeCullDistance(i_this);
 
     if (spC4.abs() > sp1BC) {
         spD0 = camera->view.lookat.center - camera->view.lookat.eye;

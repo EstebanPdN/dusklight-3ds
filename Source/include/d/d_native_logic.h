@@ -46,6 +46,12 @@
 //              gets that call's stored output (d_bg_s_acch.cpp). Default off
 //              until the verify tour accepts it; 2 = make every call and
 //              compare all output bytes.
+//   crrall     crrskip for every other actor profile (2026-12-02): an idle
+//              actor's identical CrrPos call gets its stored output under the
+//              same conditions as crrskip. Each profile's first 8 stored hits
+//              are made and compared before any is served, then 1 hit in 16;
+//              a profile whose output ever differs is never served again
+//              (d_bg_s_acch.cpp). 2 = make and compare every call.
 //   envelope   skin (envelope) matrices: each joint's world x inverse-bind
 //              product is made once per model and calculation instead of
 //              once per envelope that uses the joint, and the inverse-bind
@@ -58,11 +64,71 @@
 //              order; a command that does not fit takes the per-byte path.
 //              No verify mode (2 = on); the host test gd_native_test compares
 //              both writers on every command kind and at every list end.
+//   drawcalc   Midna's demo face (FC_blend, a blend-shape mesh entered while
+//              FLG0_UNK_10 is set: 13 to 17 ms a calc in the emulator during
+//              the puppet-Zelda fight, 16 ms a tick on the console) is
+//              calculated in her draw method just before it is entered, so
+//              once per drawn picture and not on ticks that draw nothing or
+//              while Midna is not drawn. Same base matrix, same weights: the
+//              deform makes every covered vertex from the blend keys and the
+//              animation's weights, nothing from the last calc, and nothing in
+//              the logic reads the face. Verify (drawcalc=2) calculates it in
+//              the execute as the original and again in the draw method, and
+//              compares hashes of the vertices, normals and joint matrices.
+//   anmcache   the player's and Midna's animation loads (daPy_anmHeap_c::
+//              loadData) read a file of the AlAnm ARAM archive into their
+//              buffer: the ARAM chunk reads and the Yaz0 decode, whose frees
+//              hand the second-core worker's remaining shapes to the game
+//              thread during the overlap. The bytes a read wrote and its size
+//              are kept by file index and buffer size in a 1 MiB ring taken
+//              once from the zelda heap (runtime/logic_anm_cache.hpp); a later
+//              read of the same file into a buffer of the same size copies
+//              them. The archive never changes once mounted. Verify
+//              (anmcache=2) reads every file the original way and compares
+//              size and bytes with what is kept.
+//   anmheap    the freeAll of a player animation heap in that load
+//              (daPy_anmHeap_c::setAnimeHeap from loadData) does not hand the
+//              second-core worker's remaining shapes to the game thread. The
+//              heap holds only the animation objects J3DAnmLoaderDataBase
+//              makes there (bck, btp, btk, brk), read by the joint and material
+//              calcs on the game thread; a queued shape reads register words,
+//              arrays, display lists and textures, none of them in that heap.
+//              The free still ends every array proof (the heap epoch), and
+//              freeAll changes no heap bounds or tree link the worker's proofs
+//              walk. Same shapes drawn, only by the worker. No verify mode.
+//   calcwait   J3DModel::calc of a model whose vertex arrays the CPU rewrites
+//              (blend shapes, CPU skinning, vertex colours) waited for the
+//              second-core worker to finish the last picture's shapes
+//              (syncGxOverlap(4)) on every calc. Each of those writers swaps a
+//              pair of arrays and writes the one the previous calc did not, so
+//              the first calc of a model after the painter started writes
+//              arrays that the painted shapes do not read; only a second calc
+//              of the model in the same picture comes back to them and waits.
+//              Verify (calcwait=2) waits as before and checks, for every first
+//              calc, that no array written is one the painted shapes read.
+//   rdjoints   an ordinary Bulblin (E_RD, d_a_e_rd.cpp) on a logic tick whose
+//              picture is not drawn, outside a blend and an event, makes only
+//              the joints the game reads on such a tick and their parents (15
+//              of 26); the others keep their last matrices, and the pose the
+//              morph keeps for them is made from the recorded animation and
+//              frame when a blend starts. A picture that draws the Bulblin
+//              after such a calc first gets the whole calc of that tick, made
+//              from the recorded animation, frame, base matrix and joint
+//              callback inputs. Verify (rdjoints=2) makes the whole calc as
+//              the original and compares every read joint, the kept pose and
+//              the whole calc the draw would make, bit for bit.
+//   crowd      verify only (crowd=2): the walkers of features::crowdJoints
+//              (d/d_native_crowd.h) make their joints on every tick as the
+//              original, and each shortcut the rule would take is made beside
+//              it and compared: the pose kept at setAnm, the matrices a calc in
+//              the draw method makes, and the eyePos estimate (its error in
+//              units). crowd=0|1 leave the rule to features.txt.
 //
 // sdmc:/3ds/DuskLight/logic.txt, read once at the first use: words separated
 // by spaces or lines. "none" turns every rule off (Alpha 14), "verify" turns
 // every rule on in verify mode; then "key=value" for one rule:
-// procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip gdwrite, each =0|1|2
+// procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip crrall gdwrite drawcalc anmcache
+// anmheap calcwait rdjoints, each =0|1|2
 // (0 off: the original code path; 1 on; 2 verify). Every rule's state
 // before logic.txt is read (boot, first actors) is off., census=0|1 (one
 // log line every 300 drawn pictures, "Native logic ...").
@@ -85,7 +151,14 @@ struct Config {
     // On since the lead's acceptance (2026-11-19): 30-zone verify tour, seed 54737253,
     // 259,763 skipped calls compared with the original CrrPos, 0 mismatches.
     unsigned char crrSkip = On;
+    unsigned char crrAll = On;
     unsigned char gdWrite = On;
+    unsigned char drawCalc = On;
+    unsigned char anmCache = On;
+    unsigned char anmHeap = On;
+    unsigned char calcWait = On;
+    unsigned char rdJoints = On;
+    unsigned char crowdVerify = Off;
     bool census = true;
     bool split = false;
 };
@@ -112,12 +185,12 @@ inline int parseConfig(const char* text, Config& c) {
         at += n;
         if (!std::strcmp(word, "none") || !std::strcmp(word, "off")) {
             c.procIndex = c.actorIndex = c.envelope = c.frsqrte = c.fmaf = c.rnd = c.kytag12 = c.ccPre =
-                c.crrSkip = c.gdWrite = Off;
+                c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Off;
             continue;
         }
         if (!std::strcmp(word, "verify")) {
             c.procIndex = c.actorIndex = c.envelope = c.frsqrte = c.fmaf = c.rnd = c.kytag12 = c.ccPre =
-                c.crrSkip = c.gdWrite = Verify;
+                c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Verify;
             continue;
         }
         const char* eq = std::strchr(word, '=');
@@ -147,8 +220,22 @@ inline int parseConfig(const char* text, Config& c) {
             c.ccPre = value;
         } else if (keyLength == 7 && !std::memcmp(word, "crrskip", 7)) {
             c.crrSkip = value;
+        } else if (keyLength == 6 && !std::memcmp(word, "crrall", 6)) {
+            c.crrAll = value;
         } else if (keyLength == 7 && !std::memcmp(word, "gdwrite", 7)) {
             c.gdWrite = value;
+        } else if (keyLength == 8 && !std::memcmp(word, "drawcalc", 8)) {
+            c.drawCalc = value;
+        } else if (keyLength == 8 && !std::memcmp(word, "anmcache", 8)) {
+            c.anmCache = value;
+        } else if (keyLength == 7 && !std::memcmp(word, "anmheap", 7)) {
+            c.anmHeap = value;
+        } else if (keyLength == 8 && !std::memcmp(word, "rdjoints", 8)) {
+            c.rdJoints = value;
+        } else if (keyLength == 8 && !std::memcmp(word, "calcwait", 8)) {
+            c.calcWait = value;
+        } else if (keyLength == 5 && !std::memcmp(word, "crowd", 5)) {
+            c.crowdVerify = value == Verify ? Verify : Off;
         } else if (keyLength == 6 && !std::memcmp(word, "census", 6) && value <= 1) {
             c.census = value != 0;
         } else if (keyLength == 5 && !std::memcmp(word, "split", 5) && value <= 1) {
@@ -189,11 +276,38 @@ struct Census {
     // features::farLogic: actors of a reviewed profile asked while culled, and
     // those that rested (f_op_actor.cpp).
     unsigned farCandidates, farRested;
+    // features::crowdJoints (d/d_native_crowd.h): walker calcs made in the
+    // execute, left to wait, made in the draw method, and poses kept at setAnm.
+    unsigned crowdMade, crowdRested, crowdMadeInDraw, crowdPosesKept;
+    // Its verify mode (logic.txt crowd=2): poses and draw-time matrices
+    // compared, those that differed, eyePos estimates and their error.
+    unsigned crowdChecks, crowdMismatches, crowdEyeChecks;
+    // drawcalc: face calcs left out of the execute, made in the draw method,
+    // and in verify mode the comparisons and those that differed.
+    unsigned faceDeferred, faceMadeInDraw, faceChecks, faceMismatches;
+    float crowdEyeErrorSum, crowdEyeErrorMax;
+    // anmcache: loads answered from the ring, read the original way, kept,
+    // and in verify mode the comparisons and those that differed.
+    unsigned anmHits, anmReads, anmChecks, anmMismatches;
+    // calcwait: calcs of models with CPU-written arrays, first after the
+    // painter (no wait) and later ones (wait as before); verify checks.
+    unsigned calcFirst, calcAgain, calcChecks, calcMismatches;
+    // rdjoints: partial calcs, whole calcs on undrawn ticks, poses kept at a
+    // blend start, whole calcs owed to a draw, and the verify checks.
+    unsigned rdPartial, rdWhole, rdPoseKept, rdCatchUp;
+    unsigned rdChecks, rdMismatches, rdPoseChecks, rdPoseMismatches, rdCatchChecks, rdCatchMismatches;
 };
 extern Census census;
 
 // Actor-list walks by any other judge, by judge function (census line).
 void countOtherJudge(void* judge, unsigned nodes);
+
+// Measurement aid (census=1): logic time of a tagged piece of code by (tag,
+// id), summed over the census window; the largest print with the census
+// ("Native logic hot"). Tags are string literals. The clock is the system
+// tick (game thread).
+unsigned long long hotClock();
+void noteHot(const char* tag, int id, unsigned long long ticks);
 
 // Called once per drawn picture from the process manager; prints the census
 // every 300 drawn pictures when census=1.

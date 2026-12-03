@@ -14,11 +14,39 @@
 #include <cstring>
 #include "helpers/platform_features.h"
 #if defined(DUSK_TARGET_3DS)
+#include "helpers/native_mist_batch.h"
+#include "helpers/native_weather_quad.h"
 #include "../../platforms/3ds/runtime/texture_resources.hpp"
 #include "../../platforms/3ds/runtime/gx_state.hpp"
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../platforms/3ds/runtime/gx_stream.hpp"
 #include <cmath>
+#include <cstdio>
+// Raw stream bytes and the end of a primitive, in their place among the GX
+// calls (the second painter: runtime/gx_front_wrap.cpp).
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
+extern "C" void duskNativeStreamFinish(void);
+
+
+static bool nativeMistBatches() {
+    static const bool enabled = [] {
+        if (auto* file = std::fopen("sdmc:/3ds/DuskLight/mist-batch-off.txt", "rb")) {
+            std::fclose(file);
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+static void drawNativeSnowQuad(const cXyz (&corners)[4], GXColor color, f32 scale, const Vec& offset) {
+    NativeWeatherQuad quad;
+    quad.setTranslated(corners, color, {scale * offset.x, scale * offset.y, scale * offset.z});
+    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+    duskNativeStreamWrite(&quad, sizeof(quad));
+    GXEnd();
+}
+
 #endif
 
 #if TARGET_PC
@@ -2326,48 +2354,41 @@ struct KyrSnowCull {
         if (!behindTest && !lateral) {
             return false;
         }
-        bool allBehind = behindTest;
-        unsigned side = lateral ? 15u : 0u; // edges every corner is beyond so far
+        // The first corner selects which proof is still possible. A quad
+        // behind the eye cannot also satisfy a projected screen-edge test.
+        bool depthOnly = !lateral;
+        unsigned side = 15u;
         for (int n = 0; n < 4; n++) {
             const f32 x = pos[n].x + (scale * add.x), y = pos[n].y + (scale * add.y), z = pos[n].z + (scale * add.z);
-            f32 row[3], magnitude[3];
-            for (int r = 0; r < 3; r++) {
+            const auto eyeRow = [&](int r, f32& magnitude) {
                 const f32 a = eye[r][0] * x, b = eye[r][1] * y, c = eye[r][2] * z;
-                row[r] = a + b + c + eye[r][3];
-                magnitude[r] = std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(eye[r][3]);
+                magnitude = std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(eye[r][3]);
+                return a + b + c + eye[r][3];
+            };
+            f32 depthMagnitude;
+            const f32 depth = eyeRow(2, depthMagnitude);
+            if (n == 0 && depth > 0.0f) depthOnly = true;
+            if (depthOnly) {
+                if (!behindTest || !(depth > 1.0f + depthMagnitude * (1.0f / 1024.0f))) return false;
+                continue;
             }
-            const f32 depth = row[2];
-            // w = -depth carries the rounding of the z row only.
-            allBehind = allBehind && depth > 1.0f + magnitude[2] * (1.0f / 1024.0f);
-            if (side != 0) {
-                // x_c / w carries the rounding of every row, divided by w.
-                const f32 w = -depth;
-                const f32 largest = std::fmax(magnitude[0], std::fmax(magnitude[1], magnitude[2]));
-                if (!(w > 1.0f + largest * (1.0f / 128.0f))) {
-                    side = 0;
-                } else {
-                    const f32 sxPos = cx + sx * ((px * row[0] + pxz * depth) / w);
-                    const f32 syPos = cy + sy * ((py * row[1] + pyz * depth) / w);
-                    // Far inside the setup unit's range: GX cannot wrap these.
-                    if (!(sxPos > -256.0f && sxPos < 1536.0f && syPos > -256.0f && syPos < 1536.0f)) {
-                        side = 0;
-                    } else {
-                        const f32 mx = 16.0f + std::fabs(sxPos - cx) * (1.0f / 256.0f);
-                        const f32 my = 16.0f + std::fabs(syPos - cy) * (1.0f / 256.0f);
-                        side &= (sxPos > right + mx ? 1u : 0u) | (sxPos < left - mx ? 2u : 0u) |
-                                (syPos > bottom + my ? 4u : 0u) | (syPos < top - my ? 8u : 0u);
-                    }
-                }
-            }
-            if (!allBehind && side == 0) {
-                return false;
-            }
+
+            f32 xMagnitude, yMagnitude;
+            const f32 eyeX = eyeRow(0, xMagnitude), eyeY = eyeRow(1, yMagnitude);
+            const f32 largest = std::fmax(xMagnitude, std::fmax(yMagnitude, depthMagnitude));
+            const f32 w = -depth;
+            if (!(w > 1.0f + largest * (1.0f / 128.0f))) return false;
+            const f32 sxPos = cx + sx * ((px * eyeX + pxz * depth) / w);
+            const f32 syPos = cy + sy * ((py * eyeY + pyz * depth) / w);
+            if (!(sxPos > -256.0f && sxPos < 1536.0f && syPos > -256.0f && syPos < 1536.0f)) return false;
+            const f32 mx = 16.0f + std::fabs(sxPos - cx) * (1.0f / 256.0f);
+            const f32 my = 16.0f + std::fabs(syPos - cy) * (1.0f / 256.0f);
+            side &= (sxPos > right + mx ? 1u : 0u) | (sxPos < left - mx ? 2u : 0u) |
+                    (syPos > bottom + my ? 4u : 0u) | (syPos < top - my ? 8u : 0u);
+            if (!side) return false;
         }
-        if (allBehind) {
-            ++behind;
-        } else {
-            ++outside;
-        }
+        if (depthOnly) ++behind;
+        else ++outside;
         return true;
     }
 };
@@ -3100,11 +3121,24 @@ void dKyr_drawLenzflare(Mtx drawMtx, cXyz* ppos, GXColor& param_2, u8** tex) {
         dKy_set_eyevect_calc2(camera, &spFC, 8000.0f, 8000.0f);
 
         GXColor color_reg0;
+#if defined(DUSK_TARGET_3DS)
+        // The original never sets its alpha: the stack's leftover byte (0 or 1 in
+        // the emulator runs, an invisible 1/255 at most where A0 is read). A defined
+        // value keeps the register words the same whatever ran on the stack before.
+        color_reg0.a = 0;
+#endif
         color_reg0.r = sun_packet->mColor.r;
         color_reg0.g = sun_packet->mColor.g;
         color_reg0.b = sun_packet->mColor.b;
 
         GXColor color_reg1;
+#if defined(DUSK_TARGET_3DS)
+        // The original never sets its alpha before the first GXSetTevColor below,
+        // whose stage reads only C1's colour: a defined value keeps the register
+        // words the same whatever ran on this thread's stack before (garbage that
+        // differs with the second painter's thread on or off).
+        color_reg1.a = 0;
+#endif
         color_reg1.r = sun_packet->field_0x74.r;
         color_reg1.g = sun_packet->field_0x74.g;
         color_reg1.b = sun_packet->field_0x74.b;
@@ -3525,6 +3559,12 @@ void dKyr_drawRain(Mtx drawMtx, u8** tex) {
 
         if (rain_packet->raincnt != 0) {
             GXColor color_reg0;
+#if defined(DUSK_TARGET_3DS)
+            // The original never sets its alpha: the stack's leftover byte (0 or 1 in
+            // the emulator runs, an invisible 1/255 at most where A0 is read). A defined
+            // value keeps the register words the same whatever ran on the stack before.
+            color_reg0.a = 0;
+#endif
             color_reg0.r = 0xFF;
             color_reg0.g = 0xFF;
             color_reg0.b = 0xFF;
@@ -4443,7 +4483,8 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     if (snowCull.skip(pos, temp_f31, add_table[k])) {
                                         continue;
                                     }
-#endif
+                                    drawNativeSnowQuad(pos, color_reg0, temp_f31, add_table[k]);
+#else
                                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                                     GXPosition3f32(pos[0].x + (temp_f31 * add_table[k].x), pos[0].y + (temp_f31 * add_table[k].y), pos[0].z + (temp_f31 * add_table[k].z));
                                     IF_DUSK(GXColor4u8(color_reg0.r, color_reg0.g, color_reg0.b, color_reg0.a));
@@ -4458,6 +4499,7 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     IF_DUSK(GXColor4u8(color_reg0.r, color_reg0.g, color_reg0.b, color_reg0.a));
                                     GXTexCoord2s16(0, 0xFF);
                                     GXEnd();
+#endif
                                 }
 
                                 if ((g_env_light.field_0xe90 != 0 && dComIfGp_roomControl_getStayNo() == 0 && sp7C.z < 3000.0f) || dComIfGp_roomControl_getStayNo() == 3 || dComIfGp_roomControl_getStayNo() == 6 || dComIfGp_roomControl_getStayNo() == 9 || dComIfGp_roomControl_getStayNo() == 13) {
@@ -4516,9 +4558,10 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     pos[3].z = sp7C.z + sp88.z;
 
 #if defined(DUSK_TARGET_3DS)
-                                    if (!snowCull.skip(pos, temp_f31, add_table[0]))
-#endif
-                                    {
+                                    if (!snowCull.skip(pos, temp_f31, add_table[0])) {
+                                        drawNativeSnowQuad(pos, color_reg0, temp_f31, add_table[0]);
+                                    }
+#else
                                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                                     int var_r27 = 0;
                                     GXPosition3f32(pos[0].x + (temp_f31 * add_table[var_r27].x), pos[0].y + (temp_f31 * add_table[var_r27].y), pos[0].z + (temp_f31 * add_table[var_r27].z));
@@ -4534,7 +4577,7 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     IF_DUSK(GXColor4u8(color_reg0.r, color_reg0.g, color_reg0.b, color_reg0.a));
                                     GXTexCoord2s16(0, 0xFF);
                                     GXEnd();
-                                    }
+#endif
                                 }
                             }
                         }
@@ -4587,13 +4630,13 @@ struct KyrStarSequence {
 
 #if defined(DUSK_TARGET_3DS)
 // mDoLib_project's XY projection for the ordinary game viewport. Cache the
-// lookup of the matrix and viewport per packet. The Moon test discards Z.
-struct KyrStarProjection {
+// lookup of the matrix and viewport per packet. The moon and mist tests use only XY.
+struct KyrScreenProjection {
     const Mtx44& matrix;
     bool standard;
     f32 width, height, left;
 
-    explicit KyrStarProjection(const view_port_class& port)
+    explicit KyrScreenProjection(const view_port_class& port)
         : matrix(*dComIfGd_getProjViewMtx()), standard(port.x_orig == 0 && port.y_orig == 0),
           width(mDoGph_gInf_c::getWidthF()), height(port.height), left(mDoGph_gInf_c::getMinXF()) {}
 
@@ -4886,14 +4929,16 @@ void dKyr_drawStar(Mtx drawMtx, u8** tex) {
         if (starStream == NULL) {
             OSPanic(__FILE__, __LINE__, "Native star stream unavailable");
         }
-        const KyrStarProjection project(*dComIfGd_getViewport());
+        const KyrScreenProjection project(*dComIfGd_getViewport());
         KyrStarCull cull{drawMtx};
         if (count > 13) {
             cull.setup(*starStream, spBC, pos, star_packet->mEffect[0].field_0x28, var_f30);
         }
         const auto starFlush = [&]() {
-            if (starUsed != 0 && !starStream->write({starBytes, starUsed})) {
-                OSPanic(__FILE__, __LINE__, "Native star stream failed");
+            // Through the second painter's front thread when it owns the
+            // stream (the GXBegin before these bytes was written for it).
+            if (starUsed != 0) {
+                duskNativeStreamWrite(starBytes, starUsed);
             }
             starUsed = 0;
         };
@@ -4924,9 +4969,7 @@ void dKyr_drawStar(Mtx drawMtx, u8** tex) {
                     GXEnd();
                     // Smaller lists could now merge. Keep the original first
                     // vertex of each list as its compact GPU position origin.
-                    if (!starStream->finish()) {
-                        OSPanic(__FILE__, __LINE__, "Native star primitive failed");
-                    }
+                    duskNativeStreamFinish();
                 }
                 chunkStart = i;
                 chunkEnd = std::min(i + chunkStars, count);
@@ -5114,7 +5157,20 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
     Vec sp74, sp68;
     cXyz sp5C;
     GXColor color_reg0;
+#if defined(DUSK_TARGET_3DS)
+    // The original never sets its alpha: the stack's leftover byte (0 or 1 in
+    // the emulator runs, an invisible 1/255 at most where A0 is read). A defined
+    // value keeps the register words the same whatever ran on the stack before.
+    color_reg0.a = 0;
+#endif
     GXColor color_reg1;
+#if defined(DUSK_TARGET_3DS)
+    // The original never sets its alpha before the first GXSetTevColor below,
+    // whose stage reads only C1's colour: a defined value keeps the register
+    // words the same whatever ran on this thread's stack before (garbage that
+    // differs with the second painter's thread on or off).
+    color_reg1.a = 0;
+#endif
     GXColor sp48;
     GXColor sp44;
     GXColor sp40 = {0xFF, 0xFF, 0xFF, 0xFF};
@@ -5158,16 +5214,16 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
 #else
             dKyr_set_btitex(&texobj, (ResTIMG*)tex[0]);
 #endif
-            GXSetNumChans(0);
+            GXSetNumChans(KYR_3DS_ELSE(1, 0));
             GXSetTevColor(GX_TEVREG0, color_reg0);
             GXSetTevColor(GX_TEVREG1, color_reg1);
             GXSetNumTexGens(1);
             GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
             GXSetNumTevStages(1);
-            GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
-            GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, GX_CC_C0, GX_CC_TEXC, GX_CC_ZERO);
+            GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, KYR_3DS_ELSE(GX_COLOR0A0, GX_COLOR_NULL));
+            GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, KYR_3DS_ELSE(GX_CC_RASC, GX_CC_C0), GX_CC_TEXC, GX_CC_ZERO);
             GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-            GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA, GX_CA_ZERO);
+            GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, KYR_3DS_ELSE(GX_CA_RASA, GX_CA_A0), GX_CA_TEXA, GX_CA_ZERO);
             GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
             dKy_GxFog_set();
 
@@ -5180,7 +5236,7 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
             GXSetAlphaCompare(GX_GREATER, 0, GX_AOP_OR, GX_GREATER, 0);
             GXSetZMode(GX_DISABLE, GX_LEQUAL, GX_DISABLE);
             GXSetNumIndStages(0);
-            dKr_cullVtx_Set();
+            dKr_cullVtx_Set(KYR_3DS(true));
 
             MTXRotRad(rotMtx, 'Z', DEG_TO_RAD(rot));
             MTXConcat(camMtx, rotMtx, camMtx);
@@ -5264,13 +5320,24 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
             var_f29 = g_env_light.field_0xebc;
         }
 
+#if defined(DUSK_TARGET_3DS)
+        // The one-texture sheets share their blend and fog state. J3DSys
+        // selects unlit vertex colour, so each quad can carry its own C0/A0.
+        NativeWeatherQuad sheets[sizeof(cloud_packet->mCloudEff) / sizeof(CLOUD_EFF)];
+        unsigned sheetCount = 0;
+#endif
         for (int i = 0; i < cloud_packet->mCount; i++) {
             cXyz pos[4];
             f32 size = cloud_packet->mCloudEff[i].mSize;
 
             if (!(cloud_packet->mCloudEff[i].mAlpha <= 0.01f)) {
                 color_reg0.a = 255.0f * (cloud_packet->mCloudEff[i].mAlpha * var_f29);
-                GXSetTevColor(GX_TEVREG0, color_reg0);
+#if defined(DUSK_TARGET_3DS)
+                if (g_env_light.mMoyaMode >= 50)
+#endif
+                {
+                    GXSetTevColor(GX_TEVREG0, color_reg0);
+                }
 
                 sp5C.x = cloud_packet->mCloudEff[i].mBasePos.x + cloud_packet->mCloudEff[i].mPosition.x;
                 sp5C.y = cloud_packet->mCloudEff[i].mBasePos.y + cloud_packet->mCloudEff[i].mPosition.y;
@@ -5310,6 +5377,9 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
                 pos[3].z = sp5C.z + sp68.z;
 
                 if (g_env_light.mMoyaMode < 50) {
+#if defined(DUSK_TARGET_3DS)
+                    sheets[sheetCount++].set(pos, color_reg0);
+#else
                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                     GXPosition3f32(pos[0].x, pos[0].y, pos[0].z);
                     GXTexCoord2s16(0, 0);
@@ -5320,6 +5390,7 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
                     GXPosition3f32(pos[3].x, pos[3].y, pos[3].z);
                     GXTexCoord2s16(0, 0xFF);
                     GXEnd();
+#endif
                 } else {
                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                     GXPosition3f32(pos[0].x, pos[0].y, pos[0].z);
@@ -5339,6 +5410,21 @@ void drawCloudShadow(Mtx drawMtx, u8** tex) {
             }
         }
 
+#if defined(DUSK_TARGET_3DS)
+        if (g_env_light.mMoyaMode < 50) {
+            if (sheetCount) {
+                GXBegin(GX_QUADS, GX_VTXFMT0, u16(sheetCount * 4));
+                duskNativeStreamWrite(sheets, sheetCount * sizeof(sheets[0]));
+                GXEnd();
+            }
+            GXSetTevColor(GX_TEVREG0, color_reg0);
+            GXSetNumChans(0);
+            GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+            GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, GX_CC_C0, GX_CC_TEXC, GX_CC_ZERO);
+            GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA, GX_CA_ZERO);
+            GXSetVtxDesc(GX_VA_CLR0, GX_NONE);
+        }
+#endif
         GXSetClipMode(GX_CLIP_ENABLE);
         J3DShape::resetVcdVatCache();
     }
@@ -5403,6 +5489,13 @@ void drawVrkumo(Mtx drawMtx, GXColor& color, u8** tex) {
     int sp84;
     int sp80 = 0;
     GXColor color_reg1;
+#if defined(DUSK_TARGET_3DS)
+    // The original never sets its alpha before the first GXSetTevColor below,
+    // whose stage reads only C1's colour: a defined value keeps the register
+    // words the same whatever ran on this thread's stack before (garbage that
+    // differs with the second painter's thread on or off).
+    color_reg1.a = 0;
+#endif
 
     int j, k;
 
@@ -6639,22 +6732,22 @@ void dKyr_mud_draw(Mtx drawMtx, u8** tex) {
             for (int i = 0; i < 1; i++) {
 #if TARGET_PC
                 static CachedTexObjs<1> texobj_cache;
-                auto* texobj = load_cached_tex(texobj_cache, (ResTIMG*)tex[0], GX_TEXMAP0);
+                [[maybe_unused]] auto* texobj = load_cached_tex(texobj_cache, (ResTIMG*)tex[0], GX_TEXMAP0);
 #else
                 TGXTexObj texobj;
                 dKyr_set_btitex(&texobj, (ResTIMG*)tex[0]);
 #endif
 
-                GXSetNumChans(0);
+                GXSetNumChans(KYR_3DS_ELSE(1, 0));
                 GXSetTevColor(GX_TEVREG0, color_reg0);
                 GXSetTevColor(GX_TEVREG1, color_reg1);
                 GXSetNumTexGens(1);
                 GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
                 GXSetNumTevStages(1);
-                GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
-                GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, GX_CC_C0, GX_CC_TEXC, GX_CC_ZERO);
+                GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, KYR_3DS_ELSE(GX_COLOR0A0, GX_COLOR_NULL));
+                GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, KYR_3DS_ELSE(GX_CC_RASC, GX_CC_C0), GX_CC_TEXC, GX_CC_ZERO);
                 GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
-                GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA, GX_CA_ZERO);
+                GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, KYR_3DS_ELSE(GX_CA_RASA, GX_CA_A0), GX_CA_TEXA, GX_CA_ZERO);
                 GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
                 GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_SET);
                 GXSetAlphaCompare(GX_GREATER, 0, GX_AOP_OR, GX_GREATER, 0);
@@ -6667,28 +6760,33 @@ void dKyr_mud_draw(Mtx drawMtx, u8** tex) {
 
                 GXSetClipMode(GX_CLIP_ENABLE);
                 GXSetNumIndStages(0);
-                dKr_cullVtx_Set();
+                dKr_cullVtx_Set(KYR_3DS(true));
 
                 MTXRotRad(rotMtx, 'Z', DEG_TO_RAD(rot));
                 MTXConcat(camMtx, rotMtx, camMtx);
                 GXLoadPosMtxImm(drawMtx, GX_PNMTX0);
                 GXSetCurrentMtx(GX_PNMTX0);
 
-                for (int j = 0; j < mud_packet->mEffectNum; j++) {
-                    fopAc_ac_c* sp28 = dComIfGp_getPlayer(0);
-                    cXyz sp58;
-                    sp70.x = mud_packet->mEffect[j].mBasePos.x + mud_packet->mEffect[j].mPosition.x;
-                    sp70.y = mud_packet->mEffect[j].mBasePos.y + mud_packet->mEffect[j].mPosition.y;
-                    sp70.z = mud_packet->mEffect[j].mBasePos.z + mud_packet->mEffect[j].mPosition.z;
-
+#if defined(DUSK_TARGET_3DS)
+                NativeWeatherQuad quads[sizeof(mud_packet->mEffect) / sizeof(mud_packet->mEffect[0])];
+                unsigned visible = 0;
+#endif
+                for (int j = 0; j < mud_packet->mEffectNum; ++j) {
                     color_reg0.a = mud_packet->mEffect[j].field_0x38 * var_f31;
-
+#if defined(DUSK_TARGET_3DS)
+                    if (color_reg0.a == 0) continue;
+#else
 #if TARGET_PC
                     GXLoadTexObj(texobj, GX_TEXMAP0);
 #else
                     GXLoadTexObj(&texobj, GX_TEXMAP0);
 #endif
                     GXSetTevColor(GX_TEVREG0, color_reg0);
+                    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+#endif
+                    sp70.x = mud_packet->mEffect[j].mBasePos.x + mud_packet->mEffect[j].mPosition.x;
+                    sp70.y = mud_packet->mEffect[j].mBasePos.y + mud_packet->mEffect[j].mPosition.y;
+                    sp70.z = mud_packet->mEffect[j].mBasePos.z + mud_packet->mEffect[j].mPosition.z;
 
                     f32 sp30 = 1.0f;
 
@@ -6727,7 +6825,9 @@ void dKyr_mud_draw(Mtx drawMtx, u8** tex) {
                     pos[3].y = sp70.y + sp64.y;
                     pos[3].z = sp70.z + sp64.z;
 
-                    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+#if defined(DUSK_TARGET_3DS)
+                    quads[visible++].set(pos, color_reg0);
+#else
                     GXPosition3f32(pos[0].x, pos[0].y, pos[0].z);
                     GXTexCoord2s16(0, 0);
                     GXPosition3f32(pos[1].x, pos[1].y, pos[1].z);
@@ -6737,7 +6837,23 @@ void dKyr_mud_draw(Mtx drawMtx, u8** tex) {
                     GXPosition3f32(pos[3].x, pos[3].y, pos[3].z);
                     GXTexCoord2s16(0, 0xFF);
                     GXEnd();
+#endif
                 }
+#if defined(DUSK_TARGET_3DS)
+                // Lighting is off and all four vertices carry the same RGBA8.
+                // Source alpha and blending order are preserved for every sheet.
+                if (visible) {
+                    GXBegin(GX_QUADS, GX_VTXFMT0, u16(4 * visible));
+                    duskNativeStreamWrite(quads, visible * sizeof(quads[0]));
+                    GXEnd();
+                }
+                GXSetTevColor(GX_TEVREG0, color_reg0);
+                GXSetNumChans(0);
+                GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+                GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_C1, GX_CC_C0, GX_CC_TEXC, GX_CC_ZERO);
+                GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_A0, GX_CA_TEXA, GX_CA_ZERO);
+                GXSetVtxDesc(GX_VA_CLR0, GX_NONE);
+#endif
             }
 
             GXSetClipMode(GX_CLIP_ENABLE);
@@ -6861,23 +6977,14 @@ static void dKyr_evil_draw2(Mtx drawMtx, u8** tex) {
         //   stage 0: lerp(K, 1, TEXC); stage 1: PREV * RASC; alpha TEXA * A0
         // (A0 is 255 for every quad here).
         const bool evilBatch2 = !daPy_py_c::checkNowWolfPowerUp();
-        struct Evil2Quad { cXyz pos[4]; GXColor color; };
-        static Evil2Quad evil2Batch[128];
+        static NativeWeatherQuad evil2Batch[128];
         int evil2Count = 0;
         auto evil2Flush = [&]() {
             if (evil2Count == 0) {
                 return;
             }
-            static const s16 tc[4][2] = {{0, 0}, {0xFF, 0}, {0xFF, 0xFF}, {0, 0xFF}};
             GXBegin(GX_QUADS, GX_VTXFMT0, u16(evil2Count * 4));
-            for (int q = 0; q < evil2Count; q++) {
-                const Evil2Quad& quad = evil2Batch[q];
-                for (int k = 0; k < 4; k++) {
-                    GXPosition3f32(quad.pos[k].x, quad.pos[k].y, quad.pos[k].z);
-                    GXColor4u8(quad.color.r, quad.color.g, quad.color.b, quad.color.a);
-                    GXTexCoord2s16(tc[k][0], tc[k][1]);
-                }
-            }
+            duskNativeStreamWrite(evil2Batch, evil2Count * sizeof(evil2Batch[0]));
             GXEnd();
             evil2Count = 0;
         };
@@ -7039,12 +7146,7 @@ static void dKyr_evil_draw2(Mtx drawMtx, u8** tex) {
 
 #if defined(DUSK_TARGET_3DS)
                         if (evilBatch2) {
-                            Evil2Quad& quad = evil2Batch[evil2Count];
-                            quad.pos[0] = pos[0];
-                            quad.pos[1] = pos[1];
-                            quad.pos[2] = pos[2];
-                            quad.pos[3] = pos[3];
-                            quad.color = color_reg0;
+                            evil2Batch[evil2Count].set(pos, color_reg0);
                             if (++evil2Count == 128) {
                                 evil2Flush();
                             }
@@ -7187,32 +7289,49 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
         dComIfG_Ccsp()->PrepareMass();
 
 #if defined(DUSK_TARGET_3DS)
-        // Up to 2000 quads, each its own GXBegin: about 0.19 ms each to
-        // translate on the 3DS (console Alpha 11, D_MN08 r1: 90 ms for this
-        // list). Consecutive quads with the same TEV register 1 (zero far from
-        // the boss lights, so nearly all of them) go into one GXBegin: same
-        // state, same order, so the same pixels; register 0 already rides in
-        // the vertex colour above.
-        struct EvilQuad { cXyz pos[4]; GXColor color; };
-        static EvilQuad evilBatch[128];
-        int evilCount = 0;
+        namespace mist = dusk::native::mist;
+        const KyrScreenProjection projection(*dComIfGd_getViewport());
+        const bool cullScreen = dComIfGd_getView()->fovy > 40.0f;
+        const f32 cullMinX = mDoGph_gInf_c::getSafeMinXF() - 80.0f;
+        const f32 cullMaxX = mDoGph_gInf_c::getSafeMinXF() + mDoGph_gInf_c::getSafeWidthF() + 80.0f;
+        const bool usePalette = nativeMistBatches();
+        static mist::Batch evilBatch;
+        auto& evilCount = evilBatch.count;
+        evilCount = 0;
         GXColor evilReg1 = color_reg1;
-        auto evilFlush = [&]() {
-            if (evilCount == 0) {
-                return;
+        auto drawRun = [&](unsigned first, unsigned count) {
+            if (!count) return;
+            GXBegin(GX_QUADS, GX_VTXFMT0, u16(count * 4));
+            duskNativeStreamWrite(&evilBatch.quads[first], count * sizeof(NativeWeatherQuad));
+            GXEnd();
+        };
+        auto setEndpoint = [&](GXColor color) {
+            if (!mist::sameColor(color, evilReg1)) {
+                GXSetTevColor(GX_TEVREG1, color);
+                evilReg1 = color;
             }
-            static const s16 tc[4][2] = {{0, 0}, {0xFF, 0}, {0xFF, 0xFF}, {0, 0xFF}};
-            GXBegin(GX_QUADS, GX_VTXFMT0, u16(evilCount * 4));
-            for (int q = 0; q < evilCount; q++) {
-                const EvilQuad& quad = evilBatch[q];
-                for (int k = 0; k < 4; k++) {
-                    GXPosition3f32(quad.pos[k].x, quad.pos[k].y, quad.pos[k].z);
-                    GXColor4u8(quad.color.r, quad.color.g, quad.color.b, quad.color.a);
-                    GXTexCoord2s16(tc[k][0], tc[k][1]);
+        };
+        auto flushPalette = [&](unsigned end) {
+            const unsigned total = evilCount;
+            evilCount = end;
+            if (mist::queue(evilBatch)) {
+                // The copied draw has the palette only while it runs on the
+                // renderer. Leave the original register value to later GX.
+                setEndpoint(evilBatch.colors[end - 1]);
+            } else {
+                for (unsigned first = 0, next; first < end; first = next) {
+                    auto color = evilBatch.colors[first];
+                    for (next = first + 1; next < end && mist::sameColor(evilBatch.colors[next], color); ++next) {}
+                    setEndpoint(color);
+                    drawRun(first, next - first);
                 }
             }
-            GXEnd();
-            evilCount = 0;
+            evilCount = total - end;
+            if (evilCount) {
+                std::memmove(evilBatch.quads.data(), evilBatch.quads.data() + end, evilCount * sizeof(NativeWeatherQuad));
+                std::memmove(evilBatch.colors.data(), evilBatch.colors.data() + end, evilCount * sizeof(GXColor));
+                std::memmove(evilBatch.selectors.data(), evilBatch.selectors.data() + end, evilCount * sizeof(u16));
+            }
         };
 #endif
 
@@ -7230,24 +7349,22 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
                 spA4 = effect->mBasePos + effect->mPosition;
 
                 if (!(temp_f30 > 9000.0f)) {
-                    if (dComIfGd_getView()->fovy > 40.0f) {
-                        cXyz proj;
-                        Vec sp44;
-                        sp44.x = 80.0f;
-                        sp44.y = 80.0f;
-                        sp44.z = 80.0f;
-
+                    if (KYR_3DS_ELSE(cullScreen, dComIfGd_getView()->fovy > 40.0f)) {
+                        Vec proj;
+#if defined(DUSK_TARGET_3DS)
+                        projection.xy(spA4, proj);
+#else
                         mDoLib_project(&spA4, &proj);
 #if TARGET_PC
-                        f32 cullMinX = mDoGph_gInf_c::getSafeMinXF() - sp44.x;
-                        f32 cullMaxX = mDoGph_gInf_c::getSafeMinXF() + mDoGph_gInf_c::getSafeWidthF() + sp44.x;
+                        const f32 cullMinX = mDoGph_gInf_c::getSafeMinXF() - 80.0f;
+                        const f32 cullMaxX = mDoGph_gInf_c::getSafeMinXF() + mDoGph_gInf_c::getSafeWidthF() + 80.0f;
 #else
-                        f32 cullMinX = -sp44.x;
-                        f32 cullMaxX = FB_WIDTH + sp44.x;
+                        const f32 cullMinX = -80.0f;
+                        const f32 cullMaxX = FB_WIDTH + 80.0f;
+#endif
 #endif
                         if (!(proj.x > cullMinX) || !(proj.x < cullMaxX) ||
-                            !(proj.y > -sp44.y) || !(proj.y < (458.0f + sp44.z)))
-                        {
+                            !(proj.y > -80.0f) || !(proj.y < 458.0f + 80.0f)) {
                             continue;
                         }
                     }
@@ -7293,7 +7410,8 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
                             &effect->field_0x2c, sp5C, 0.5f, 0.1f, 0.01f);
 
                         daPy_py_c* player = (daPy_py_c*)dComIfGp_getPlayer(0);
-                        if (player != NULL && player->getKandelaarFlamePos() != NULL) {
+                        const bool lantern = player != NULL && player->getKandelaarFlamePos() != NULL;
+                        if (lantern) {
                             color_reg1.r = 120.0f * effect->field_0x2c;
                             color_reg1.g = 140.0f * effect->field_0x2c;
                             color_reg1.b = 165.0f * effect->field_0x2c;
@@ -7335,13 +7453,21 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
 
                         IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));
 #if defined(DUSK_TARGET_3DS)
-                        if (color_reg1.r != evilReg1.r || color_reg1.g != evilReg1.g ||
-                            color_reg1.b != evilReg1.b || color_reg1.a != evilReg1.a) {
-                            evilFlush();
-                            evilReg1 = color_reg1;
+                        if (usePalette && evilCount == mist::capacity) {
+                            // The palette carries C1 per quad, including black.
+                            // Keep the translucent order and avoid splitting an
+                            // equal-color run when the queue needs the GX fallback.
+                            unsigned split = evilCount;
+                            while (split && mist::sameColor(evilBatch.colors[split - 1], color_reg1)) --split;
+                            flushPalette(split ? split : evilCount);
+                        } else if (!usePalette && !mist::sameColor(color_reg1, evilReg1)) {
+                            drawRun(0, evilCount);
+                            evilCount = 0;
+                            setEndpoint(color_reg1);
                         }
-#endif
+#else
                         GXSetTevColor(GX_TEVREG1, color_reg1);
+#endif
 
                         spC8 = spA4;
 
@@ -7378,13 +7504,13 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
                         pos[3].z = spC8.z + spB0.z;
 
 #if defined(DUSK_TARGET_3DS)
-                        evilBatch[evilCount].pos[0] = pos[0];
-                        evilBatch[evilCount].pos[1] = pos[1];
-                        evilBatch[evilCount].pos[2] = pos[2];
-                        evilBatch[evilCount].pos[3] = pos[3];
-                        evilBatch[evilCount].color = color_reg0;
-                        if (++evilCount == 128) {
-                            evilFlush();
+                        evilBatch.quads[evilCount].set(pos, color_reg0);
+                        if (usePalette) {
+                            evilBatch.colors[evilCount] = color_reg1;
+                            evilBatch.selectors[evilCount++] = lantern;
+                        } else if (++evilCount == mist::capacity) {
+                            drawRun(0, evilCount);
+                            evilCount = 0;
                         }
                         continue;
 #endif
@@ -7408,7 +7534,8 @@ void dKyr_evil_draw(Mtx drawMtx, u8** tex) {
         }
 
 #if defined(DUSK_TARGET_3DS)
-        evilFlush();
+        if (usePalette && evilCount) flushPalette(evilCount);
+        else drawRun(0, evilCount);
 #endif
         DUSK_DESKTOP_ONLY(GXPopDebugGroup());
 

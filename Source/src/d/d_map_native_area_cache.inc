@@ -16,8 +16,11 @@ u32 dMapRoomPositionBytes(const dDrawPath_c::room_class* room);
 namespace {
 namespace native = dusk::native;
 namespace mapgx = dusk::native::gx;
-constexpr unsigned side = 216;
-constexpr unsigned planeBytes = side * side;
+constexpr unsigned maxSide = 216;
+constexpr unsigned maxPlaneBytes = maxSide * maxSide;
+bool supportedAreaSize(const renderingAmap_c& map) {
+    return map.mTexWidth == map.mTexHeight && (map.mTexWidth == 144 || map.mTexWidth == maxSide);
+}
 struct RoomStyle {
     const dDrawPath_c::room_class* geometry{};
     u8 red{}, width0{}, width1{}, width2{};
@@ -36,6 +39,7 @@ struct BaseInputs {
     u8 capWrapS{}, capWrapT{};
     u8 innerWidth{}, outerWidth{};
     s16 trimCount{};
+    u16 side{};
     std::array<s16, 4> trimWidths{};
     int floor{}, display{};
     bool tall{};
@@ -49,7 +53,7 @@ struct CachedPlane {
     mapgx::TextureHandle handle{};
     GXTexObj sampler{};
     // GX texture registration borrows these bytes until the owner's teardown.
-    alignas(32) u8 bti[32 + planeBytes]{};
+    alignas(32) u8 bti[32 + maxPlaneBytes]{};
     bool seen{}, valid{};
     u32 linePoint{};
     GXColor color0{}, color1{};
@@ -67,7 +71,7 @@ static_assert(sizeof(MapBase) < 100 * 1024);
 
 void beginAreaMapDraw(renderingAmap_c& map) {
     mapBase.context = nullptr;
-    if (map.mTexWidth != side || map.mTexHeight != side || !map.isDrawOutSideTrim())
+    if (!supportedAreaSize(map) || !map.isDrawOutSideTrim())
         return;
     auto* stream = mapgx::commandStream();
     mapBase.context = stream ?
@@ -82,15 +86,20 @@ void beginAreaMapDraw(renderingAmap_c& map) {
 }
 
 bool readBaseInputs(renderingAmap_c& map, BaseInputs& inputs) {
-    const auto& extent = mapgx::currentTargetExtent;
-    if (map.mTexWidth != side || map.mTexHeight != side || extent.pixelWidth != side ||
-        extent.pixelHeight != side || extent.logicalWidth != side || extent.logicalHeight != side ||
-        !map.isDrawOutSideTrim())
+    if (!supportedAreaSize(map) || !map.isDrawOutSideTrim())
         return false;
+    const unsigned side = inputs.side = map.mTexWidth;
     inputs.display = map.getDispType();
-    if (inputs.display != 0 && inputs.display != 4)
+    if (inputs.display != 0 && inputs.display != 4 && inputs.display != 5)
         return false;
+    // The stream before the render target: it brings the front end back to
+    // this thread if the second painter's thread still owns it (the target
+    // is per thread and current only on the thread that owns the front end).
     auto* stream = mapgx::commandStream();
+    const auto& extent = mapgx::currentTargetExtent;
+    if (extent.pixelWidth != side || extent.pixelHeight != side || extent.logicalWidth != side ||
+        extent.logicalHeight != side)
+        return false;
     if (!stream || stream->automaticSuEnabled() || !mapBase.context)
         return false;
     inputs.stream = stream;
@@ -214,6 +223,10 @@ void checkTrimWasDrawn() {
 }
 
 bool captureAreaBase(CachedPlane& plane) {
+    const unsigned side = plane.saved.side;
+    const unsigned planeBytes = side * side;
+    if (plane.handle && plane.bti[3] != side)
+        return false;
     native::syncGxWorker();
     if (mapBase.context->rejected != mapBase.rejected ||
         mapBase.context->simplifiedDraws != mapBase.simplified)
@@ -230,7 +243,7 @@ bool captureAreaBase(CachedPlane& plane) {
         plane.bti[5] = side;
         plane.bti[24] = 1;
         plane.bti[31] = 32;
-        if (!mapgx::registerTexture(plane.bti, plane.handle))
+        if (!mapgx::registerTexture({plane.bti, 32 + planeBytes}, plane.handle))
             return false;
     }
     GXInitTexObj(

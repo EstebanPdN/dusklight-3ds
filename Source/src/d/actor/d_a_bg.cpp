@@ -5,6 +5,10 @@
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 #include "d/d_native_lod.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_hylia_tunnel.h"
+#include "f_op/f_op_camera_mng.h"
+#endif
 
 #include "d/actor/d_a_bg.h"
 #include "d/d_com_inf_game.h"
@@ -161,6 +165,56 @@ static void dusk_bg_scenery_textures(J3DModelData* data, bool add) {
     }
 }
 #endif
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+static void simplifySnowpeakTerrain(J3DModelData* model, int roomNo) {
+    for (u16 i = 0; i < model->getMaterialNum(); ++i) {
+        const char* name = model->getMaterialName()->getName(i);
+        J3DMaterial* material = model->getMaterialNodePointer(i);
+        J3DTevBlock* tev = material->getTevBlock();
+        if (strcmp(name, "aa_MA00_Iwakabe_v_x") == 0 &&
+            material->getTevStageNum() == 5 && material->getTexGenNum() == 3) {
+            // Skip the projected cloud modulation and keep the final vertex lighting.
+            tev->setTevOrder(1, tev->getTevOrder(2));
+            tev->setTevStage(1, tev->getTevStage(2));
+            tev->setTevOrder(2, tev->getTevOrder(4));
+            tev->setTevStage(2, tev->getTevStage(4));
+            tev->setTevStageNum(3);
+            if (roomNo == 1) {
+                // The second diffuse sample is the snow crust on the cliff.
+                // Use its mean colour; vertex alpha still defines the snow line.
+                tev->setTevOrder(1, tev->getTevOrder(2));
+                tev->setTevKColor(2, J3DGXColor(GXColor{176, 181, 188, 255}));
+                tev->setTevKColorSel(1, GX_TEV_KCSEL_K2);
+                tev->getTevStage(1)->setTevColorAB(GX_CC_KONST, GX_CC_ZERO);
+                material->getTexGenBlock()->setTexGenNum(1);
+            }
+        } else if (roomNo == 1 && strcmp(name, "aa_MA00_snow01_v") == 0 &&
+                   material->getTevStageNum() == 3 && material->getTexGenNum() == 2) {
+            // The walkable slope retains its snow texture, vertex colour and fog.
+            // Use uniform sky illumination in the final tint instead of projecting clouds.
+            tev->setTevOrder(1, tev->getTevOrder(2));
+            tev->setTevStage(1, tev->getTevStage(2));
+            tev->setTevKColorSel(1, tev->getTevKColorSel(2));
+            tev->setTevKAlphaSel(1, tev->getTevKAlphaSel(2));
+            tev->getTevStage(1)->setTevColorAB(GX_CC_KONST, GX_CC_ONE);
+            tev->setTevStageNum(2);
+            material->getTexGenBlock()->setTexGenNum(1);
+        } else {
+            continue;
+        }
+
+        // BMDR builds its shared commands in the resource loader. Room packets
+        // subsequently update only the per-frame registers and reuse that list.
+        if (material->getSharedDisplayListObj() != NULL) {
+            J3DTexture* previous = j3dSys.getTexture();
+            j3dSys.setTexture(model->getTexture());
+            material->makeSharedDisplayList();
+            j3dSys.setTexture(previous);
+        }
+    }
+}
+#endif
+
 int daBg_c::createHeap() {
     static char l_btkName[6][11] = {"model.btk", "model1.btk", "model2.btk", "model3.btk", "model4.btk", "model5.btk"};
     static char l_brkName[6][11] = {"model.brk", "model1.brk", "model2.brk", "model3.brk", "model4.brk", "model5.brk"};
@@ -234,6 +288,10 @@ int daBg_c::createHeap() {
                 }
             }
 
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+            if (i == 0 && (roomNo == 0 || roomNo == 1) && strcmp(dComIfGp_getStartStageName(), "F_SP114") == 0)
+                simplifySnowpeakTerrain(modelData, roomNo);
+#endif
             bgPart->model = mDoExt_J3DModel__create(modelData, 0, modelFlags);
 #if defined(DUSK_TARGET_3DS)
             // Native texture policy: room scenery samples its mip 1 (50% per axis).
@@ -359,8 +417,8 @@ int daBg_c::draw() {
 
     dComIfGd_setListBG();
 #if defined(DUSK_TARGET_3DS)
-    // Native cost reduction: room shapes keep the original distance, but those
-    // too small on screen are hidden (screen-size level of detail).
+    const bool tunnel = dHyliaTunnel::enclosed(sp30->view, roomNo, dComIfGp_getStartStageName());
+    if (tunnel) dHyliaTunnel::drawRockBacking();
 #endif
     mDoLib_clipper::changeFar(1000000.0f);
 
@@ -388,22 +446,61 @@ int daBg_c::draw() {
             }
 
             bg_model->calc();
+#if defined(DUSK_TARGET_3DS)
+            // Only this material has triangles inside the tube. Other models and
+            // unexpected versions retain their normal draw path.
+            const auto* wall = tunnel && i == 0 && modelData->getShapeNum() == 40 &&
+                modelData->getMaterialNum() > 12 &&
+                !strcmp(modelData->getMaterialName()->getName(12), "aa_MA16_TuchiKabe_v_x")
+                ? modelData->getMaterialNodePointer(12)->getShape() : NULL;
+#endif
 
             for (u16 j = 0; j < modelData->getShapeNum(); j++) {
                 J3DShape* shape = modelData->getShapeNodePointer(j);
 
+#if defined(DUSK_TARGET_3DS)
+                bool small = false;
+                auto* packet = bg_model->getShapePacket(j);
+                if (packet->mRoomDetail != J3DShapePacket::originalRoomDetail) {
+                    const auto& eye = sp30->view.lookat.eye;
+                    const auto& lo = *shape->getMin();
+                    const auto& hi = *shape->getMax();
+                    const float distance = dNativeLod::roomDetailDistance(eye, lo, hi);
+                    if (packet->mRoomDetail == J3DShapePacket::distantDecoration) {
+                        const float band = dNativeLod::config().actorFade;
+                        const bool enabled = band > 0 && dusk::native::features::on(dusk::native::features::Id::fade);
+                        packet->mRoomOpacity = enabled ? u8(255.f * dNativeLod::fadeRamp(distance, 5000.f, band) + .5f) : 255;
+                    } else {
+                        // The store marks levels which keep the upper faces and open boundary.
+                        // Admit progressively more foothill simplification towards the far end.
+                        float detail = 3.f * (1.f - dNativeLod::fadeRamp(distance, 8500.f, .4f));
+                        if (dNativeLod::config().levelPixels <= 0.f) packet->mRoomProxyLevel = 0;
+                        else if (std::fabs(detail - packet->mRoomProxyLevel) > .6f) packet->mRoomProxyLevel = u8(detail + .5f);
+                    }
+                }
+#endif
                 if (mDoLib_clipper::clip(j3dSys.getViewMtx(), (Vec*)shape->getMin(),
                                          (Vec*)shape->getMax())
 #if defined(DUSK_TARGET_3DS)
-                    || dNativeLod::tooSmall(j3dSys.getViewMtx(), *(Vec*)shape->getMin(),
-                                            *(Vec*)shape->getMax(),
-                                            dNativeLod::config().bgPixels)
+                    || (wall && shape != wall)
+                    || packet->mRoomOpacity == 0
+                    || (small = dNativeLod::roomShapeTooSmall(j3dSys.getViewMtx(), *(Vec*)shape->getMin(),
+                                                              *(Vec*)shape->getMax(),
+                                                              dNativeLod::config().bgPixels,
+                                                              shape->checkFlag(dNativeLod::roomShapeSmallFlag)))
 #endif
                 ) {
                     shape->hide();
                 } else {
                     shape->show();
                 }
+#if defined(DUSK_TARGET_3DS)
+                if (small) {
+                    shape->onFlag(dNativeLod::roomShapeSmallFlag);
+                } else {
+                    shape->offFlag(dNativeLod::roomShapeSmallFlag);
+                }
+#endif
             }
 
             static int l_tevStrType[6] = {32, 33, 34, 35, 35, 32};
@@ -680,6 +777,18 @@ int daBg_c::create() {
             if (bgPart->model != NULL) {
                 J3DModelData* modelData = bgPart->model->getModelData();
 
+#if defined(DUSK_TARGET_3DS)
+                // A room may use the same material on several shapes. Classify at load.
+                if (i == 0 && roomNo == 1 && !strcmp(dComIfGp_getStartStageName(), "F_SP104")) {
+                    for (u16 j = 0; j < modelData->getShapeNum(); ++j) {
+                        auto* shape = modelData->getShapeNodePointer(j);
+                        const char* name = modelData->getMaterialName()->getName(shape->getMaterial()->getIndex());
+                        auto* packet = bgPart->model->getShapePacket(j);
+                        if (!strcmp(name, "bb_Gate_v")) packet->mRoomDetail = J3DShapePacket::distantDecoration;
+                        if (!strcmp(name, "aa_Zeppeki_v_x")) packet->mRoomDetail = J3DShapePacket::distantBackdrop;
+                    }
+                }
+#endif
                 if (bgPart->btk != NULL) {
                     bgPart->btk->entry(modelData);
                 }

@@ -460,8 +460,22 @@ void dMirror_packet_c::mainDraw() {
 }
 
 void dMirror_packet_c::draw() {
+#if defined(DUSK_TARGET_3DS)
+    // Native: the Ordon houses (R_SP01) keep every house loaded, and the
+    // mirror of house 7 passed the frustum test from Link's house whenever
+    // the camera faced its direction: the reflected Link (all his models,
+    // about 60 shapes) and the mirror's depth pass were drawn every picture
+    // behind the walls (console, 2026-12-01: 128 -> 190 Link draws, the
+    // second core behind, 18 FPS at those headings). A mirror of another
+    // room than the one Link stands in is behind that room's walls.
+    const int mirrorRoom = daMirror_c::m_myObj != NULL ? fopAcM_GetRoomNo(daMirror_c::m_myObj) : -1;
+    const int stayRoom = dComIfGp_roomControl_getStayNo();
+    const bool otherRoom = mirrorRoom >= 0 && stayRoom >= 0 && mirrorRoom != stayRoom;
+#else
+    const bool otherRoom = false;
+#endif
     mDoLib_clipper::changeFar(dComIfGd_getView()->far_);
-    if (!mDoLib_clipper::clip(j3dSys.getViewMtx(), &mMaxVal, &mMinVal)) {
+    if (!otherRoom && !mDoLib_clipper::clip(j3dSys.getViewMtx(), &mMaxVal, &mMinVal)) {
         mainDraw();
     }
 

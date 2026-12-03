@@ -5,6 +5,9 @@
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_npc_passer2.h"
 #include "d/d_s_play.h"
 
@@ -268,8 +271,16 @@ void daNpcPasser2_c::setBaseMtx() {
     mDoMtx_stack_c::transS(current.pos.x, mPosY, current.pos.z);
     mDoMtx_stack_c::YrotM(shape_angle.y);
     mpMorf->getModel()->setBaseTRMtx(mDoMtx_stack_c::get());
+#if defined(DUSK_TARGET_3DS)
+    if (nativeRestJoints(m_type)) {
+        return;
+    }
+#endif
     mpMorf->modelCalc();
     setAttention(m_type);
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsMade();
+#endif
 }
 
 void daNpcPasser2_c::create_init() {
@@ -321,6 +332,12 @@ daNpcPasser2_c::~daNpcPasser2_c() {
 }
 
 int daNpcPasser2_c::execute() {
+#if defined(DUSK_TARGET_3DS)
+    if (mNativeArrivalTicks < dNativeLod::walkerArrivalTicks) ++mNativeArrivalTicks;
+#endif
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsBeforeExecute();
+#endif
     mAcchCir.SetWallH(HIO_chkWallH(m_type));
     mAcchCir.SetWallR(HIO_chkWallR(m_type));
     callExecute();
@@ -357,6 +374,17 @@ static int daNpcPasser2_Execute(void* i_this) {
 }
 
 int daNpcPasser2_c::draw() {
+#if defined(DUSK_TARGET_3DS)
+    nativeJointsForDraw(m_type);
+#endif
+#if defined(DUSK_TARGET_3DS)
+    unsigned opacity = 255;
+    if (dNativeLod::actorTransitionEnabled(this)) {
+        opacity = dNativeLod::risingOpacity(mNativeArrivalTicks, 0, dNativeLod::walkerArrivalTicks);
+        opacity = std::min(opacity, m_path.nativeDepartureOpacity(current.pos, speedF));
+    }
+    const dNativeLod::ScopedActorOpacity lifetimeFade(opacity);
+#endif
     drawNpc();
     drawObj(m_objNum, mpModel, HIO_objScale(m_type));
     return 1;

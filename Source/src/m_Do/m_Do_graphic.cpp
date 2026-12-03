@@ -90,13 +90,17 @@ static void publishNativeSceneCamera(const Mtx44 projection, const view_port_cla
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../platforms/3ds/runtime/hud_tape.hpp"
 #include "../../platforms/3ds/runtime/gpu_sync.hpp"
+#include "../../platforms/3ds/runtime/scene_transition.hpp"
 #undef GX_DEBUG_GROUP
 // Each painter call is a CPU profile scope and, with gpu-phases.txt, the
 // start of a GPU phase (gpu_sync.hpp markGpuPhase; one test when off).
+// Alpha 27: and the label of what it issues without a model (gx_profile.hpp
+// GxPainterPassScope).
 #define GX_DEBUG_GROUP(name, ...) do { \
     static const unsigned profileIndex=dusk::native::registerGxNamedProfile(#name); \
     static const unsigned gpuPhase=dusk::native::gpuPhaseForPainterCall(#name); \
     dusk::native::markGpuPhase(gpuPhase); \
+    dusk::native::GxPainterPassScope pass(gpuPhase); \
     dusk::native::GxNamedProfileScope profile(profileIndex); name(__VA_ARGS__); \
 } while(0)
 #endif
@@ -2061,6 +2065,9 @@ extern "C" void GXNativeOptionalCopy();
 static void retry_captue_frame(view_class* param_0, view_port_class* param_1, int param_2) {
     UNUSED(param_0);
     UNUSED(param_2);
+#if defined(DUSK_TARGET_3DS)
+    dusk::native::GxPainterPassScope part(dusk::native::gxUnownedCapture);
+#endif
 
     s16 x_orig = (int)param_1->x_orig & 0xFFFFFFF8;
     s16 y_orig = (int)param_1->y_orig & 0xFFFFFFF8;
@@ -2325,6 +2332,7 @@ int mDoGph_Painter() {
     mDoGph_gInf_c::setClearColor(mDoGph_gInf_c::getBackColor());
 #if defined(DUSK_TARGET_3DS)
     {static const unsigned index=dusk::native::registerGxNamedProfile("beginRender");
+     dusk::native::GxPainterPassScope part(dusk::native::gxUnownedFrameBegin);
      dusk::native::GxNamedProfileScope profile(index);mDoGph_gInf_c::beginRender();}
 #else
     mDoGph_gInf_c::beginRender();
@@ -2487,6 +2495,9 @@ int mDoGph_Painter() {
             GX_DEBUG_GROUP(dComIfGd_drawOpaListBG);
             GX_DEBUG_GROUP(dComIfGd_drawOpaListDarkBG);
             GX_DEBUG_GROUP(dComIfGd_drawOpaListMiddle);
+#if defined(DUSK_TARGET_3DS)
+            dusk::native::sceneTransitionPaintedWorld();
+#endif
 
             if (fapGmHIO_getParticle()) {
                 GX_DEBUG_GROUP(dComIfGp_particle_drawFogPri0_B, &draw_info);
@@ -3026,6 +3037,7 @@ int mDoGph_Painter() {
 
 #if defined(DUSK_TARGET_3DS)
     {static const unsigned index=dusk::native::registerGxNamedProfile("endRender");
+     dusk::native::GxPainterPassScope part(dusk::native::gxUnownedFrameEnd);
      dusk::native::GxNamedProfileScope profile(index);mDoGph_gInf_c::endRender();}
 #else
     mDoGph_gInf_c::endRender();

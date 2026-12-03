@@ -27,6 +27,14 @@ struct mDoLib_clipper {
     }
 
     static f32 getFar() { return mSystemFar; }
+#if defined(DUSK_TARGET_3DS)
+    // For models that previously drew out to the projection's far plane.
+    static J3DUClipper withFar(f32 projectionFar) {
+        J3DUClipper view = mClipper;
+        view.setFar(projectionFar);
+        return view;
+    }
+#endif
     static f32 getFovyRate() { return mFovyRate; }
     
     static void resetFar() {

@@ -2,6 +2,9 @@
 
 #include "d/d_simple_model.h"
 #include "d/d_com_inf_game.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 
 static void dSmplMdl_modelUpdateDL(J3DModel* i_model) {
     JUT_ASSERT(61, i_model != NULL);
@@ -11,7 +14,16 @@ static void dSmplMdl_modelUpdateDL(J3DModel* i_model) {
             "\x1b[43;30mシンプルモデル描画：モデルは\'bmdg\'フォルダに置いていますか？\n\x1b[m");
     }
     i_model->calc();
+#if defined(DUSK_TARGET_3DS)
+    // These models were queued by individual actors, then lit together by room.
+    J3DDrawBuffer* opaque = j3dSys.getDrawBuffer(0);
+    const bool partial = i_model->mNativeFade != 255 && i_model->mNativeFadePhase == dNativeLod::drawPhase;
+    if (partial) j3dSys.setDrawBuffer(j3dSys.getDrawBuffer(1), 0);
+#endif
     i_model->entry();
+#if defined(DUSK_TARGET_3DS)
+    if (partial) j3dSys.setDrawBuffer(opaque, 0);
+#endif
     i_model->viewCalc();
 }
 
@@ -65,6 +77,11 @@ void dSmplMdl_draw_c::draw() {
 
 void dSmplMdl_draw_c::entry(J3DModel* i_model, int roomNo) {
     if (i_model != NULL && mListCount < 500) {
+#if defined(DUSK_TARGET_3DS)
+        i_model->mNativeFade = u8(dNativeLod::fadeWithHysteresis(dNativeLod::drawOwnerFade, i_model->mNativeFade));
+        i_model->mNativeFadePhase = dNativeLod::drawPhase;
+        if (dNativeLod::drawOwnerTiny || i_model->mNativeFade == 0) return;
+#endif
         mList[mListCount].set(i_model);
         for (int i = 0; i < 8; i++) {
             if (mModel[i].isSame(i_model->getModelData(), roomNo)) {

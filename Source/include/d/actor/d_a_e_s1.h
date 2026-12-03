@@ -81,8 +81,32 @@ public:
     /* 0x306D */ u8 field_0x306D[0x307C - 0x306D];
     /* 0x307C */ u32 mBodyEffEmtrID;
     /* 0x3080 */ u8 mInitHIO;
+#if defined(DUSK_TARGET_3DS) && !ENABLE_REGHIO
+    // The secondary RNG is reseeded with this actor's ID on every tick.
+    struct HairSetup {
+        f32 length;
+        f32 x;
+        f32 z;
+        s16 pitch;
+        cXy wind[15];
+    };
+    HairSetup mHairSetup[22];
+    int mHairRndEnd[3];
+    bool mHairSetupReady = false;
+    // The dark line list retains this packet until the painter draws the actor.
+    struct DistantHair : mDoExt_3DlineMat_c {
+        e_s1_class* beast;
+        GXColor color;
+        int getMaterialID() override { return 0; }
+        void setMaterial() override;
+        void draw() override;
+    } mDistantHair;
+
+#endif
 };
 
+#if !defined(DUSK_TARGET_3DS) || ENABLE_REGHIO
 STATIC_ASSERT(sizeof(e_s1_class) == 0x3084);
+#endif
 
 #endif /* D_A_E_S1_H */

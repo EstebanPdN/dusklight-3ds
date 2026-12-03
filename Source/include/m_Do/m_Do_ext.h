@@ -445,6 +445,27 @@ public:
     Quaternion* getOldQuaternion() { return mpQuat; }
     void offTranslate() { mTranslate = true; }
     void setTranslateScale(const cXyz& scale) { mTranslateScale = scale; }
+#if defined(DUSK_TARGET_3DS)
+    // features::crowdJoints (d/d_native_crowd.h): keeps the pose (transforms
+    // and quaternions) a calc outside a blend would keep at the current frame,
+    // without making the matrices. False (nothing done) for a morph with a
+    // joint callback, whose calc the rule never leaves out.
+    bool nativeStorePose() { return nativePose(mpTransformInfo, mpQuat, 0xFFFF); }
+    bool nativePose(J3DTransformInfo* o_info, Quaternion* o_quat, u16 i_capacity);
+    bool nativeHasCallbacks() const { return mpCallback1 != NULL || mpCallback2 != NULL; }
+    // logic.txt rdjoints (d_a_e_rd.cpp): modelCalc for the joints of `visit`
+    // only, outside a blend (false, nothing done, when one runs or the morph
+    // or model cannot take it: the caller makes the whole calc).
+    bool nativeModelCalcPartial(unsigned long long visit);
+    // The whole calc the original made where the rule made a partial one: with
+    // `anm` at `frame` outside a blend; the animation, frame and morph state
+    // of now are put back after.
+    void nativeCalcAs(J3DAnmTransform* anm, f32 frame);
+    // The pose a calc outside a blend with `anm` at `frame` keeps, for the
+    // joints of `mask` (those a partial calc did not make).
+    void nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned long long mask);
+    f32 nativeFrame() { return mFrameCtrl.getFrame(); }
+#endif
 
 private:
     /* 0x38 */ mDoExt_McaMorfCallBack1_c* mpCallback1;

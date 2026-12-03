@@ -398,6 +398,10 @@ void dMsgScrnTalk_c::drawSelf() {
     s16* pLen = (s16*)(mCharInfoPtr + 150);
     if (*pLen > 0) {
         f32 dVar10 = mpTm_c[0]->getAlphaRate();
+#if defined(DUSK_TARGET_3DS)
+        using GlyphPass = dMsgScrnLight_c::GlyphPass;
+        const bool groupHalos = mpLight_c->canGroupGlyphs();
+#endif
         for (int i = 0; i < *pLen; i++) {
             if (dMsgObject_getMsgObjectClass()->getFukiKind() == 8) {
                 if (field_0xf8[i] >= 0.0f) {
@@ -425,10 +429,21 @@ void dMsgScrnTalk_c::drawSelf() {
                         dVar10 * g_MsgObject_HIO_c.mBoxTalkHaloAlpha, mCharInfoPtr[i].mColorNo);
                 }
             } else {
+#if defined(DUSK_TARGET_3DS)
+                GlyphPass pass = GlyphPass::standalone;
+                if (groupHalos) {
+                    pass = i + 1 == *pLen ? GlyphPass::finishRun : GlyphPass::continueRun;
+                }
+                mpLight_c->drawGlyph(
+                    &mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04,
+                    mCharInfoPtr[i].field_0x08, mCharInfoPtr[i].field_0x0c,
+                    dVar10 * g_MsgObject_HIO_c.mBoxTalkHaloAlpha, mCharInfoPtr[i].mColorNo, pass);
+#else
                 mpLight_c->draw(
                     &mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04,
                     mCharInfoPtr[i].field_0x08, mCharInfoPtr[i].field_0x0c,
                     dVar10 * g_MsgObject_HIO_c.mBoxTalkHaloAlpha, mCharInfoPtr[i].mColorNo);
+#endif
             }
         }
     } else {

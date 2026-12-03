@@ -50,7 +50,39 @@ static void ba_disappear(fopAc_ac_c* i_this) {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+static void finishKeesePose(e_ba_class* bat) {
+    if (bat->mNativePosePartial) {
+        bat->mpMorf->modelCalc();
+        bat->mNativePosePartial = false;
+    }
+}
+
+static u32 keeseGameplayJoints(e_ba_class* bat) {
+    J3DModelData* data = bat->mpMorf->getModel()->getModelData();
+    const unsigned joints = data->getJointNum();
+    const bool elemental = bat->mType != e_ba_class::TYPE_NORMAL;
+    if (joints <= (elemental ? 18u : 2u) || joints > 32)
+        return 0;
+    J3DJoint* root = data->getJointTree().getRootNode();
+    if (!root)
+        return 0;
+    for (unsigned n = 0; n < joints; ++n) {
+        J3DJoint* joint = data->getJointNodePointer(n);
+        if (joint->getCallBack() || (joint != root && joint->getMtxCalc()))
+            return 0;
+    }
+    // Joint 2 locates the eye and damage sphere. Fire and ice use 18 for emitters.
+    const u32 needed = (1u << 2) | (elemental ? (1u << 18) : 0);
+    return static_cast<u32>(root->nativeRequiredJoints(needed));
+}
+#endif
+
 static void anm_init(e_ba_class* i_this, int i_index, f32 i_morf, u8 i_attr, f32 i_rate) {
+#if defined(DUSK_TARGET_3DS)
+    // Blending starts from the last calculated pose, including unseen wings.
+    finishKeesePose(i_this);
+#endif
     J3DAnmTransform* anm =
         static_cast<J3DAnmTransform*>(dComIfG_getObjectRes(i_this->mArcName, i_index));
     i_this->mpMorf->setAnm(anm, i_attr, i_morf, i_rate, 0.0f, -1.0f);
@@ -58,6 +90,9 @@ static void anm_init(e_ba_class* i_this, int i_index, f32 i_morf, u8 i_attr, f32
 }
 
 static int daE_BA_Draw(e_ba_class* i_this) {
+#if defined(DUSK_TARGET_3DS)
+    finishKeesePose(i_this);
+#endif
     fopEn_enemy_c* a_this = &i_this->mEnemy;
     J3DModel* model = i_this->mpMorf->getModel();
     g_env_light.settingTevStruct(0, &a_this->current.pos, &a_this->tevStr);
@@ -902,7 +937,14 @@ static int daE_BA_Execute(e_ba_class* i_this) {
         model->setBaseTRMtx(mDoMtx_stack_c::get());
     }
 
-    i_this->mpMorf->modelCalc();
+#if defined(DUSK_TARGET_3DS)
+    i_this->mNativePosePartial = J3DModel::sNativeDeferEnvelope && i_this->mNativeGameplayJoints &&
+                                 i_this->mpMorf->nativeModelCalcPartial(i_this->mNativeGameplayJoints);
+    if (!i_this->mNativePosePartial)
+#endif
+    {
+        i_this->mpMorf->modelCalc();
+    }
     MTXCopy(model->getAnmMtx(2), *calc_mtx);
 
     cXyz zero;
@@ -984,9 +1026,12 @@ static int useHeapInit(fopAc_ac_c* i_this) {
         2, 1.0f, 0, -1, &_this->mCreatureSound, 0x80000, 0x11000084);
     if (_this->mpMorf == NULL || _this->mpMorf->mpModel == NULL) {
         return 0;
-    } else {
-        return 1;
     }
+#if defined(DUSK_TARGET_3DS)
+    _this->mNativeGameplayJoints = keeseGameplayJoints(_this);
+    _this->mNativePosePartial = false;
+#endif
+    return 1;
 }
 
 static cPhs_Step daE_BA_Create(fopAc_ac_c* i_this) {

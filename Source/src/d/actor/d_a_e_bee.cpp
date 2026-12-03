@@ -12,6 +12,9 @@
 #include "f_pc/f_pc_name.h"
 #include "d/d_s_play.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "SSystem/SComponent/c_math.h"
 #include "Z2AudioLib/Z2Instances.h"
 
@@ -34,8 +37,17 @@ static int daE_Bee_Draw(e_bee_class* i_this) {
     g_env_light.settingTevStruct(0, &i_this->current.pos, &i_this->tevStr);
     bee_s* bee = i_this->mBees;
     int room_no = fopAcM_GetRoomNo(i_this);
+#if defined(DUSK_TARGET_3DS)
+    const bool fade = dComIfGp_checkPlayerStatus0(0, 0x200000) && dNativeLod::actorTransitionEnabled(i_this);
+#endif
     for (int i = 0; i < i_this->mNumBees; i++, bee++) {
         if (bee->mAction != bee_s::ACT_DEAD && !bee->mNoDraw) {
+#if defined(DUSK_TARGET_3DS)
+            const unsigned opacity = fade ? unsigned(255.f * dNativeLod::fadeRamp(
+                bee->mPos.absXZ(dComIfGp_getCamera(0)->view.lookat.eye), NREG_F(0) + 2500.f,
+                dNativeLod::config().actorFade) + .5f) : 255u;
+            dNativeLod::ScopedActorOpacity scope(opacity);
+#endif
             if (bee->mIsFlying == 0) {
                 if ((bee->mCounter & 4) != 0) {
                     dComIfGp_entrySimpleModel(bee->mpModel3, room_no);

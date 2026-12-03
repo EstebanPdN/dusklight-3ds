@@ -17,14 +17,21 @@
 #include "../../platforms/3ds/runtime/gx_framebuffer.hpp"
 #include "../../platforms/3ds/runtime/gx_copy_images.hpp"
 #include "../../platforms/3ds/runtime/shadow_casters.hpp"
+#include "../../platforms/3ds/runtime/shadow_floor_wire.hpp"
+#include "../../platforms/3ds/runtime/kept_work.hpp"
+extern "C" bool duskNativeCanBatchShadowFloor();
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
 #include "../../platforms/3ds/runtime/perf_features.hpp"
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../platforms/3ds/runtime/gpu_sync.hpp"
 #include "d/actor/d_a_alink.h"
 #include "helpers/native_effects.h"
 #include "d/d_native_lod.h"
+#include "f_pc/f_pc_name.h"
 #include "JSystem/JUtility/JUTTexture.h"
 #include <dolphin/gx/GXAurora.h>
+#include <cstdlib>
+#include <cstring>
 #endif
 
 #if TARGET_PC
@@ -1192,6 +1199,49 @@ void dDlst_shadowReal_c::draw() {
 
 #if defined(DUSK_TARGET_3DS)
 static unsigned l_realPolygonCalls;
+
+// Native New 3DS: the floor search of a model shadow (realPolygonCheck)
+// walks every collision polygon of the box under the caster, 3,600 in
+// Rusl's house (R_SP01 room 5) for 6.4 ms a picture on the console, and
+// gives the same triangles while the caster, its light and the collision
+// around it do not change (a talk, a menu, Link standing). A search is kept
+// with the exact inputs and the collision clock, as the CrrPos skip keeps
+// its calls (d_bg_s_acch.cpp): the same inputs with no collision object of
+// the column changed since that clock give back the kept triangles.
+namespace {
+struct RealPolyKept {
+    cXyz center, light;
+    f32 size, height;
+    u32 clock, lastUse;
+    u32 mask[8];
+    int end;
+    u16 count;
+    bool valid;
+};
+const int kRealPolyKept = 4;
+RealPolyKept l_realPolyKept[kRealPolyKept];
+dDlst_shadowTri_c* l_realPolyKeptTris;  // kRealPolyKept x 256, C heap, first use
+u32 l_realPolyKeptUse, l_realPolyKeptHits, l_realPolyKeptSearches;
+
+// The receivers of a caster that moved under 1/8 of the box's reach across
+// (40 units for Link) and 3 up or down, whose box grew or shrank under 1 % and whose light turned under 1
+// degree. An idling Link breathes and a lamp flickers every picture; a
+// walking Link moves 5 to 20 units. The search box reaches 0.4 x the shadow
+// size (320 units for Link) past the caster on every side while the shadow
+// image stays near its middle, so the triangles that enter or leave the box
+// over 40 units lie where the image is empty. The receiver matrix is still
+// made every picture: the shadow follows the caster.
+bool realPolySameInputs(const RealPolyKept& e, const cXyz& center, f32 size, f32 height, const cXyz& light) {
+    if (!e.valid) {
+        return false;
+    }
+    const f32 dx = e.center.x - center.x, dy = e.center.y - center.y, dz = e.center.z - center.z;
+    const f32 dot = e.light.x * light.x + e.light.y * light.y + e.light.z * light.z;
+    const f32 across = 0.125f * size;  // 40 units for Link's 320
+    return dx * dx + dz * dz < across * across && std::fabs(dy) < 3.0f && std::fabs(e.size - size) <= 0.01f * size &&
+           std::fabs(e.height - height) < 1.0f && dot > 0.99985f;
+}
+}  // namespace
 #endif
 static int psdRealCallBack(cBgS_ShdwDraw* param_0, cBgD_Vtx_t* param_1, int param_2,
                                int param_3, int param_4, cM3dGPla* param_5) {
@@ -1264,8 +1314,65 @@ static BOOL realPolygonCheck(cXyz* param_0, f32 param_1, f32 param_2, cXyz* para
     shdwDrawPoly.setPoly(param_4);
 #if defined(DUSK_TARGET_3DS)
     l_realPolygonCalls = 0;
+    if (l_realPolyKeptTris == NULL) {
+        l_realPolyKeptTris = static_cast<dDlst_shadowTri_c*>(
+            std::malloc(sizeof(dDlst_shadowTri_c) * 256 * kRealPolyKept));
+    }
+    const int triMax = param_4->getTriMax();
+    const dBgS_NativeColumn column = {local_8c.x, local_98.x, local_8c.z, local_98.z};
+    if (l_realPolyKeptTris != NULL && triMax <= 256 && param_4->mCount == 0) {
+        for (int k = 0; k < kRealPolyKept; k++) {
+            RealPolyKept& e = l_realPolyKept[k];
+            if (!realPolySameInputs(e, *param_0, param_1, param_2, *param_3)) {
+                continue;
+            }
+            int blocker = -1;
+            if (!dBgS_NativeUnchanged(dComIfG_Bgsp(), e.clock, e.mask, e.end, column, &blocker)) {
+                e.valid = false;
+                break;
+            }
+            std::memcpy(param_4->getTri(), l_realPolyKeptTris + 256 * k, sizeof(dDlst_shadowTri_c) * e.count);
+            param_4->mCount = e.count;
+            e.lastUse = ++l_realPolyKeptUse;
+            l_realPolyKeptHits++;
+            return TRUE;
+        }
+    }
+    const u32 clockBefore = dBgS_NativeClock();
+    const u16 countBefore = param_4->mCount;
 #endif
     dComIfG_Bgsp().ShdwDraw(&shdwDrawPoly);
+#if defined(DUSK_TARGET_3DS)
+    // Kept only from an empty list and when the world did not change during the walk.
+    if (l_realPolyKeptTris != NULL && triMax <= 256 && countBefore == 0 && dBgS_NativeClock() == clockBefore) {
+        // An empty slot, else the one used longest ago.
+        int slot = 0;
+        for (int k = 0; k < kRealPolyKept; k++) {
+            if (!l_realPolyKept[k].valid) {
+                slot = k;
+                break;
+            }
+            if (l_realPolyKept[k].lastUse < l_realPolyKept[slot].lastUse) {
+                slot = k;
+            }
+        }
+        RealPolyKept& e = l_realPolyKept[slot];
+        e.center = *param_0;
+        e.light = *param_3;
+        e.size = param_1;
+        e.height = param_2;
+        e.clock = clockBefore;
+        e.count = param_4->mCount;
+        e.lastUse = ++l_realPolyKeptUse;
+        dBgS_NativeTouchMask(dComIfG_Bgsp(), column, e.mask, &e.end);
+        std::memcpy(l_realPolyKeptTris + 256 * slot, param_4->getTri(), sizeof(dDlst_shadowTri_c) * e.count);
+        e.valid = true;
+    }
+    if (++l_realPolyKeptSearches % 300 == 0) {
+        OSReport("Native real shadow search kept: %u reused beside the last 300 searches\n", l_realPolyKeptHits);
+        l_realPolyKeptHits = 0;
+    }
+#endif
 #if defined(DUSK_TARGET_3DS)
     if (dusk::native::gxSparseVertexProfiling) {
         OSReport("Native real shadow search: size=%.0f height=%.0f box=%.0f x %.0f x %.0f polygons-visited=%u\n", param_1, param_2,
@@ -1619,14 +1726,20 @@ void nativeShadowMaterial(bool textured) {
     }
 }
 
-inline void nativeShadowVertex(const Mtx view, const NativeShadowPoint& p, u8 alpha, f32 s,
-                               f32 t) {
+inline void nativeShadowVertex(const Mtx view, const NativeShadowPoint& p, u8 alpha, f32 s, f32 t,
+                               dusk::native::ShadowFloorBlock* block = nullptr) {
     const f32 k = 1.0f - l_nativeShadowBias;
-    GXPosition3f32(k * (view[0][0] * p.x + view[0][1] * p.y + view[0][2] * p.z + view[0][3]),
-                   k * (view[1][0] * p.x + view[1][1] * p.y + view[1][2] * p.z + view[1][3]),
-                   k * (view[2][0] * p.x + view[2][1] * p.y + view[2][2] * p.z + view[2][3]));
-    GXColor4u8(0, 0, 0, alpha);
-    GXTexCoord2f32(s, t);
+    const f32 x = k * (view[0][0] * p.x + view[0][1] * p.y + view[0][2] * p.z + view[0][3]);
+    const f32 y = k * (view[1][0] * p.x + view[1][1] * p.y + view[1][2] * p.z + view[1][3]);
+    const f32 z = k * (view[2][0] * p.x + view[2][1] * p.y + view[2][2] * p.z + view[2][3]);
+    if (block) {
+        block->append(x, y, z, alpha, s, t);
+        if (block->count == block->capacity) block->flush(duskNativeStreamWrite);
+    } else {
+        GXPosition3f32(x, y, z);
+        GXColor4u8(0, 0, 0, alpha);
+        GXTexCoord2f32(s, t);
+    }
 }
 
 // Sutherland-Hodgman against one side of the unit square in (s,t).
@@ -1956,6 +2069,12 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
     GXSetCurrentMtx(GX_PNMTX0);
 
     if (real) {
+        using namespace dusk::native;
+        static const unsigned floorTimer = registerGxNamedProfile("shadow.floor");
+        GxNamedProfileScope timing(floorTimer);
+        ShadowFloorBlock block;
+        const bool batch = features::on(features::Id::keptWork) && kept::floorEnabled && duskNativeCanBatchShadowFloor();
+        const auto trianglesBefore = dusk::native_effects::counters.realShadowTriangles;
         // Floor triangles of every caster, cut to the caster's tile: outside
         // it the original samples the clamped (empty) border, so nothing is
         // lost, and a triangle never reaches a neighbouring tile.
@@ -2007,14 +2126,21 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
                     for (int c = 0; c < 3; c++) {
                         nativeShadowVertex(param_0, *corner[c], alpha,
                                            (area.x + corner[c]->s * area.size) * invW,
-                                           (area.y + corner[c]->t * area.size) * invH);
+                                           (area.y + corner[c]->t * area.size) * invH, batch ? &block : nullptr);
                     }
                     dusk::native_effects::counters.realShadowTriangles++;
                 }
             }
         }
         if (open) {
+            if (batch) block.flush(duskNativeStreamWrite);
             GXEnd();
+        }
+        if (gxSparseVertexProfiling) {
+            static const unsigned writes = registerGxNamedProfile("shadow.floorWrites");
+            const unsigned corners = 3 * (dusk::native_effects::counters.realShadowTriangles - trianglesBefore);
+            if (writes < gxNamedProfiles.size())
+                gxNamedProfiles[writes].calls += batch ? (corners + block.capacity - 1) / block.capacity : 3 * corners;
         }
     }
 
@@ -2201,7 +2327,20 @@ int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, c
     const bool lodOwnCaster = dNativeLod::drawOwner == (const void*)dComIfGp_getPlayer(0) ||
                               dNativeLod::drawOwner == (const void*)dComIfGp_getHorseActor() ||
                               dComIfGp_event_runCheck();
-    const f32 lodFade = (dNativeLod::config().shadowDepth - 1000.0f) * 0.001f;
+    const auto& lod = dNativeLod::config();
+    const bool shadowLod = dusk::native::features::on(dusk::native::features::Id::shadowLod);
+    // The Domain's Zora can fill the real-shadow list together. Blend their
+    // distant shadows to the existing blobs sooner, keeping the ordinary
+    // depth and size rules for other casters, events and custom thresholds.
+    const bool zoraCrowd = shadowLod && !lodOwnCaster && lod.shadowDepth == 1400.0f && lod.shadowPixels == 16.0f &&
+                           dNativeLod::drawOwnerName == fpcNm_NPC_ZRA_e && dComIfGp_roomControl_getStayNo() == 0 &&
+                           std::strcmp(dComIfGp_getStartStageName(), "F_SP113") == 0;
+    const f32 lodFade = ((zoraCrowd ? 1100.0f : lod.shadowDepth) - 1000.0f) * 0.001f;
+    const f32 shadowPixels = zoraCrowd ? 24.0f : lod.shadowPixels;
+    // Rule "fade": the share of the shadow drawn as a blob in the bands
+    // before the blob thresholds (0 with the switch off: the step).
+    const bool fadeShadow = dusk::native::features::on(dusk::native::features::Id::fade);
+    f32 blobShare = 0.0f;
 #endif
 
     f32 fVar1;
@@ -2231,27 +2370,45 @@ int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, c
         // Level of detail "shadow" (d_native_lod.h): the casters other than
         // Link and Epona become blobs from the configured depth on (their
         // image costs a replay of every draw of their models).
-        nativeFar = param_2 != 0 &&
-                    fVar1 > (lodOwnCaster ? (lodFade > 0.4f ? lodFade : 0.4f) : lodFade);
+        const f32 blobDepth = lodOwnCaster ? (lodFade > 0.4f ? lodFade : 0.4f) : lodFade;
+        nativeFar = param_2 != 0 && fVar1 > blobDepth;
         dNativeLod::census.shadowBlobs += nativeFar && !lodOwnCaster;
+        if (fadeShadow && param_2 != 0 && !nativeFar) {
+            blobShare = dNativeLod::shadowBlobShare(fVar1, blobDepth, 0.0f, 0.0f);
+        }
 #endif
     }
 #if defined(DUSK_TARGET_3DS)
     // Rule "shadowpx" (switch `shadow`): a caster other than Link and Epona
     // whose shadow covers few pixels is a blob nearer than the shadow depth
     // too (its tile image would be a few pixels as well).
-    if (!nativeFar && param_2 != 0 && !lodOwnCaster &&
-        dusk::native::features::on(dusk::native::features::Id::shadowLod) &&
-        dNativeLod::shadowTooSmall(param_5, -dVar17, dNativeLod::unitPixels, dNativeLod::config().shadowPixels))
+    if (!nativeFar && param_2 != 0 && !lodOwnCaster && shadowLod &&
+        dNativeLod::shadowTooSmall(param_5, -dVar17, dNativeLod::unitPixels, shadowPixels))
     {
         nativeFar = true;
         dNativeLod::census.shadowBlobs++;
+    }
+    if (fadeShadow && !nativeFar && param_2 != 0 && !lodOwnCaster && -dVar17 > 1.0f && shadowLod)
+    {
+        const f32 pixels = 0.4f * param_5 * dNativeLod::unitPixels / -dVar17;
+        const f32 share = dNativeLod::shadowBlobShare(0.0f, 1.0f, pixels, shadowPixels);
+        blobShare = share > blobShare ? share : blobShare;
     }
 #endif
     if (param_2 == 0) {
         dVar17 = FLT_MAX;
     }
 #if defined(DUSK_TARGET_3DS)
+    if (dNativeLod::drawOwnerFade != 255) {
+        // Rule "fade": a fading actor's models are drawn in the translucent
+        // list, after the shadow pass that replays its casters' draws; its
+        // shadow is a blob that setSimple fades with it. (Its fade starts
+        // past the depth or under the size where the casters other than
+        // Link and Epona are blobs already, by default.)
+        dNativeLod::census.fadedShadows++;
+        demote(*param_4, param_5, param_6, darknessOf(dVar16));
+        return 0;
+    }
     if (dusk::native_effects::shadows < 2 || nativeFar) {
         demote(*param_4, param_5, param_6, darknessOf(dVar16));
         return 0;
@@ -2304,10 +2461,20 @@ int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, c
 
     do {
     } while (++mNextID == 0);
+#if defined(DUSK_TARGET_3DS)
+    const f32 fullStrength = dVar16;
+    dVar16 *= 1.0f - blobShare;
+#endif
     u32 rv = pdVar12->set(mNextID, param_3, param_4, param_5, param_6, param_7, dVar17, dVar16);
     if (!rv) {
         return 0;
     }
+#if defined(DUSK_TARGET_3DS)
+    if (blobShare > 0.0f) {
+        // Rule "fade": the darkness the model shadow gave up, as the blob.
+        demote(*param_4, param_5, param_6, darknessOf(fullStrength) * blobShare);
+    }
+#endif
 #if defined(DUSK_TARGET_3DS)
     l_nativeShadowCaster[pdVar12 - mReal] = {*param_4, param_5, param_6};
     dNativeLod::census.shadowKept += !lodOwnCaster;
@@ -2360,8 +2527,20 @@ int dDlst_shadowControl_c::setSimple(cXyz* param_0, f32 param_1, f32 param_2, cX
     if (param_3 == NULL || mSimpleNum >= 128) {
         return 0;
     }
+#if defined(DUSK_TARGET_3DS)
+    // Rule "fade": the blob of an actor drawn with an opacity is as faint.
+    const unsigned fade = dNativeLod::drawOwnerFade;
+    if (fade == 0) {
+        return 0;
+    }
+#endif
 
     mSimple[mSimpleNum].set(param_0, param_1, param_2, param_3, param_4, param_5, param_6);
+#if defined(DUSK_TARGET_3DS)
+    if (fade != 255) {
+        mSimple[mSimpleNum].mAlpha = u8((mSimple[mSimpleNum].mAlpha * fade + 127) / 255);
+    }
+#endif
     mSimpleNum++;
     return 1;
 }

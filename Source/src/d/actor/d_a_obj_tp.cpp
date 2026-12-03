@@ -16,15 +16,38 @@
 #include "f_op/f_op_actor.h"
 #include "f_op/f_op_actor_mng.h"
 #include "m_Do/m_Do_graphic.h"
+#if defined(DUSK_TARGET_3DS)
+#include "m_Do/m_Do_lib.h"
+#endif
 
 static int daObj_Tp_Draw(obj_tp_class* i_this) {
     g_env_light.settingTevStruct(0x10, &i_this->current.pos, &i_this->tevStr);
+#if defined(DUSK_TARGET_3DS)
+    const auto view = mDoLib_clipper::withFar(dComIfGd_getView()->far_);
+    const auto outside = [&view](J3DModel* model, const Mtx pose) {
+        auto* joint = model->getModelData()->getJointNodePointer(0);
+        Mtx modelView;
+        MTXConcat(j3dSys.getViewMtx(), pose, modelView);
+        return view.clip(modelView, joint->getMax(), joint->getMin()) != 0;
+    };
+    // Execute has already posed the pillar's only joint for this picture.
+    J3DModel* pillar = i_this->mMorf->getModel();
+    if (!outside(pillar, pillar->getAnmMtx(0))) {
+#endif
     g_env_light.setLightTevColorType_MAJI(i_this->mMorf->getModel(), &i_this->tevStr);
     dComIfGd_setListDark();
     J3DModelData* modelData = i_this->mMorf->getModel()->getModelData();
     i_this->mBrk->entry(modelData);
     i_this->mMorf->entryDL();
     dComIfGd_setList();
+#if defined(DUSK_TARGET_3DS)
+    }
+    // The two filter sheets have identical bounds and identity joints.
+    // Execute stretches their shared base matrix between adjacent pillars.
+    if (i_this->field_0x5a8 && outside(i_this->mModels[0], i_this->mModels[0]->getBaseTRMtx())) {
+        return 1;
+    }
+#endif
     if (i_this->field_0x5a8 != 0) {
         dComIfGd_setListFilter();
         for (int i = 1; i >= 0; i--) {

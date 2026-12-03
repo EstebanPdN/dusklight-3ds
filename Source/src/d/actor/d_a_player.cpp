@@ -7,6 +7,13 @@
 #include "helpers/platform_features.h"
 
 #include "d/actor/d_a_player.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#include "JSystem/JKernel/JKRExpHeap.h"
+#include "../../../platforms/3ds/runtime/gx_worker_sync.hpp"
+#include "../../../platforms/3ds/runtime/logic_anm_cache.hpp"
+#include <cstring>
+#endif
 #include "JSystem/J3DGraphLoader/J3DAnmLoader.h"
 #include "JSystem/JKernel/JKRSolidHeap.h"
 #include "SSystem/SComponent/c_math.h"
@@ -299,6 +306,114 @@ void daPy_aramBufferCheck(void* i_buffer, u32 i_size) {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+extern "C" JKRHeap* duskNativeWorkerBlindHeap;  // JKRHeap.cpp, logic.txt anmheap
+
+namespace {
+// logic.txt anmcache (d_native_logic.h, runtime/logic_anm_cache.hpp): the
+// files a load reads from the AlAnm ARAM archive, kept by index and buffer
+// size. The whole archive decodes to 3.99 MiB in 1,038 Yaz0 files (median
+// 3.3 KiB, largest 28 KiB); 1 MiB holds about 270 of them, several times
+// what a fight asks for (story 081: 70 files, 189 KiB, in the emulator). The
+// block comes from the zelda heap, which had
+// 20.3 to 20.9 MiB free (largest free block 20.2 MiB or more) in all 13 of
+// the owner's Alpha 24 console dumps; it is taken from the heap's tail only
+// with eight times its size free there, else the rule stays off.
+constexpr u32 anmCacheBytes = 1024 * 1024;
+dusk::native::AnmFileCache l_anmCache;
+JKRArchive* l_anmCacheArchive;
+bool l_anmCacheTried;
+
+u32 readAnmFile(void* buffer, u32 bufferSize, u16 resId, JKRArchive* archive) {
+    const unsigned mode = dNativeLogic::config().anmCache;
+    if (mode == dNativeLogic::Off || archive == NULL) {
+        return JKRReadIdxResource(buffer, bufferSize, resId, archive);
+    }
+    if (!l_anmCacheTried) {
+        l_anmCacheTried = true;
+        JKRExpHeap* heap = mDoExt_getZeldaHeap();
+        if (heap != NULL && heap->getFreeSize() >= s32(anmCacheBytes * 8)) {
+            // No shape of the last picture is drawn from memory the allocation
+            // touches; the worker is through before the heap's lists change.
+            dusk::native::syncGxOverlap(1);
+            // The tables of the cache are in this block too (56 KiB).
+            if (void* arena = JKRAllocFromHeap(heap, anmCacheBytes, -32)) {
+                (void)l_anmCache.attach(static_cast<u8*>(arena), anmCacheBytes);
+            }
+        }
+        OSReport("Native logic anmcache: %s (%u KiB from the zelda heap)\n",
+                 l_anmCache.attached() ? "ready" : "no memory, off", unsigned(anmCacheBytes / 1024));
+    }
+    // Only Yaz0 files: their read writes exactly the count it returns.
+    const JKRArchive::SDIFileEntry* entry = archive->findIdxResource(resId);
+    const u8 attr = entry != NULL ? u8(entry->type_flags_and_name_offset >> 24) : 0;
+    if (!l_anmCache.attached() || !(attr & JKRARCHIVE_ATTR_COMPRESSION) || !(attr & JKRARCHIVE_ATTR_YAZ0)) {
+        return JKRReadIdxResource(buffer, bufferSize, resId, archive);
+    }
+    if (archive != l_anmCacheArchive) {
+        l_anmCache.clear();
+        l_anmCacheArchive = archive;
+    }
+    dNativeLogic::Census& census = dNativeLogic::census;
+    u32 keptSize = 0;
+    const u8* kept = l_anmCache.find(resId, bufferSize, &keptSize);
+    if (kept != NULL && mode == dNativeLogic::On) {
+        std::memcpy(buffer, kept, keptSize);
+        census.anmHits++;
+        return keptSize;
+    }
+    const u32 size = JKRReadIdxResource(buffer, bufferSize, resId, archive);
+    census.anmReads++;
+    if (kept != NULL) {
+        census.anmChecks++;
+        if (keptSize == size && std::memcmp(kept, buffer, size) == 0) {
+            return size;
+        }
+        if (census.anmMismatches++ < 8) {
+            OSReport("Native logic anmcache mismatch: file %u buffer %u kept %u bytes, read %u\n", unsigned(resId),
+                     unsigned(bufferSize), unsigned(keptSize), unsigned(size));
+        }
+    }
+    l_anmCache.keep(resId, bufferSize, buffer, size);
+    return size;
+}
+}  // namespace
+
+void daPy_anmHeap_c::primeNativeCache(u16 resId, u32 bufferSize) {
+    JKRArchive* archive = dComIfGp_getAnmArchive();
+    JKRExpHeap* heap = mDoExt_getZeldaHeap();
+    if (dNativeLogic::config().anmCache != dNativeLogic::On || archive == NULL ||
+        heap == NULL || !l_anmCache.attached()) {
+        return;
+    }
+    u32 keptSize;
+    if (archive == l_anmCacheArchive && l_anmCache.find(resId, bufferSize, &keptSize) != NULL) {
+        return;
+    }
+    dusk::native::syncGxOverlap(1);
+    if (void* buffer = JKRAllocFromHeap(heap, bufferSize, -32)) {
+        readAnmFile(buffer, bufferSize, resId, archive);
+        JKRFreeToHeap(heap, buffer);
+        if (archive == l_anmCacheArchive && l_anmCache.find(resId, bufferSize, &keptSize) != NULL) {
+            OSReport("Native animation preloaded: id=%u buffer=%lu bytes=%lu\n",
+                     unsigned(resId), static_cast<unsigned long>(bufferSize), static_cast<unsigned long>(keptSize));
+        }
+    }
+}
+
+void daPy_NativeAnmCacheReport(f32 perPicture) {
+    const dNativeLogic::Census& c = dNativeLogic::census;
+    dusk::native::AnmFileCache::Counters& k = l_anmCache.counters();
+    OSReport("Native logic anmcache, per picture: loads from the ring %.2f, read %.2f; window: kept %lu moved %lu "
+             "evicted %lu refused %lu, ring %lu records %lu of %lu KiB; verify checks %u mismatches %u\n",
+             c.anmHits * perPicture, c.anmReads * perPicture, (unsigned long)k.kept, (unsigned long)k.moved,
+             (unsigned long)k.evicted, (unsigned long)k.refused, (unsigned long)l_anmCache.records(),
+             (unsigned long)(l_anmCache.usedBytes() / 1024), (unsigned long)(l_anmCache.capacity() / 1024),
+             c.anmChecks, c.anmMismatches);
+    k = dusk::native::AnmFileCache::Counters{};
+}
+#endif
+
 void* daPy_anmHeap_c::loadData(u16 i_resId) {
     static const char twglArcName[] = "TWGate_Lk";
     static const char twgwArcName[] = "TWGate_Wf";
@@ -315,14 +430,37 @@ void* daPy_anmHeap_c::loadData(u16 i_resId) {
     };
 
     if (mArcNo == 0xFFFF) {
+#if defined(DUSK_TARGET_3DS)
+        const unsigned long long hot_start = dNativeLogic::hotClock();
+#endif
+#if defined(DUSK_TARGET_3DS)
+        readAnmFile(mBuffer, mBufferSize, i_resId, dComIfGp_getAnmArchive());
+#else
         JKRReadIdxResource(mBuffer, mBufferSize, i_resId, dComIfGp_getAnmArchive());
+#endif
         #if DEBUG
         daPy_aramBufferCheck(mBuffer, mBufferSize);
         #endif
+#if defined(DUSK_TARGET_3DS)
+        dNativeLogic::noteHot("anm.read", 0, dNativeLogic::hotClock() - hot_start);
+#endif
 
+#if defined(DUSK_TARGET_3DS)
+        // logic.txt anmheap (d_native_logic.h): this heap holds only the
+        // animation objects of the last load.
+        if (dNativeLogic::config().anmHeap != dNativeLogic::Off) {
+            duskNativeWorkerBlindHeap = mAnimeHeap;
+        }
         JKRHeap* heap = setAnimeHeap();
+        duskNativeWorkerBlindHeap = NULL;
+#else
+        JKRHeap* heap = setAnimeHeap();
+#endif
         void* data = J3DAnmLoaderDataBase::load(mBuffer, J3DLOADER_UNK_FLAG0);
         mDoExt_setCurrentHeap(heap);
+#if defined(DUSK_TARGET_3DS)
+        dNativeLogic::noteHot("anm.load", 0, dNativeLogic::hotClock() - hot_start);
+#endif
         return data;
     }
 

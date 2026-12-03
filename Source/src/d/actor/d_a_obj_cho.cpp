@@ -286,6 +286,10 @@ static f32 fake(f32 param_0, s32 param_1) {
 }
 
 void daObjCHO_c::Z_BufferChk() {
+    if (!needsParticleDepth(mLocation)) {
+        return;
+    }
+
     cXyz vec2, vec1;
     vec1 = current.pos;
     vec1.y += 20.0f;

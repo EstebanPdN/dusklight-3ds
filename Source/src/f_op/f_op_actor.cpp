@@ -268,14 +268,24 @@ static int fopAc_Draw(void* i_this) {
             // keeps the condition above) as in the original game; only the
             // entry of its models is left out (m_Do_ext.cpp).
             const bool save_tiny = dNativeLod::drawOwnerTiny;
-            dNativeLod::drawOwnerTiny = var_r28 != 2 &&
-                                        fopAcM_CheckStatus(actor, fopAcStts_CULL_e) &&
-                                        fopAcM_nativeLodTiny(actor);
+            const u8 save_fade = dNativeLod::drawOwnerFade;
+            if (dusk::native::features::on(dusk::native::features::Id::fade)) {
+                // Rule "fade": the same actors, an opacity instead of the step.
+                dNativeLod::drawOwnerFade = var_r28 != 2 && fopAcM_CheckStatus(actor, fopAcStts_CULL_e) ?
+                                                fopAcM_nativeLodOpacity(actor) : 255;
+                dNativeLod::drawOwnerTiny = dNativeLod::drawOwnerFade == 0;
+                dNativeLod::census.fadingActors += dNativeLod::drawOwnerFade != 0 && dNativeLod::drawOwnerFade != 255;
+            } else {
+                dNativeLod::drawOwnerTiny = var_r28 != 2 &&
+                                            fopAcM_CheckStatus(actor, fopAcStts_CULL_e) &&
+                                            fopAcM_nativeLodTiny(actor);
+            }
             dNativeLod::census.actors += dNativeLod::drawOwnerTiny;
 #endif
             ret = fpcLf_DrawMethod((leafdraw_method_class DUSK_CONST*)actor->sub_method, actor);
 #if defined(DUSK_TARGET_3DS)
             dNativeLod::drawOwnerTiny = save_tiny;
+            dNativeLod::drawOwnerFade = save_fade;
 #endif
 
             #if DEBUG

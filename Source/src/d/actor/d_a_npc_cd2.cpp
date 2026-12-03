@@ -1,9 +1,17 @@
 #include "d/dolzel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_npc_cd2.h"
 #include "d/actor/d_a_player.h"
 #include "d/d_path.h"
 #include "f_op/f_op_actor_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_crowd.h"
+#include "../../../platforms/3ds/runtime/perf_features.hpp"
+#include <cstring>
+#endif
 
 static int jntNodeCallBack(J3DJoint* i_jnt, int param_1) {
     if (param_1 == 0) {
@@ -714,9 +722,88 @@ void daNpcCd2_c::animation(int param_1) {
 void daNpcCd2_c::setAnm(J3DAnmTransformKey* param_1, f32 param_2, f32 param_3, int param_4,
                         int param_5, int param_6) {
     if (param_1 != mpMorf->getAnm()) {
+#if defined(DUSK_TARGET_3DS)
+        dNativeCrowd::beforeSetAnm(this);
+#endif
         mpMorf->setAnm(param_1, param_4, param_3, param_2, param_5, param_6);
     }
 }
+
+#if defined(DUSK_TARGET_3DS)
+bool dNativeCrowd::on() {
+    return dusk::native::features::on(dusk::native::features::Id::crowdJoints);
+}
+bool dNativeCrowd::verify() {
+    return dNativeLogic::config().crowdVerify == dNativeLogic::Verify;
+}
+bool dNativeCrowd::eventRunning() {
+    return dComIfGp_event_runCheck() != FALSE;
+}
+namespace {
+enum { kCrowdCheckJoints = 64 };
+J3DTransformInfo l_crowdInfo[kCrowdCheckJoints];
+Quaternion l_crowdQuat[kCrowdCheckJoints];
+Mtx l_crowdMtx[kCrowdCheckJoints];
+bool sameInfo(const J3DTransformInfo& a, const J3DTransformInfo& b) {
+    return !std::memcmp(&a.mScale, &b.mScale, sizeof(a.mScale)) &&
+           a.mRotation.x == b.mRotation.x && a.mRotation.y == b.mRotation.y && a.mRotation.z == b.mRotation.z &&
+           !std::memcmp(&a.mTranslate, &b.mTranslate, sizeof(a.mTranslate));
+}
+}  // namespace
+// Verify: the pose the rule would keep at setAnm against the one the
+// original's calc of the last tick kept (the walker made it, as the original).
+void dNativeCrowd::checkPose(mDoExt_McaMorfSO* morf) {
+    if (morf->getOldTransInfo() == NULL || morf->getOldQuaternion() == NULL ||
+        !morf->nativePose(l_crowdInfo, l_crowdQuat, kCrowdCheckJoints))
+    {
+        return;
+    }
+    const u16 joints = morf->getModel()->getModelData()->getJointNum();
+    bool same = true;
+    for (u16 jnt = 0; jnt < joints; jnt++) {
+        same &= sameInfo(l_crowdInfo[jnt], morf->getOldTransInfo()[jnt]) &&
+                !std::memcmp(&l_crowdQuat[jnt], &morf->getOldQuaternion()[jnt], sizeof(Quaternion));
+    }
+    dNativeLogic::census.crowdChecks++;
+    dNativeLogic::census.crowdMismatches += !same;
+}
+// Verify: the joint matrices a calc in the draw method makes against those the
+// original's calc in this tick's execute made; the original ones stay.
+void dNativeCrowd::checkDrawCalc(mDoExt_McaMorfSO* morf) {
+    J3DModel* model = morf->getModel();
+    const u16 joints = model->getModelData()->getJointNum();
+    if (joints > kCrowdCheckJoints) {
+        return;
+    }
+    for (u16 jnt = 0; jnt < joints; jnt++) {
+        cMtx_copy(model->getAnmMtx(jnt), l_crowdMtx[jnt]);
+    }
+    morf->modelCalc();
+    bool same = true;
+    for (u16 jnt = 0; jnt < joints; jnt++) {
+        same &= !std::memcmp(model->getAnmMtx(jnt), l_crowdMtx[jnt], sizeof(Mtx));
+    }
+    if (!same) {
+        for (u16 jnt = 0; jnt < joints; jnt++) {
+            model->setAnmMtx(jnt, l_crowdMtx[jnt]);
+        }
+    }
+    dNativeLogic::census.crowdChecks++;
+    dNativeLogic::census.crowdMismatches += !same;
+}
+bool daNpcCd2_c::nativeRestJoints(int i_type) {
+    return dNativeCrowd::rest(this, i_type);
+}
+void daNpcCd2_c::nativeJointsMade() {
+    dNativeCrowd::made(this);
+}
+void daNpcCd2_c::nativeJointsBeforeExecute() {
+    dNativeCrowd::beforeExecute(this);
+}
+void daNpcCd2_c::nativeJointsForDraw(int i_type) {
+    dNativeCrowd::forDraw(this, i_type);
+}
+#endif
 
 int daNpcCd2_c::drawShadow(f32 param_0) {
     if (mIsDarkWorld && !daPy_py_c::checkNowWolfEyeUp()) {
@@ -996,6 +1083,17 @@ bool PathTrace_c::checkPoint(cXyz param_1, f32 param_2) {
     mNextPoint -= param_2;
     return mNextPoint < 0.0f;
 }
+
+#if defined(DUSK_TARGET_3DS)
+// checkPoint consumes mNextPoint. Read it without advancing the live path.
+// Count intervening segments so a bend near the endpoint cannot hide a walker.
+unsigned PathTrace_c::nativeDepartureOpacity(const cXyz& position, float speed) const {
+    if (!mPath) return 255;
+    const dPnt* points = mPath->m_points;
+    return dNativeLod::walkerDepartureOpacity(position, points, mPath->m_num,
+        field_0x20, field_0x24, mNextPoint, speed);
+}
+#endif
 
 bool PathTrace_c::checkPathEnd(cXyz param_1, f32 param_2) {
     if (checkPoint(param_1, param_2)) {

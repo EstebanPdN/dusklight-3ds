@@ -27,6 +27,9 @@ public:
     /* 0x02 */ s8 m_tableNo;
     /* 0x03 */ u8 field_0x03;
     /* 0x04 */ s16 field_0x04;
+#if defined(DUSK_TARGET_3DS)
+    /* 0x06 */ u8 mDrawOpacity;
+#endif
     /* 0x08 */ cXyz m_pos;
     /* 0x14 */ Mtx m_modelMtx;
     /* 0x44 */ dFlower_data_c* mp_next;
