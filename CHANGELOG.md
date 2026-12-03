@@ -1,12 +1,702 @@
 # Changelog
 
-This file records public source milestones. It does not announce a binary release.
+This file records public source milestones. Public Beta entries name the matching GitHub pre-release.
+
+## Public Beta 02 — 2026-12-03
+
+Pre-release `beta-02` (`DuskLight-Public-Beta-02.cia`, title version 6). It
+follows Public Beta 01 (2026-11-25) and carries Alpha 22 to Alpha 27 plus the
+console protocol work below. Same `zelda.twilight` format: files made by the
+Beta 01 converter still work.
+
+Measured on a real New 3DS (protocol round 1, 295 rooms, 4.9 hours):
+average 25.4 FPS per room (25.0 weighted by time, median 26.0, cap 30).
+169 rooms average 25 FPS or more and no room averages under 15 FPS. In the
+reference sweep taken days after Beta 01, 298 of 303 rooms had at least one
+situation at 25 FPS or less. Large overworld areas still dip to 16-20 FPS.
+
+Fixed
+- C-Stick: the horizontal camera axis was inverted in Beta 01.
+- Palace of Twilight freezes (Zant's ground search is bounded) and the Magic
+  Armor crash (models without TEX1).
+- Console GPU stops from shader outputs written twice; Midna's eye.
+
+Faster
+- Disc read-ahead: about 12x fewer SD calls when rooms load.
+- Packet and screen tapes, resident culling, material memo, skin matrix runs:
+  less CPU per draw on the game thread and the GX worker.
+- J2D/J3D: retained screens, packed font pages, cheaper packets.
+- Game-side cuts in the slowest rooms (collision reuse, shadows, grass fades,
+  dialogue glow, NPC and enemy work that cannot change the picture).
+- Optional `zelda.lod` (format 2) adds model levels, joins and mip levels.
+
+Public build
+- Bottom screen reads PUBLIC BETA 02 with FPS, speed, frame time and DUMP.
+- `DUSK_PICA_GAME_DRAW` defaults OFF; the native model path stays
+  experimental.
+
+## Unreleased — Alpha 27
+
+The normal 3DS renderer now reuses eligible J3D material commands, worker
+translations, shadow receiver vertices and HUD work across pictures. It
+checks live inputs when the camera or actors move. Two-texture indirect
+draws can reuse object-space vertices while applying the current camera,
+fog and warp. The PICA guard also reuses validation of identical shader
+uploads. These paths apply across the game.
+
+At ten loaded Azahar checkpoints spanning eleven rooms, all 60 screenshots
+and 8,972 guarded draws matched. The number of ordinary pictures taking
+over 50 ms fell from 1,189 to 938 out of 7,100. The C5 renderer's separate
+Hidden Village comparison improved from 66.59 to 59.31 ms per walking
+picture. Every walking picture in that test exceeded 50 ms.
+
+The 3DS full-body animation blend also handles clips with fewer tracks
+than the model has joints. In an Ordon Spring cutscene started in wolf
+form, the model now uses its authored rest pose while the event controls
+root motion. On the packaged C6 executable the event reached the same
+position with zero rejected draws and 14 finite movement samples.
+
+The shared 3DS weather drawer now writes the original dark mist and
+blowing snow quads to GX in blocks. In Azahar the full picture averaged
+101.90 → 77.27 ms during a Palace of Twilight event and 53.46 → 50.21 ms
+in Snowpeak Ruins. The walking-only Snowpeak comparison averaged
+37.72 → 37.90 ms and its 95th percentile fell from 53.79 to 48.77 ms.
+Physical New 3DS timing remains open. The private workspace report is
+at `Build/alpha27/gate/combined-7/RESULTS.md`.
+
+## Unreleased — Alpha 26 (the game thread: cheaper packets, fewer packets, the 2D layer, logic ticks)
+
+Asked what can be done so the game thread spends less, the lead named five
+items (cheaper J3D packets, fewer packets, the 2D layer, the second painter,
+logic ticks) and the owner said to do all of them, well, with no faults, and
+to deliver a CIA with the test mode. Alpha 25 has not run on a console yet, so
+every figure below is from the built-in emulator (instruction time: blind to
+the PICA, to caches and to SD speed) unless marked console or estimate. Every
+change is exact (the same picture from one save state, or a verify mode with
+0 differences) unless said otherwise, and lives behind a switch.
+
+Cheaper J3D packets (agent paint)
+- `calls` (on): a packet's register lists run in one pass over their own
+  bytes; the template lookup and its check pass are gone (console, village:
+  0.96 of the 2.75 ms the lists cost). Verify: 125,085 lists against the
+  interpreter, 0 differences; same frame 0 of 96,000 pixels, 973 of 973 queue
+  hashes equal. Paint 0.8 to 2.6 ms less in four of five places.
+- `records` (on): a queued shape sends the TLUT words and the array binding
+  slots only when they changed (marked when written): about 217 KB a picture
+  less between the game thread and the worker in the village. Same frame 0
+  pixels and every shape hash equal in the village, Faron and the Sacred
+  Grove. A binding struct's 7 bytes of uninitialised padding made byte sums
+  nondeterministic: now an explicit zeroed member.
+- Estimate for both: about 1.3 to 1.8 ms less game thread a picture.
+- The second painter (Alpha 25 phase B) is in the build, OFF (`paint2=1` or
+  `gx-front.txt`): exact, but its thread needs 22 to 46 ms of calls a picture
+  and the picture is slower in Faron (+3.9 ms) and the Grove (+10.5).
+- Measured no: a binding memo, a skin-matrix memo (9.5 % hits), shipping
+  lists by reference (village loop 72 -> 83 ms).
+
+Fewer packets (agent pack)
+- `zelda.lod` format 2: join classes per material. `join` (on, format 2
+  only): consecutive packets of one model whose materials draw the same, or
+  copies of one model with the same material, are painted with one material
+  load after a byte-for-byte comparison. Hidden Village skirmish 199 -> 165
+  packets a picture, Forest Temple 81 -> 57; same frame 0 pixels in three
+  places. Format 1 (the file on the owner's SD) is read exactly as before.
+- Link's own models (the warp-capable `bmwr`/`bmwe` ones) never matched their
+  records because the game rewrites their display lists at load; the
+  converter now does the same rewrite, so Link's shadow takes levels (a few
+  edge pixels at a distance) and his packets join.
+- A log line names the models drawn without a record: in 45 rooms they are
+  all small (every shape under 64 triangles) or do not reduce.
+- Measured no: splitting room models by area (hundreds more packets for at
+  most 0.6 ms of GPU).
+
+The 2D layer (agent text)
+- `matcolor` (on): animated colours left out of the J2D material memo's key
+  and issued live; `settle` (on): a quiet retained child is replayed again
+  within 40 draws instead of 255. A finished message's text 4.8 -> 3.7 ms a
+  draw.
+- No more screens or HUD missing from a picture with `keep` on: texture
+  storages read by recordings are pinned in the texture cache until their
+  replay, a released image drops its recordings before a replay is decided,
+  a replay counts as a texture use, and the HUD tape is dropped at a frame
+  begin after a pool restart. Story 018, zone 092, the village: 0 refused
+  replays. The n_43 widescreen pane's scale is applied once.
+- `pictape` (retained direct pictures) is in the build, OFF: not proven exact.
+
+Logic ticks (agent logic; `logic.txt` words, all on)
+- `anmcache`, `anmheap`: Link's and Midna's animation files decoded once and
+  kept in a 1 MiB ring from the zelda heap. `calcwait`: a model's first calc
+  after the painter does not wait for the worker. `rdjoints`: Bulblins on
+  undrawn ticks calculate only the 15 joints the game reads. Verify modes:
+  535, 2,352 and 64,019 checks, 0 differences. Estimate: about -4 ms a picture
+  in the final duel, about -0.9 ms in the Hidden Village skirmish.
+
+Test mode
+- Rooms take three groups of knock-outs in turn; the third is Alpha 26's
+  `calls`, `records`, `join`, `matcolor`, so the console run says what each is
+  worth.
+
+Memory
+- The load image is 123,952 bytes larger than Alpha 25's; the app region has
+  20,480 bytes left (Alpha 25: 139,264). `Build/alpha26/package.py` refuses an
+  image over Alpha 25 + 135,000 bytes.
+
+Checked (emulator, the merged tree)
+- Build gates green (shared-state audit 0 without a judgement, enum
+  boundary, shader check). Host runners: 50 pass, 0 regressions, 25 failing
+  on the Alpha 25 base too.
+- The console's own test (START+SELECT plan, mode everything, seed
+  53544f52, `zelda.lod` format 2): 110 zones complete, clean exit, 0 audio
+  underruns, no GPU stop record, 0 pin failures, 0 queued replays refused in
+  ordinary pictures. 80 of 81 story steps pass; step 26
+  `castle-west-portal` ends `outcome-missing` exactly as the delivered Alpha 25
+  does in the same emulator run (it passed on the owner's console in Alpha
+  24). Rooms: no clear change in the emulator's picture time against Alpha
+  25 (within +-3 ms either way); the gains are estimates for the console.
+- Every verify mode at once in the Hidden Village (logic `verify`, worker
+  records `wv`, compiled lists, J2D material memo, screen tape): 0
+  mismatches; 1,484 joined packets in the window.
+- The owner's format 1 `zelda.lod`: read as before (1,439 models, no join).
+
+## Unreleased — Alpha 25 (what the first console run with every improvement showed: Midna's eye, the stop that ended the test, levels in the whole game)
+
+The owner ran Alpha 24's automatic test on his New 3DS on 2026-11-21
+(`dumps/alpha24`, private; second core on, `zelda.lod` on the SD): 81 story
+steps (80 pass) and 24 rooms with twelve measurements each, then a GPU stop
+in zone 106 ended it. He reported Midna without the iris and pupil of her
+eye, the test that did not complete, and performance still far from the
+target (never under 20 FPS, 24 to 30 on average in every room), and asked for
+levels of detail in the whole game with every transition done well. Figures
+marked console are from that run; every other figure is from the built-in
+emulator (instruction time: blind to the PICA, to caches and to SD speed).
+Nothing of Alpha 25 has run on a console yet.
+
+What that run showed
+- 24 rooms: 41.2 ms per picture on average; 3 under 20 FPS, 8 between 20 and
+  25, 13 over 25; the 95th percentile is 60 to 67 ms in the eleven slow ones.
+  The owner's own play before the test: the village 16.2 FPS (exec 58.7 ms =
+  update 19.4 at 1.86 logic ticks + draw 9.8 + paint 28.7; GPU busy 40.5),
+  the spring path 18.4 FPS (GPU busy 47.5, the game thread waiting 13.1).
+- **The game thread limits almost every slow room** (it waits 1 to 3 ms for
+  the GPU): exec 41 to 49 ms = paint 22 to 37 + update 4 to 11 + draw 6 to
+  11, while the second-core worker is busy 26 to 69 % of a picture and core
+  3 only mixes audio. Named sections, mean over 92 zones (inclusive, inflated
+  by their timers): J3D material packets 13.1 ms (about 170 us each), the 2D
+  layer 6.7, the drawn logic tick 5.6, the undrawn ticks 3.65 (33.6 in
+  Castle Town's square, 27.4 in the Hidden Village skirmish, 12 to 16 in the
+  fields).
+- What Alpha 21 to 24's improvements are worth there: all together -4.55 +-
+  0.86 ms a picture (GPU lists -5.69); `mips` -2.07 +- 0.72 (GPU -3.16, 16
+  of 23 rooms faster); `fade` -0.34; `lod` -0.34; `cull` +0.51 +- 0.26.
+- A message window was up while four zones were measured: 14 to 19 ms of 2D
+  per picture there.
+
+Fixed
+- **Midna's eye** (story step 6: a plain yellow disc). Since Alpha 23 `mips`
+  continued the chains the game authored short, made the new levels from
+  their last authored level, and let a world draw read all of them whatever
+  the game's own sampler reads. Midna's eyeball has a flat yellow level 1
+  that the game never reads (max LOD 0); the wolf's has a dark disc as level
+  2 under the same clamp; 92 chains of the disc are sampled with no mipmap
+  filter (villagers' eye highlights, Zelda's eyeball, the spring path's
+  ground). The levels after the last level the game reads are now made from
+  that level (`gxLastLevelRead`, `runtime/gx_world_mip_use.hpp`), and a bind
+  reads generated levels only when they were made from its own last-read
+  level. Same number and size of levels. It showed now because ordinary play
+  had `mips` in two stages only and the test has it in all. Same frame from
+  one save state: 395 pixels of a 45x30 box around the eye differ from the
+  reference by more than 16 levels on the Alpha 24 base, 16 with the fix.
+  Host tests `test_gx_texture_backend.py` (fails on the base at the iris)
+  and `test_world_mips.py`. Not changed: her light-world form's eyeball,
+  whose flat level the game reads itself.
+- **The stop that ended the test.** The same room as Alpha 21's stop
+  (`F_SP117` room 3), again in a measurement picture that sends one draw per
+  command list; this time the picture's present got no completion and the
+  next fill never signalled. The cause common to both records is NOT
+  decided. What was found and changed:
+  - an emulator dump of that room in a measurement shows the picture's last
+    list (147 retained 2D draws) reaching the present with no framebuffer
+    flush after its last draw: raw HUD and retained-screen replays bypass
+    the Citro3D bit that makes it emit one, and all 98 console captures of
+    ordinary pictures do flush. The flush, invalidate and early-depth clear
+    are now emitted before the present when the picture used raw replay
+    (`gpu-present-flush-off.txt` restores the old order);
+  - a silent transfer is advanced only when a bounded read-back shows the
+    transfer engine idle, finished and on the same descriptor; a transfer
+    stop's record now carries what a list stop carries (the PICA's
+    registers, the command span before it, RAM against the CPU's view);
+  - a stop inside a one-draw picture is recorded as `measurement-stop` and
+    no longer turns the transfer fallback on for ordinary play (after Alpha
+    24's stop the installed build ran without bloom, glow, monochrome and
+    haze until `gpu-skip.txt` was deleted);
+  - the automatic test and a manual dump leave the one-draw stage out in
+    that room (`measured::oneDrawPictures`; `one-draw-everywhere.txt` keeps
+    it): the room keeps its other measurements. Emulator: zone 106, twelve
+    measurements, twelve without that stage, status ok.
+- The text buffers of `features::text()` and `maskText()` held twelve
+  improvement names and added what did not fit to their write position; with
+  twenty-one they are sized from the count and cannot write past the end.
+- `measure_report.py` failed on a room measured without one-draw lists.
+
+Changed
+- **Texture levels in the whole game** (`staged` is empty). What made them
+  wrong for some images is the rule above; coverage was already complete for
+  world models (console: 24 to 57 world images with levels per room, 1 to 4
+  tiny ones without; the 2 MiB cap never refused). `mipsharp` (new): the
+  generated chains are read at bias -1.0 instead of -0.5, so the carved
+  lettering of the Hidden Village sign reads again and the picture is nearer
+  the original (30.7 % of pixels differing from the reference instead of
+  37.2 %); it gives back part of the fill `mips` saves, by how much only a
+  console can say. Eleven rooms compared at the same frame; what a player
+  could notice is floors seen at a grazing angle near the camera, softer.
+- **The forest floor's tree shade gets levels** (`shademips`, new). The
+  console's still captures of all 24 rooms show the terrain of every forest
+  room sampling a 256x256 image with one level on its first unit (5,000 to
+  17,000 indices a picture in Faron Woods rooms 0, 1, 4, 5, 6, 8 and Sacred
+  Grove rooms 1, 3: the rooms the GPU limits most; in room 6 a single list
+  took 29 ms for 10,941 indices). It is `C_a_HM_Kokage`, sampled through a
+  position texgen that the levels rule refused. Opaque depth-writing static
+  world draws with a fixed affine position texgen now qualify. One-level
+  indices in room 6: 11,481 to 3,696; estimate 1.2 to 6.1 ms of fill there.
+- **Retained 2D screens no longer stop the second core to record**
+  (`screen`, new) **and survive unrelated texture and pool events** (`keep`,
+  new). A screen that had to be recorded synced with the worker and the game
+  thread drew every queued shape in its place: 5.9 ms a picture in the
+  console's dialogue zone, 1.2 ms on average over the 24 rooms; and any
+  texture eviction dropped every recording (console session: 5,551 drops for
+  14,652 recordings, 1,784 refused replays that left a screen out of its
+  picture). Faron Woods rooms 0 to 2: recordings 1,984 to 193, exec of the
+  first measurement -8.8, -11.7 and -19.7 ms. Same pictures in the village
+  HUD, the collection screen and Midna's warp question. A static dialogue
+  still costs an estimated 4 to 6 ms on the console and the idle HUD 3.1 to
+  4.5 (2.0 of it deciding that nothing changed): not reached.
+- **Castle Town's walkers make their joints only for a picture that shows
+  them** (`crowd`, new; console: 74 walkers cost 10.7 ms per logic tick,
+  about 15 are drawn). The same matrices for every walker on screen (58,000
+  verify checks, 0 differences); an unseen walker's voice may come from up to
+  13 units off. The square: logic 10.2 to 5.2 ms per tick.
+- **Midna's face in the puppet-Zelda fight is calculated once per picture**
+  (`logic.txt drawcalc`, exact: 916 checks, 0 differences; console: 16 ms
+  per logic tick).
+- **Model levels are read off the game thread.** The console spent 79.3 s
+  reading 1,649 records of `zelda.lod` on the game thread, 48 ms each in the
+  picture that first showed the model; a reader thread does it now and the
+  model is drawn whole until its record is in (`lod-read-sync.txt` restores).
+- **Actors fade at the far plane** (`farfade`, new) instead of being cut by
+  their depth along the view, and room shapes left out by size are measured
+  by distance with hysteresis (`bgdist`, new; it hid none in 15 rooms).
+- `foliage` (new): alpha-tested room geometry sends only its runs inside
+  the view, in their order (spring path 86,438 to 83,150 indices).
+  `directcopy` (new): the scene capture is sampled where the resolve left it
+  instead of from a copy (one 512 KiB transfer less a picture where the
+  effect runs). Byte for byte the same pictures in five places and a walk.
+- `cull` is off by default (console: +0.51 ms a picture; in the room the
+  GPU limits most it sent 6,200 fewer indices and took 0.92 ms longer).
+- The automatic test: a room waits for an event that starts on its arrival
+  and answers message windows before and while it measures (`report.txt`:
+  `arrival_event_pictures`, `event_pictures_in_zone`; no room of the
+  emulator runs had one, so this path has only run in story steps); rooms
+  take two groups of four improvements to leave out, in turn (`mips`, `lod`,
+  `fade`, `shademips`; `mipsharp`, `foliage`, `directcopy`, `crowd`).
+
+Measured "no"
+- A second painter thread (`paint2`; not in this release): a core-3 thread
+  made the GX calls of J3D material-packet runs while the game thread walked
+  them. Exact (same pictures, same worker records in 300 of 300 pictures),
+  and 1.5 to 4.2 ms SLOWER: the walk it can overlap is 2 to 5 ms a picture
+  against 9 to 27 ms of GX calls, and the game thread waits at each run's
+  end. The cost of painting is the GX call layer, not the J3D walk.
+- Thinning foliage by size (six indices a picture in the spring: the foliage
+  is large connected cards); shadow casters by scissor (0.04 to 0.14 ms);
+  polygon levels at twice the error (0.12 ms); a cap of two logic ticks a
+  picture (3 to 6 ms, but the slowest zones would run 11 to 16 % slower
+  than real time; `tick-pace.txt` keeps it as a switch).
+
+Checked
+- Host: 43 runners pass, none regressed; 20 failed on the base too.
+- Emulator, the merged build, the console's own plan (seed 53544f52, mode
+  everything, zones 1 to 107): complete, 80 of 81 story steps pass (step 26,
+  a scripted fight, missed its outcome and passes when run alone; the
+  console's failed step 49 passes), 26 rooms with twelve measurements each,
+  no draw left undrawn, no measurement dropped. Midna's eye has its iris.
+- The same frame with the defaults and with every improvement off: Faron
+  Woods room 6, 25.95 % of pixels differ (3.87 % by more than 16 levels);
+  the village, 36.61 % (5.07 %): far texture detail, thinned grass and
+  flowers, a small far actor faded, as in Alpha 24.
+
+Open
+- No room is expected to gain more than a few ms from this release (by
+  estimate about 2 to 4 ms in a typical room, more in forest rooms, Castle
+  Town and dialogues): "never under 20 FPS" is not reached.
+- The cause of the GPU stop in `F_SP117` room 3.
+- The game thread's GX call layer: the front thread must take every GX call
+  of the painter without the game thread waiting (in work).
+- Faron Woods room 6's 29 ms list is only partly explained by the tree shade.
+- Link's animation loads (about 6.4 ms each; 3.5 ms per logic tick in the
+  final duel on the console); the worker wait inside `J3DModel::calc`.
+- The idle HUD's measure; a typed dialogue, the file select and the place
+  name banner were not compared picture by picture.
+
+## Unreleased — Alpha 24 (nothing pops: small things fade by distance; the test measures each improvement in every room)
+
+The owner played Alpha 23 on his New 3DS on 2026-11-21, with `zelda.lod` on
+the SD for the first time: somewhat better, and the texture levels look good
+to him, but 14.3 FPS in the centre of the village while turning the camera,
+and things pop: a stone at the start of the spring path appears whole in one
+picture as he walks up to it and vanishes as he walks off. He left no dumps.
+His order: fade them (opacity growing on the way in, falling on the way out),
+for every small thing (grass, flowers, stones, bugs), in the whole game; then
+a build to run the automatic test over every zone. Every figure below is from
+the built-in emulator unless it says estimate; nothing of Alpha 24 has run on
+a console yet.
+
+What the pop was
+- The port's own size rule (Alpha 13): an actor under 8 pixels of radius is
+  left out, decided in one picture from its depth along the view (so turning
+  the camera moved the limit too). The stone of F_SP104 is absent at one
+  picture and whole four pictures later.
+- An actor left out still asked for its blob shadow: round shadows lay on the
+  ground with no stone on them (the owner's first dump of Alpha 22 shows it:
+  five blob shadows for three drawn stones).
+
+Changed
+- **Nothing pops in or out** (`fade`, the whole game). An actor near the
+  distance where the size rule stops drawing it fades over the last 30 % of
+  that distance (`lod.txt fade=0.3`), measured from the camera to the actor so
+  turning never changes it; its shadow fades with it and an actor that is not
+  drawn has no shadow. Small actors (cull radius up to 400: people, animals,
+  bugs, stones, pots) also get a hard distance with the same band
+  (`actorfar=3500`). Grass and flowers thin tuft by tuft in a fixed hashed
+  order instead of halving at a step, and a model shadow turns into a blob
+  over a band. The fade is the blend unit's constant alpha
+  (`GPUREG_BLEND_COLOR`), so the material, alpha test and depth of the draw
+  stay as they were; a faded model's opaque packets are drawn with the
+  translucent ones, sorted by depth. Link, Epona, locked-on actors and event
+  actors are never faded. Spring path arrival: 164 to 134 draws (the orphan
+  shadows are gone). With `fade=0` in `features.txt` the Alpha 23 path runs.
+- **The fade sits around the old limit, not inside it** (`lod.txt reach`,
+  default 1.15): an actor is whole to 81 % of the distance where Alpha 23
+  dropped it and gone at 115 %. The stone of the owner's report is whole to
+  1,207 units and gone at 1,725 (it was cut at 1,500). `reach=0.75` draws
+  small things 25 % nearer: measured, it saves 8 to 10 draws of 250 in the
+  village and none at the spring arrival (about 1 ms on the console,
+  estimate), and a 14-pixel stone beside the path is then missing; not the
+  default. Grass distances are not scaled by it.
+- **Painting work kept between pictures** (`memo`, exact): a J3D vertex-setup
+  list is run once and kept by its address while the heap it points into is
+  the same; a light is encoded once while its 0x48 bytes are the same; a skin
+  palette entry's normal matrix is made once per run; the painting thread's
+  array-liveness proofs have 1,024 slots instead of 64. The verify mode
+  (`compiled-lists.txt` with `v`) does each the old way beside the shortcut:
+  0 differences in six runs (the village standing and turning, Link's house,
+  the spring path, Faron Woods, Hyrule Field, Castle Town). Village: 1.2 to
+  1.9 ms less per picture on the game thread.
+- **The automatic test measures each improvement in every room.** A room took
+  six measurements and left out one improvement, a different one in each
+  zone, so a zone said nothing about most of them. Now a room takes up to
+  twelve with Link standing: the named sections, ordinary, the reference
+  (every improvement off), ordinary, and then one without each of `mips`,
+  `lod`, `fade` and `cull` in turn (the ones that change what the PICA is
+  sent or how much is drawn), each followed by an ordinary one. One run of
+  the test over the game says, room by room, what the texture levels, the
+  model levels, the fade and the cull are worth on the console. A room's
+  measurements wait in RAM until the room ends: that buffer grows from 48 to
+  128 KiB (with 48 the last three to five of the twelve were dropped, and
+  nothing said so: `measure.txt` had the line, `measure_report.py` now prints
+  it). About 7 to 10 seconds more per room at 15 FPS.
+- `input-script.txt` takes two more columns for the C-stick (camera), for
+  scripted runs that turn the camera.
+
+Measured and not done
+- **A shorter terrain distance covered by fog** (agent `horizon`): the fog of
+  these zones ends near 40,000 units at the owner's time of day, so nothing
+  of the terrain is fully fogged; a cut at 80 % nearer with more fog removes
+  7,956 terrain indices at the spring entrance (1.2 ms, estimate) and none
+  elsewhere, and opens patches of sky through the trees that move as Link
+  walks (7,084 pixels of one picture). The terrain keeps its distance.
+- **A level of detail for the terrain by region** (agent `terrain`, built and
+  not merged): each opaque room batch split into regions with a coarser mesh
+  whose error is bounded, chosen per region by projected error. At 0.75 and
+  1.5 pixels of error it sends the same indices in the spring path (83,529)
+  and the village, six fewer at Ordon Ranch; at 8 pixels, 288 fewer. The
+  terrain is not finely tessellated: of the spring path's 88,926 terrain
+  indices in the owner's dump, 19,233 are in triangles under 4 pixels, and
+  15,789 of those are alpha-tested foliage, which this path leaves alone.
+  52,611 of the 88,926 are alpha-tested: the foliage, not the ground, is
+  where that zone's vertex work is (about 8 ms on the console's figures,
+  estimate). The patch also needs a new level file (format 2, 17.7 MiB) and
+  refuses the one on the owner's SD, so merging it would have turned `lod`
+  and `shadow` off on his console for no saving. Kept in
+  `Build/alpha24/ws-terrain` (private).
+- The village stays bound by the game thread (two logic ticks a picture at 15
+  FPS, about 11 ms each on the console): the fade and `memo` take 1 to 3 ms
+  of it by estimate. The next step there changes behaviour (joint matrices
+  not made on logic ticks that draw nothing) and waits for the owner.
+
+## Unreleased — Alpha 23 (what a draw costs the PICA, read from the owner's dumps)
+
+The owner played Alpha 22 on his New 3DS on 2026-11-21 with the second core on
+and took 13 dumps in the first two outdoor zones (`dumps/alpha22`, private):
+13 to 20 FPS, as in the three builds before. Figures marked console are from
+those dumps; every other figure is from the built-in emulator (instruction
+time, blind to the PICA). Nothing of Alpha 23 has run on a console yet.
+
+What the dumps showed
+- **The spring path (F_SP104) waits for the PICA.** Its command lists take 45
+  to 66 ms a picture and the game thread idles 12 to 25 ms of each; the
+  terrain alone is 20 to 40 ms. Each dump holds the time of every draw (one
+  draw per command list); matched with the draws of the last picture, about
+  1,200 timed draws give: 0.155 us per index, on screen or not; and a fill
+  cost that depends on how far apart neighbouring pixels read the texture:
+  0.2 to 0.9 ms per screen of area where the image is small or magnified,
+  2 to 6 ms where a 128 or 256 texel image with one level is read far away
+  (the same terrain material 0.41 under the camera, 4.3 to 5.9 far away).
+  That is 14 to 25 ms of a picture there, and one flower draw of the village
+  takes 4.9 ms the same way.
+- **The village (F_SP103 room 0) is bound by the game thread**: 59 to 70 ms
+  for 266 to 318 draws (about 11 ms per logic tick, two ticks a picture, and
+  0.11 ms of paint per draw) with the PICA at 44 to 48. Mapped down to pieces
+  of half a millisecond in the emulator (agent `village`): no piece is over
+  4.5 ms; two exact cuts below take 1.3 to 2 ms (estimate for the console).
+- The off-screen cull of Alpha 16 already removes most of what is out of
+  view; of what it still submits, 20 to 31 % of the triangles are fully
+  outside in the spring path (about 4 ms of vertex work at most).
+- **The console never had the level-of-detail file.** Its log says "no level
+  file: every model is drawn whole" in this session and in the Alpha 21 run:
+  `zelda.lod` is a separate 15 MB file for the SD and was never copied there,
+  so `lod` and `shadow` (the far models and the shadow casters of Alpha 21)
+  have done nothing on the console so far.
+
+Changed
+- **Texture levels of detail are on** (`mips`, built in Alpha 21 and left off
+  until a console could say what they save), in the two zones of the dumps:
+  F_SP103 and F_SP104 in ordinary play, every zone while the automatic test
+  runs or when `features.txt` names `mips=1` (the owner's order: these two
+  zones first, the rest after his test of all zones;
+  `runtime/perf_features.hpp`, `staged`). World images the game authored with
+  one level get the whole chain, and chains the game authored short (most
+  stop at the third level) are continued to 8x8 under the game's own filter
+  and bias (`runtime/texture_gx.cpp`). 1-bit and tested alpha keep their
+  coverage from the level the new ones are made from. The spring path's 54
+  world images take 0.46 MB of levels and the village's 131 take 0.54 MB;
+  they are made while 1.5 MB of the linear heap stays free (it was 3 MB, which
+  the village never has). The same game picture with and without: 39 % of the
+  pixels differ in the spring path, 2.9 % by more than 16 levels (the far
+  shimmer is gone; near surfaces are as before). `texture-levels-bias.txt`
+  holds another sharpness (levels, default -0.5).
+- **A dump measures each improvement where it is taken.** Before its full
+  measurement, L+R+A takes six ordinary pictures as chosen, without each
+  improvement that changes what the PICA is sent (`mips`, `cull`, `lod`,
+  `shadow`, `vertex`) and without any: `[measure compare]` in `info.txt`,
+  printed by `measure_report.py`. About 3 to 5 seconds more per dump.
+- **A dump's draws can be read one by one.** Its last picture keeps one draw
+  per command list, so the lists in its RAM are the timed ones
+  (`gpu_jobs_report.py <extracted> --draws N`). In Alpha 21 and 22 one more
+  ordinary picture overwrote them.
+- **A finer off-screen cull** (`cull`): a 64-triangle block that crosses the
+  view is refined into boxes of eight triangles in the list's own order, at
+  most eight runs a draw; the same picture pixel for pixel in eight
+  comparisons. It removes 10 to 45 % of the fully outside triangles still
+  submitted: 0.7 to 1.7 ms of vertex work per picture on the console's
+  figures (estimate) for 7 to 43 more draw commands. Ordering a list's
+  triangles in space would remove about twice as much (11,640 indices against
+  5,358 in a replay of the first dump) but can change which of two coplanar
+  triangles wins a depth tie; not done.
+- **Collision shortcut with Epona around** (`crrstore`). Still pumpkins,
+  items and seven of Ordon's villagers take their collision correction from
+  the store even when a horse is in play: only the horse's own collision
+  object reads the horse's state, and the console log showed "horse in play"
+  refusing the shortcut 26 to 36 times a picture in the village. Verify mode
+  (`crrskip=2`): 174,549 checks, 0 mismatches. Emulator: update -0.40 ms per
+  logic tick in the village.
+- The skinned-matrix loads no longer bind the same matrix array again for
+  every slot of a group (`paint`; host-proven identical over 2 x 9,216 cases;
+  `mtx.multi` 4.65 to 3.28 ms in the village's sections stage, emulator).
+- **A missing level file is said on the screen.** The STATS page shows
+  `Model levels file on` or, in red, `NO zelda.lod ON SD: lod+shadow off`; a
+  dump records `model_levels_file=` and `measure_report.py` heads its report
+  with it.
+- The release has one name: a `static_assert` keeps the bottom screen's
+  upper-case literal equal to the one in the dumps.
+
+Estimate for the console (not measured): the spring path's PICA time from
+67 ms to about 46 in its worst view and from 48-59 to 33-42 in the others;
+the village 1.3 to 2 ms less on the game thread.
+
+Verified (emulator and host): 40 host runners pass, none regressed, 19
+failed on the base too; the automatic test from the title completes five
+rooms with the final package (the fifth is the Hyrule Field room 13 water
+reject Alpha 21 and 22 have too); the publication and public host checks pass.
+
+Open
+- The village's game thread: 12 to 20 ms more are needed there. Ranked by the
+  agent's measurements (emulator): joint matrices made on logic ticks that no
+  picture shows (2.2 ms per such tick; changes behaviour slightly, the
+  owner's decision); display lists walked twice in paint (2 to 3 ms); the
+  eight lights re-encoded per material every picture (1 to 2 ms); display
+  lists of unlocked packets rebuilt every picture (1.45 ms); grass, flowers
+  and cloth rebuilt as immediate geometry every picture (3.9 ms of paint).
+- The casters of Link and Epona (13 to 36 thousand indices redrawn for
+  shadows); the three full-screen passes and copies of the effects chain
+  (about 5 ms); the other zones, after the owner's test of all of them.
+
+## Unreleased — Alpha 22 (what the first console run of the measured test showed)
+
+The owner ran Alpha 21's automatic test on his New 3DS on 2026-11-20
+(`dumps/alpha21`, private). 104 of 399 zones ran before a GPU stop ended it.
+Figures marked console are from that run; every other figure is from the
+built-in emulator (instruction time, blind to the PICA, to caches and to SD
+speed). Nothing of Alpha 22 has run on a console yet.
+
+What that run showed
+- **It ran on one core.** The first start gave up on the title after 900
+  pictures (15 s at the title's 60 pictures a second) while it was still
+  loading from the SD; the restart's exit met a loader in the middle of a read
+  and died in "Corrupt native thread mutex ownership"; the next start then
+  learned to leave the second-core worker off for the build. Every picture of
+  the run, and of the owner's play afterwards, was painted by the game thread
+  alone: 64.2 ms per picture on average over 88 measured zones (58 under
+  20 FPS), paint 46.7 ms of it. In the emulator the same build takes 1.55 to
+  1.65 times as long on one core as on two (16 rooms, the test's `onecore`
+  phase against `still`).
+- By process, console, ms per picture over the 88 zones: Link 13.8 (10.1 of
+  it painting his models), the terrain 7.2, Midna 3.0 but 31.8 in four zones
+  where 36 of her draws take the CPU vertex route (0.78 ms a draw).
+- The SD: 44,315 reads, 484 MiB, 1,540 of the run's 5,001 seconds; 34.8 ms
+  and 11.2 KiB per read; a room took 8.7 s to load.
+- The Alpha 21 improvements together, on that one core: -5.0 +- 2.7 ms per
+  picture over the 27 zones whose two ordinary measurements saw the same
+  picture (-2.7 +- 1.3 over all 68). `skin` merged nothing there: with the
+  worker off its merged lists were never drawn, so never recorded (0 merged
+  runs in all 231 report periods of the console log); its section timer read
+  five times the emulator's figure because it is inclusive and held the
+  groups' own draws.
+
+Fixed
+- **Exit while a load is in progress.** A cancelled worker releases its
+  mutexes where it stands, before its stack unwinds, as the original OS does
+  (it never unwinds): `JKRDvdAramRipper::loadToAram` waits for the stream
+  thread with the mutex of a `JKRDvdFile` of its own stack held, and after
+  the unwind the list of owned mutexes ran through destroyed storage
+  (`runtime/os_thread.cpp`, `leave`; a condition wait gives its mutex up for
+  good, `os_sync.cpp`). The exit barrier stops the workers one at a time, the
+  oldest first: the JKR stream, decompression and ARAM threads serve the DVD
+  and audio task threads made after them, which hand them objects of their
+  own stacks; cancelled all at once, the asking thread unwound its file while
+  the stream thread was still inside an SD read on it (the data abort of the
+  same exit). The barrier's deadline is 5 s. Host test: both cases fail on the
+  old runtime with the console's message.
+- **A title that is still loading is not a stuck zone.** The automatic test
+  waits for a refused warp in seconds (150, as for a load), not in pictures.
+- **One failure no longer leaves the second core off.** A start counts
+  against the worker only while its thread exists (not after `stopGxWorker`,
+  where the exit barrier comes), and the second such start of a build turns
+  it off, not the first (`gx-worker-learned.txt`: `strikes=N build=...`). The
+  STATS page says `Second core on` or, in red, why it is off; `tour.txt` and
+  every measurement record it (`second_core=`), and `measure_report.py`
+  heads a report with the zones that ran without it.
+
+Changed
+- **A room's comparisons are measured with Link standing.** The still phase
+  goes on after its own pictures (after 90 logic ticks of standing) for five
+  measurements: ordinary, reference, ordinary, without one improvement,
+  ordinary. In Alpha 21 the second group fell across the action, target and
+  items phases and the console read the phase, not the improvement (124 draws
+  of difference in one zone). A room has six measurements, a story step its
+  seven as before. `measure_report.py` leaves out a comparison whose two
+  ordinary neighbours differ by over 10 % in draws or indices and says how
+  many it left out.
+- **Loading reads the SD card in few large calls** (`runtime/disc_read_ahead.hpp`;
+  `disc-readahead-off.txt` restores the old path). On the console a read cost
+  about 27 ms per call whatever its size (a fit over the 201 report windows
+  of the run; the cost per byte cannot be told from zero), and the game read
+  in 8 and 16 KiB steps, each about three FS calls under newlib's 1 KiB
+  buffer. Two 256 KiB read-ahead windows (process heap, never freed, under
+  the DVD service mutex) serve those steps; a fill stops at its file's end.
+  Emulator, title and 4 zones: 3,066 game reads in 251 SD calls, every byte
+  identical (checksums of 7,095 distinct reads with the windows on and off).
+  Console estimate, not a measurement: a median room's 8.2 s of reads become
+  0.3 to 2.4 s. The log adds `Native SD file reads` by size (the next console
+  run splits call cost from byte cost), the read-ahead line and the disc
+  readers per caller and thread. `zelda.lod` is read unbuffered.
+
+Added
+- **Midna's shadow form on the GPU route** (switch `litalpha`, on). Her
+  light-world model draws each joint twice, a depth pass with colour writes
+  off and then translucent colours, with a material whose combiner reads only
+  the lit alpha (one spot light). The planner refused that (rigid plan
+  reject 4) and 36 draws a picture took the CPU vertex route: 27.7 to 28.5 ms
+  per picture on the console in four zones. The multi-texture vertex program
+  now lights the alpha through its light loop in the RGB lanes nothing reads
+  (three words; 493 of 512). Emulator: MIDNA 50.9 -> 7 to 8 ms per picture at
+  Eldin's twilight entry, the same picture to the pixel in three places. The
+  other rejects stay: together under 6,000 draws in the 83 minutes of the run.
+- **The skinned-shape merge works with the worker off.** A merged run that is
+  neither queued nor replayed (the worker off or resting, the painter closed)
+  is drawn by the game thread's command processor, as the instance batches
+  are, so it is recorded and replayed. Emulator, worker off: village
+  300.8 -> 278.8 draws, `j3d.skinPalette` 20.7 -> 15.4 ms; worker on unchanged.
+  The section is split into `j3d.skinMatrices` (13 to 15 us per run) and
+  `j3d.skinGroups`.
+- **A GPU stop leaves a record that can decide its cause, and a lost
+  completion event no longer ends the session.** The stop of zone 106 could
+  not be decided from its record: the silent list's shader upload is
+  byte-identical to that of 68 completed lists, its seven draws use the
+  general program with every output written once, its state matches 9,892
+  completed draws, nothing was pending. Three causes remain (a stale cache
+  line, a lost P3D event, a real stop). Now, when a list is silent for 6 s, a
+  helper thread reads the PICA's registers through GSP and sends a list of two
+  FINALIZE writes: an idle PICA runs it and the game goes on with a note in
+  `gpu-hangs.txt` (at most 4 per session; `gpu-lost-list-test.txt` drops one
+  event in the emulator). A real stop records the state and the lists its
+  span began with, the registers read back, and RAM against the CPU's view
+  after a cache invalidate (`gpu_hang_report.py` reads them). After a recorded
+  GPU stop the automatic test resumes at the next zone instead of the same
+  one. The stop came right after a measurement's pictures with one draw per
+  list, which only the test and the full dump send.
+- The shader build gate also walks every path of every program for stack
+  depth (call 4, if 8, loop 4), two MOVA across a call, return or loop edge,
+  blocks ending on the same instruction and a path past the code
+  (`Tools/3ds/pica_shader_paths.py`); all 15 programs pass.
+
+Checked
+- Host: 45 runners that compile a changed file pass, none regressed; 24
+  failed on the base too. The thread test fails on the old runtime with the
+  console's own message and with every worker cancelled at once.
+- Emulator, the merged build: story steps 16 to 18 and ten rooms of the
+  automatic test complete, no failure, no draw left undrawn, six measurements
+  in every room; two failed starts forced on the worker turn it off at the
+  third start and the measurements say `second_core=0`, one does not.
+- The same game picture with and without the improvements: Forest Temple 0 of
+  96,000 pixels, Hidden Village 185 (7 by more than 16 levels), village 781
+  (132 by more than 16: small far things the fish rule's random numbers
+  move), Eldin twilight with Midna in view 0.
+- The exported package (`alpha22-r1`): the automatic test from the title in
+  mode everything, story steps 1 to 4 pass (step 1 is the one the console
+  gave up on); six rooms complete with six measurements each, 497,264 fast
+  replays without a held-list mismatch. The CI checks pass on the tree.
+- Not run on a console. What the next console run must show: `second_core=1`
+  in the measurements, `onecore` against `still` per room (what the second
+  core is worth there), no `vertexCpu` in the four Midna zones, the SD read
+  lines by size, the table per improvement from the held comparisons, and,
+  if the GPU stops again, the record that names the cause.
+
+Open
+- Archive loads run on the title's core above the game thread: after the
+  audio starts, the DVD thread forwards every command to the audio task
+  thread (`m_Do_dvd_thread.cpp`, `SyncWidthSound`), so stage loads and their
+  decompression are not on core 2. A threading change; not made here.
+- `zelda.lod` is still read on the game thread at first sight of a model.
+- Hyrule Field room 13: the murky water (`cc_MA06_NigoriWater_v`) is left out
+  for about the first 30 pictures after arriving ("GX vertex indirect
+  operation pending", 79 to 133 draws, zone status `render-rejected`). Alpha 21
+  does the same in the same room; found by this batch's gate, not caused by it.
 
 ## Unreleased — Alpha 21 (measured per process and per draw; six improvements behind switches)
 
 Every figure below is from the built-in emulator (instruction time: CPU work
-only, the PICA's time is not in it) unless it says console. Nothing of this
-has run on a console yet.
+only, the PICA's time is not in it) unless it says console. It ran on the
+owner's console on 2026-11-20: what that run showed is in the Alpha 22 entry.
 
 Added
 - **Measured dump.** A full dump (L+R+A) first measures a burst of 26

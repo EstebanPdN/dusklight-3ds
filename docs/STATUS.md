@@ -5,10 +5,150 @@ owner's New 3DS (console), the emulator built into Code Atlas (Azahar), or
 host runners. Emulator times are emulator times, not console times. No binary
 is published; the CHANGELOG has the detail behind each section.
 
+## Public Beta 02 — 2026-12-03
+
+Pre-release `beta-02`, built with `DUSK_GAME_DIAGNOSTICS=OFF` and
+`DUSK_PICA_GAME_DRAW=OFF`; title version 6, uncompressed CIA.
+
+| Check | Result |
+|---|---|
+| Protocol round 1, real New 3DS (console), 295 rooms, 4.9 h | 25.4 FPS mean per room, 25.0 time-weighted, 26.0 median (cap 30) |
+| Rooms by average (console) | 98 at 28+, 71 at 25-28, 92 at 20-25, 34 at 15-20, 0 under 15 |
+| Rooms meeting the full target (console) | 75 of 305: above 25 FPS in every situation, no sustained drop under 20 |
+| Reference sweep R80, days after Beta 01 (console) | 298 of 303 rooms had a situation at 25 FPS or less |
+| Beta 02 CIA (emulator) | boots in New 3DS mode, title to gameplay, PUBLIC BETA 02 lower screen, C-Stick turns the camera the right way |
+| Beta 02 CIA (console) | not yet run as a packaged CIA; the protocol figures come from the same source with test switches |
+
+## Alpha 26: the game thread (cheaper packets, fewer packets, the 2D layer, logic ticks) — 2026-11-23
+
+Alpha 25 has not run on a console yet, so every row is from the emulator or the
+host; console gains are estimates from the Alpha 24 console figures.
+
+| Check | Result |
+|---|---|
+| Build gates | green: shared-state audit 0 without a judgement, enum boundary, shader check |
+| Host runners | 50 pass, 0 regressions, 25 failing on the Alpha 25 base too |
+| Automatic test, mode everything, seed 53544f52, `zelda.lod` format 2 (emulator) | 110 zones complete, clean exit, 0 audio underruns, no GPU stop; 80 of 81 story steps (step 26 fails the same way with the delivered Alpha 25 in the emulator) |
+| Every verify mode at once, Hidden Village skirmish (emulator) | 0 mismatches |
+| Format 1 `zelda.lod` (the owner's file) | read as before, no join |
+| Same frame per improvement (agents' A/B, emulator) | `calls`, `records`, `join`: 0 pixels in three places each; `matcolor`/`settle`/pins: 2D identical in the scenes checked |
+| App region left (emulator) | 20,480 bytes (Alpha 25: 139,264) |
+
+New switches: `calls`, `records`, `join` (format 2 only), `matcolor`, `settle` on;
+`paint2`, `pictape` off; `logic.txt` `anmcache`, `anmheap`, `calcwait`, `rdjoints` on.
+Estimated console gain: about 2 to 5 ms a picture in most rooms, more in the
+Hidden Village skirmish and the final duel. Not enough on its own for 20 FPS
+minimum and 24 to 30 average; the console run's knock-outs will say what each
+part is worth.
+
+## Alpha 25: Midna's eye, the stop that ended the test, levels in the whole game — 2026-11-22
+
+The console rows are the owner's run of Alpha 24 on his New 3DS (2026-11-21,
+`dumps/alpha24`, private): the automatic test in mode everything, second core
+on, `zelda.lod` on the SD. Alpha 25 itself has not run on a console: its rows
+are emulator and host results and its console effect is an estimate.
+
+| Check | Result and scope |
+| --- | --- |
+| Console, Alpha 24: the automatic test | 81 story steps (80 pass; step 49 `cutscene-incomplete`) and 24 rooms with twelve measurements each; a GPU stop in zone 106 (`F_SP117` room 3, the room of Alpha 21's stop) ended it. No measurement dropped. |
+| Console, Alpha 24: 24 rooms | 41.2 ms a picture on average; 3 under 20 FPS, 8 between 20 and 25, 13 over 25; 95th percentile 60 to 67 ms in the slow ones. The owner's play: village 16.2 FPS (exec 58.7 ms = update 19.4 + draw 9.8 + paint 28.7), spring path 18.4 FPS (GPU busy 47.5 ms). |
+| Console, Alpha 24: where the time is | The game thread limits almost every slow room (GPU wait 1 to 3 ms) while the second-core worker is busy 26 to 69 %. Sections over 92 zones: J3D material packets 13.1 ms, 2D 6.7, drawn tick 5.6, undrawn ticks 3.65 (33.6 in Castle Town's square). A message window on screen: 14 to 19 ms of 2D. |
+| Console, Alpha 24: each improvement | All together -4.55 +- 0.86 ms a picture; `mips` -2.07 +- 0.72 (GPU lists -3.16); `fade` -0.34; `lod` -0.34; `cull` +0.51 +- 0.26. |
+| Console, Alpha 24: Midna's eye | Story step 6: a plain yellow disc, no iris (the test applies `mips` in every stage). |
+| Azahar: Midna's eye | Reproduced on the Alpha 24 base; `mips=0` alone brings the iris back. With the fix, same frame from one save state: 16 pixels of a 45x30 box around the eye differ from the reference by more than 16 levels (395 on the base). The merged build's own story step 6 shows the iris. |
+| Azahar: the room of the stop | Zone 106 alone: twelve measurements, all without the one-draw stage, status ok; another room keeps the stage in all twelve. The missing framebuffer flush before the present was seen in an emulator dump of the Alpha 24 base; the fixed build was not compared dump against dump. The cause common to the two console stops is not decided. |
+| Azahar: 2D recordings (`screen`, `keep`) | Faron Woods rooms 0 to 2: recordings 1,984 to 193; exec of the first measurement 49.2 to 40.4, 60.5 to 48.8 and 82.5 to 62.8 ms; whole zones 33.3 to 31.9, 39.8 to 35.3, 39.9 to 37.2. Same pictures: village HUD and minimap (56 frames), collection screen (56), Midna's warp question (frames 280 to 536). Not compared: file select, the place-name banner, a typed dialogue. |
+| Azahar: texture levels in every zone | Eleven rooms at the same frame: 4 to 74 % of pixels differ, 0.06 to 7.7 % by more than 16 levels; the Hidden Village sign's lettering reads with `mipsharp` (30.7 % of pixels differing instead of 37.2 %). 14 more rooms: 16 to 60 world images with levels, 0 to 2 without, cap never reached. |
+| Azahar: the forest floor's tree shade (`shademips`) | Indices sampling a one-level image, picture 900, off to on: Faron Woods room 6 11,481 to 3,696; room 0 9,261 to 2,325; room 5 26,793 to 5,430; room 4 22,224 to 4,437; room 8 9,264 to 2,424; Sacred Grove room 1 13,071 to 1,116. 2,566 to 7,559 pixels change, 53 to 371 by more than 16 levels. |
+| Azahar: logic | Castle Town's square: logic 10.17 to 5.21 ms per tick with `crowd` (58,000 verify checks, 0 differences). Puppet Zelda: update 33.6 to 6.4 ms a picture, picture 93.6 to 84.8 with `drawcalc` (916 checks, 0 differences). Model level records: the game thread waits 0 ms for the SD in 14 rooms (379). |
+| Azahar: `foliage`, `directcopy` | Spring path 86,438 to 83,150 terrain indices; one TextureCopy less a picture in the spring, the village, an interior and Faron Woods room 1. Byte for byte the same pictures in five places and seven pictures of a walk. |
+| Azahar: a second painter thread (not merged) | Exact (0 of 96,000 pixels; the worker's record hash identical in 300 of 300 pictures) and slower: paint 28.2 to 32.4 ms in the village, 21.5 to 23.1 in Faron Woods, 19.3 to 20.8 in the Sacred Grove, 40.6 to 43.6 in the Hidden Village. |
+| Host: runners the merge can affect | 43 pass, none regressed; 20 failed on the base too. `check_publication.py` and `test_public_host.py` pass. |
+| Azahar: the merged build, the console's own plan | Seed 53544f52, mode everything, zones 1 to 107: complete; 80 of 81 story steps pass (step 26, a scripted fight, missed its outcome and passes run alone; step 49 passes); 26 rooms with twelve measurements each, none dropped, no draw left undrawn. No room had an arrival event or a dialogue, so the test's new wait for them did not run. |
+| Azahar: the same frame, defaults against every improvement off | Faron Woods room 6: 25.95 % of pixels differ, 3.87 % by more than 16 levels. The village: 36.61 %, 5.07 %. Far texture detail, thinned grass and flowers, a small far actor faded. |
+| Azahar: the final package, automatic test from the title | Six rooms of seed 25a25a25: three complete with twelve measurements each; in three rooms of the Cave of Ordeals Link dies (status `died`), as he does in the same rooms with the Alpha 24 package. No draw left undrawn, clean exit. Defaults in the log: `cull=0`, the nine new improvements on, `mips=1` outside the two stages. |
+
+Not verified on a console: everything above. In particular the present
+ordering, sampling the scene capture where the resolve left it, the reader
+thread for model levels, and what each of the eight measured improvements is
+worth. Nothing here is expected to bring the slow rooms to 20 FPS: the
+estimate is 2 to 4 ms in a typical room.
+
+## Alpha 24: small things fade by distance instead of popping, and a test that measures each improvement in every room — 2026-11-21
+
+The console row is the owner's account of Alpha 23 on his New 3DS (2026-11-21,
+no dumps). Alpha 24 itself has not run on a console: its rows are emulator and
+host results, and its console effect is an estimate.
+
+| Check | Result and scope |
+| --- | --- |
+| Console, Alpha 23 (the owner's words, no data) | Somewhat better, the texture levels look good; the centre of the village 14.3 FPS while turning the camera; a stone at the start of the spring path appears and vanishes in one picture. |
+| Azahar: the cause of the pop | The size rule left an actor out in one picture (absent at picture 944, whole at 948, walking toward the stone of F_SP104) and its blob shadow stayed without it. |
+| Azahar: the fade, walking toward and away from the stone | No shadow without its stone; the stone goes from faint to whole over 16 pictures running, and back on the way out. Alpha 23 against Alpha 24, the same scripted walk: `piedra-F_SP104.gif`; a run through the village: `aldea-F_SP103.gif` (private, `Build/alpha24/gif`). |
+| Azahar: the same game picture with and without `fade`, nothing near a limit | F_SP104 19 of 19 pictures identical; village 12 of 22 identical, the others differ in flower tufts (thinning order) and far small actors. |
+| Azahar: draws | Spring path arrival 164 to 134 (the orphan shadows); village 240 to 258 by heading, 133,000 to 148,000 indices. |
+| Azahar: `memo` | Verify mode in six runs (village standing and turning, Link's house, spring path, Faron Woods, Hyrule Field, Castle Town): 0 mismatches (in the village run alone 69,255 vertex setups taken from the memo and 970,809 light encodings checked); the same captures pixel for pixel on and off; village game thread 1.2 to 1.9 ms less per picture. |
+| Azahar: measured and not done | A terrain limit 80 % nearer under more fog: 7,956 indices less at the spring entrance, none elsewhere, and sky through the trees (7,084 pixels of one picture). `reach=0.75`: 8 to 10 draws of 250 in the village, none at the spring arrival. |
+| Azahar: terrain level of detail by region (agent `terrain`, not merged) | Same indices on and off at 0.75 and 1.5 px of error in the spring path (83,529), the village, Faron Woods and the Sacred Grove; six fewer at Ordon Ranch. 0 differing pixels in 5 same-frame pairs and 16 pairs of a walk, none of which used a reduced level. Its level file is format 2 and its reader refuses format 1. |
+| Host: runners that compile a changed file | 37 pass, none regressed; 22 failed on the base too. New: the opacity ramp, band and hysteresis, grass thinning monotone over 1,500 tufts, 19,040 constant-blend and 24,480 combiner channels against the faded composite, the vertex-setup memo. |
+| Azahar: the final package, automatic test from the title | Eight rooms complete (two of Arbiter's Grounds, two of the Palace of Twilight, Forest Temple, Temple of Time, Lakebed Temple and Hyrule Field room 2 as the wolf), none failed, no draw left undrawn, clean exit. Twelve measurements kept in every room, none dropped: the reference and one without each of `mips`, `lod`, `fade`, `cull`. Both fade routes ran (up to 10 faded states a picture: 7.3 by constant blend, 2.7 by a combiner stage; none left opaque). |
+| Azahar: the final package, default settings | Spring path: `mips=1 fade=1 memo=1`, 138 draws at the arrival. Faron Woods: `mips=0` (outside the two stages), `fade=1`. Both pictures as expected. |
+
+Not verified on a console: the fade itself (`GPUREG_BLEND_COLOR` is new to this
+renderer there), what `memo` saves, and what each room's four comparisons say.
+The village is still bound by the game thread; nothing here is expected to
+bring it to the target.
+
+## Alpha 23: texture levels in the two zones of the owner's dumps, and a dump that measures them — 2026-11-21
+
+The console rows are the owner's 13 dumps of Alpha 22 (2026-11-21, second core
+on, two zones). Alpha 23 itself has not run on a console: its rows are
+emulator and host results, and its console effect is an estimate.
+
+| Check | Result and scope |
+| --- | --- |
+| Console, Alpha 22: the spring path (F_SP104) | Bound by the PICA: command lists 45 to 66 ms a picture, the game thread idle 12 to 25 ms of it, the terrain 20 to 40 ms. About 1,200 timed draws: 0.155 us per index; fill 0.2 to 0.9 ms per screen of area where the texture is small or magnified, 2 to 6 ms where a 128-256 texel image with one level is read far away. |
+| Console, Alpha 22: the village (F_SP103 room 0) | Bound by the game thread: 59 to 70 ms for 266 to 318 draws, the PICA at 44 to 48. Not addressed by Alpha 23. |
+| Console, Alpha 21 and 22: the level-of-detail file | Not on the SD ("no level file" in both logs): `lod` and `shadow` never ran there. The STATS page now says so in red. |
+| Host: runners that compile a changed file | 39 pass, none regressed; 17 failed on the base too. New or extended: chains continued below a short authored chain (colour and 1-bit coverage against an independent average), the stage limit of an improvement, the sampler of a continued chain, the finer cull's boxes, order and storage cap. |
+| Azahar: texture levels reach the draws | Spring path: 54 world images with levels, 0.46 MB; village: 131 images, 0.54 MB, 1.7 MB of the linear heap left, no eviction. Decoded from an emulator dump: the terrain's images carry 4 to 6 levels. In Faron Woods, outside the two zones, none is made and `features=` says `mips=0`. |
+| Azahar: the same game picture with and without the texture levels | Spring path 39 % of 96,000 pixels differ, 2.9 % by more than 16 levels; village 35 % and 4.8 %: the far shimmer is gone, near surfaces, foliage and flowers are as before. |
+| Azahar: the finer off-screen cull | 0 differing pixels in eight same-frame comparisons (agent `cull`); 10 to 45 % fewer fully outside triangles submitted. |
+| Azahar and host: the village's game thread | Two exact cuts (agent `village`): the collision shortcut with Epona in play (verify mode, 174,549 checks, 0 mismatches; update -0.40 ms per logic tick) and one matrix-array bind per group instead of one per matrix (host, 2 x 9,216 cases identical). A measured map of the 30.9 ms of paint, 10.4 of draw phase and 7.2 per logic tick is in the agent's report. |
+| Azahar: the dump | `[measure compare]` holds a row as chosen, without `mips`, `cull`, `lod`, `shadow`, `vertex` and the reference; the last picture decodes one draw per list (378 lists in the village). |
+| Azahar: the final package | The automatic test from the title: five rooms complete (four ok, the fifth is the Hyrule Field room 13 water reject Alpha 21 and 22 have too), no draw left undrawn, clean exit; texture levels active in its zones (49 to 76 images each) with a `-mips` comparison. Village with the default settings: 66 collision corrections a picture taken from the store, none refused for the horse. |
+
+Not verified on a console: what the texture levels and the finer cull save the
+PICA (estimated: the spring path from 67 ms to about 46 in its worst view).
+The next dumps say it themselves in `[measure compare]`.
+
+## Alpha 22: what the console run of Alpha 21 showed, and its failures fixed — 2026-11-21
+
+The console rows are the owner's run of Alpha 21's automatic test on
+2026-11-20 (104 of 399 zones, 88 measured, then a GPU stop). Alpha 22 itself
+has not run on a console: its rows are emulator and host results.
+
+| Check | Result and scope |
+| --- | --- |
+| Console, Alpha 21: the run was on one core | The first start gave up on a title that was still loading, its exit died on a loader in the middle of a read, and the build then left the second-core worker off without saying so. 88 zones: 64.2 ms per picture on average (58 under 20 FPS), paint 46.7 ms. |
+| Console, Alpha 21: where the time went | Link 13.8 ms per picture in every zone, the terrain 7.2, Midna 31.8 in four zones (36 draws on the CPU vertex route). SD: 1,540 of 5,001 s in 44,315 reads of 11 KiB at 35 ms; 8.7 s per room load. The Alpha 21 improvements together: -5.0 +- 2.7 ms over the 27 zones whose neighbours saw the same picture. |
+| Console, Alpha 21: the GPU stop of zone 106 | Not decided by its record: shader upload byte-identical to 68 completed lists, seven draws of the general program, state as in 9,892 completed draws, nothing pending. A stale cache line, a lost completion event or a real stop remain. |
+| Host: exit during a load | A worker cancelled with a locked mutex in an object of its own stack, and a service worker inside I/O on an object of the asking worker's stack: both fail on the old runtime (the first with the console's "Corrupt native thread mutex ownership"), both pass (ASan/UBSan and TSan). |
+| Host: runners that compile a changed file | 45 pass, none regressed; 24 failed on the base too. New: read-ahead (180,000 random reads, injected failures), provider reads identical with the windows on and off, the lit-alpha plan against the CPU route, the stop record and the lost-event recovery, the shader path walk. |
+| Azahar: the second core's state | One start that ends on a fatal error forced on the worker leaves it on (`strikes=1`), the second turns it off: the STATS page says so in red and the measurements `second_core=0`. On one core the same build takes 1.55 to 1.65 times as long per picture (16 rooms, `onecore` against `still`). |
+| Azahar: the merged build | Story steps 16 to 18 and ten rooms of the automatic test complete, no failure, no draw left undrawn, six measurements per room taken with Link standing. Midna 50.9 to 7-8 ms per picture at Eldin's twilight entry. Title and 4 zones: 3,066 game reads in 251 SD calls, bytes identical. A dropped completion event is recovered after the 6 s wait. |
+| Azahar: the same game picture with and without the improvements | Forest Temple 0 of 96,000 pixels; Hidden Village 185 (7 by more than 16 levels); village 781 (132 by more than 16); Eldin twilight with Midna in view 0. |
+
+Not verified on a console: every fix and estimate above (the second core
+back, Midna off the CPU route, shorter loads, the stop record). The next run
+has to show `second_core=1`, `onecore` against `still`, the SD lines by size
+and the table per improvement.
+
 ## Alpha 21: measured per process and per draw, six improvements behind switches — 2026-11-20
 
 Every figure is from the built-in emulator and is instruction time (CPU work
-only; the PICA's time is not in it). Alpha 21 has not run on a console.
+only; the PICA's time is not in it). Alpha 21 ran on the owner's console on
+2026-11-20, on one core and stopped by a GPU stop: see the Alpha 22 section.
 
 | Check | Result and scope |
 | --- | --- |
@@ -129,7 +269,7 @@ emulator time.
 | Azahar: pictures | Worker on and off: the three captures of each of the 14 comparison zones are identical pixel for pixel. The first capture of each zone is identical to Alpha 9's; the second and third are taken 60 pictures later than in Alpha 9 (the new `onecore` test phase), so they show another moment of the game: three of them were looked at with labels. File select: the 7 captures identical to Alpha 9's. |
 | Azahar: 14 zones of the console's plan, one logic step per picture | Alpha 9 80.4 ms per picture, Alpha 10 with the worker off 78.1 (-3.0 %), Alpha 10 71.1 (-11.6 %). Eleven zones -7.2 to -19.9 %; Death Mountain, Zora's Domain and the Bulblin camp -2.8 to -3.9 % (the audio mixer shares core 2 and the worker rests there). |
 | Azahar: verify modes | `gx-worker.txt` = `wv` in three zones: bank deltas, bank sums, damaged records, refused bindings, list failures and shadow job failures all zero, pictures identical. `mixer-verify.txt`: 30,000 audio subframes rendered both ways, none differs. |
-| Azahar: guards of the worker | A fatal error forced on the worker's 300th shape reaches the main thread; the next start learns the worker off (`gx-worker-learned.txt`), a third keeps it off. |
+| Azahar: guards of the worker | A fatal error forced on the worker's 300th shape reaches the main thread; the next start learns the worker off (`gx-worker-learned.txt`), a third keeps it off. Since Alpha 22 the second such start turns it off, not the first. |
 | Azahar: the Alpha 7 gate plan, 35 zones at real speed | 31 end normally, 4 as "moved" (the same four as in Alpha 9), no rejected draw, no fault, no unmapped read. Mean of the 31: Alpha 9 83.9 to Alpha 10 78.5 ms per picture (-6.5 %): at real speed game logic is a larger share and the worker rests where the mixer needs core 2. |
 | Azahar: real speed, worker off to on | Ordon Village 67.6 to 56.3 ms (-16.7 %), Faron Woods 78.1 to 63.8 (-18.2 %), Ordon Spring at night 100.7 to 86.9 (-13.8 %), Lakebed: Morpheel 132.7 to 116.8 (-12.0 %), Death Mountain 100.0 to 98.1 (-1.9 %, the worker rests). |
 | Azahar: the zones the Alpha 7 console run ended in | All three end normally, no stale collider, no rejected draw. |

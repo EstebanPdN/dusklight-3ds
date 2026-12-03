@@ -179,13 +179,54 @@ replay on the drawing thread; named sections; renderer parts) and `dump.dpk`
 gains a `gpu-job-owners` blob: the process that owns the model of each timed
 draw.
 
-The automatic test measures every zone seven times while it plays: first with
-the named sections, then two groups of three back to back (an ordinary
-measurement, one with improvements off, an ordinary one). The first group turns
-every improvement of `runtime/perf_features.hpp` off (the reference), the
-second only one, a different one in every zone. Each measurement is 4 pictures
-not measured, 8 with the process timers, 2 with one draw per GPU list and 1 to
-let them complete. The results wait in RAM and are written to `<zone>/measure.txt`
+From Alpha 23 a full dump takes its comparisons first: 4 pictures not measured
+and 6 ordinary ones as chosen, the same without each chosen improvement that
+changes what the PICA is sent (`mips`, `cull`, `lod`, `shadow`, `vertex`) and
+without any (`[measure compare]` in `info.txt`, one row each: loop, execution,
+update, paint, GPU lists, GPU wait, draws). On a console that row is the only
+measure of what an improvement saves the PICA at the spot the dump is taken
+(the emulator has no GPU time); it adds 3 to 5 seconds to a dump. The last
+picture of the burst keeps one draw per command list, so the lists still in
+the dump's RAM are the timed ones: `Tools/3ds/gpu_jobs_report.py <extracted>
+--draws 40` lists every draw with its milliseconds, indices, triangles outside
+the clip volume, screens of area and textures with their levels. In Alpha 21
+and 22 that picture was an ordinary one and overwrote them; their dumps hold
+the times but the draws have to be matched by order
+(`Build/alpha23/console/align.py`).
+
+The texture levels of Alpha 23 applied in the stages their pictures were
+checked in (F_SP103 and F_SP104) until Alpha 24; since Alpha 25 they apply in
+every stage (`staged` in `runtime/perf_features.hpp` is empty; the mechanism
+stays for the next improvement tried in two stages first). A dump also records `model_levels_file=on` or `missing`: without
+`sdmc:/3ds/DuskLight/zelda.lod` the improvements `lod` and `shadow` do nothing
+(the STATS page says so in red).
+
+The automatic test measures every zone while it plays. A story step takes
+seven measurements: first with the named sections, then two groups of three
+back to back (an ordinary measurement, one with improvements off, an ordinary
+one); the first group turns every improvement of `runtime/perf_features.hpp`
+off (the reference), the second only one, a different one in every zone. A
+room takes up to twelve with Link standing (since Alpha 24; six before, with
+one improvement left out per zone): the named sections, ordinary, the
+reference, ordinary, and then one without each of four improvements that
+apply there, each followed by an ordinary one (`roomKnockouts` in
+`runtime/dev_console.cpp`). Since Alpha 25 there are two groups of four and
+rooms take them in turn (even zone numbers `mips`, `lod`, `fade`,
+`shademips`; odd ones `mipsharp`, `foliage`, `directcopy`, `crowd`), so one
+run says what each of the eight is worth over half of its rooms. A room
+waits for an event that starts on its arrival (up to 450 pictures, 900 while
+a message window is open) and answers message windows wherever they open
+(`arrival_event_pictures` and `event_pictures_in_zone` in `report.txt`):
+Alpha 24's console run measured four zones with a dialogue on screen. In
+`F_SP117` room 3 the stage with one draw per command list is left out of
+every measurement and of a manual dump (the console's PICA stopped in such a
+picture there in Alpha 21 and in Alpha 24; `one_draw_lists=left out` in
+`measure.txt`; SD switch `one-draw-everywhere.txt` keeps it). The room's `still` phase is held until they
+are taken, up to 400 pictures; they wait in RAM (128 KiB) and a measurement
+that does not fit is dropped and counted (`[measurements refused]` in
+`measure.txt`, printed by `measure_report.py`). Each measurement is 4 pictures not measured,
+8 with the process timers, 2 with one draw per GPU list and 1 to let them
+complete. The results wait in RAM and are written to `<zone>/measure.txt`
 when the zone writes its results; a stopped test leaves what it had in
 `measure-unfinished.txt` in the test folder.
 
@@ -202,6 +243,15 @@ reads zero.
 GSP jobs and the command lists of the last complete picture from an extracted
 dump.
 
+Log lines added in Alpha 26: `Native paint calls` (lists run directly,
+interpreted tails, verify mismatches), `Native GX worker records` (tail words
+and array slots left out; `unmarked`/`sums`/`damaged` in verify), `Native packet
+join` (packets joined, refused, next packets without a record), `Native model
+levels, stage ...` and `..., without a record` (models drawn without a level
+record, by key, owner process and shape count), `Native 2D image pins` (pinned
+storages a picture and every pin failure counter), and the `Native logic
+anmcache`/`calcwait`/`rdjoints` lines with their verify checks.
+
 ## Console GPU guard
 
 Up to Alpha 10 the first draw of every new kind (vertex format, shader,
@@ -209,13 +259,18 @@ textures and raster state) ran alone and had to complete before later draws of
 that kind were batched. Since Alpha 11 these canaries are off by default
 (`gpu-canary-on.txt` brings them back): on the console they were the
 first-time stutter, and no P3D draw has stopped the PICA since Alpha 0. The
-rest of the guard stays. A job silent for six seconds is a hang. The guard writes the evidence before
-any further GPU or GSP call, then asks for a power cycle:
+rest of the guard stays. A job silent for six seconds is a hang. Since
+Alpha 22 a silent command list is probed first: a helper thread reads the
+PICA's registers through GSP and sends a list of two FINALIZE writes; when
+the queue moves within 700 ms the PICA had finished and only its completion
+event was lost, and the game goes on with a note in `gpu-hangs.txt` (at most
+four per session). Otherwise the guard writes the evidence, then asks for a
+power cycle:
 
 | File in `/3ds/DuskLight/` | Contents |
 | --- | --- |
 | `gpu-hangs.txt` | Readable history: the silent job, its classification and the last GPU jobs. |
-| `gpu-hang-NN.bin` | Binary record: job words, shadow registers, uniforms, command list, last 32 jobs, draw data. Decode with `Tools/3ds/gpu_hang_report.py`. |
+| `gpu-hang-NN.bin` | Binary record: job words, shadow registers, uniforms, command list, last 32 jobs, draw data. Since Alpha 22 also the state the silent list's span of lists began with and the lists sent since (`PREG`, `PUNI`, `PUNW`, `PLST`, `PICT`), the PICA's own registers read back and the probe's result (`PROB`), and the list and its draws' index and vertex ranges as RAM held them after a cache invalidate against the CPU's view (`MEMV`, `CMDR`): a range that differs is a missing flush, registers that name a draw are a stop inside that draw. `REGS` and `UNIF` are the guard's state after the last list it parsed, not the silent list's. Decode with `Tools/3ds/gpu_hang_report.py`. |
 | `gpu-skip.txt` | What the next start does differently, per build (`build=` first line). |
 | `gpu-verified.bin` | Draw kinds this console has completed; they no longer run alone. |
 | `gpu-journal.txt`, `gpu-session.txt` | Power-safe markers that let the next start find a freeze. |
@@ -233,6 +288,10 @@ They are developer controls, not settings; remove them for normal play.
 
 | File | Effect |
 | --- | --- |
+| `features.txt` names added in Alpha 26 | `calls` (packet register lists in one pass), `records` (compact worker-queue records), `join` (joined packets; needs `zelda.lod` format 2), `matcolor` (J2D memo without animated colours), `settle` (quiet retained children replayed within 40 draws): on. `paint2` (second painter, also `gx-front.txt`) and `pictape` (retained direct pictures): off, and `all` leaves them as they are. |
+| `logic.txt` words added in Alpha 26 | `anmcache`, `anmheap`, `calcwait`, `rdjoints` (`=0` off, `=1` on, `=2` verify); all on. |
+| `screen-walk.txt` | Times the extra pane-tree walk of retained screens in profiled pictures (Alpha 26). |
+| `paint-ab.txt` | `<name>`: the STATS button toggles that one improvement and logs a numbered record hash per picture (Alpha 26). |
 | `real-speed-off.txt` | One logic step per picture (the game slows down with the frame rate). |
 | `picture-rate.txt` | Experimental, incomplete picture rate lock: the pictures per second (5 to 30). The start of each picture is held to a whole number of display refreshes after the previous start; pictures are still presented when their painting ends, so the rate on screen is not steady yet. The game speed is the same with or without it. Without the file the rate is unlocked. |
 | `draw-every-tick.txt` | Rebuild draw lists on every logic step. |
@@ -290,14 +349,14 @@ Alpha 10 switches (the second-core worker, see
 | File | Effect |
 | --- | --- |
 | `gx-worker.txt` | First character: `0` every draw on the game thread, as in Alpha 9. `w` the worker on core 2 (the default without a file; also turns it on again after it was learned off). `d` the same queue with no second thread: the game thread draws what is queued at each sync, which proves the queue's records apart from the threading. A `v` behind `w` or `d` adds the verify checks: every bank delta is applied to a copy and compared with the bank, the sum of the bank travels with each shape, and a GPU call reached with shapes queued logs the code addresses on its stack. Verify costs about 40 % of a picture. |
-| `gx-worker-learned.txt` | Written by the game, not a switch to create: `off build=<label>; ...`. The start before had the worker on and ended on a fatal error, a CPU exception or a GPU stop, so this build leaves it off from then on. Delete the file (or put `w` in `gx-worker.txt`) to turn it on again. Another build ignores and removes it. |
+| `gx-worker-learned.txt` | Written by the game, not a switch to create: `strikes=N build=<label>; ...`. A start that had the worker's thread drawing and ended on a fatal error, a CPU exception or a GPU stop is one strike; from the second strike of a build on the worker stays off, the STATS page says so in red and every measurement records `second_core=0`. A failure after the worker's thread has ended (the exit barrier) does not count. Delete the file (or put `w` in `gx-worker.txt`) to turn it on again. Another build ignores and removes it. Up to Alpha 21 one failure of any kind was enough (`off build=<label>`): the owner's first console run of Alpha 21 was painted on one core for that reason. |
 | `mixer-plain.txt` | The audio mixer renders every voice into its own cleared buffer and then adds it, as in Alpha 9, instead of adding it straight to the stereo mix. |
 | `mixer-verify.txt` | Every audio subframe is rendered both ways from the same state and compared; the log counts subframes and mismatches. |
 | `mixer-verify.txt` (Alpha 14) | With the fixed-point mixer, each subframe is also rendered by the float path; the log prints the largest difference and the samples over 1/32768 (must be 0). |
 | `mixer-old.txt` | The Alpha 13 mixer: 48 kHz, float. `mixer-48k.txt` keeps 48 kHz only, `mixer-float.txt` keeps the float voices only. |
 | `gx-late-runs-off.txt`, `gx-sections-off.txt`, `gx-bloom-job-off.txt`, `gx-shadow-arm-job-off.txt`, `gx-palette-fast-off.txt`, `gx-rest-measured-off.txt` | Turn off one Alpha 14 core-2 change each: particles after the translucent lists queued, the refraction check as a queued section, bloom as a job, the shadow-caster start as a job, the palette refresh without the GPU, the measured rest trial (back to the Alpha 13 rest rule). |
 | `compiled-lists.txt` | Display-list templates: `0` the Alpha 13 compiled-list cache, `v` every template replay is checked against the interpreter (`mismatches=` must stay 0). |
-| `lod.txt` | Level of detail, read once at boot: `none` the original game, `alpha13` Alpha 13, then `key=value` words (`far bg actor parts shadow grass skin census`); the defaults and their meaning are in `include/d/d_native_lod.h`. |
+| `lod.txt` | Level of detail, read once at boot: `none` the original game, `alpha13` Alpha 13, then `key=value` words (`far bg actor parts shadow grass skin census`, and since Alpha 24 `fade` the share of an actor's distance over which it fades, default 0.3; `actorfar` the hard distance of small actors, default 3500; `reach` the size limit of actors as a part of Alpha 23's distance, 0.2 to 1.5, default 1.15); the defaults and their meaning are in `include/d/d_native_lod.h`. |
 | `batch-instances.txt` | Instance batches (Alpha 17): `0` the original per-model draws of the rope bridge and monkey cage, `v` verify (every model also builds its own differed lists, compared byte for byte; log `verify models N differed 0`); no file: on. Log lines `Native instance batches ...` every 300 pictures. |
 | `gpu-trace.txt` | Lists one picture's draws in the log (`Native GPU trace N: sig= indices= uniforms= ... pixels=`): a picture in the middle of the test's still phase, or with `e` five frames before the end of the last phase. Two logs of the same zone show which draw differs between two modes. |
 
@@ -308,6 +367,7 @@ row says otherwise.
 | --- | --- |
 | `transition-hold-off.txt` | Zone transitions reveal the new zone as soon as the play scene's create is done, as the original, instead of holding the curtain until the zone is ready (Alpha 12). |
 | `texture-compact-off.txt` | Textures keep their 32-bit storage instead of the 16-bit plans that hold the same picture (Alpha 12). |
+| `texture-levels-bias.txt` | A number of levels (-2 to 2; default -0.5) added to the level-of-detail choice of the texture levels this port generates (Alpha 23): 0 gives way to the smaller levels sooner (softer, cheaper for the PICA), -1 later (sharper). The switch `mips=0` in `features.txt` turns the generated levels off. |
 | `native-packets.txt` | Native packets, off by default. Letters: `0` off, `b` room models, `a` all models, `d` direct records, `c` captured records, `v` verify. Where the worker shares the game thread's core, packets stay on the original path unless `f` is given. |
 | `pica-blocks.txt` | Kept PICA command words for unchanged recorded shapes, off by default: `0` off, `1` on, `v` verify (the normal path draws every shape and its words are compared with the block's). |
 | `immediate-fog.txt` | Fogged immediate draws recorded, off by default: `1` on, `v` verify, `0` off. |
@@ -325,7 +385,14 @@ Alpha 21 switches.
 
 | File | Effect |
 | --- | --- |
-| `features.txt` | The performance improvements of the session (`runtime/perf_features.hpp`), read once at boot: `all`, `none`, or words such as `lod=0 mips=1` for `lod shadow skin vertex mips logic paint`. Without the file every one is on except `mips`. The log names the session's choice (`Native improvements: ...`). |
+| `features.txt` | The performance improvements of the session (`runtime/perf_features.hpp`), read once at boot: `all`, `none`, or words such as `lod=0 mips=1` for `lod shadow skin vertex mips logic paint litalpha cull crrstore fade memo screen keep crowd farfade bgdist mipsharp foliage directcopy shademips`. Without the file every one is on except `cull` (off since Alpha 25: the console measured it at +0.5 ms a picture); `all` turns that one on too. The log names the session's choice (`Native improvements: ...`). |
+| `gpu-present-flush-off.txt` | Alpha 25 emits the framebuffer flush, invalidate and early-depth clear before the picture's present when the picture's last draws were raw replays (HUD tape, retained screens), which bypass the Citro3D bit that makes it emit them. The file restores the order of Alpha 24, for comparing. |
+| `one-draw-everywhere.txt` | Keeps the measurement stage with one draw per command list in `F_SP117` room 3 too (left out there since Alpha 25: two console stops). |
+| `lod-read-sync.txt` | Model level records of `zelda.lod` are read on the game thread as up to Alpha 24 (since Alpha 25 a reader thread does it and the model is drawn whole until its record is in). |
+| `tick-pace.txt` | `fixed=N` (N logic ticks for every picture, for comparisons) or `cap=N debt=M` (at most N ticks a picture, the rest carried over M pictures). Off by default: the game keeps real time. A cap of two would make the slowest zones run 11 to 16 % slower than real time (replay of the Alpha 24 console pictures). |
+| `logic.txt` words `drawcalc=0/1/2`, `crowd=0/1/2` | Alpha 25: Midna's demo face calculated once per picture instead of once per logic tick (`drawcalc`, exact), Castle Town's walkers making their joints only when drawn (`crowd`, also a `features` switch); `2` is the verify mode (both ways, compared, counted in the log). |
+| `disc-readahead-off.txt` | Loading reads the card as up to Alpha 21: one stdio read per game read (about three FS calls each), without the two 256 KiB read-ahead windows. For comparing loading times; the log lines `Native disc reads`, `Native SD file reads` (by size) and `Native disc read-ahead` count calls, bytes and time either way. |
+| `disc-readahead.txt` | `windows= window= first=` in KiB: the shape of the read-ahead (default 2 windows of 256 KiB, a first fill of 128 KiB). |
 | `zelda.lod` | Not a switch: the level-of-detail store made by `Tools/3ds/model_lod.py` ([Game data](GAME_DATA.md)). Without it `lod` and `shadow` do nothing. |
 | `measure-at.txt` | Picture numbers at which a measurement is taken in a scripted run, such as `600 900r 1200 1500-lod` (`r` a reference with the improvements off, `-name` without that improvement alone); each is appended to `measure.txt` in `/3ds/DuskLight/`. |
 | `boot-loadout.txt` | `SEED [wolf]`: a scripted zone start (boot stage) gets the automatic test's random state for that hexadecimal seed, the three twilights cleared for a human zone; without it the stage starts with an empty save. |
@@ -333,8 +400,10 @@ Alpha 21 switches.
 
 Emulator-only test switches: `gpu-canary-test.txt` (report the Nth new draw
 as a hang), `gpu-transfer-test.txt` (`frame=N`: report the next texture
-copy as a stopped transfer) and `gx-worker-test.txt` (`fatal=N`: a fatal
-error on the Nth shape the worker draws). Further investigation switches are
+copy as a stopped transfer), `gpu-lost-list-test.txt` (`frame=N`: drop one
+list's completion event, which the probe must recover), `disc-trace.txt`
+(every delivered disc read with a checksum) and `gx-worker-test.txt`
+(`fatal=N`: a fatal error on the Nth shape the worker draws). Further investigation switches are
 read where they are implemented; search the runtime for `sdmc:/3ds/`.
 
 PCM receipts describe pre-device mixer output, range validity, queue submissions

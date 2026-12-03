@@ -110,9 +110,12 @@ stops the build when one has no verdict in `Tools/3ds/shared_state_judged.tsv`.
 Three such variables had been found by a wrong picture before the tool existed;
 its first run listed 298.
 
-The worker is on by default and guarded: a start that had it on and ended on a
-fatal error, a CPU exception or a GPU stop leaves it off from then on
-(`gx-worker-learned.txt`); a fatal error or GPU stop met on the worker is
+The worker is on by default and guarded: the second start of a build that had
+its thread drawing and ended on a fatal error, a CPU exception or a GPU stop
+leaves it off from then on (`gx-worker-learned.txt`; one such start was
+enough until Alpha 21, and a failure at the exit that had nothing to do with
+the worker left the owner's console on one core for a whole test); the STATS
+page and every measurement say whether it draws. A fatal error or GPU stop met on the worker is
 handed to the main thread, which ends the program as for its own; the
 automatic test measures every zone once more with the worker off (phase
 `onecore`). The builds of the owner's console runs from Alpha 10 on have it

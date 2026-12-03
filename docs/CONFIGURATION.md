@@ -55,7 +55,7 @@ a diagnostic link configuration from masquerading as complete engine linkage.
 
 ## Native renderer migration
 
-`DUSK_PICA_GAME_DRAW` defaults ON; it takes effect only with
+`DUSK_PICA_GAME_DRAW` defaults OFF (playable builds); ON takes effect only with
 `DUSK_GAME_STARTUP=ON`. It links `dusk_pica_engine` and selects the actual native
 model-packet entrypoints across the original game build groups. Missing native
 resources or producer inputs fail explicitly. UI/effects migration is incomplete.

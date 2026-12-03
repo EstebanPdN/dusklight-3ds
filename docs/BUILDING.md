@@ -47,9 +47,10 @@ The helper passes both SDK locations explicitly to the existing CMake target.
 It enables the original scene, environment, complete actor link and game startup
 paths. It does not enable optional scene experiments.
 
-The current game profile defaults `DUSK_PICA_GAME_DRAW=ON`, selecting the
-**unfinished native model renderer**. It is not the earlier compatibility
-renderer build and is not playable yet: missing native assets/parameters refuse
+`DUSK_PICA_GAME_DRAW` defaults OFF (since Public Beta 02), so the game profile
+builds the playable retained renderer used by every public beta and console
+test. `-DDUSK_PICA_GAME_DRAW=ON` selects the **unfinished native model
+renderer**; it is not playable yet: missing native assets/parameters refuse
 at draw time. To compile only the new renderer, use
 [the native library instructions](NATIVE_RENDERER.md#build-and-test).
 
