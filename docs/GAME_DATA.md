@@ -47,7 +47,8 @@ is published.
 `lod` and `shadow` improvements (far models and shadow casters drawn with
 fewer triangles). [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest)
 1.4 or newer writes it next to `zelda.twilight` from the same vendored tool
-(byte-identical output). Developers can also make it on a Mac from their own
+(byte-identical output). It is optional: if its step fails, the converter still
+finishes `zelda.twilight`, which can be installed on its own. Developers can also make it on a Mac from their own
 `zelda.twilight`:
 
 ```sh
