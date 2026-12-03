@@ -68,9 +68,11 @@ namespace dusk::native_effects {int refraction=2;int particleMask=1;int particle
 // Development switches set by loadDeveloperScripts; this fixture checks the
 // depth probe only, so the switches have no effect here.
 namespace dusk::native {
+namespace kept {void configureKeptWork(){}}
 static auto tapeMode = ScreenTapeMode::on;
 void setScreenTapeMode(ScreenTapeMode mode){tapeMode=mode;}
 ScreenTapeMode screenTapeMode(){return tapeMode;}
+void setScreenTapeWalkTiming(bool){}
 namespace gx {void setCompiledLists(bool,bool){}void setMaterialMemo(bool,bool){}void setTextureObjectSoftLimit(unsigned){}
 void setMaterialSumRules(bool){}void setStateHash(bool,bool){}
 float indirectConstantLimit=0;void setIndirectConstantLimit(float limit){indirectConstantLimit=limit;}}

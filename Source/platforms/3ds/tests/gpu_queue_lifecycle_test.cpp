@@ -3,9 +3,11 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include "gpu_sync.hpp"
+#include "gpu_canary.hpp"
 #include "gpu_list_capture.hpp"
 #include <filesystem>
 #include "clock.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -35,10 +37,18 @@ u64 tick{};
 unsigned submitted{}, completed{}, slept{}, flushes{};
 // Sleep lengths of the GPU waits, and a device that finishes nothing before holdUntil.
 std::vector<s64> sleeps; u64 holdUntil{};
+std::vector<u32> framebufferCommands;
 // Every report line since the last clear (the console keeps 255 characters per line).
 std::string lastReport;
 u32 retraces{}; unsigned retraceWaits{};
 bool stalled{}, flushOkay = true, unrelatedIrq{};
+// The device runs the next command list but its P3D event never arrives
+// (GSP dropped it); probe helpers started, their register reads.
+bool loseNextList{},loseNextTransfer{},wrongTransferReadback{};
+unsigned helpers{},registerReads{};
+constexpr u32 transferInput=0x1f000000,transferOutput=0x140b4a00,displayExtent=0x019000f0;
+u32 transferWords[11]{};
+bool transferComplete{};
 std::atomic<bool> callbackActive{},releaseCallback{},callbackWaitMode{};
 std::atomic<bool> captureWaiting{}, captureProgress{};
 bool inFrame{},tailAssembled{};
@@ -46,7 +56,17 @@ std::mutex registry;struct LockSlot{LightLock* p{};std::mutex mutex;};LockSlot l
 std::mutex& mutexFor(LightLock* p){std::lock_guard guard(registry);for(auto& s:locks)if(s.p==p)return s.mutex;for(auto& s:locks)if(!s.p){s.p=p;return s.mutex;}std::abort();}
 void callback(gxCmdQueue_s*){callbackActive=true;while(!releaseCallback)std::this_thread::yield();callbackActive=false;}
 
-void add(unsigned type) { gxCmdEntry_s e{}; e.type = type; gxCmdQueueAdd(&queue, &e); }
+void add(unsigned type) {
+    gxCmdEntry_s e{}; e.type=type;
+    if(type==3||type==4){
+        e.args[0]=transferInput;e.args[1]=transferOutput;
+        e.args[2]=type==3?displayExtent:0x5dc00;
+        e.args[3]=type==3?displayExtent:0x1e0;
+        e.args[4]=type==3?0x1000:0x2001e0;
+        if(type==4)e.args[5]=8;
+    }
+    gxCmdQueueAdd(&queue,&e);
+}
 void event() {
     if (stalled || device.empty() || tick < holdUntil) return;
     if (unrelatedIrq) {
@@ -55,7 +75,12 @@ void event() {
         return;
     }
     const unsigned type = device.front(); device.pop_front(); ++completed;
-    gxCmdQueueInterrupt(type == 4 ? GSPGPU_EVENT_PPF : GSPGPU_EVENT_P3D);
+    if (type == 1 && loseNextList) { loseNextList = false; return; }
+    if(type==3||type==4){
+        transferComplete=true;
+        if(loseNextTransfer){loseNextTransfer=false;return;}
+    }
+    gxCmdQueueInterrupt(type==3||type==4?GSPGPU_EVENT_PPF:GSPGPU_EVENT_P3D);
 }
 }
 extern "C" OSThread* OSGetCurrentThread() { return current; }
@@ -79,14 +104,44 @@ extern "C" void gspWaitForAnyEvent() { event(); }
 extern "C" void gspWaitForVBlank0() { ++retraces; ++retraceWaits; }
 extern "C" u32 C3D_FrameCounter(int) { return retraces; }
 extern "C" Result gspSubmitGxCommand(const u32* data) {
-    ++submitted; device.push_back(data[0] & 0xff); return 0;
+    ++submitted;
+    const auto type=data[0]&0xff;device.push_back(type);
+    if(type==3||type==4){
+        transferComplete=false;
+        transferWords[0]=data[1]>>3;transferWords[1]=data[2]>>3;
+        transferWords[2]=data[4];transferWords[3]=data[3];
+        transferWords[4]=data[type==3?5:6];
+        if(type==4){transferWords[8]=data[3];transferWords[9]=data[4];transferWords[10]=data[5];}
+    }
+    return 0;
 }
+extern "C" void* linearAlloc(size_t) { static u32 memory[4]; return memory; }
+extern "C" Result GSPGPU_FlushDataCache(const void*, u32) { return 0; }
+extern "C" u32 osConvertVirtToPhys(const void* address){return u32(reinterpret_cast<std::uintptr_t>(address));}
+extern "C" Result GSPGPU_ReadHWRegs(u32 at,u32* data,u8 size){
+    ++registerReads;
+    for(unsigned i=0;i<size/4u;++i)data[i]=at+4*i;
+    if(at==0x400000)data[13]=transferComplete?0:1u<<30;
+    if(at==0x400c00){
+        std::copy_n(transferWords,11,data);
+        data[6]=transferComplete?0x100:1;
+        if(wrongTransferReadback)++data[1];
+    }
+    return 0;
+}
+// The probe helper runs at once on the calling thread (no real threads here).
+extern "C" Thread threadCreate(ThreadFunc entry, void* arg, size_t, int, int, bool) { ++helpers; entry(arg); static int handle; return reinterpret_cast<Thread>(&handle); }
 extern "C" void GPUCMD_GetBuffer(u32** buffer, u32* size, u32* at) {
     if (buffer) *buffer = commands;
     if (size) *size = 16384;
     if (at) *at = offset;
 }
 extern "C" void GPUCMD_SetBuffer(u32*, u32, u32 at) { offset = at; }
+extern "C" void GPUCMD_Add(u32 header,const u32* words,u32 count){
+    assert(count==1&&words[0]==1);
+    framebufferCommands.push_back(header&0x3ff);
+    offset+=2;
+}
 extern "C" void C3D_FrameSplit(u8 flags) {
     assert(flags == GX_CMDLIST_FLUSH);
     if (offset) { add(1); offset = 0; }
@@ -120,6 +175,10 @@ void gpuCanaryShadowState(const u32*& regs,size_t& regCount,const u32*& uniforms
     regs=registerBank;regCount=0x300;uniforms=uniformBank;uniformCount=96*4;
 }
 void gpuSlowJob(const std::uint32_t*, unsigned) {}
+GpuListProbe lastProbe{};unsigned probesRecorded{};std::string notes;
+void gpuCanaryHangPicture(bool,bool) {}
+void gpuCanaryListProbe(const GpuListProbe& probe) { lastProbe = probe; ++probesRecorded; }
+void gpuCanaryNote(const char* text) { notes += text; }
 // A command list silent past the patience window is a hang: the guard saves
 // evidence and never returns. Here it reports the silent job's type instead.
 struct GpuHangRecorded { unsigned type; };
@@ -139,12 +198,50 @@ int main(int argc, char** argv) {
         gxCmdQueueRun(&queue); add(4);
         result = platformCompleteGpu(500000000);
         assert(result == GpuCompletion::complete && submitted == 1 && completed == 1 && slept);
-    } else if (!std::strcmp(name, "timeout")) {
-        // A texture copy silent for one second is counted complete (GSP can
-        // drop its interrupt); the device still holds the unfinished job.
-        add(4); stalled = true;
-        result = platformCompleteGpu(1000000);
-        assert(result == GpuCompletion::complete && completed == 0 && device.size() == 1 && tick >= nativeTickFrequency);
+    } else if (!std::strcmp(name,"timeout")||!std::strcmp(name,"unrelatedirq")||!std::strcmp(name,"wrong-transfer")) {
+        // Busy hardware, a stray DMA event and a mismatched idle readback
+        // each fail to prove that this PPF completed.
+        const bool wrong=!std::strcmp(name,"wrong-transfer");
+        stalled=!std::strcmp(name,"timeout");unrelatedIrq=!std::strcmp(name,"unrelatedirq");
+        wrongTransferReadback=loseNextTransfer=wrong;
+        add(4);add(1);
+        bool hang=false;
+        try{(void)platformCompleteGpu(500000000);}catch(const GpuHangRecorded& recorded){hang=recorded.type==4;}
+        assert(hang&&helpers==2&&probesRecorded==1&&submitted==1&&queue.lastEntry==0);
+        assert(lastProbe.readsDone&&lastProbe.type==4&&!lastProbe.sentDone&&!lastProbe.answered);
+        assert(lastProbe.blockOffset[1]==0x400c00&&lastProbe.words[14+6]==(wrong?0x100u:1u));
+        result=GpuCompletion::complete;
+    } else if (!std::strcmp(name,"lost-present")||!std::strcmp(name,"lost-copy")) {
+        add(!std::strcmp(name,"lost-present")?3:4);add(1);loseNextTransfer=true;
+        result=platformCompleteGpu(500000000);
+        assert(result==GpuCompletion::complete&&helpers==1&&probesRecorded==0&&submitted==2&&completed==2&&device.empty());
+        assert(notes.find("readback confirms completion; PPF event lost")!=std::string::npos);
+    } else if (!std::strcmp(name,"late-transfer")) {
+        add(3);add(1);holdUntil=nativeTickFrequency*2;
+        result=platformCompleteGpu(500000000);
+        assert(result==GpuCompletion::complete&&helpers==1&&probesRecorded==0&&completed==2&&notes.empty());
+    } else if (!std::strcmp(name, "lost-list")) {
+        // The PICA ran the list but its event was lost: after the patience the
+        // probe list (two FINALIZE writes, sent straight to GSP) completes, its
+        // P3D event completes the silent job and the wait goes on.
+        // A second list behind it completes in its own window: no second probe.
+        add(1); add(1); loseNextList = true;
+        result = platformCompleteGpu(500000000);
+        assert(result == GpuCompletion::complete && helpers == 1 && registerReads == 8 && submitted == 3 && device.empty());
+        assert(tick >= 6 * nativeTickFrequency && probesRecorded == 0);
+        assert(notes.find("completion event recovered, game went on (1 of 4)") != std::string::npos);
+        const auto line = lastReport.find("Native GPU guard: Note:");
+        assert(line != std::string::npos && lastReport.find('\n', line) - line < 255); // the console's line limit
+    } else if (!std::strcmp(name, "stopped-list")) {
+        // A stopped PICA runs neither the list nor the probe: the guard gets
+        // the evidence of the probe and records the hang as before.
+        add(1); stalled = true;
+        bool hang = false;
+        try { (void)platformCompleteGpu(500000000); } catch (const GpuHangRecorded& recorded) { hang = recorded.type == 1; }
+        assert(hang && helpers == 1 && probesRecorded == 1 && submitted == 2);
+        assert(lastProbe.tried && lastProbe.helperStarted && lastProbe.readsDone && lastProbe.sentDone && !lastProbe.answered);
+        assert(lastProbe.blocks == 8 && lastProbe.blockOffset[6] == 0x401000 + 4 * 0x220 && lastProbe.words[109 + 7] == 0x401000 + 4 * 0x227);
+        result = GpuCompletion::complete;
     } else if (!std::strcmp(name, "flushfailure")) {
         flushOkay = false; offset = 8;
         result = platformCompleteGpu(500000000);
@@ -164,10 +261,6 @@ int main(int argc, char** argv) {
         add(4);
         result = platformQueryGpu();
         assert(result == GpuCompletion::notReady && queue.lastEntry == 0 && queue.numEntries == 1 && submitted == 0);
-    } else if (!std::strcmp(name, "unrelatedirq")) {
-        add(4); unrelatedIrq = true;
-        result = platformCompleteGpu(500000000);
-        assert(result == GpuCompletion::complete && submitted == 1 && completed == 0 && device.size() == 1);
     } else if (!std::strcmp(name, "headroom")) {
         for(unsigned i=0;i<31;++i)add(1);
         assert(platformReserveGpuEntries(2,500000000)==GpuCompletion::complete);
@@ -191,8 +284,10 @@ int main(int argc, char** argv) {
         bool hang=false;
         try{(void)platformReserveGpuEntries(4,1000000);}catch(const GpuHangRecorded& recorded){hang=recorded.type==1;}
         assert(hang&&tick>=6*nativeTickFrequency);
-        assert(queue.numEntries==32&&queue.lastEntry==0&&offset==8&&completed==0);
-        assert(submitted==1); // one job in flight (MAX_PARALLEL_CMDS)
+        assert(queue.numEntries==32&&queue.lastEntry==0&&queue.curEntry==1&&offset==8&&completed==0);
+        // One queue job in flight (MAX_PARALLEL_CMDS), and the probe list sent
+        // to GSP outside the queue before the hang was recorded.
+        assert(submitted==2&&helpers==1&&probesRecorded==1&&device.size()==2);
     } else if (!std::strcmp(name, "bad-reserve")) {
         assert(platformReserveGpuEntries(0,500000000)==GpuCompletion::exhausted);
         assert(platformReserveGpuEntries(33,500000000)==GpuCompletion::exhausted);
@@ -219,12 +314,23 @@ int main(int argc, char** argv) {
         add(4);assert(!platformBeginGpuFrame(C3D_FRAME_NONBLOCK));
         assert(queue.numEntries==1&&submitted==0&&!platformGpuFailurePending());
         assert(platformBeginGpuFrame(0)&&inFrame&&completed==1&&queue.numEntries==0);
+    } else if (!std::strcmp(name,"raw-present")) {
+        assert(platformBeginGpuFrame(0));
+        offset=8;platformMarkGpuRawDraws();
+        assert(platformEndGpuFrame(0)&&tailAssembled);
+        assert((framebufferCommands==std::vector<u32>{0x111,0x110,0x63}));
+        assert(platformBeginGpuFrame(0));
+        framebufferCommands.clear();offset=8;
+        assert(platformEndGpuFrame(0)&&framebufferCommands.empty());
+        result=GpuCompletion::complete;
     } else if (!std::strcmp(name,"frame-timeout")) {
-        // A texture copy silent for one second is counted complete; the frame
-        // then ends normally. The stalled device still holds that copy and now
-        // also the first job of the frame tail.
+        // A transfer still busy must never hand its render target to the
+        // next picture or assemble a display swap on top of it.
         add(4);stalled=true;offset=8;
-        assert(platformEndGpuFrame(0)&&tailAssembled&&device.size()==2&&tick>=nativeTickFrequency);
+        bool hang=false;
+        try{(void)platformEndGpuFrame(0);}catch(const GpuHangRecorded& recorded){hang=recorded.type==4;}
+        assert(hang&&!tailAssembled&&device.size()==1&&offset==8&&tick>=6*nativeTickFrequency);
+        result=GpuCompletion::complete;
     } else if (!std::strcmp(name,"submit")) {
         // Incremental submission: assembled commands start on the PICA without
         // any wait; the frame keeps building and a later completion drains it.

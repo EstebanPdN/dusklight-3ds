@@ -233,9 +233,9 @@ def verify_disc(path):
         block += be32(model, block + 4)
         assert block < len(model)
     joints = struct.unpack_from('>H', model, block + 8)[0]
-    for name, frames, tracks in [('dooropb.bck', 111, 35), ('wl_walka.bck', 27, joints),
-                                 ('wl_waita.bck', 60, joints)]:
-        bck = yaz0(animation[name])
+    for clip_name, frames, tracks in [('dooropb.bck', 111, 35), ('wl_walka.bck', 27, joints),
+                                      ('wl_waita.bck', 60, joints)]:
+        bck = yaz0(animation[clip_name])
         assert bck[32:36] == b'ANK1'
         assert struct.unpack_from('>2H', bck, 42) == (frames, tracks)
     names = block + be32(model, block + 20)

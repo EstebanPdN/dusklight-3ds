@@ -12,6 +12,7 @@
 //     each shape is drawn by the thread that owns the GPU at that moment
 //     (built a second time with ThreadSanitizer).
 #include "../runtime/gx_worker.hpp"
+#include "../runtime/perf_features.hpp"
 #include "../runtime/gx_compact_cache.hpp"
 #include <dolphin/gx/GXCommandList.h>
 #include <atomic>
@@ -278,7 +279,15 @@ void queueRun(gxworker::Mode mode,bool verify,unsigned shapes,const char* name,u
         CHECK(!std::memcmp(&current,&p->currentArrayBindings(),sizeof(current)));
         // The test's tag travels in the first bytes of the bindings.
         const std::uint32_t tag=arraysTag;std::memcpy(current.bytes.data(),&tag,4);
-        if(!captured||capturedEpoch!=p->registers().vertexSetupEpoch){captured=true;capturedEpoch=p->registers().vertexSetupEpoch;capturedTag=tag;}
+        // The tag is written behind the processor's back: when the bindings
+        // go out with this shape (the epoch moved) and the tag is a new one,
+        // its slot is marked as changed by hand, as the processor marks a
+        // binding it changes (compactRecords sends the marked slots).
+        bool markTag=false;
+        if(!captured||capturedEpoch!=p->registers().vertexSetupEpoch){
+            markTag=!captured||tag!=capturedTag;
+            captured=true;capturedEpoch=p->registers().vertexSetupEpoch;capturedTag=tag;
+        }
         // One shape in five is a copied primitive run of 1 to 3,000 bytes
         // (now and then the largest one the queue takes); the buffer it
         // came from is overwritten right after the push.
@@ -291,7 +300,9 @@ void queueRun(gxworker::Mode mode,bool verify,unsigned shapes,const char* name,u
         // One copied record in three is a job (its arguments are the bytes).
         if(runBytes&&!pick(3))shape.job=1+pick(7);
         expected[n]={sumOf(p->registers()),extent,capturedTag,runBytes,runSum,shape.job};
-        const bool queued=q.push(p->registers(),p->bankStores(),current,extent,shape,runBytes?run.data():nullptr,runBytes);
+        gx::BankLog log=p->bankStores();
+        if(markTag)log.dirtySlots|=1u;
+        const bool queued=q.push(p->registers(),log,current,extent,shape,runBytes?run.data():nullptr,runBytes);
         if(runBytes)std::memset(run.data(),0xee,runBytes);
         CHECK(queued);p->restartBankLog();
         if(overlapEvery&&!pick(overlapEvery)){
@@ -365,10 +376,21 @@ int main(int argc,char** argv){
         adoptWhileRecording();
         queueRun(gxworker::Mode::deferred,false,20000,"deferred queue");
         queueRun(gxworker::Mode::deferred,true,6000,"deferred queue with verify");
+        // compactRecords off: the records of Alpha 25 (whole tail, whole
+        // bindings), the path the switch leaves; then on again.
+        dusk::native::features::setWithout(dusk::native::features::maskOf("records"));
+        queueRun(gxworker::Mode::deferred,false,6000,"deferred queue, whole tail and bindings (records off)");
+        queueRun(gxworker::Mode::deferred,true,3000,"deferred queue with verify, whole tail and bindings (records off)");
+        dusk::native::features::setWithout(0);
         queueRun(gxworker::Mode::deferred,false,20000,"deferred queue, ring filled",4000,true);
     }
     queueRun(gxworker::Mode::threaded,false,threadsOnly?6000:20000,"queue with a consumer thread");
     queueRun(gxworker::Mode::threaded,true,threadsOnly?3000:6000,"queue with a consumer thread and verify");
+    // Switched between pictures as the automatic test does: the copies the
+    // producer follows start again from a whole record.
+    dusk::native::features::setWithout(dusk::native::features::maskOf("records"));
+    queueRun(gxworker::Mode::threaded,true,threadsOnly?1000:3000,"queue with a consumer thread and verify (records off)");
+    dusk::native::features::setWithout(0);
     // A sync after every shape: the game thread hands the queue back and
     // asks for it again while the worker still looks for the hand-back (a
     // lost hand-back hung a worker that did not sleep in an Alpha 10 draft).

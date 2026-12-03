@@ -41,6 +41,7 @@ void LightLock_Lock(LightLock*); int LightLock_TryLock(LightLock*); void LightLo
 typedef enum {GSPGPU_EVENT_PSC0, GSPGPU_EVENT_PSC1, GSPGPU_EVENT_VBlank0,
 GSPGPU_EVENT_VBlank1, GSPGPU_EVENT_PPF, GSPGPU_EVENT_P3D, GSPGPU_EVENT_DMA} GSPGPU_Event;
 Result gspSubmitGxCommand(const u32*); void gspWaitForAnyEvent(void); void gspWaitForVBlank0(void);
+Result GSPGPU_FlushDataCache(const void*, u32); Result GSPGPU_ReadHWRegs(u32, u32*, u8);
 ''',
         '3ds.h': '''#pragma once
 #ifdef __cplusplus
@@ -52,6 +53,11 @@ extern "C" {
 #include <3ds/gpu/gx.h>
 #include <3ds/services/gspgpu.h>
 void GPUCMD_GetBuffer(u32**,u32*,u32*); void GPUCMD_SetBuffer(u32*,u32,u32);
+void GPUCMD_Add(u32,const u32*,u32);
+static inline void GPUCMD_AddWrite(u32 reg,u32 value){GPUCMD_Add(0xf0000|reg,&value,1);}
+void* linearAlloc(size_t); u32 osConvertVirtToPhys(const void*);
+typedef struct Thread_tag* Thread; typedef void (*ThreadFunc)(void*);
+Thread threadCreate(ThreadFunc, void*, size_t, int, int, bool);
 #ifdef __cplusplus
 }
 #endif
@@ -87,7 +93,7 @@ extern "C" u32 C3D_FrameCounter(int);
                'limits': ['Host event-driven device fixture, not GPU/emulator/hardware acceptance',
                           'Host mutex-backed LightLock including a concurrent held callback; native scheduler/ARM behavior unproved',
                           'C3D_FrameSplit and GSP/device timing are modeled; real Citro3D splitting is source-audited separately',
-                          'Unrelated-IRQ characterization remains a known SDK accounting limitation; all other cases are contract checks']}
+                          'Transfer readback fixtures model completion, busy, stale registers and late PPF delivery']}
     try:
         with (out / 'build.log').open('w') as log:
             for command in commands:
@@ -96,14 +102,14 @@ extern "C" u32 C3D_FrameCounter(int);
         for name in ('delayed', 'postcopy', 'timeout', 'flushfailure', 'foreign',
                      'stoppedfull', 'stoppedquery', 'unrelatedirq', 'headroom', 'tail', 'reserve-timeout', 'bad-reserve', 'callback', 'frame-tail', 'begin', 'frame-timeout',
                      'submit', 'submit-backlog', 'present-guard', 'present-paced', 'chunk-draws',
-                     'poll-step', 'complete-reasons', 'gpu-time', 'shadow-gpu-time', 'gpu-list-capture'):
+                     'poll-step', 'complete-reasons', 'gpu-time', 'shadow-gpu-time', 'gpu-list-capture',
+                     'raw-present', 'lost-list', 'stopped-list', 'lost-present', 'lost-copy', 'late-transfer', 'wrong-transfer'):
             result = subprocess.run([str(out / 'probe'), name], cwd=out, capture_output=True, text=True,
                                     timeout=5, env={**os.environ, 'ASAN_OPTIONS': 'halt_on_error=1',
                                                     'UBSAN_OPTIONS': 'halt_on_error=1'})
             receipt['cases'].append({'name': name, 'returncode': result.returncode,
                                      'output': result.stdout + result.stderr,
-                                     'kind': 'defect characterization' if name in
-                                     ('unrelatedirq',) else 'contract check'})
+                                     'kind': 'contract check'})
             print(result.stdout + result.stderr, end='')
             result.check_returncode()
         assert hashes == {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}

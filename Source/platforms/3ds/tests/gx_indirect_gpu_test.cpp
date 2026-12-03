@@ -211,6 +211,30 @@ void statisticsAndBound(){
     assert(std::abs(s.mean[0]-float(levelMean(1)+(levelMean(2)-levelMean(1))*.5))<1e-3f);
     float low=255;for(unsigned y=0;y<16;++y)for(unsigned x=0;x<16;++x)low=std::min(low,indirectTexel(t,x,y)[0]);
     assert(s.low[0]<=low);
+    // Diababa's I4 size and a mip chain whose final selected level has padding.
+    for(unsigned format:{0u,1u}){
+        auto map=image(pixels,format,256,256,8);
+        map.minFilter=5;map.maxLod=7;map.lodBias=6.5f;
+        IndirectImageStats stats;
+        assert(computeIndirectImageStats(map,stats));
+        float least=255,most=0;
+        auto reference=[&](unsigned level){
+            const auto mip=indirectLevel(map,level);
+            double total=0;
+            for(unsigned y=0;y<mip.height;++y)for(unsigned x=0;x<mip.width;++x){
+                const auto value=indirectTexel(mip,x,y)[0];
+                least=std::min(least,value);most=std::max(most,value);
+                total+=value;
+            }
+            return float(total/(unsigned(mip.width)*mip.height));
+        };
+        reference(0);
+        const float a=reference(6),b=reference(7);
+        for(unsigned c=0;c<3;++c){
+            assert(stats.mean[c]==a+(b-a)*.5f);
+            assert(stats.low[c]==least&&stats.high[c]==most);
+        }
+    }
     std::printf("PASS warp statistics: %u maps of all formats, exact mean/range, warp bound holds per texel, uniform bilinear sampling averages to the mean; mip LOD blend\n",cases);
 }
 

@@ -9,6 +9,7 @@
 #include "../gx_pica.hpp"
 #include "../runtime/gx_stream.hpp"
 #include "../runtime/gx_indirect_gpu.hpp"
+#include "../runtime/gx_retained_indirect.hpp"
 #include "../runtime/gx_profile.hpp"
 #include "../runtime/gx_framebuffer.hpp"
 #include <dolphin/gd.h>
@@ -45,8 +46,11 @@ unsigned projectionCalls;
 namespace dusk::native {
 std::uint64_t gxProfileTick(){return std::chrono::steady_clock::now().time_since_epoch().count();}
 std::uint32_t residentIndexEpoch(){assert(false&&"resident replay is outside this fixture");return 0;}
+bool springFoliageCandidate(const RasterPlan&,const void*,unsigned){return false;}
 unsigned gxShadowCasterSlot(){return 0;}
 void setGxShadowCasterSlot(unsigned){}
+unsigned gxDrawFade(){return 255;}
+void setGxDrawFade(unsigned){}
 void runGxShadowCasterJob(const void*,std::size_t){}
 void runGxCopyTexJob(const void*,std::size_t,const gx::CommandRegisters&){}
 void runGxBloomJob(const void*,std::size_t){}
@@ -54,7 +58,7 @@ void runHudTapeJob(const void*,std::size_t){} // hud_tape_ctru.cpp: no HUD tape 
 void runScreenTapeJob(const void*,std::size_t){} // screen_tape_ctru.cpp: no retained screens in this fixture
 void runGxShadowArmJob(){}
 void invalidateGxTextures(){}
-std::uint16_t* allocateResidentIndices(const std::uint16_t*,unsigned){assert(false&&"resident replay is outside this fixture");return nullptr;}
+const std::uint16_t* allocateResidentIndices(const std::uint16_t*,unsigned){assert(false&&"resident replay is outside this fixture");return nullptr;}
 bool submitNativeRigid(const RasterPlan&,const PicaMaterialPlan&,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned,bool,
                        const NativeRigidLevels*){
     assert(false&&"resident replay is outside this fixture");return false;}
@@ -418,9 +422,141 @@ void casesB(const CommandDraw& draw){
     }
 }
 bool listB;
+void retainedIndirectCpu(){
+    constexpr unsigned n=178;
+    const std::array<GXVtxDescList,5> descriptors{{
+        {GX_VA_POS,GX_INDEX16},{GX_VA_NRM,GX_INDEX16},{GX_VA_CLR0,GX_INDEX16},
+        {GX_VA_TEX0,GX_INDEX16},{GX_VA_NULL,GX_NONE}}};
+    const std::array<GXVtxAttrFmtList,5> formats{{
+        {GX_VA_POS,GX_POS_XYZ,GX_S16,2},{GX_VA_NRM,GX_NRM_XYZ,GX_S16,14},
+        {GX_VA_CLR0,GX_CLR_RGBA,GX_RGBA8,0},{GX_VA_TEX0,GX_TEX_ST,GX_S16,8},
+        {GX_VA_NULL,GX_POS_XYZ,GX_S16,0}}};
+    const auto layout=aurora::gx::dl::makeLayout(descriptors.data(),formats.data());
+    VertexDecodePlan decode;
+    assert(layout&&planVertexDecode(*layout,formats,decode)&&decode.packedStride()==8);
+    std::array<u8,n*8> packed{};
+    std::array<u8,n*6> positions{},normals{};
+    std::array<u8,n*4> colors{},uvs{};
+    auto half=[](u8* at,int x){at[0]=u8(unsigned(x)>>8);at[1]=u8(x);};
+    for(unsigned i=0;i<n;++i){
+        for(unsigned k=0;k<4;++k)half(packed.data()+8*i+2*k,(i+17*k)%n);
+        for(unsigned k=0;k<3;++k){
+            half(positions.data()+6*i+2*k,int((i*109+k*239)%4067)-1945);
+            half(normals.data()+6*i+2*k,int(i*31+k*40)-2048);
+        }
+        colors[4*i+3]=u8(i*173);
+        half(uvs.data()+4*i,int(i*97)-8000);
+        half(uvs.data()+4*i+2,7500-int(i*89));
+    }
+    VertexArrays arrays{};
+    arrays[GX_VA_POS]={positions,6,false};arrays[GX_VA_NRM]={normals,6,false};
+    arrays[GX_VA_CLR0]={colors,4,false};arrays[GX_VA_TEX0]={uvs,4,false};
+    CommandRegisters regs{};
+    const CommandDraw draw{GX_TRIANGLESTRIP,n,0,packed,{},decode,arrays,regs};
+    RetainedIndirectMesh meshes;
+    std::span<const RetainedIndirectMesh::Vertex> mesh;
+    using Result=RetainedIndirectMesh::Result;
+    assert(meshes.get(draw,0,packed.data(),1,mesh)==Result::refused);
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::built);
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::hit);
+    colors[3]^=0x7f;
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::built);
+    // The untouched source address and archive generation are insufficient
+    // by themselves, including on an attribute the hot loop does not read.
+    normals[0]^=0x7f;
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::built);
+    const auto live=arrays[GX_VA_POS].bytes;
+    arrays[GX_VA_POS].bytes=live.first(positions.size()-1);
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::refused);
+    arrays[GX_VA_POS].bytes=live;
+    assert(meshes.get(draw,1,packed.data(),1,mesh)==Result::built);
+    assert(meshes.get(draw,2,packed.data(),1,mesh)==Result::built);
+
+    std::array<u8,32*64/2> pixels;
+    for(unsigned i=0;i<pixels.size();++i)pixels[i]=u8(i*73+(i>>3)*19);
+    const Texture warpMap{.handle=1,.bti={},.image=pixels,.width=64,.height=32,.format=0,.wrapS=1,
+        .wrapT=1,.minFilter=1,.magFilter=1,.immutablePixels=true};
+    indirect_cpu::RepeatI4 sampler;
+    assert(sampler.prepare(warpMap));
+    for(int y=-32;y<=32;++y)for(int x=-96;x<=96;++x){
+        const float u=float(x)/64.0f,v=float(y)/32.0f;
+        float sample=0;
+        std::array<float,3> reference;
+        assert(sampler.sample(u,v,sample)&&sampleIndirectImage(warpMap,u,v,reference));
+        for(float old:reference)assert(std::bit_cast<u32>(sample)==std::bit_cast<u32>(old));
+    }
+    float rejected;
+    assert(!sampler.sample(65536.0f,0,rejected)&&!sampler.sample(0,std::nanf(""),rejected));
+    auto mutableMap=warpMap;mutableMap.immutablePixels=false;
+    assert(!sampler.prepare(mutableMap));
+
+    PicaMaterialPlan material;
+    material.textureCount=2;material.textures[0]={0,0};material.textures[1]={1,1};
+    std::array<Texture,3> textures{warpMap,warpMap,{}};
+    textures[0].width=256;textures[1].height=128;
+    const std::array<std::array<float,2>,3> scales{{{.875f,1.f},{1.f,.75f},{1.f,1.f}}};
+    VertexIndirectEffect e0{.source=warpMap,.matrix={{{.015625f,.00390625f,-.03125f},{0,.015625f,0}}},
+        .sourceScale={1,.5f},.baseScale={256,32},.coordinate=2,.bias=7,.enabled=true};
+    auto e1=e0;e1.baseScale={64,128};e1.bias=3;
+    std::array<const VertexIndirectEffect*,3> effects{&e0,&e1,nullptr};
+    RasterColorPlan color;color.required=2;color.vertex=2;
+    VertexFogPlan fog{.a=.21,.b=1.1,.c=.05,.rangeCenter=200,.viewportWidth=400,
+        .rangeK={1,1.1,1.2,1.3,1.4,1.5,1.6,1.7,1.8,1.9},.function=7,.rangeEnabled=true,.enabled=true};
+    auto xf=[&](unsigned word,float value){regs.xfValid.set(word);regs.xf[word]=std::bit_cast<u32>(value);};
+    auto words=[&](unsigned first,const auto& values){
+        for(unsigned k=0;k<values.size();++k)xf(first+k,values[k]);
+    };
+    words(0x101a,std::array<float,6>{200,-120,16777215,540,460,16777215});
+    words(0x1020,std::array<float,6>{1.7f,0,2.3f,0,-1.f,-3.f});
+    regs.xfValid.set(0x1026);regs.xf[0x1026]=0;
+    regs.xfValid.set(0x103f);regs.xf[0x103f]=3;
+    regs.matrixIndexValid.set(0);regs.matrixIndex[0]=(60u<<6)|(60u<<12)|(60u<<18);
+    for(unsigned c=0;c<3;++c){
+        regs.xfValid.set(0x1040+c);regs.xf[0x1040+c]=0x5280;
+        regs.xfValid.set(0x1050+c);regs.xf[0x1050+c]=3*c;
+    }
+    const auto originalExtent=currentTargetExtent;
+    currentTargetExtent={400,240,400,240};
+    std::array<GpuVertex,n> output;
+    for(unsigned picture=0;picture<48;++picture){
+        const float t=float(picture)/31;
+        words(0,std::array<float,12>{std::cos(t),0,std::sin(t),14*t,
+            0,1,0,-7*t,-std::sin(t),0,std::cos(t),-374+23*t});
+        for(unsigned unit=0;unit<3;++unit)
+            words(0x500+12*unit,std::array<float,12>{1,.03f*unit,0,t*.19f*unit,
+                -.11f*unit,1,0,-t*.13f*unit,0,0,0,1});
+        const bool fogInRed=picture%2;
+        e1.coordinate=picture%3?e0.coordinate:0;
+        VertexTransformPlan transform;
+        assert(planVertexTransform(regs,7,transform));
+        indirect_cpu::DrawPlan plan;
+        assert(plan.prepare(regs,material,effects,transform.clipProjection()));
+        assert(plan.emit(mesh,output,transform.clipProjection(),color,fog,400,textures,scales,fogInRed));
+        for(unsigned i=0;i<n;++i){
+            DecodedVertex input;TransformedVertex transformed;
+            GpuVertex expected;
+            assert(draw.vertex(i,input)&&transformVertex(transform,input,transformed));
+            expected.position=transformed.clip;
+            assert(evaluateRasterColor(color,input,expected.color,nullptr,&transformed));
+            for(unsigned unit=0;unit<2;++unit){
+                std::array<float,2> uv;
+                const auto& effect=*effects[unit];
+                assert(evaluateVertexIndirect(effect,transformed.texcoord[effect.coordinate],transformed.texcoord[unit],false,false,textures[unit],uv));
+                expected.texcoord[unit]={uv[0]*scales[unit][0],1-uv[1]*scales[unit][1]};
+            }
+            const float f=evaluateVertexFog(fog,transformed.clip,400,fogInRed);
+            if(fogInRed)expected.color[0]=f;
+            else expected.texcoord[2]={(f*255+.5f)/256,.5f};
+            assert(!std::memcmp(&expected,&output[i],sizeof(expected)));
+        }
+    }
+    currentTargetExtent=originalExtent;
+    std::printf("PASS retained indirect CPU: %u exact vertices over 48 live views, 12545 exact wrap samples, input mutation and range fallbacks\n",48*n);
+}
 }
 
 int main(){
+    retainedIndirectCpu();
     assert(arena.attach(storage)&&arena.begin());
     // Map 0: the destination (I8 8x8). Map 1: a uniform warp map (136).
     // Map 2: a warp map of values 130-136.

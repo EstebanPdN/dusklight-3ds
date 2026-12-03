@@ -16,6 +16,9 @@ check without a transform plan, continuations from kept unit rows) against
 the complete replay over random register banks, and the in-place
 planRasterColor against its previous form.
 
+Lit-alpha cases (the combiner reads the lit alpha alone, Alpha 22) carry the
+CPU route's alpha (evaluateRasterColor), compared with the program's.
+
 Host floats only: PICA float24 rounding, rasterization and texture sampling
 are Azahar/console checks.
 """
@@ -188,6 +191,7 @@ def execute(source, case, vertex):
 
 def compare(source, data):
     units = 0
+    alphas = 0
     for case in data['cases']:
         for vertex in case['vertices']:
             out = execute(source, case, vertex)
@@ -198,6 +202,11 @@ def compare(source, data):
                 for c in range(2):
                     assert abs(got[c]-want[c]) <= 2e-5*max(1, abs(want[c])), (case['name'], 'unit', u, c, got[c], want[c])
                 units += 1
+            if 'alpha' in vertex:
+                got, want = out['outcolor'][3], vertex['alpha']
+                assert abs(got-want) <= 2e-5, (case['name'], 'alpha', got, want)
+                alphas += 1
+    assert alphas, 'no lit-alpha vertex compared'
     return units
 
 
@@ -210,11 +219,12 @@ def main():
                      next((p for p in (Path.home()/'devkitpro', Path('/opt/devkitpro')) if p.is_dir()), '/opt/devkitpro'))
     aurora = ROOT/'Source/extern/aurora/include'
     sources = [NATIVE/'tests/gx_rigid_texgen_test.cpp', NATIVE/'runtime/gx_vertex_decode.cpp', NATIVE/'runtime/gx_rigid_decode.cpp',
-               NATIVE/'runtime/gx_vertex_transform.cpp', NATIVE/'runtime/gx_pica_math.cpp']
+               NATIVE/'runtime/gx_vertex_transform.cpp', NATIVE/'runtime/gx_pica_math.cpp', NATIVE/'runtime/gx_raster_color.cpp']
     replay_sources = [NATIVE/'tests/native_replay_plan_test.cpp', NATIVE/'runtime/gx_vertex_decode.cpp', NATIVE/'runtime/gx_rigid_decode.cpp',
                       NATIVE/'runtime/gx_vertex_transform.cpp', NATIVE/'runtime/gx_pica_math.cpp', NATIVE/'runtime/gx_raster_color.cpp']
-    inputs = [*sources, *replay_sources[:1], replay_sources[-1], NATIVE/'runtime/gx_rigid_vertex.hpp', NATIVE/'runtime/gx_vertex_transform.hpp',
-              NATIVE/'runtime/gx_raster_color.hpp', SHADER, Path(__file__).resolve()]
+    inputs = [*sources, *replay_sources[:1], NATIVE/'runtime/gx_rigid_vertex.hpp', NATIVE/'runtime/gx_vertex_transform.hpp',
+              NATIVE/'runtime/gx_raster_color.hpp', NATIVE/'runtime/gx_vertex_variant.hpp', NATIVE/'runtime/perf_features.hpp',
+              SHADER, Path(__file__).resolve()]
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     common = ['-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I'+str(aurora), '-Wall', '-Wextra', '-Werror']
     receipt = {'status': 'running', 'input_sha256': hashes,
@@ -247,8 +257,11 @@ def main():
         for name, old, new in [('normal-input', 'dp4 r6.x, u[85], r14', 'dp4 r6.x, u[85], r12'),
                                ('normal-role-compare', 'cmp u[13].w, eq, lt, r8', 'cmp u[13].w, eq, gt, r8'),
                                ('normal-t-row', 'dp4 r5.y, u[91], r14', 'dp4 r5.y, u[92], r14'),
+                               ('view-position-input', 'dp4 r5.x, u[89], r0', 'dp4 r5.x, u[89], v0'),
                                ('normal-unit2-input', 'dp4 r7.y, u[83], r14', 'dp4 r7.y, u[83], r13'),
-                               ('role1-row', 'dp4 r4.y, u[86], r13', 'dp4 r4.y, u[86], r12')]:
+                               ('role1-row', 'dp4 r4.y, u[86], r13', 'dp4 r4.y, u[86], r12'),
+                               ('lit-alpha-flag', 'cmp u[17].w, lt, lt, r15.x', 'cmp u[17].w, gt, gt, r15.x'),
+                               ('lit-alpha-lane', 'mul r10.w, r10.w, r3.x', 'mul r10.w, r10.w, r10.x')]:
             assert source.count(old) == 1, name
             try:
                 compare(source.replace(old, new), data)

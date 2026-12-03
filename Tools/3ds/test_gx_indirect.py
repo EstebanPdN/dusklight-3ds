@@ -48,7 +48,7 @@ def main():
     sources = [native/'tests/gx_indirect_gpu_test.cpp', native/'runtime/texture_gx.cpp']
     model = ROOT/'Tools/3ds/test_gx_rigid_texgen.py'
     headers = [native/'runtime/gx_indirect.hpp', native/'runtime/gx_indirect_gpu.hpp', native/'runtime/gx_vertex_warp.hpp',
-               native/'runtime/gx_rigid_vertex.hpp',
+               native/'runtime/gx_rigid_vertex.hpp', native/'runtime/gx_retained_indirect.hpp',
                native/'runtime/gx_pica_material.hpp', native/'runtime/texture_gx.hpp', native/'gx_rigid_mt.v.pica']
     inputs = [*sources, *headers, model, Path(__file__).resolve(), native/'gx_command_draw.cpp', native/'tests/gx_indirect_hookup_test.cpp']
     if args.hookup_patch:

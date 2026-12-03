@@ -25,9 +25,10 @@ struct Fixture {
     VertexDecodePlan plan;
     // Matrix selectors 0,3,6,9 (slots 0..3) and indexed POS/NRM/CLR0/TEX0
     // (and TEX1 for the multi-texture form), all little-endian host arrays.
-    explicit Fixture(bool multi){
+    explicit Fixture(bool multi,bool textureMatrix=false){
         VtxLayout layout{};unsigned cursor=0;
         layout.attrs[GX_VA_PNMTXIDX]={u8(cursor++),1,GX_DIRECT};
+        if(textureMatrix)layout.attrs[GX_VA_TEX1MTXIDX]={u8(cursor++),1,GX_DIRECT};
         std::vector<GXVtxAttrFmtList> formats;
         auto add=[&](GXAttr attr,GXCompCnt cnt,GXCompType type,u8 fraction){
             layout.attrs[attr]={u8(cursor++),1,GX_INDEX8};formats.push_back({attr,cnt,type,fraction});};
@@ -50,7 +51,9 @@ struct Fixture {
         if(multi)arrays[GX_VA_TEX1]={uv1,2,true};
         const unsigned selectors[]{0,3,6,9};
         for(unsigned n=0;n<vertexCount;++n){
-            packed.push_back(u8(selectors[(n*5+n/7)%4]));
+            const auto selector=u8(selectors[(n*5+n/7)%4]);
+            packed.push_back(selector);
+            if(textureMatrix)packed.push_back(selector);
             for(unsigned slot=0;slot<(multi?5u:4u);++slot)packed.push_back(u8((n*(3+2*slot)+slot*5)%23));
         }
     }
@@ -146,6 +149,14 @@ void compactPaletteEntries(bool multi){
             assert(bytesOf(output,recordBytes)==reference[l]);
         }
         assert(cache.paletteArena==(resident?1u+layouts.size():0u));
+        if(multi){
+            compactPaletteRecords=true;
+            auto rigid=basePlan(true);layoutPalette(rigid,true,layouts[0]);
+            const auto hits=cache.hits;
+            assert(decodeCompactRigidBatchMT(f.plan,f.packed,f.arrays,output,rigid,CompactMTStorage::arena));
+            assert(cache.hits==hits+1&&!rigid.staticVertices);
+            assert(bytesOf(output,recordBytes)==reference[0]);
+        }
         // A full palette (normal at +3 everywhere) keeps its own entries and
         // still hands out resident vertices from any batch.
         auto full=basePlan(multi);layoutPalette(full,false,{});
@@ -308,7 +319,7 @@ void replayRebuildsCompactLayout(){
 // decode; a static batch drawn again under a warp it was sampled with copies
 // those warps, within the picture, or in later pictures too when the map
 // cannot change; another warp, batch or cache epoch samples again; such
-// records are never handed out resident.
+// repacking callers always receive arena records.
 void vertexWarpPass(){
     const Fixture f(true);
     const std::size_t recordBytes=sizeof(CompactRigidVertexMT);
@@ -394,15 +405,51 @@ void vertexWarpPass(){
         vertexWarpRepeats=false;
         rigid=constant();assert(decode(f,rigid,output)&&vertexWarpRepeatDraws==copied+4&&bytesOf(output,recordBytes)==warped);
         vertexWarpRepeats=true;
+        if(resident){
+            // The normal submit accepts a resident pointer. Repacking callers
+            // use the five-argument overload tested above and need arena bytes.
+            auto submit=[&](RigidVertexPlan plan,const Bytes& expected,bool expectResident){
+                std::fill(output.begin(),output.end(),GpuVertex{});
+                assert(decodeCompactRigidBatchMT(f.plan,f.packed,f.arrays,output,plan,CompactMTStorage::residentWarp));
+                assert(bool(plan.staticVertices)==expectResident);
+                assert(drawn(plan,output,recordBytes)==expected);
+            };
+            submit(constant(),warped,false);
+            ++textureFrameCounter;
+            submit(constant(),warped,true);
+            auto moved=warpPlan(.35f);moved.vertexWarp.constantMap=true;
+            submit(moved,scrolled,false);
+            submit(moved,scrolled,true);
+            submit(warpPlan(.35f),scrolled,false);
+            submit(constant(),warped,true);
+            cache.clear();
+            submit(constant(),warped,false);
+            submit(constant(),warped,true);
+            // clear() removed the plain entry too.
+            auto reset=plain();assert(decode(f,reset,output));
+        }
         // The same batch without a warp is still handed out resident.
         auto unwarped=plain();assert(decode(f,unwarped,output)&&bool(unwarped.staticVertices)==resident);
         setStaticCompactCache(nullptr);staticGeometryHint={};
     }
     std::puts("PASS vertex warp pass: each record's second coordinate is the sampler's value for its TEX0 element and nothing else changes; "
         "a static batch drawn again copies its warps (within the picture; across pictures with a map that cannot change), another warp "
-        "(into the same place), batch or cache epoch samples; never resident");
+        "(into the same place), batch or cache epoch samples; immutable resident submit matches original bytes");
 }
 int main(){
+    {
+        Fixture fixture(true,true);
+        auto plan=basePlan(true);
+        layoutPalette(plan,false,{});
+        plan.viewPositionTexgen=true;
+        plan.pairedSelectors=1u<<(GX_VA_TEX1MTXIDX-GX_VA_TEX0MTXIDX);
+        multiRole(plan,0)=viewPositionRole;
+        std::vector<GpuVertex> output(vertexCount);
+        assert(decode(fixture,plan,output));
+        const auto reject=gxCompactDecodeRejects[49];
+        fixture.packed[(vertexCount-1)*fixture.plan.packedStride()+1]=30;
+        assert(!decode(fixture,plan,output)&&gxCompactDecodeRejects[49]==reject+1);
+    }
     vertexWarpPass();
     replayRebuildsCompactLayout();
     stageClearProtocol();

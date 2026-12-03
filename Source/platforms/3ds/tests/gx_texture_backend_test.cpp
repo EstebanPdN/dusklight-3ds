@@ -5,6 +5,8 @@
 #include "../runtime/texture_gx.hpp"
 #include "../runtime/gpu_sync.hpp"
 #include "../runtime/gx_texture_commands.hpp"
+#include "../runtime/gx_state_serial.hpp"
+#include "../runtime/gx_profile.hpp"
 #include "../runtime/perf_features.hpp"
 #include <3ds/types.h>
 #include <3ds/gpu/enums.h>
@@ -13,6 +15,7 @@ extern "C" {
 }
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <vector>
 #include <array>
@@ -55,6 +58,7 @@ extern "C" void OSReport(const char* format,...){
 // that matters: decode timing, the scenery alias registry (empty policy) and
 // the diagnostic capture readback's cache invalidation (host memory is coherent).
 namespace dusk::native {
+void testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags);
 std::uint64_t gxProfileTick(){return 0;}
 namespace gx {const void* textureAliasImage(TextureHandle){return nullptr;}}
 }
@@ -395,12 +399,27 @@ static void worldMipsSwitch(){
     assert(bindGxTexture(t,u,v,0,false,world)&&bindings[0]->maxLevel==3&&creates==made+1&&flushes==flushCount);
     assert(bindGxTexture(t,u,v,1,false,{})&&bindings[1]->data==data&&bindings[1]->maxLevel==0); // not a world use
     assert(releaseGxTexture(t.handle)&&gxWorldMipStatistics().images==0&&gxWorldMipStatistics().bytes==0);
+    // A chain the game authored short (64 and 32) continues to 8x8 for a
+    // world use, under the game's own filter and bias; any other use, and a
+    // reference picture, stop at the game's last level as before.
+    {auto chain=bti(4,64,64);chain.resize(32+(64*64+32*32)*2);chain[24]=2;
+     auto c=texture(61003,chain,64,64);c.immutablePixels=true;c.mipCount=2;c.minFilter=3;c.magFilter=1;c.maxLod=1;c.lodBias=-1.0f;
+     assert(bindGxTexture(c,u,v,0,false,world)&&gxWorldMipStatistics().images==1&&gxWorldMipStatistics().bytes==(16*16+8*8)*2);
+     C3D_Tex game{};C3D_TexSetLodBias(&game,-1.0f);
+     assert(bindings[0]->maxLevel==3&&bindings[0]->minLevel==0&&bindings[0]->lodBias==game.lodBias);
+     assert(!(bindings[0]->param&GPU_TEXTURE_MIP_FILTER(GPU_LINEAR))); // GX_LIN_MIP_NEAR stays nearest between levels
+     const auto chainData=bindings[0]->data;
+     assert(bindGxTexture(c,u,v,1,false,{})&&bindings[1]->data==chainData&&bindings[1]->maxLevel==1);
+     setReference(true);
+     assert(bindGxTexture(c,u,v,0,false,world)&&bindings[0]->maxLevel==1&&bindings[0]->lodBias==game.lodBias);
+     setReference(false);
+     assert(releaseGxTexture(c.handle)&&gxWorldMipStatistics().images==0);}
     // An image the game can rewrite never gets levels.
     auto m=texture(61001,rgb,64,64);
     assert(bindGxTexture(m,u,v,0,false,world)&&bindings[0]->maxLevel==0&&gxWorldMipStatistics().images==0);
     destroyGxTextures();
-    // Under the linear floor: one level, no eviction.
-    linearFree=3u<<20;
+    // Under the linear floor (1.5 MB must stay free): one level, no eviction.
+    linearFree=3u<<19;
     assert(bindGxTexture(t,u,v,0,false,world)&&bindings[0]->maxLevel==0&&gxWorldMipStatistics().refusedLinear==1);
     linearFree=64u<<20;destroyGxTextures();
     // Multi-bit alpha (I4 -> LA4) needs the draw's alpha test as a threshold.
@@ -408,18 +427,346 @@ static void worldMipsSwitch(){
     assert(bindGxTexture(a,u,v,0,false,{true,false,0})&&bindings[0]->maxLevel==0&&gxWorldMipStatistics().refusedAlpha==1);
     assert(bindGxTexture(a,u,v,0,false,{true,true,128})&&bindings[0]->maxLevel==0); // resident: no conversion again
     destroyGxTextures();
-    // The 768 KiB cap: 256x256 RGB565 images add 43,648 B each; 18 fit.
+    // The 2 MiB cap: 256x256 RGB565 images add 43,648 B each; 48 fit.
     assert(configureGxTextureCache(12*1024*1024,64));
     auto big=bti(4,256,256);std::vector<gx::Texture> images;
-    for(unsigned n=0;n<19;++n){images.push_back(texture(61100+n,big,256,256));images.back().immutablePixels=true;}
+    for(unsigned n=0;n<49;++n){images.push_back(texture(61100+n,big,256,256));images.back().immutablePixels=true;}
     for(auto& image:images)assert(bindGxTexture(image,u,v,0,false,world));
-    assert(gxWorldMipStatistics().images==18&&gxWorldMipStatistics().bytes==18*43648&&gxWorldMipStatistics().refusedCap==1);
+    assert(gxWorldMipStatistics().images==48&&gxWorldMipStatistics().bytes==48*43648&&gxWorldMipStatistics().refusedCap==1);
     assert(gxTextureLinearEvictions()==0);
+    destroyGxTextures();
+    // The stage limit (perf_features.hpp): levels are made and read in the
+    // listed stages only, unless the automatic test runs or features.txt
+    // names the improvement.
+    // (Alpha 25 limits nothing by default: the limit is set here.)
+    {assert(staged==0);
+     const unsigned limited=1u<<unsigned(Id::worldMips);staged=limited;
+     auto s2=texture(61004,rgb,64,64);s2.immutablePixels=true;s2.minFilter=s2.magFilter=1;
+     setStage("F_SP108",false);
+     assert(!applies(Id::worldMips)&&!on(Id::worldMips)&&!(appliedMask()>>unsigned(Id::worldMips)&1u));
+     assert(bindGxTexture(s2,u,v,0,false,world)&&bindings[0]->maxLevel==0&&gxWorldMipStatistics().images==0);
+     destroyGxTextures();
+     setStage("F_SP104",false);
+     assert(applies(Id::worldMips)&&bindGxTexture(s2,u,v,0,false,world)&&bindings[0]->maxLevel==3);
+     // The image keeps its levels; in another stage its base level alone is read.
+     setStage("F_SP108",false);assert(bindGxTexture(s2,u,v,0,false,world)&&bindings[0]->maxLevel==0);
+     setStage("F_SP108",true);assert(bindGxTexture(s2,u,v,0,false,world)&&bindings[0]->maxLevel==3); // the automatic test
+     setStage("F_SP103",false);assert(applies(Id::worldMips));
+     setStage(nullptr,false);assert(!applies(Id::worldMips));
+     // features.txt: a named improvement applies in every stage.
+     chosen={};assert(parse("mips=1")==0&&staged==0&&chosen[unsigned(Id::worldMips)]);
+     setStage("F_SP108",false);assert(applies(Id::worldMips));
+     staged=limited;chosen={};assert(parse("all")==0&&staged==0);
+     staged=0;outOfStage=0;destroyGxTextures();}
+    chosen={};
+    std::puts("PASS world mips: levels only when chosen, in the listed stages or everywhere for the test and a named session, for immutable world uses inside the cap and the linear floor; reference pictures sample the base level of the same storage with no conversion");
+}
+// Midna's eyeball (the Alpha 24 console test: a plain yellow eye): a red
+// iris on level 0 of a 64x64 chain whose level 1 is plain yellow, sampled by
+// the game at level 0 only (max LOD 0 with a mipmap filter, or no mipmap
+// filter). A world use still gets levels, made from level 0, so that every
+// level the bind can read shows the iris; a chain read to its end continues
+// its authored levels as before; storage whose levels were made from a later
+// level is read by a short sampler exactly as the game reads it.
+static void worldMipsChainReadShort(){
+    using namespace dusk::native::features;
+    destroyGxTextures();reportText.clear();gxTextureDecodeReport();reportText.clear();
+    chosen={};chosen[unsigned(Id::worldMips)]=true;
+    float u{},v{};
+    const GxWorldMipUse world{true,true,0};
+    const unsigned yellow=(26u<<11)|(51u<<5)|10u,red=(25u<<11)|(10u<<5)|5u;
+    auto eye=bti(4,64,64);eye.resize(32+(64*64+32*32)*2);eye[24]=2;
+    auto put=[&](std::size_t base,unsigned w,unsigned x,unsigned y,unsigned c){
+        const std::size_t at=base+((y/4)*(w/4)+x/4)*32+((y%4)*4+x%4)*2;eye[at]=u8(c>>8);eye[at+1]=u8(c);
+    };
+    for(unsigned y=0;y<64;++y)for(unsigned x=0;x<64;++x){
+        const int dx=int(x)-32,dy=int(y)-32;put(32,64,x,y,dx*dx+dy*dy<400?red:yellow);
+    }
+    for(unsigned y=0;y<32;++y)for(unsigned x=0;x<32;++x)put(32+64*64*2,32,x,y,yellow);
+    auto pica=[](unsigned x,unsigned y,unsigned w){
+        return ((y/8)*(w/8)+x/8)*64+((x&1)|((y&1)<<1)|((x&2)<<1)|((y&2)<<2)|((x&4)<<2)|((y&4)<<3));
+    };
+    // The centre texel of a stored level is the iris (red: little green).
+    auto iris=[&](const C3D_Tex* t,unsigned level){
+        std::size_t at=0;for(unsigned n=0;n<level;++n)at+=std::size_t(64>>n)*(64>>n)*2;
+        const unsigned w=64>>level;const auto* p=static_cast<const u8*>(t->data)+at+pica(w/2,w/2,w)*2;
+        return ((unsigned(p[0])|(unsigned(p[1])<<8))>>5&63)<30;
+    };
+    auto eyeTexture=[&](gx::TextureHandle handle,unsigned minFilter,unsigned maxLod){
+        auto t=texture(handle,eye,64,64);t.immutablePixels=true;t.mipCount=2;t.minFilter=u8(minFilter);t.magFilter=1;t.maxLod=u8(maxLod);
+        return t;
+    };
+    for(const unsigned minFilter:{5u,1u}){ // GX_LIN_MIP_LIN at max LOD 0; GX_LINEAR
+        const auto t=eyeTexture(62000+minFilter,minFilter,0);
+        assert(bindGxTexture(t,u,v,0,false,world)&&bindings[0]->maxLevel==3);
+        for(unsigned n=bindings[0]->minLevel;n<=bindings[0]->maxLevel;++n)assert(iris(bindings[0],n));
+        // A reference picture reads level 0 alone, as the game does.
+        setReference(true);assert(bindGxTexture(t,u,v,0,false,world)&&bindings[0]->maxLevel==0);setReference(false);
+        assert(releaseGxTexture(t.handle));
+    }
+    // Read to its end (max LOD 1): the authored yellow level 1 stays and the
+    // levels after it continue it, as in Alpha 23.
+    const auto whole=eyeTexture(62010,5,1);
+    assert(bindGxTexture(whole,u,v,0,false,world)&&bindings[0]->maxLevel==3&&!iris(bindings[0],1)&&!iris(bindings[0],3));
+    // The same storage under the eye's own sampler: level 0 only.
+    const auto shortRead=eyeTexture(62010,5,0);
+    assert(bindGxTexture(shortRead,u,v,0,false,world)&&bindings[0]->maxLevel==0&&iris(bindings[0],0));
+    gxTextureDecodeReport();
+    assert(reportText.find(" kept=2 limited=1 ")!=std::string::npos);
     destroyGxTextures();chosen={};
-    std::puts("PASS world mips: levels only when chosen, for immutable world uses inside the cap and the linear floor; reference pictures sample the base level of the same storage with no conversion");
+    std::puts("PASS world mips of chains read short: levels made from the last level the game reads (Midna's iris at every level), whole chains continued as before, short reads of other storage as the game reads them");
+}
+static void affineShadeMipSampler(){
+    using namespace dusk::native::features;
+    const GxWorldMipUse shade{false,true,0,true};
+    auto image=bti(4,64,64);
+    auto t=texture(62080,image,64,64);
+    t.immutablePixels=true;t.wrapS=2;t.wrapT=1;t.minFilter=t.magFilter=1;
+    float u{},v{};
+    chosen[unsigned(Id::worldMips)]=chosen[unsigned(Id::affineShadeMips)]=true;
+    assert(bindGxTexture(t,u,v,0,true,shade)&&bindings[0]->maxLevel==3);
+    const auto storage=bindings[0]->data;
+    const auto allocations=creates;
+    setWithout(maskOf("shademips"));
+    assert(bindGxTexture(t,u,v,0,true,shade)&&bindings[0]->maxLevel==0);
+    assert(bindings[0]->data==storage&&creates==allocations);
+    setWithout(0);
+    assert(bindGxTexture(t,u,v,0,true,{})&&bindings[0]->maxLevel==0); // a varying-Q use
+    assert(bindGxTexture(t,u,v,0,true,shade)&&bindings[0]->maxLevel==3);
+    assert(bindings[0]->data==storage&&creates==allocations);
+    t.handle++;t.wrapS=0;
+    assert(bindGxTexture(t,u,v,0,true,shade)&&bindings[0]->maxLevel==0); // clamp
+    t.handle++;t.wrapS=2;t.immutablePixels=false;
+    assert(bindGxTexture(t,u,v,0,true,shade)&&bindings[0]->maxLevel==0); // mutable
+    chosen={};destroyGxTextures();
+}
+static void captureAttachmentLifecycle(){
+    const auto source=bti(6);
+    auto image=texture(65001,source);
+    float u{},v{};
+    assert(bindGxTexture(image,u,v,0));
+    unsigned width{},height{};
+    auto* linear=static_cast<C3D_Tex*>(gpuCaptureTexture(image.handle,width,height));
+    assert(linear&&width==8&&height==8);
+    void* const original=linear->data;
+    C3D_Tex target{};
+    assert(C3D_TexInitWithParams(&target,nullptr,{8,8,0,GPU_RGBA8,GPU_TEX_2D,false}));
+    std::memset(target.data,0x81,256);
+    const auto storage=gxTextureStorageSerial;
+    gpuCaptureCommit(image.handle,target.data);
+    assert(gxTextureStorageSerial==storage+1);
+    gpuCaptureCommit(image.handle,target.data);
+    assert(gxTextureStorageSerial==storage+1);
+    assert(gpuCaptureAttachment(image.handle)==target.data);
+    assert(bindGxTexture(image,u,v,0)&&bindings[0]->data==target.data);
+    assert(static_cast<C3D_Tex*>(gpuCaptureTexture(image.handle,width,height))->data==original);
+    std::array<u8,256> read{};
+    assert(gpuCaptureRead(image.handle,read,8,8));
+    assert(std::all_of(read.begin(),read.end(),[](u8 value){return value==0x81;}));
+    invalidateGxTextures();
+    assert(bindGxTexture(image,u,v,1)&&bindings[1]->data==target.data);
+
+    // The producer resolves the borrowed surface before reusing it.
+    std::memcpy(original,target.data,256);
+    gpuCaptureCommit(image.handle);
+    assert(gxTextureStorageSerial==storage+2);
+    for(unsigned unit=0;unit<2;++unit)
+        assert(bindGxTexture(image,u,v,unit)&&bindings[unit]->data==original);
+    assert(gpuCaptureRead(image.handle,read,8,8)&&read[0]==0x81);
+
+    gpuCaptureCommit(image.handle,target.data);
+    assert(invalidateGxTexture(image.handle)&&!gpuCaptureAttachment(image.handle));
+    assert(bindGxTexture(image,u,v,0)&&bindings[0]->data==original);
+    assert(releaseGxTexture(image.handle)&&!gpuCaptureAttachment(image.handle));
+    C3D_TexDelete(&target);
+    destroyGxTextures();
+}
+// Alpha 26 image pins: a pinned storage is the last eviction choice (counted
+// when taken), is not moved to VRAM, and its release by the game tells the
+// hook first; the next frame begin takes every pin away.
+static const void* releasedPinned{};
+static void imagePins(){
+    float u{},v{};
+    assert(configureGxTextureCache(384,64));auto small=bti(4);
+    auto a=texture(61100,small),b=texture(61101,small),c=texture(61102,small),d=texture(61103,small),e=texture(61104,small);
+    assert(bindGxTexture(a,u,v,0)&&bindGxTexture(b,u,v,1)&&bindGxTexture(c,u,v,2));
+    void* const pa=bindings[0]->data;void* const pb=bindings[1]->data;void* const pc=bindings[2]->data;
+    ++gx::textureFrameCounter; // none used in this frame: the oldest (a) would go first
+    const auto before=gxTexturePinStatistics();
+    assert(gxTexturePinStorage(-1,pa)&&gxTexturePinStorage(63,pa)&&!gxTexturePinStorage(0,nullptr));
+    {GxTextureDrawScope scope(std::span(&d,1));assert(scope&&bindGxTexture(d,u,v,0));}
+    assert(allocations.contains(pa)&&!allocations.contains(pb)&&allocations.contains(pc));
+    assert(gxTexturePinStatistics().forced==before.forced&&gxTexturePinStatistics().pinned==before.pinned+2);
+    // Every image pinned: one still goes (the oldest pinned), counted.
+    void* const pd=bindings[0]->data;
+    assert(gxTexturePinStorage(-1,pc)&&gxTexturePinStorage(-1,pd));
+    ++gx::textureFrameCounter;
+    {GxTextureDrawScope scope(std::span(&e,1));assert(scope&&bindGxTexture(e,u,v,0));}
+    assert(gxTexturePinStatistics().forced==before.forced+1&&!allocations.contains(pa));
+    // The game releases a pinned image: the hook hears of its storage first.
+    gxTexturePinnedReleaseHook=+[](const void* data){releasedPinned=data;};
+    assert(releaseGxTexture(c.handle)&&releasedPinned==pc&&gxTexturePinStatistics().released==before.released+1);
+    // Unpinned, a release does not call it.
+    gxTextureUnpinAll();releasedPinned=nullptr;
+    assert(releaseGxTexture(d.handle)&&!releasedPinned&&!gxTexturePinStorage(-1,pd)&&gxTexturePinStatistics().missing==before.missing+1);
+    gxTexturePinnedReleaseHook=nullptr;
+    destroyGxTextures();
+    // A pinned image is not moved to VRAM (the host stub refuses VRAM storage).
+    const auto source=bti(6);auto image=texture(61200,source);
+    assert(bindGxTexture(image,u,v,0)&&gxTexturePinStorage(-1,bindings[0]->data));
+    unsigned width{},height{};const auto held=gxTexturePinStatistics().movesHeld;
+    assert(!gpuCaptureVramTexture(image.handle,width,height)&&gxTexturePinStatistics().movesHeld==held+1);
+    gxTextureUnpinAll();
+    destroyGxTextures();
+    std::puts("PASS image pins: last eviction choice (forced counted), release hook before the free, no VRAM move, unpin at frame begin");
+}
+static void mistPaletteBinding() {
+    const auto initialBinds = binds;
+    { GxMistPaletteBinding noKnownSampler; assert(!noKnownSampler.bind()); }
+    assert(binds == initialBinds);
+
+    assert(configureGxTextureCache(384, 64));
+    const auto image = bti(4);
+    float u{}, v{};
+    const auto a = texture(12401, image), b = texture(12402, image), c = texture(12403, image);
+    assert(bindGxTexture(a, u, v, 0) && bindGxTexture(b, u, v, 1) && bindGxTexture(c, u, v, 2));
+    const auto previous = bindings;
+    const auto priorSampler = *previous[1];
+    const auto previousBinds = binds, previousDeletes = deletes, previousCompletions = completions;
+    refuseAllocation = true;
+    { GxMistPaletteBinding noMemory; assert(!noMemory.bind()); }
+    refuseAllocation = false;
+    assert(bindings == previous && binds == previousBinds && deletes == previousDeletes);
+
+    void* palette{};
+    for (unsigned i = 0; i < 2; ++i) {
+        {
+            GxMistPaletteBinding temporary;
+            assert(temporary.bind());
+            assert(bindings[1]->fmt == GPU_RGBA8 && bindings[1]->width == 32 && bindings[1]->height == 32);
+            if (!i) palette = bindings[1]->data;
+            assert(bindings[1]->data == palette && bindings[0] == previous[0] && bindings[2] == previous[2]);
+            assert(gxTextureBytes() == 384 && allocations.at(priorSampler.data) == 128 && allocations.at(palette) == 4096);
+        }
+        assert(bindings == previous && !std::memcmp(bindings[1], &priorSampler, sizeof(priorSampler)));
+    }
+    assert(deletes == previousDeletes && completions == previousCompletions);
+    destroyGxTextures();
+    assert(allocations.empty());
+    std::puts("PASS scoped mist palette restores the previous sampler without eviction or completion");
+}
+static void springTerrainMipSampler(){
+    using namespace dusk::native::features;
+    destroyGxTextures();
+    const auto before=chosen;
+    chosen[unsigned(Id::worldMips)]=chosen[unsigned(Id::ordon)]=chosen[unsigned(Id::retainedShapes)]=true;
+    setStage("F_SP104",false);
+    gxPaintOwner=0x2dc+1;
+    GxWorldMipUse use{true,true,0};
+    use.opaqueDepth=true;
+    auto pixels=bti(4,128,128);
+    auto image=texture(62100,pixels,128,128);
+    image.immutablePixels=true;image.wrapS=image.wrapT=1;image.minFilter=image.magFilter=1;
+    float u{},v{};
+    assert(bindGxTexture(image,u,v,0,false,use));
+    auto reduced=*bindings[0];
+    assert(reduced.minLevel==0&&reduced.maxLevel>1&&u==1&&v==1);
+    setWithout(maskOf("ordon"));
+    assert(bindGxTexture(image,u,v,0,false,use));
+    const auto control=*bindings[0];
+    assert(control.data==reduced.data&&control.param==reduced.param&&control.maxLevel==reduced.maxLevel);
+    assert(control.lodBias!=reduced.lodBias);
+    setWithout(0);
+    use.opaqueDepth=false;
+    assert(bindGxTexture(image,u,v,0,false,use)&&bindings[0]->lodBias==control.lodBias);
+    use.opaqueDepth=true;gxPaintOwner=1;
+    assert(bindGxTexture(image,u,v,0,false,use)&&bindings[0]->lodBias==control.lodBias);
+    gxPaintOwner=0x2dc+1;setStage("F_SP103",false);
+    assert(bindGxTexture(image,u,v,0,false,use)&&bindings[0]->lodBias==control.lodBias);
+    gxPaintOwner=0;setStage(nullptr,false);chosen=before;
+    destroyGxTextures();
+    std::puts("PASS SP104 terrain sampler: same storage and full mip range, switchable bias, opaque room draws only");
+}
+static void diababaTerrainMipSampler(){
+    using namespace dusk::native::features;
+    destroyGxTextures();
+    const auto before=chosen;
+    chosen[unsigned(Id::worldMips)]=chosen[unsigned(Id::retainedShapes)]=true;
+    gxPaintOwner=0x2dc+1;
+    GxWorldMipUse use{true,true,0};
+    use.opaqueDepth=true;
+    auto pixels=bti(14,128,128);
+    pixels.resize(32+128*128/2);
+    std::fill(pixels.begin()+32,pixels.end(),0);
+    auto image=texture(62101,pixels,128,128);
+    image.immutablePixels=true;image.wrapS=image.wrapT=1;image.minFilter=image.magFilter=1;
+    float u{},v{};
+    setStage("D_MN05",false);
+    assert(bindGxTexture(image,u,v,0,false,use));
+    const auto control=*bindings[0];
+    const auto filter=GPU_TEXTURE_MIP_FILTER(GPU_LINEAR);
+    assert(control.maxLevel>1&&(control.param&filter));
+    setStage("D_MN05A",false);
+    assert(bindGxTexture(image,u,v,0,false,use)&&u==1&&v==1);
+    const auto reduced=*bindings[0];
+    assert(reduced.data==control.data&&reduced.minLevel==control.minLevel&&reduced.maxLevel==control.maxLevel);
+    assert(reduced.lodBias==control.lodBias&&reduced.param==(control.param&~filter));
+    use.opaqueDepth=false;
+    assert(bindGxTexture(image,u,v,0,false,use)&&bindings[0]->param==control.param);
+    use.opaqueDepth=true;gxPaintOwner=1;
+    assert(bindGxTexture(image,u,v,0,false,use)&&bindings[0]->param==control.param);
+    gxPaintOwner=0x2dc+1;
+    auto maskPixels=bti(0,128,128);
+    auto mask=texture(62102,maskPixels,128,128);
+    mask.immutablePixels=true;mask.minFilter=mask.magFilter=1;
+    assert(bindGxTexture(mask,u,v,2,false,use)&&(bindings[2]->param&filter));
+    gxPaintOwner=0;setStage(nullptr,false);chosen=before;
+    destroyGxTextures();
+    std::puts("PASS Diababa terrain: only generated diffuse mip filtering changes");
+}
+static void unusedTextureUnitRebind(){
+    auto image=bti(0);
+    const auto t=texture(701,image);
+    float u=0,v=0;
+    for(unsigned i=0;i<3;++i)assert(bindGxTexture(t,u,v,i));
+    const auto original=bindings;
+    const auto before=binds, allocated=creates, pending=flushes;
+    const auto serial=gxPicaStateSerial;
+    u32 flags=1;
+
+    testPruneUnusedGxTextureUnits(1,bindings,flags);
+    assert(bindings[0]==original[0]&&!bindings[1]&&!bindings[2]);
+    assert(flags==(1u|(3u<<24))&&binds==before&&gxPicaStateSerial==serial+1);
+    flags=1;
+    testPruneUnusedGxTextureUnits(1,bindings,flags);
+    assert(flags==1&&gxPicaStateSerial==serial+1);
+    assert(bindGxTexture(t,u,v,0)&&binds==before);
+
+    assert(bindGxTexture(t,u,v,1)&&bindGxTexture(t,u,v,2));
+    assert(bindings==original&&binds==before+2&&creates==allocated&&flushes==pending);
+    {
+        GxMistPaletteBinding palette;
+        assert(palette.bind()&&bindings[1]!=original[1]);
+        auto* other=bindings[1];
+        testPruneUnusedGxTextureUnits(1,bindings,flags);
+        assert(bindings[0]==original[0]&&bindings[1]==other&&!bindings[2]);
+        assert(flags==(1u|(1u<<25)));
+    }
+    assert(bindings[1]==original[1]);
+    destroyGxTextures();
+    assert(allocations.empty());
+    std::puts("PASS texture unit pruning: preserved live and external bindings, rebound a detached sampler without decoding");
 }
 int main(){
+    unusedTextureUnitRebind();
+    mistPaletteBinding();
+    imagePins();
+    captureAttachmentLifecycle();
     worldMipsSwitch();
+    worldMipsChainReadShort();
+    affineShadeMipSampler();
+    springTerrainMipSampler();
+    diababaTerrainMipSampler();
     rgba565Reference();
     nativeRgb565();
     creates=flushes=deletes=binds=completions=0;bindings={};

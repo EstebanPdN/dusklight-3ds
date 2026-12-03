@@ -200,6 +200,10 @@ def sweep_plan(rng):
         u[b + 1] = [0.0, 0.0, 0.0, rng.uniform(0, 1)] if dark else [rng.uniform(0, 1) for _ in range(3)] + [1.0]
         u[b + 2] = [rng.uniform(-1, 1) for _ in range(3)] + [rng.uniform(-1, 1)]
         u[b + 3] = [rng.uniform(0.5, 2), rng.uniform(0, 0.01), rng.uniform(0, 0.0001), rng.uniform(-1, 1)]
+        if rng.random() < 0.6:
+            u[b][3] = 1.0
+            u[b + 1][3] = -1.0
+            u[b + 2][3] = u[b + 3][3] = u[b + 3][1] = 0.0
     roles = [rng.choice((0, 1, 1, 1, -1, 0.5)) for _ in range(3)]
     if rng.random() < 0.15:
         roles[0] = 2.0
@@ -259,9 +263,24 @@ def compare(shbin, plans, choices, label, totals, seen=None):
             failures += 1
             continue
         t = totals.setdefault(variant, [0, 0, 0])
+        fast_lights = [20 + 4 * n for n in range(plan['lights']) if plan['rows'][20 + 4 * n][3] < 0]
+        regular = None
+        if fast_lights:
+            rows = [row.copy() for row in plan['rows']]
+            for n in fast_lights:
+                rows[n][3] = 0.0
+            regular = dict(plan, rows=rows)
         for vertex in plan['vertices']:
             general = run_one(shbin, shbin.programs[0], plan, vertex)
             chosen = run_one(shbin, shbin.programs[variant], plan, vertex) if variant else general
+            if regular is not None:
+                program = shbin.programs[variant]
+                reference = run_one(shbin, program, regular, vertex)
+                if not same_bits(chosen.outputs, reference.outputs):
+                    failures += 1
+                    if failures <= 5:
+                        print('%s: key %08x variant %d: constant-angle light changed the outputs' %
+                              (label, key, variant))
             t[0] += 1; t[1] += general.executed; t[2] += chosen.executed
             if not same_bits(general.outputs, chosen.outputs):
                 failures += 1

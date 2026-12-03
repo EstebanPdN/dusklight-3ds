@@ -9,6 +9,7 @@
 #include "JSystem/JKernel/JKRFileCache.h"
 #include "JSystem/JKernel/JKRFileFinder.h"
 #include "dusk/version.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -419,6 +420,90 @@ int privateDisc(const char* path) {
     return 0;
 }
 }
+// The provider over a disc whose small reads are served from read-ahead
+// windows hands the game the same bytes as over a plain disc: random files,
+// offsets and lengths through DVDReadPrio and DVDReadAsyncPrio, both against
+// the image itself. Small windows so that reads cross their ends often.
+void testReadAheadProvider(const char* outputDirectory) {
+    constexpr unsigned files = 9;
+    const std::uint32_t sizes[files] = {1, 31, 4096, 8191, 40000, 70001, 131072, 300000, 1200000};
+    std::uint64_t seed = 0x5eed1234abcdull;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    const unsigned entries = files + 1, fstSize = entries * 12 + files * 8;
+    std::uint32_t offsets[files];
+    std::uint32_t end = 0x2000;
+    for (unsigned i = 0; i < files; ++i) { offsets[i] = end; end += sizes[i] + 32 * (next() % 9); }
+    std::vector<unsigned char> image(end + 4096);
+    for (auto& b : image) b = static_cast<unsigned char>(next());
+    std::memset(image.data(), 0, 0x2000);
+    auto w = [&](unsigned at, unsigned value) { word(image.data() + at, value); };
+    std::memcpy(image.data(), "GZ2E01", 6);
+    w(0x1c, 0xc2339f3d); w(0x420, 0x500); w(0x424, 0x800); w(0x428, fstSize);
+    w(0x500, 0x100); w(0x590, 16);
+    w(0x800, 0x01000000); w(0x804, 0); w(0x808, entries);
+    for (unsigned i = 0; i < files; ++i) {
+        w(0x800 + 12 * (i + 1), i * 8); w(0x800 + 12 * (i + 1) + 4, offsets[i]); w(0x800 + 12 * (i + 1) + 8, sizes[i]);
+        std::snprintf(reinterpret_cast<char*>(image.data()) + 0x800 + entries * 12 + i * 8, 8, "f%u.bin", i);
+    }
+    const auto path = std::string(outputDirectory) + "/synthetic-read-ahead.iso";
+    auto* f = std::fopen(path.c_str(), "wb"); assert(f);
+    assert(std::fwrite(image.data(), 1, image.size(), f) == image.size()); assert(!std::fclose(f));
+    struct Op { unsigned file; std::int32_t offset, length; bool async; };
+    std::vector<Op> ops;
+    std::int32_t cursor[files]{};
+    for (unsigned i = 0; i < 20000; ++i) {
+        Op op{static_cast<unsigned>(next() % files), 0, 0, next() % 3 == 0};
+        const auto size = static_cast<std::int32_t>(sizes[op.file]);
+        const auto kind = next() % 10;
+        op.offset = kind < 6 ? cursor[op.file] : kind < 7 ? 0 : static_cast<std::int32_t>(next() % (size + 1));
+        if (op.offset > size) op.offset = 0;
+        const std::int32_t lengths[] = {32, 0x2000, 0x4000 - 0x20, 0x2760 * 2 + 0x20, static_cast<std::int32_t>(next() % 70000) + 1,
+                                        static_cast<std::int32_t>(next() % 400000) + 1};
+        op.length = lengths[next() % 6];
+        cursor[op.file] = op.offset + op.length < size ? op.offset + op.length : 0;
+        ops.push_back(op);
+    }
+    std::vector<unsigned char> storage(3 * 32768);
+    std::vector<std::uint32_t> delivered[2];
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        Disc disc;
+        if (pass == 0) assert(disc.configureReadAhead(storage.data(), storage.size(), 3, 32768, 8192));
+        assert(disc.open(path.c_str()) == DiscStatus::ready);
+        assert(disc.readAheadState().enabled() == (pass == 0));
+        DvdProvider provider(disc); assert(provider.bound());
+        std::array<DVDFileInfo, files> info{};
+        for (unsigned i = 0; i < files; ++i) {
+            char name[16]; std::snprintf(name, sizeof(name), "/f%u.bin", i);
+            assert(DVDOpen(name, &info[i]) && info[i].length == sizes[i]);
+        }
+        std::vector<unsigned char> buffer(400000 + 64);
+        for (const auto& op : ops) {
+            std::memset(buffer.data(), 0xa5, buffer.size());
+            const auto expected = std::min<std::int32_t>(op.length, static_cast<std::int32_t>(sizes[op.file]) - op.offset);
+            std::int32_t got;
+            if (op.async) {
+                static std::int32_t called; called = -1;
+                assert(DVDReadAsyncPrio(&info[op.file], buffer.data(), op.length, op.offset,
+                                        [](s32 count, DVDFileInfo*) { called = count; }, 2));
+                got = called;
+            } else got = DVDReadPrio(&info[op.file], buffer.data(), op.length, op.offset, 2);
+            assert(got == expected);
+            assert(!std::memcmp(buffer.data(), image.data() + offsets[op.file] + op.offset, got) && "delivered bytes differ from the image");
+            assert(buffer[got] == 0xa5 && "a read wrote past what it delivered");
+            std::uint32_t h = 2166136261u;
+            for (std::int32_t i = 0; i < got; ++i) h = (h ^ buffer[i]) * 16777619u;
+            delivered[pass].push_back(h);
+        }
+        for (auto& record : info) assert(DVDClose(&record));
+        if (pass == 0) {
+            const auto& st = disc.readAheadState().stats();
+            assert(st.reads.get() > 0 && st.fromMemory.get() > 0 && st.fallbacks.get() == 0);
+            assert(disc.sourceReads() < ops.size());
+        }
+    }
+    assert(delivered[0] == delivered[1]);
+    std::puts("PASS read-ahead provider: 20,000 random reads (sync and async) give the image's bytes with the windows on and off");
+}
 int main(int argc, char** argv) {
     alignas(32) static std::array<unsigned char, 2 * 1024 * 1024> memory;
     assert(initializeKernel(memory.data(), memory.size()));
@@ -426,7 +511,7 @@ int main(int argc, char** argv) {
     std::thread loadingWorker([&] {
         JKRHeap::setCurrentHeap(JKRHeap::getSystemHeap());
         if (argc == 3 && !std::strcmp(argv[1], "--private-disc")) result = privateDisc(argv[2]);
-        else { assert(argc == 2); testArchive(); testDisc(argv[1],"GZ2E01"); testDisc(argv[1],"GZ2P01"); }
+        else { assert(argc == 2); testArchive(); testDisc(argv[1],"GZ2E01"); testDisc(argv[1],"GZ2P01"); testReadAheadProvider(argv[1]); }
         JKRHeap::setCurrentHeap(nullptr);
     });
     loadingWorker.join();

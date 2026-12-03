@@ -29,6 +29,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+// GSP words carry 32-bit addresses; the test maps them back into its arena.
+const void* testPointer(std::uint32_t address);
+#define DUSK_GUARD_POINTER(address) testPointer(address)
 #include "../runtime/gpu_canary_ctru.cpp"
 
 namespace {
@@ -38,6 +41,10 @@ int failures=0;
 // ---- Host stand-ins for the SDK, GSP and the rest of the runtime ----------
 std::vector<u32> arena(1u<<20);
 u32* cmdBase=arena.data();u32 cmdSize=u32(arena.size()),cmdOffset=0;
+// RAM that differs from what the CPU's cache holds (a line never written back):
+// an invalidate of a range that covers it shows these words.
+std::vector<std::pair<u32*,std::vector<u32>>> staleRam;
+unsigned invalidates=0;
 bool drawUsed=false;
 bool queueIdle=true;
 bool queueFailed=false;
@@ -88,8 +95,23 @@ void __real_C3D_DrawElements(GPU_Primitive_t,int count,int,const void*){
     write(0x229,0,2);write(0x253,0,2);write(0x231,1);write(0x25e,0,8);write(0x25e,0,8);
     drawUsed=true;
 }
-unsigned duskGxJobRingCopy(u32*,unsigned,u32* total){if(total)*total=0;return 0;}
+static std::vector<std::array<u32,14>> submittedJobs;
+unsigned duskGxJobRingCopy(u32* out,unsigned max,u32* total){
+    if(total)*total=u32(submittedJobs.size());
+    const unsigned count=std::min(max,u32(submittedJobs.size()));
+    for(unsigned i=0;i<count;++i)std::memcpy(out+14*i,submittedJobs[submittedJobs.size()-count+i].data(),56);
+    return count;
+}
 u64 svcGetSystemTick(void){return 0;}
+Result svcInvalidateProcessDataCache(Handle,u32 address,u32 size){
+    ++invalidates;
+    auto* begin=static_cast<u8*>(const_cast<void*>(testPointer(address)));
+    for(auto& [at,words]:staleRam){
+        auto* p=reinterpret_cast<u8*>(at);
+        if(p>=begin&&p+words.size()*4<=begin+size)std::memcpy(p,words.data(),words.size()*4);
+    }
+    return 0;
+}
 Result svcQueryMemory(MemInfo*,PageInfo*,u32){return -1;}
 u32 osConvertVirtToPhys(const void*){return 0;}
 }
@@ -98,7 +120,6 @@ namespace dusk::native {
 int gxBoundProgramKind(){return program;}
 std::uint32_t gxProgramCodeHash(int){return 0;}
 bool gxDrawMultiProjected(){return false;}
-bool gpuRecentAssumedTransfer(unsigned&,unsigned&,std::uint32_t*){return false;}
 GpuCompletion platformQueryGpu(){return queueIdle&&!cmdOffset?GpuCompletion::complete:GpuCompletion::notReady;}
 [[noreturn]] void transferTestStop(const std::uint32_t*){throw Restart{};}
 // C3D_FrameSplit: the span becomes one queued list (nothing for an empty span).
@@ -345,9 +366,57 @@ std::vector<std::vector<u32>> listsFromArguments(int argc,char** argv){
     return lists;
 }
 
+void checkSdkPackets(std::mt19937& random){
+    auto check=[&](const auto& words,u32 from,u32 to){
+        const u32 original=reference::parse(words.data(),from,to);
+        CHECK(parse(words.data(),from,to)==original);
+        CHECK(sameState());CHECK(currentSignature()==reference::signature());
+    };
+    std::vector<u32> draw(std::begin(pica_indexed::words),std::end(pica_indexed::words));
+    draw[4]=0x80778899;draw[6]=178;
+    for(unsigned changed=0;changed<=draw.size();++changed){
+        auto packet=draw;
+        if(changed<packet.size())packet[changed]^=1;
+        CHECK(pica_indexed::matches(packet.data())==(changed==4||changed==6||changed==packet.size()));
+        for(u32 cut=0;cut<=packet.size();++cut){
+            resetBoth(random);
+            check(packet,0,cut);check(packet,cut,u32(packet.size()));
+        }
+    }
+    for(unsigned first:{0u,90u,95u,96u,255u})for(bool wide:{false,true}){
+        for(unsigned n:{1u,3u,4u,5u,8u,12u,252u,256u}){
+            resetBoth(random);
+            // Start with a partial old row. The new configuration discards it.
+            Stream s;s.one(0x2c0,7);s.one(0x2c1,0xffffffff);
+            s.one(0x2c0,(wide?0x80000000u:0u)|first);
+            std::vector<u32> payload(n);
+            for(auto& word:payload)word=u32(random());
+            payload[0]=0x7fc12345;
+            s.rep(0x2c1,payload);
+            for(u32 cut=0;cut<=s.words.size();++cut){
+                resetBoth(random);check(s.words,0,cut);check(s.words,cut,u32(s.words.size()));
+            }
+        }
+    }
+    // Repeat the exact shader block, then change only its interior, then its
+    // running prefix. Both cases must produce the original final code hash.
+    std::vector<u32> code(96);
+    for(auto& word:code)word=u32(random());
+    resetBoth(random);
+    for(unsigned round=0;round<5;++round){
+        Stream s;s.one(0x2cb,0);
+        if(round==4)s.one(0x2cc,1);
+        if(round==2)code[31]^=1;
+        s.rep(0x2cc,code);s.one(0x2bf,1);
+        check(s.words,0,u32(s.words.size()));
+    }
+}
+
 int parseEquivalence(int argc,char** argv){
     markSignatureRegisters();reference::markSignatureRegisters();
     std::mt19937 random(0x6a09e667u);
+    std::mt19937 sdkRandom(0xe2bb617d);
+    checkSdkPackets(sdkRandom);
     unsigned draws=0,streams=0;std::uint64_t words=0;
     for(unsigned round=0;round<400;++round){
         resetBoth(random);
@@ -569,6 +638,112 @@ int hang(bool ownList){
     std::printf("hang (%s list): %s",ownList?"its own":"another",skip.c_str());
     return failures;
 }
+std::string chunkOf(const std::string& record,const char* tag){
+    for(std::size_t at=0;at+8<=record.size();){
+        u32 bytes;std::memcpy(&bytes,record.data()+at+4,4);
+        if(!record.compare(at,4,tag))return record.substr(at+8,bytes);
+        at+=8+bytes;
+    }
+    return {};
+}
+u32 wordOf(const std::string& data,std::size_t index){u32 v=0;if(data.size()>=4*(index+1))std::memcpy(&v,data.data()+4*index,4);return v;}
+// A silent command list (Alpha 22, after the Alpha 21 console stop): the record
+// holds the state its span of lists began with and the lists up to it, what
+// the PICA answered, and the bytes RAM held after an invalidate.
+int hangSpanRecord(){
+    const auto low=reinterpret_cast<std::uintptr_t>(arena.data()),high=reinterpret_cast<std::uintptr_t>(arena.data()+arena.size()-1);
+    if(low>>32!=high>>32){std::printf("hang-span-record: the arena crosses a 4 GiB line, skipped\n");return 0;}
+    initializeGpuCanary();
+    CHECK(!canaries);
+    auto a=stateA();
+    // Picture 1: two lists.
+    write(0x11d,0x111);draw(a);submitSpan();
+    write(0x11d,0x222);draw(a);submitSpan();
+    // Picture 2: the arena starts over (C3D_FrameBegin).
+    cmdBase=arena.data();cmdSize=u32(arena.size());cmdOffset=0;
+    u32* third=cmdBase;write(0x11c,0x333);draw(a,6);submitSpan();const u32 thirdWords=u32(cmdBase-third);
+    u32* fourth=cmdBase;write(0x11c,0x444);draw(a,9);submitSpan();const u32 fourthWords=u32(cmdBase-fourth);
+    const std::vector<u32> thirdCopy(third,third+thirdWords);
+    // RAM never received the list's last line (its two FINALIZE writes).
+    staleRam.push_back({third+thirdWords-4,std::vector<u32>(4,0)});
+    GpuListProbe probe{};probe.tried=probe.helperStarted=probe.readsDone=probe.sentDone=true;
+    probe.blocks=1;probe.blockOffset[0]=0x401000+4*0x220;probe.blockWords[0]=14;probe.words[7]=0x8878ba50;probe.words[8]=0x78;
+    gpuCanaryListProbe(probe);
+    const std::uint32_t entry[8]{0x01000101,u32(reinterpret_cast<std::uintptr_t>(third)),thirdWords*4,0,0,0,0,1};
+    try{gpuHang(entry,0,2,6000);}catch(const Restart&){}
+    auto record=readFile("sdmc:/3ds/DuskLight/gpu-hang-01.bin");
+    const auto preg=chunkOf(record,"PREG"),plst=chunkOf(record,"PLST"),pict=chunkOf(record,"PICT"),cmds=chunkOf(record,"CMDS"),
+        cmdr=chunkOf(record,"CMDR"),memv=chunkOf(record,"MEMV"),prob=chunkOf(record,"PROB");
+    // The state as picture 2 began: picture 1's last list, not list 3 or 4.
+    CHECK(preg.size()==0x300*4);CHECK(wordOf(preg,0x11d)==0x222);CHECK(wordOf(preg,0x11c)!=0x333&&wordOf(preg,0x11c)!=0x444);
+    CHECK(wordOf(chunkOf(record,"REGS"),0x11c)==0x444); // the old record: the last list parsed
+    CHECK(chunkOf(record,"PUNI").size()==96*16&&chunkOf(record,"PUNW").size()==96);
+    CHECK(wordOf(plst,0)==1&&wordOf(plst,2)==entry[1]&&wordOf(plst,3)==thirdWords*4);
+    CHECK(pict.size()==thirdWords*4&&!std::memcmp(pict.data(),thirdCopy.data(),pict.size()));
+    CHECK(cmds.size()==thirdWords*4&&!std::memcmp(cmds.data(),thirdCopy.data(),cmds.size()));
+    // RAM view: the stale line shows, the rest is the CPU's.
+    CHECK(cmdr.size()==cmds.size()&&cmdr!=cmds&&!std::memcmp(cmdr.data(),cmds.data(),cmds.size()-16));
+    CHECK(wordOf(memv,0)>=1&&wordOf(memv,3)==0&&wordOf(memv,5)!=wordOf(memv,6));
+    CHECK(invalidates>=1);
+    CHECK(wordOf(prob,0)==0x10f&&wordOf(prob,3)==1&&wordOf(prob,4)==0x401000+4*0x220&&wordOf(prob,5)==14&&wordOf(prob,7+7)==0x8878ba50);
+    const auto history=readFile("sdmc:/3ds/DuskLight/gpu-hangs.txt");
+    CHECK(history.find("held different bytes in 1 of 1 ranges")!=std::string::npos);
+    CHECK(history.find("the PICA did not run a probe list")!=std::string::npos);
+    // The fourth list: both lists of the span, and no probe left from before.
+    staleRam.clear();
+    const std::uint32_t entry2[8]{0x01000101,u32(reinterpret_cast<std::uintptr_t>(fourth)),fourthWords*4,0,0,0,0,1};
+    listProbeValid=false;
+    try{gpuHang(entry2,1,2,6000);}catch(const Restart&){}
+    record=readFile("sdmc:/3ds/DuskLight/gpu-hang-01.bin");
+    const auto plst2=chunkOf(record,"PLST");
+    CHECK(wordOf(plst2,0)==2&&wordOf(plst2,2)==entry[1]&&wordOf(plst2,4)==entry2[1]);
+    CHECK(chunkOf(record,"PICT").size()==(thirdWords+fourthWords)*4);
+    CHECK(chunkOf(record,"PROB").empty());
+    CHECK(wordOf(chunkOf(record,"PREG"),0x11d)==0x222);
+    // A PPF stop refers to the last submitted P3D, not a later queued list.
+    // The early list has a stale line while the focus list is intact.
+    staleRam.push_back({third,std::vector<u32>(4,0)});
+    const std::array<u32,14> transfer{0x01000103,0x1f000000,0x140b4a00,0x019000f0,0x019000f0,0x1000};
+    submittedJobs={std::array<u32,14>{entry[0],entry[1],entry[2]},
+        std::array<u32,14>{entry2[0],entry2[1],entry2[2]},transfer};
+    write(0x11c,0x555);draw(a);submitSpan();
+    GpuListProbe dma{};dma.type=3;dma.helperStarted=dma.tried=true;dma.blocks=1;
+    dma.blockOffset[0]=0x400c00;dma.blockWords[0]=11;dma.words[6]=1;
+    gpuCanaryHangPicture(true,false);
+    gpuCanaryListProbe(dma);
+    try{gpuHang(transfer.data(),2,3,6000);}catch(const Restart&){}
+    const auto stopped=readFile("sdmc:/3ds/DuskLight/gpu-hang-01.bin");
+    const auto ctx=chunkOf(stopped,"GCTX"),dmaProbe=chunkOf(stopped,"PROB"),memory=chunkOf(stopped,"MEMV");
+    CHECK(wordOf(ctx,0)==1&&wordOf(ctx,2)==entry2[1]&&wordOf(ctx,3)==entry2[2]&&wordOf(ctx,6)==2);
+    CHECK(wordOf(chunkOf(stopped,"PLST"),0)==2&&chunkOf(stopped,"PICT").size()==(thirdWords+fourthWords)*4);
+    CHECK(chunkOf(stopped,"PRAM").size()==chunkOf(stopped,"PICT").size()&&chunkOf(stopped,"PRAM")!=chunkOf(stopped,"PICT"));
+    CHECK(wordOf(memory,3)==3&&wordOf(memory,5)!=wordOf(memory,6));
+    CHECK(wordOf(dmaProbe,0)==0x303&&wordOf(dmaProbe,4)==0x400c00&&wordOf(dmaProbe,13)==1);
+    const auto skip=readFile("sdmc:/3ds/DuskLight/gpu-skip.txt");
+    CHECK(skip.find("measurement-stop type=3")!=std::string::npos&&skip.find("transfer-stop")==std::string::npos);
+    gpuCanaryHangPicture(false,true);
+    try{gpuHang(transfer.data(),2,3,6000);}catch(const Restart&){}
+    CHECK(readFile("sdmc:/3ds/DuskLight/gpu-skip.txt").find("transfer-stop type=3")!=std::string::npos);
+    std::printf("hang-span-record: lists %u+%u words, memory ranges %u, invalidates %u\n",thirdWords,fourthWords,wordOf(memv,0),invalidates);
+    return failures;
+}
+// The automatic test asks before the guard starts whether the last start
+// ended on a GPU stop (it must not retry that zone), and may ask again later.
+int previousStop(){
+    durableReplaceText("/3ds/DuskLight/gpu-session.txt","ended (GPU hang recorded)\n");
+    CHECK(gpuCanaryPreviousStartStoppedGpu());
+    initializeGpuCanary();
+    CHECK(gpuCanaryPreviousStartStoppedGpu());CHECK(gpuCanaryPreviousEnd()==GpuPreviousEnd::gpuStop);
+    previousLoaded=false;
+    durableReplaceText("/3ds/DuskLight/gpu-journal.txt","idle\n");
+    for(const char* text:{"ended\n","ended fatal: Original font pane allocation failed\n","running frame=900 stage=F_SP117\n"}){
+        durableReplaceText("/3ds/DuskLight/gpu-session.txt",text);CHECK(!gpuCanaryPreviousStartStoppedGpu());
+    }
+    durableReplaceText("/3ds/DuskLight/gpu-journal.txt","running sig=0000abcd fmt=12345678 program=2\n");
+    CHECK(gpuCanaryPreviousStartStoppedGpu()); // froze on a draw that ran alone
+    std::printf("previous-stop: checked\n");
+    return failures;
+}
 int journalLearn(){
     durableReplaceText("/3ds/DuskLight/gpu-journal.txt","running sig=0000abcd fmt=12345678 program=2 code=00000000 projected=0 draw=5\nsig=0000abcd\n");
     initializeGpuCanary();
@@ -672,8 +847,18 @@ int watchdogOnly(){
     CHECK(reportLog.find("known-good table")==std::string::npos);
     events.clear();
     auto a=stateA();
-    draw(a);draw(a);a[0].second^=1;draw(a);
+    draw(a);
+    const char* control="sdmc:/3ds/DuskLight/gpu-canary-packets-off.txt";
+    std::ofstream(control)<<"1\n";
+    CHECK(!gpuCanaryReadPacketControl());draw(a);
+    CHECK(std::remove(control)==0);CHECK(gpuCanaryReadPacketControl());
+    a[0].second^=1;draw(a);
     CHECK(completes==0);CHECK(counters.canaries==0);CHECK(counters.draws==3);
+    CHECK(guard.signatures==0);
+    reference::markSignatureRegisters();
+    reference::parse(cmdBase,0,cmdOffset);
+    CHECK(shadow==reference::shadow);
+    CHECK(currentSignature()==reference::signature());
     CHECK(countOf("journal running")==0);
     CHECK(readFile("sdmc:/3ds/DuskLight/gpu-verified.bin").empty());
     std::printf("watchdog-only: %llu draws, %llu canaries, %d completes\n",static_cast<unsigned long long>(counters.draws),
@@ -683,6 +868,8 @@ int watchdogOnly(){
 int main(int argc,char** argv){
     const std::string name=argc>1?argv[1]:"";
     if(name=="watchdog-only")return watchdogOnly();
+    if(name=="hang-span-record")return hangSpanRecord();
+    if(name=="previous-stop")return previousStop();
     // Every other case tests the canaries, opt-in since Alpha 11.
     std::ofstream("sdmc:/3ds/DuskLight/gpu-canary-on.txt")<<"1\n";
     if(name=="parse-equivalence")return parseEquivalence(argc,argv);
@@ -697,4 +884,7 @@ int main(int argc,char** argv){
     if(name=="font-oom-session")return fontOomSessionCase();
     if(name=="benchmark")return benchmark(argc,argv);
     std::printf("unknown case %s\n",name.c_str());return 2;
+}
+const void* testPointer(std::uint32_t address){
+    return reinterpret_cast<const void*>((reinterpret_cast<std::uintptr_t>(arena.data())&~std::uintptr_t(0xffffffffu))|address);
 }

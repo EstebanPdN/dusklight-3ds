@@ -295,6 +295,54 @@ static void compareCases(std::uint32_t& seed){
     std::printf("PASS compare operations: %u of %u random materials planned, %u through the gain mask, exact against GX "
                 "(%u soft: %u components one level above the threshold; %u more with an unsupported form in a dead stage)\n",accepted,attempts,lowered,soft,edges,deadForms);
 }
+static void saturatedTextureMaskCases(std::uint32_t& seed) {
+    auto state = baseline();
+    state.stageCount = 4;
+    state.colors[1] = {0, 0, 0, 255};
+    state.konst[0] = {0, 0, 0, 255};
+    state.konst[1] = {255, 255, 255, 255};
+
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& stage = state.stages[i];
+        stage.texture = stage.coordinate = i;
+        stage.color = {14, 8, 10, 2};
+        stage.colorOp = {0, 0, 2, 1, std::uint8_t(3 - i)};
+        stage.alpha = {7, 5, 4, 7};
+    }
+    auto& mask = state.stages[2];
+    mask.texture = mask.coordinate = 2;
+    mask.color = {8, 14, 12, 15};
+    mask.konstColor = 29;
+    mask.colorOp = {8, 3, 0, 1, 0};
+    mask.alpha = {7, 7, 7, 0};
+    auto& mix = state.stages[3];
+    mix.color = {6, 4, 0, 15};
+    mix.alpha = {5, 7, 7, 7};
+    mix.textureEnabled = false;
+
+    PicaMaterialPlan closed, open;
+    assert(planPicaMaterial(state, closed) && closed.textureCount == 1 &&
+           closed.textures[0] == (MaterialTextureBinding{0, 0}));
+    state.konst[1][3] = 254;
+    assert(planPicaMaterial(state, open) && open.textureCount == 3);
+    state.konst[1][3] = 255;
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        Samples samples{};
+        for (auto& value : samples.raster) value = double(randomWord(seed) & 255) / 255;
+        for (auto& map : samples.texture)
+            for (auto& uv : map)
+                for (auto& value : uv) value = double(randomWord(seed) & 255) / 255;
+        samples.texture[2][2][0] = double(byte) / 255;
+        assert(toBytes(gxEvaluate(state, samples)) == toBytes(picaEvaluate(closed, samples)));
+        if (byte < 255) assert(picaBytes(open, samples) == picaBytes(closed, samples));
+    }
+    // The same mask texture remains live if the material copies its alpha.
+    mask.alpha = {4, 7, 7, 7};
+    mix.alpha = {0, 7, 7, 7};
+    assert(planPicaMaterial(state, closed) && closed.textureCount == 2);
+    compare(state, closed, 1024);
+    std::puts("PASS saturated texture mask: threshold boundary, retained alpha, all 256 mask bytes");
+}
 // The soft compare is used only where it frees the sixth stage, for literal
 // C and D that saturate from two levels up, under the quantized policy.
 static void softCompareCases(std::uint32_t& seed){
@@ -870,6 +918,10 @@ static void operationRuleCases(std::uint32_t& seed){
         "6 4 0 15 0 0 0 0 0 5 7 7 7 0 0 0 0 0 0 0 0 0 0 0 12 28";
     {
         auto s=surveyMaterial(threeLive);
+        assert(operationRulesOnly(s,MaterialPolicy::exactConstants,p,&why)==1&&p.textureCount==1);
+        sweep(s,p,3);
+        // Keep the compare live to exercise buffer capture at the threshold.
+        s.konst[1][3]=254;
         for(auto policy:{MaterialPolicy::exactConstants,MaterialPolicy::quantizedConstants}){
             assert(operationRulesOnly(s,policy,p,&why)==1&&why==MaterialOperationReason::scaledRegister);
             assert((p.lowering&MaterialLowering::registerLiveness)&&(p.lowering&MaterialLowering::compare)&&p.stageCount==6&&p.bufferUpdateRgb);
@@ -961,7 +1013,47 @@ static void registerChainCases(){
     }
     std::puts("PASS register chain: F_SP104 spring floor (K1R fog density) exact in four stages, C0/K0 variants, three-step chain with PREV/APREV reads, broken chains refused");
 }
+static void checkWrappedWaterAlpha() {
+    auto water=baseline();
+    water.stageCount=2;
+    auto& a=water.stages[0];
+    auto& b=water.stages[1];
+    a.color={15,10,12,15}; a.alpha={7,5,4,7};
+    b.color={15,4,0,2}; b.alpha={7,0,4,6};
+    a.colorOp.clamp=a.alphaOp.clamp=b.colorOp.clamp=b.alphaOp.clamp=0;
+    b.texture=1; b.coordinate=1; b.konstAlpha=2;
+    water.colors[1]={0,0,0,0};
+    water.colors[2]={137,110,91,200};
+    PicaMaterialPlan wrapped, plain;
+    assert(planPicaMaterial(water,wrapped,nullptr,MaterialPolicy::quantizedConstants) && wrapped.stageCount==6);
+    b.alpha[3]=7; b.alphaOp.clamp=1;
+    assert(planPicaMaterial(water,plain,nullptr,MaterialPolicy::quantizedConstants));
+    Samples sample{};
+    sample.raster={.4,.6,.8,1};
+    sample.texture[0][0]={0,0,0,1};
+    for (unsigned alpha=0;alpha<256;++alpha) {
+        sample.texture[1][1][3]=alpha/255.0;
+        auto expected=picaBytes(plain,sample);
+        expected[3]=(expected[3]+191)&255;
+        assert(picaBytes(wrapped,sample)==expected);
+    }
+    VertexFogPlan fog{};fog.enabled=true;fog.color={31,93,157,255};
+    const auto beforeFog=wrapped;
+    assert(appendVertexFog(wrapped,fog) && wrapped.stageCount==6 && wrapped.textureCount==3);
+    // Use a primary fog factor to exercise the same fusion in the byte evaluator.
+    auto fused=beforeFog;
+    assert(appendVertexFog(fused,fog,true));
+    for(unsigned a=0;a<256;++a) {
+        sample.raster[3]=a/255.0;
+        auto expected=picaBytes(beforeFog,sample);
+        for(unsigned c=0;c<3;++c)expected[c]=(fog.color[c]*int(a)+expected[c]*int(255-a))/255;
+        assert(picaBytes(fused,sample)==expected);
+    }
+    std::puts("PASS Zora water highlight: 256 wrapped alpha values with RGB preserved");
+}
+
 int main(){
+    checkWrappedWaterAlpha();
     additiveTextureSplitCases();
     registerChainCases();
     fullRasterCases();
@@ -1493,6 +1585,7 @@ int main(){
     assert(!routeProjectiveTexture(multiple,(1u<<4)|(1u<<1))&&multiple.textures==original.textures&&!multiple.projectiveTexture0);
     assert(routeProjectiveTexture(multiple,1u<<7)&&!multiple.projectiveTexture0&&multiple.textures==original.textures);
     compareCases(seed);
+    saturatedTextureMaskCases(seed);
     softCompareCases(seed);
     loweringBitCases(seed);
     minimapIconCases(seed);

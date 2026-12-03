@@ -73,5 +73,6 @@ FramebufferHandle platformCreateFramebuffer(unsigned,unsigned){return nullptr;}
 bool platformBindFramebuffer(FramebufferHandle handle){return handle!=nullptr;}
 bool platformClearFramebuffer(FramebufferHandle handle,std::uint32_t,std::uint32_t){return handle!=nullptr;}
 bool platformReadFramebufferColor(FramebufferHandle handle,std::span<const std::byte>& out){assert(!drawPending);out=colorPixels;return handle&&!out.empty();}
+bool platformReadFramebufferColorView(FramebufferHandle,std::span<const std::byte>& out){out={};return false;}
 bool platformReadFramebufferDepthImage(FramebufferHandle handle,std::span<const std::byte>& out){out=depthPixels;return handle&&!out.empty();}
 }

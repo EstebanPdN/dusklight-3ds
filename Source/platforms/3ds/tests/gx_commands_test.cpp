@@ -357,6 +357,52 @@ static void bpReplayTests(CommandMemory& memory){
     puts("PASS BP replay: mask consumption, validity-only writes, TEV latch and repeated TLUT trigger");
 }
 
+static void materialInputTests(CommandMemory& memory){
+    setCompiledLists(true,false);
+    CommandProcessor original(memory),native(memory);
+    std::memcpy(&native.mirrorRegisters(),&original.registers(),sizeof(CommandRegisters));
+    CommandProcessor::MaterialInputs inputs{};
+    unsigned samples=0;
+    auto compare=[&](std::span<const u8> list,unsigned capacity,bool masked){
+        original.reset();native.reset();native.useMaterialInputs(&inputs);
+        std::array<u32,192> left{},right{};
+        original.attachBankLog({left.data(),capacity});native.attachBankLog({right.data(),capacity});
+        for(auto* p:{&original,&native}){
+            assert(p->writeBp(0xe2,0x800013));
+            if(masked)assert(p->writeBp(0xfe,0x0003ff));
+        }
+        const bool a=original.executeList(list,true,true),b=native.executeList(list,true,true);
+        assert(a==b&&original.error()==native.error()&&original.errorOffset()==native.errorOffset());
+        assert(!std::memcmp(&original.registers(),&native.registers(),sizeof(CommandRegisters)));
+        assert(original.statistics().commands==native.statistics().commands);
+        const auto& x=original.bankStores();const auto& y=native.bankStores();
+        assert(x.used==y.used&&x.lost==y.lost&&x.grewValid==y.grewValid&&x.dirtySlots==y.dirtySlots&&x.tlutsChanged==y.tlutsChanged);
+        assert(left==right);++samples;
+    };
+    std::vector<u8> list;
+    constexpr u8 regs[]{0xe2,0xe3,0xe3,0xe3,0xe4,0xe5,0xe5,0xe5,0xe6,0xe7,0xe7,0xe7,
+                        0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7};
+    for(unsigned i=0;i<20;++i)list.insert(list.end(),{GX_LOAD_BP_REG,regs[i],u8(i>=12?0x80:0),3,regs[i]});
+    for(unsigned slot:{0u,7u}){
+        for(auto [off,count]:{std::pair{10u,3u},{4u,6u},{3u,1u},{13u,3u}}){
+            unsigned address=0x600+16*slot+off;
+            list.insert(list.end(),{GX_LOAD_XF_REG,0,u8(count-1),u8(address>>8),u8(address)});
+            for(unsigned n=0;n<count;++n)list.insert(list.end(),{0x82,0,u8(n),u8(off)});
+        }
+    }
+    compare(list,192,false);
+    compare(list,7,false);
+    assert(inputs.lightRuns==4&&inputs.lightHits==2&&inputs.colorRuns==2&&inputs.colorHits==1);
+    compare(list,192,true); // a pending BP mask sends the complete list through the interpreter
+    assert(inputs.colorRuns==2&&inputs.lightRuns==4);
+    list[14]^=2; // same register, distinct repeated BG value
+    list[100+55+4]^=1; // valid XF write to a neighbouring direction register
+    compare(list,192,false);
+    assert(inputs.colorRuns==2&&inputs.lightRuns==5);
+    for(size_t size=1;size<list.size();++size)compare(std::span(list).first(size),31,false);
+    std::printf("PASS %u material input comparisons including warm light and TEV groups, changed commands, truncation, full bank and exact worker stores\n",samples);
+}
+
 // Display list templates (executeList) against the interpreter (execute):
 // lists rewritten in place, with new values only (the template stays) or a
 // new structure (it is built again), with commands a template does not take
@@ -383,14 +429,18 @@ static void sameFast(const CommandProcessor& a,const CommandProcessor& c){
     assert(x.used==y.used&&x.lost==y.lost&&x.grewValid==y.grewValid&&!std::memcmp(x.words,y.words,x.used*sizeof(std::uint32_t)));
 }
 static void templateTests(CommandMemory& memory){
-    CommandProcessor a(memory),b(memory),c(memory);
-    static std::uint32_t logA[8192],logC[8192];
-    a.attachBankLog(logA);c.attachBankLog(logC);
+    // d: paintCalls, every list through runListDirect (one pass over its
+    // bytes, the interpreter from the first command it does not take).
+    CommandProcessor a(memory),b(memory),c(memory),d(memory);
+    // d's log is compared with b's (the interpreter's): in verify mode a and c
+    // log the template run and the interpreter's run, d logs one run.
+    static std::uint32_t logA[8192],logB[8192],logC[8192],logD[8192];
+    a.attachBankLog(logA);b.attachBankLog(logB);c.attachBankLog(logC);d.attachBankLog(logD);
     std::uint32_t seed=0x2545f491u;auto next=[&]{seed=seed*1664525u+1013904223u;return seed>>8;};
     alignas(32) static u8 arrays[1024];for(unsigned i=0;i<sizeof(arrays);++i)arrays[i]=u8(i*13+5);
     MemoryHandle handle;assert(memory.add({arrays,sizeof(arrays)},handle));
     for(unsigned slot=12;slot<16;++slot)assert(a.bindArray(slot,arrays,sizeof(arrays),16,false)&&b.bindArray(slot,arrays,sizeof(arrays),16,false)&&
-                                               c.bindArray(slot,arrays,sizeof(arrays),16,false));
+                                               c.bindArray(slot,arrays,sizeof(arrays),16,false)&&d.bindArray(slot,arrays,sizeof(arrays),16,false));
     const u8 cps[]{0x30,0x40,0x50,0x60,0x70,0x73,0x77,0x80,0x85,0x90,0x97,0xb0,0xb5,0xbf};
     constexpr unsigned lists=6,capacity=512;
     alignas(32) static u8 storage[lists][capacity];static unsigned sizes[lists];
@@ -436,20 +486,57 @@ static void templateTests(CommandMemory& memory){
         const unsigned which=next()%lists;
         const unsigned change=next()%10;
         if(change<6)revalue(storage[which],sizes[which]);else if(change==6)rebuild(which);
-        if(next()%50==0){const u32 mask=next()&0xffffff;assert(a.writeBp(0xfe,mask)&&b.writeBp(0xfe,mask)&&c.writeBp(0xfe,mask));}
+        if(next()%50==0){const u32 mask=next()&0xffffff;assert(a.writeBp(0xfe,mask)&&b.writeBp(0xfe,mask)&&c.writeBp(0xfe,mask)&&d.writeBp(0xfe,mask));}
         const std::span<const u8> list{storage[which],sizes[which]};
-        a.restartBankLog();c.restartBankLog();
+        a.restartBankLog();b.restartBankLog();c.restartBankLog();d.restartBankLog();
         assert(a.executeList(list));assert(b.execute(list));memo::same(a,b);
         assert(c.executeList(list,true));sameFast(a,c);
+        assert(d.executeList(list,n%2==0,true));sameFast(b,d);
         if(n==30000)setCompiledLists(true,true); // the rest with verification
     }
     std::uint64_t h1,c1,i1,m1;compiledListStatistics(h1,c1,i1,m1);
     assert(h1>h0&&c1>c0&&i1>i0&&m1==m0);
     std::uint64_t fast,held,heldBad;paintListStatistics(fast,held,heldBad);assert(fast>0);
+    std::uint64_t walks,tails,walkBad;paintCallStatistics(walks,tails,walkBad);assert(walks>0&&tails>0&&walkBad==0);
     setCompiledLists(true,false);
     std::printf("templates: %llu replays, %llu built, %llu interpreted, 0 mismatches; %llu fast replays equal to the template's, bank log included\n",
         static_cast<unsigned long long>(h1-h0),static_cast<unsigned long long>(c1-c0),static_cast<unsigned long long>(i1-i0),
         static_cast<unsigned long long>(fast));
+    std::printf("paintCalls: %llu direct runs (%llu handed a tail to the interpreter) equal to the interpreter's, bank log included; verify mode 0 mismatches\n",
+        static_cast<unsigned long long>(walks),static_cast<unsigned long long>(tails));
+}
+// paintCalls: a malformed list fails in runListDirect where and as it fails
+// in execute(): the same error, offset, bank and command count. Each case is
+// a few good commands, then one that is cut short or refused, then more.
+static void directErrorTests(CommandMemory& memory){
+    alignas(32) static u8 l[64];
+    auto put32=[](u8* at,u32 v){at[0]=u8(v>>24);at[1]=u8(v>>16);at[2]=u8(v>>8);at[3]=u8(v);};
+    auto prefix=[&]{
+        std::memset(l,0,sizeof(l));
+        l[0]=GX_LOAD_BP_REG;put32(l+1,0x28000123);l[5]=GX_LOAD_CP_REG;l[6]=0x70;put32(l+7,0x41);l[11]=GX_NOP;
+        return 12u;
+    };
+    unsigned cases=0;
+    for(unsigned which=0;which<6;++which){
+        unsigned at=prefix();
+        switch(which){
+        case 0:l[at]=GX_LOAD_BP_REG;put32(l+at+1,0x52000001);at+=5;break;  // a copy trigger: refused
+        case 1:l[at]=GX_LOAD_CP_REG;l[at+1]=0x20;at+=6;break;             // a CP register applyCp refuses
+        case 2:l[at]=GX_LOAD_XF_REG;put32(l+at+1,0x00011060);at+=13;break; // XF past the bank
+        case 3:l[at]=GX_AURORA;l[at+1]=u8((GX_AURORA_LOAD_ARRAYBASE+2)>>8);l[at+2]=u8(GX_AURORA_LOAD_ARRAYBASE+2);
+               put32(l+at+7,0x1000);put32(l+at+11,64);at+=16;break;        // an array nobody registered
+        case 4:l[at]=0x07;at+=1;break;                                    // an unknown opcode
+        default:at=sizeof(l)-3;l[at]=GX_LOAD_XF_REG;l[at+1]=0;at+=3;break;// cut short at the end
+        }
+        const std::size_t size=which==5?sizeof(l):(at+31)/32*32;
+        CommandProcessor a(memory),d(memory);
+        const std::span<const u8> list{l,size};
+        const bool ranA=a.execute(list),ranD=d.executeList(list,true,true);
+        assert(!ranA&&!ranD&&a.error()==d.error()&&a.errorOffset()==d.errorOffset());
+        assert(!std::memcmp(&a.registers(),&d.registers(),sizeof(CommandRegisters))&&a.statistics().commands==d.statistics().commands);
+        ++cases;
+    }
+    std::printf("paintCalls: %u malformed lists fail as in the interpreter (error, offset, bank, count)\n",cases);
 }
 // packetPaint: a J3D vertex setup list (J3DShape::makeVcdVatCmd's encoders)
 // is held only when running it would leave the processor as it is. Held or
@@ -524,6 +611,97 @@ static void heldListTests(CommandMemory& memory){
     std::uint64_t f1,h1,m1;paintListStatistics(f1,h1,m1);assert(h1-h0==5&&m1==m0);
     assert(memory.remove(handle)&&memory.remove(normalHandle)&&memory.remove(uvHandle));
     puts("PASS held vertex setup lists: held only when running them changes nothing; bank, bindings, counts and normal aliases equal to running them");
+}
+// paintMemo: a vertex setup list taken from its memo (runSetupList) against
+// the same list run as before (executeList with the packetPaint run): after
+// every step the two processors are equal (bank, hash, epochs, bindings,
+// bank log, command count), through typed writes between the lists, lists
+// rewritten in place, a registry change, a live array that ends (the epoch
+// moves: the memo refuses and the old path's failure is kept) and the
+// verify mode.
+static void setupMemoTests(CommandMemory& memory){
+    alignas(32) static u8 positions[960],normals[480],texcoords[240],other[480];
+    static u8 liveArray[64];
+    static bool alive=true;
+    static const auto live=+[](std::uint64_t address,u32 size){
+        const auto at=reinterpret_cast<std::uintptr_t>(liveArray);return alive&&address>=at&&address+size<=at+sizeof(liveArray);};
+    static std::uint32_t epoch=1;
+    MemoryHandle positionHandle,normalHandle,uvHandle,otherHandle;
+    assert(memory.add({positions,sizeof(positions)},positionHandle)&&memory.add({normals,sizeof(normals)},normalHandle)&&
+           memory.add({texcoords,sizeof(texcoords)},uvHandle)&&memory.add({other,sizeof(other)},otherHandle));
+    alignas(32) static u8 lists[4][0x180];
+    auto build=[&](unsigned which,unsigned variant){
+        u8* list=lists[which];std::memset(list,0,0x180);
+        GDLObj gd;GDInitGDLObj(&gd,list,0x180);GDSetCurrent(&gd);
+        const GXVtxDescList plain[]{{GX_VA_POS,GX_INDEX16},{GX_VA_NRM,GX_INDEX16},{GX_VA_TEX0,GX_INDEX16},{GX_VA_NULL,GX_NONE}};
+        const GXVtxDescList colored[]{{GX_VA_POS,GX_INDEX16},{GX_VA_NRM,GX_INDEX16},{GX_VA_CLR0,GX_DIRECT},{GX_VA_TEX0,GX_INDEX16},
+                                      {GX_VA_NULL,GX_NONE}};
+        GDSetVtxDescv(variant&1?colored:plain);
+        const void* uv=variant&2?static_cast<const void*>(liveArray):static_cast<const void*>(texcoords);
+        for(unsigned i=0;i<12;++i){
+            const auto attr=GXAttr(GX_VA_POS+i);
+            if(i==0)GDSetArraySized(attr,positions,sizeof(positions),12,true);
+            else if(i==1)GDSetArraySized(attr,variant&4?other:normals,variant&4?sizeof(other):sizeof(normals),6,true);
+            else if(i==4)GDSetArraySized(attr,const_cast<void*>(uv),uv==liveArray?sizeof(liveArray):sizeof(texcoords),4,true);
+            else GDSetArraySized(attr,nullptr,0,0,true);
+        }
+        const GXVtxAttrFmtList formats[]{{GX_VA_POS,GX_POS_XYZ,GX_F32,0},{GX_VA_NRM,GX_NRM_XYZ,GX_S16,u8(variant&8?13:14)},
+                                         {GX_VA_TEX0,GX_TEX_ST,GX_S16,8},{GX_VA_NULL,GX_POS_XY,GX_U8,0}};
+        GDSetVtxAttrFmtv(GX_VTXFMT0,formats);GDPadCurr32();GDSetCurrent(nullptr);
+        return std::span<const u8>(list,0x180);
+    };
+    CommandProcessor memoed(memory),reference(memory);
+    static std::uint32_t logMemo[16384],logReference[16384];
+    memoed.attachBankLog(logMemo);reference.attachBankLog(logReference);
+    memoed.setLiveArrayResolver(live);reference.setLiveArrayResolver(live);memoed.setLiveArrayEpoch(&epoch);
+    // Both take a list; the memo may refuse (-1), then it runs as before.
+    auto both=[&](std::span<const u8> l,bool expectTaken){
+        memoed.restartBankLog();reference.restartBankLog();
+        const int taken=memoed.runSetupList(l);
+        if(expectTaken)assert(taken>=0);
+        const bool memoRan=taken>=0||memoed.executeList(l,true);
+        const bool referenceRan=reference.executeList(l,true);
+        assert(memoRan==referenceRan);
+        sameFast(memoed,reference);
+        return taken;
+    };
+    const auto s0=setupMemoStatistics();
+    for(unsigned i=0;i<4;++i)build(i,i);
+    both(lists[0],true);
+    assert(both(lists[0],true)==0); // the same list again: held
+    std::uint32_t seed=0x7f4a7c15u;auto next=[&]{seed=seed*1664525u+1013904223u;return seed>>8;};
+    for(unsigned n=0;n<40000;++n){
+        const unsigned action=next()%16;
+        if(action<9)both(lists[next()%4],true);
+        else if(action==9)build(next()%4,next()%16); // rewritten in place
+        else if(action==10){const unsigned slot=12+next()%4;assert(memoed.bindArray(slot,positions,96,48,true)&&reference.bindArray(slot,positions,96,48,true));}
+        else if(action==11){const unsigned a=next()%4==0?GX_VA_NBT:GX_VA_POS;
+            assert(memoed.setDescriptor(a,GX_INDEX16)&&reference.setDescriptor(a,GX_INDEX16));}
+        else if(action==12){const u32 v=next();assert(memoed.writeCp(0x70,v)&&reference.writeCp(0x70,v));}
+        else if(action==13){assert(memoed.bindArray(4,texcoords,sizeof(texcoords),4,true)&&reference.bindArray(4,texcoords,sizeof(texcoords),4,true));}
+        else if(action==14){++epoch;} // some heap freed: live bindings are proved again
+        else{
+            // The registry changes: an array leaves it and comes back (another handle).
+            assert(memory.remove(normalHandle)&&memory.add({normals,sizeof(normals)},normalHandle));
+        }
+        sameFast(memoed,reference);
+        if(n==20000)setCompiledLists(true,true); // the rest also with the verify mode
+    }
+    setCompiledLists(true,false);
+    // A live array that ended (the heap epoch moved): the memo refuses, the
+    // old path fails as it always did.
+    build(3,2);both(lists[3],true);
+    alive=false;++epoch;
+    assert(memoed.runSetupList(lists[3])<0);
+    alive=true;
+    // Not a vertex setup list (a BP load): never taken.
+    alignas(32) u8 withBp[32]{};withBp[0]=GX_LOAD_BP_REG;withBp[1]=0x28;assert(memoed.runSetupList(withBp)<0);
+    const auto s1=setupMemoStatistics();
+    assert(s1.mismatches==s0.mismatches&&s1.held>s0.held&&s1.ran>s0.ran&&s1.built>s0.built);
+    assert(memory.remove(positionHandle)&&memory.remove(normalHandle)&&memory.remove(uvHandle)&&memory.remove(otherHandle));
+    std::printf("PASS vertex setup memos: %llu held, %llu ran, %llu built, %llu refused, 0 mismatches; bank, bindings, log and counts equal to running the lists\n",
+        static_cast<unsigned long long>(s1.held-s0.held),static_cast<unsigned long long>(s1.ran-s0.ran),
+        static_cast<unsigned long long>(s1.built-s0.built),static_cast<unsigned long long>(s1.refused-s0.refused));
 }
 // packetPaint: J3DCurrentMtx::load's bytes (CP 0x30, CP 0x40, XF 0x1018-0x1019)
 // executed, against the typed writes duskNativeLoadCurrentMtx makes instead:
@@ -832,8 +1010,9 @@ int main(){
     GDSetCurrent(nullptr);
     maskedWriteTests(memory);
     stateHashTests(memory);
-    {CommandMemory templateMemory;bpReplayTests(templateMemory);templateTests(templateMemory);}
+    {CommandMemory templateMemory;bpReplayTests(templateMemory);templateTests(templateMemory);directErrorTests(templateMemory);materialInputTests(templateMemory);}
     {CommandMemory heldMemory;heldListTests(heldMemory);currentMatrixTests(heldMemory);}
+    {CommandMemory setupMemory;setupMemoTests(setupMemory);}
     materialMemoTests(memory);
     puts("PASS: original GD-to-command execution, CP/VAT caching, registered arrays, generation expiry, BP mask, indexed XF, all UV formats and draw decoding");
 }

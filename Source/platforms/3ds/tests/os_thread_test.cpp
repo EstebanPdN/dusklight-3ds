@@ -137,6 +137,68 @@ void returningIOCommand(void* value) {
     // Return normally after real foreign I/O. Original PendingCommand cleanup
     // must free through its actual heap/mutex before the next OS wait cancels.
 }
+// As JKRDvdAramRipper::loadToAram on the console: an object of the worker's own
+// frame, its mutex held across the wait in which the worker is cancelled. The
+// unwind destroys the object; its destructor stands for what the reuse of that
+// stack memory did there (Alpha 21: "Corrupt native thread mutex ownership").
+struct StackFile {
+    OSMutex lock;
+    StackFile() { OSInitMutex(&lock); }
+    ~StackFile() { OSInitMutex(&lock); }
+};
+void* stackMutexEntry(void* argument) {
+    auto& work = *static_cast<Work*>(argument);
+    StackFile file;
+    OSLockMutex(&file.lock);
+    if (work.condition) {
+        // The same through a condition wait, which gives the mutex up itself.
+        ++work.calls;
+        for (;;) OSWaitCond(&work.cond, &file.lock);
+    }
+    ++work.calls;
+    OSReceiveMessage(&work.queue, nullptr, OS_MESSAGE_BLOCK);
+    OSUnlockMutex(&file.lock);
+    return argument;
+}
+// A worker that serves another (the JKR stream thread) and the worker that
+// asks it (the DVD thread) with an object of its own stack. The service is
+// inside foreign I/O (an SD read) when the exit barrier starts.
+struct Request {
+    std::atomic<bool>* gone;
+    explicit Request(std::atomic<bool>* gone) : gone(gone) {}
+    ~Request() { gone->store(true); }
+};
+struct Service {
+    Work work;
+    std::mutex lock;
+    std::condition_variable changed;
+    std::atomic<bool> entered{}, usedDestroyedRequest{};
+    bool released{};
+};
+void* serviceEntry(void* argument) {
+    auto& service = *static_cast<Service*>(argument);
+    for (;;) {
+        OSMessage message;
+        if (!OSReceiveMessage(&service.work.queue, &message, OS_MESSAGE_BLOCK)) return argument;
+        auto* gone = static_cast<Request*>(message)->gone;
+        {
+            std::unique_lock guard(service.lock);
+            service.entered = true;
+            service.changed.wait(guard, [&] { return service.released; });
+        }
+        // The read is over: the service goes on with the asker's object.
+        if (gone->load()) service.usedDestroyedRequest = true;
+        ++service.work.calls;
+    }
+}
+struct Asker { Work work; Service* service; std::atomic<bool>* gone; };
+void* askerEntry(void* argument) {
+    auto& asker = *static_cast<Asker*>(argument);
+    Request request{asker.gone};
+    assert(OSSendMessage(&asker.service->work.queue, &request, OS_MESSAGE_BLOCK));
+    OSReceiveMessage(&asker.work.queue, nullptr, OS_MESSAGE_BLOCK); // the answer that an exit never sends
+    return argument;
+}
 struct JoinWork { OSThread* child; std::atomic<bool> entered{}; };
 void* joining(void* value) {
     auto& work = *static_cast<JoinWork*>(value);
@@ -390,6 +452,13 @@ int main() {
     OSCancelThread(&blockedRecord); // Exit while contending for another owner's lock.
     assert(blockedWork.unwound == 1 && !blockedWork.locked && blockedWork.lock.thread == main);
     OSUnlockMutex(&blockedWork.lock);
+    for (unsigned kind = 0; kind < 2; ++kind) {
+        OSThread stackRecord{}; Work stackWork{}; init(stackWork); stackWork.condition = kind == 1;
+        assert(OSCreateThread(&stackRecord, stackMutexEntry, &stackWork, nullptr, 4096, 16, 0));
+        OSResumeThread(&stackRecord); eventually([&] { return stackWork.calls.load() == 1; });
+        OSCancelThread(&stackRecord); // The mutex goes before the unwind destroys the object that holds it.
+        assert(OSIsThreadTerminated(&stackRecord) && threadStats().workers == 0);
+    }
     for (unsigned i = 0; i < 8; ++i) {
         auto* poisoned = heap->alloc(sizeof(OriginalWorker), 8);
         assert(poisoned); std::memset(poisoned, 0xa5, sizeof(OriginalWorker)); heap->free(poisoned);
@@ -443,12 +512,33 @@ int main() {
     auto* task = JKR_NEW_ARGS(heap, 0) JASTaskThread(16, 4, 4096); assert(task);
     task->resume(); assert(task->sendCmdMsg(returningIOCommand, &io));
     eventually([&] { return io.entered.load(); });
+    // Made after the task thread, the service before the worker that asks it:
+    // the order in which the barrier must stop them.
+    std::atomic<bool> requestGone{};
+    OSThread serviceRecord{}, askerRecord{}, stackRecord{};
+    Service service{}; init(service.work);
+    Asker asker{{}, &service, &requestGone}; init(asker.work);
+    Work stackWork{}; init(stackWork);
+    assert(OSCreateThread(&serviceRecord, serviceEntry, &service, nullptr, 4096, 16, 0));
+    assert(OSCreateThread(&askerRecord, askerEntry, &asker, nullptr, 4096, 16, 0));
+    assert(OSCreateThread(&stackRecord, stackMutexEntry, &stackWork, nullptr, 4096, 16, 0));
+    OSResumeThread(&serviceRecord); OSResumeThread(&askerRecord); OSResumeThread(&stackRecord);
+    eventually([&] { return service.entered.load() && stackWork.calls.load() == 1; });
     const auto incomplete = shutdownWorkers(60000000);
-    assert(incomplete.status == WorkerShutdownStatus::timedOut && incomplete.remaining.workers == 1);
-    assert(incomplete.remaining.stackBytes && threadStats().workers == 1);
+    // The oldest worker is still inside its I/O: none of the younger ones was touched.
+    assert(incomplete.status == WorkerShutdownStatus::timedOut && incomplete.remaining.workers == 4);
+    assert(incomplete.remaining.stackBytes && threadStats().workers == 4 && !requestGone);
     { std::lock_guard guard(io.lock); io.released = true; io.changed.notify_all(); }
+    // The service's read ends while the barrier is already waiting for it.
+    std::thread reader([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::lock_guard guard(service.lock); service.released = true; service.changed.notify_all();
+    });
     const auto stopped = shutdownWorkers();
+    reader.join();
     assert(stopped.status == WorkerShutdownStatus::complete && !stopped.remaining.workers && !stopped.remaining.stackBytes && !stopped.remaining.waitingQueues);
+    // The asker unwound its request only after the service had left it.
+    assert(service.work.calls == 1 && !service.usedDestroyedRequest && requestGone);
     JKR_DELETE(task);
     assert(JASKernel::getSystemHeap()->getFreeSize() == commandFree);
     assert(shutdownWorkers(0).status == WorkerShutdownStatus::complete);
@@ -457,5 +547,5 @@ int main() {
     assert(kernelStats().free == before.free && kernelStats().healthy);
     assert(OSGetCurrentThread() == main && OSGetThreadSpecific(1) == heap);
     assert(threadStats().workers == 0 && !threadStats().stackBytes);
-    std::puts("PASS: actual host workers, original TLS, suspended start/nesting, full-width join/exit, cancellation/cleanup, predicate wake races, bounded capacity/stacks, original JKR destruction and real JAS command copy/pause/cancellation/heap restoration");
+    std::puts("PASS: actual host workers, original TLS, suspended start/nesting, full-width join/exit, cancellation/cleanup, a mutex in an unwound stack object, the exit barrier oldest first, predicate wake races, bounded capacity/stacks, original JKR destruction and real JAS command copy/pause/cancellation/heap restoration");
 }

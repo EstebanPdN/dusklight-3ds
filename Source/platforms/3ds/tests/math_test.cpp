@@ -3,6 +3,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 
@@ -17,7 +19,27 @@ static void identity(const Mtx m) {
             near(m[r][c], r == c ? 1.0f : 0.0f);
 }
 
-int main() {
+// The diagnostic handler ends the process in the game. Check its input in
+// a separate invocation so an invalid vector can never pass as normalized.
+static bool expectZero;
+static float expectedX;
+extern "C" void duskNativeZeroNormalize(const void* caller, float x, float y, float z) {
+    assert(expectZero && caller && x == expectedX && std::signbit(y) && z == 0.0f);
+    std::puts("PASS: zero squared length reports its caller and original input");
+    std::exit(0);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        if (std::strcmp(argv[1], "--underflow-normalize") == 0)
+            expectedX = std::numeric_limits<float>::min();
+        else if (std::strcmp(argv[1], "--zero-normalize") != 0)
+            return 1;
+        Vec value{expectedX, -0.0f, 0};
+        expectZero = true;
+        PSVECNormalize(&value, &value);
+        return 1;
+    }
     // Link C implementation units through the exact C++ declarations used by JSystem.
     Mtx translation, scale, transform, inverse, product;
     PSMTXTrans(translation, 10, -2, 7);

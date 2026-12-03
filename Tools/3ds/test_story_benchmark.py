@@ -86,6 +86,16 @@ int main() {
 
     for (const auto& step : steps) {
         const auto required = requirements(step);
+        if (step.chapter.goal == ChapterGoal::ability) {
+            assert(!chapterCanFinishOnEvidence(step, required, 3));
+            assert(!chapterCanFinishOnEvidence(step, required, step.ticks - 1));
+            assert(chapterCanFinishOnEvidence(step, required, step.ticks));
+            assert(!chapterCanFinishOnEvidence(step, required & ~chapterAction, step.ticks));
+        }
+        if (step.destination.stage || step.chapter.goal < ChapterGoal::ability)
+            assert(!chapterCanFinishOnEvidence(step, required, step.ticks));
+        if (!step.destination.stage && step.chapter.goal == ChapterGoal::bossIntro)
+            assert(chapterCanFinishOnEvidence(step, required, 0));
         assert(std::string_view(outcome(step, required, 12, 0)) == "pass");
         assert(std::string_view(outcome(step, required, 0, 0)) == "died");
         assert(std::string_view(outcome(step, required, -1, 0)) == "player-unavailable");
@@ -192,6 +202,45 @@ class StoryBenchmarkTest(unittest.TestCase):
                 self.assertEqual(evaluate_step(plan, receipt), f'missing {name}')
                 self.assertEqual(evaluate_step(plan, receipt | {field: 10 if field == 'cutscene_last' else
                                                                2 if field == 'enemies' else 1}), 'pass')
+
+    def test_recent_story_versions_keep_the_same_receipt_requirements(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tour = Path(directory)
+            write_csv(tour / 'story-plan.csv', PLAN, [PLAN])
+            for version in (6, 7, 8, 9, 10):
+                with self.subTest(version=version):
+                    (tour / 'tour.txt').write_text(
+                        f'mode=everything\nstory_version={version}\nfirst_step=11\nlast_step=11\n')
+                    write_csv(tour / 'story.csv', RECEIPT, [RECEIPT])
+                    if version == 10:
+                        with self.assertRaisesRegex(ValueError, 'unsupported'):
+                            evaluate(tour)
+                        continue
+                    self.assertEqual(evaluate(tour), [(PLAN['step'], 'pass')])
+                    write_csv(tour / 'story.csv', RECEIPT, [RECEIPT | {'arrival_pictures': 0}])
+                    self.assertIn('arrival', evaluate(tour)[0][1])
+
+    def test_full_ability_sample_requires_playable_time_and_real_use(self):
+        plan = {**PLAN, 'chapter_goal': 'ability', 'ticks': 180, 'point': 0,
+                'layer': 0, 'form': 'human', 'required': 4099}
+        receipt = {**RECEIPT, 'required': 4099, 'facts': 4099, 'origin_stage': plan['stage'],
+                   'origin_room': plan['room'], 'origin_point': 0, 'origin_layer': 0,
+                   'origin_form': 'human', 'ticks': 215, 'ability_ticks': 5}
+        with tempfile.TemporaryDirectory() as directory:
+            tour = Path(directory)
+            write_csv(tour / 'story-plan.csv', plan, [plan])
+            for version, played, active, expected in (
+                    (8, None, 5, 'pass'), (9, None, 5, 'missing evidence field playable_ticks'),
+                    (9, 179, 5, 'missing chapter-action'), (9, 180, 2, 'missing chapter-action'),
+                    (9, 180, 3, 'pass'), (9, 181, 5, 'pass')):
+                with self.subTest(version=version, played=played, active=active):
+                    (tour / 'tour.txt').write_text(
+                        f'mode=everything\nstory_version={version}\nfirst_step=11\nlast_step=11\n')
+                    fields = {**receipt, 'ability_ticks': active}
+                    if played is not None:
+                        fields['playable_ticks'] = played
+                    write_csv(tour / 'story.csv', fields, [fields])
+                    self.assertEqual(evaluate(tour), [(plan['step'], expected)])
 
     def test_missing_crashed_and_duplicate_outcomes(self):
         with tempfile.TemporaryDirectory() as directory:

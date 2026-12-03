@@ -482,6 +482,21 @@ int main(){
     assert(completions>beforeRecycle);assert(endGxGeometryFrame());executeQueue();
     assert(beginGxGeometryFrame());auto next=make(3,79);assert(submitGxGeometry(next));assert(endGxGeometryFrame());executeQueue();
     assert(beginGxGeometryFrame());casterSnapshots();
+    std::array<u16,36> residentList{};
+    for(unsigned i=0;i<residentList.size();++i)residentList[i]=u16(i);
+    const auto* firstIndices=allocateResidentIndices(residentList.data(),residentList.size());
+    assert(firstIndices);
+    const auto published=flushes;
+    assert(allocateResidentIndices(residentList.data(),residentList.size())==firstIndices&&flushes==published);
+    // Change an index between two fingerprint samples. The collision must
+    // publish different bytes and allow both versions to be reused.
+    residentList[1]=7;
+    refuseFlush=true;
+    assert(!allocateResidentIndices(residentList.data(),residentList.size()));
+    refuseFlush=false;
+    const auto* colliding=allocateResidentIndices(residentList.data(),residentList.size());
+    assert(colliding&&colliding!=firstIndices&&colliding[1]==7&&firstIndices[1]==1);
+    assert(allocateResidentIndices(residentList.data(),residentList.size())==colliding&&flushes==published+2);
     destroyGxGeometry();assert(allocations.empty());
     std::printf("PASS actual geometry queue publication: %u draws, %u flush calls, %u arena fences; failed-flush retry, pending/cancelled exclusion, immutable queued bytes and frame reset\n",draws,flushes,completions);
 }

@@ -304,6 +304,26 @@ int main() {
     }
 
     const auto& argorok = steps[67];
+    const auto& deathSword = steps[48];
+    assert(deathSword.chapter.introInput == IntroInput::deathSword && usesTickChapterPad(deathSword));
+    status = {};
+    status.cameraForwardZ = -1.f;
+    input(deathSword, 20);
+    assert(keys == 0 && x == 0 && y == 0);
+    status.chapterControl.targetPresent = true;
+    status.chapterControl.targetX = 140.f;
+    status.chapterControl.targetDistance = 140.f;
+    input(deathSword, 20);
+    assert(keys == 0 && x > 0 && y == 0);
+    status.chapterControl.targetX = 30.f;
+    status.chapterControl.targetDistance = 30.f;
+    input(deathSword, 20);
+    assert(keys == nativeB && x == 0 && y == 0);
+    input(deathSword, 21);
+    assert(keys == 0 && x == 0 && y == 0);
+    status.eventRunning = true;
+    input(deathSword, 30);
+    assert(keys == 0 && x == 0 && y == 0);
     assert(argorok.chapter.introInput == IntroInput::argorok && usesTickChapterPad(argorok));
     status = {};
     status.cameraForwardZ = 1.0f;
@@ -336,7 +356,15 @@ int main() {
     status.enemyZ = status.position[2] + 860.0f; // Untagged beast outside the full dome.
     status.enemyDistance = 860.0f;
     status.portalChargeActive = true;
+    bind(3, 0);
+    assert(x == 0 && y == 0); // gather at the shared chase radius
     bind(3, 1);
+    assert(keys == nativeB && y > 0);
+    status.enemyDistance = 450.0f;
+    bind(3, 1);
+    assert(keys == nativeB && x == 0 && y == 0); // inside the grown dome
+    status.enemyDistance = 860.0f;
+    bind(3, 3);
     assert(keys == 0 && x == 0 && y == 0);
     bind(3, 2);
     assert(keys == nativeB); // Releasing would leave one survivor to revive its group.

@@ -35,8 +35,12 @@ template<class Stream> constexpr bool forwardsMaskedWrites(){return requires(Str
 // A J2DTexMtx stand-in: its info, then the matrix its load sends.
 struct TexObject {u32 info[9];float matrix[3][4];};
 TexObject texObject{{0,0,0,0,0,0,0,0,0},{{1,0,0,0.25f},{0,1,0,0.5f},{0,0,1,0}}};
+// Alpha 26, features::Id::liveColours (J2DMaterial.cpp): the blocks leave
+// their colour writes out while the memo records, and the caller issues them
+// after the replay or the recording.
+bool coloursApart=false;
 void colorAndTexGen(const Material& m){
-    for(int i=0;i<2;++i)GXSetChanMatColor(GXChannelID(GX_COLOR0A0+i),m.matColor[i]);
+    if(!coloursApart)for(int i=0;i<2;++i)GXSetChanMatColor(GXChannelID(GX_COLOR0A0+i),m.matColor[i]);
     GXSetNumChans(m.chans);
     const GXChannelID mapping[4]{GX_COLOR0,GX_ALPHA0,GX_COLOR1,GX_ALPHA1};
     for(int i=0;i<m.chans*2;++i)GXSetChanCtrl(mapping[i],GX_DISABLE,GX_SRC_REG,GXColorSrc(m.matSrc[i]),GX_LIGHT_NULL,GX_DF_NONE,GX_AF_NONE);
@@ -63,7 +67,7 @@ void textures(const Material& m){
 }
 void tevAndPe(const Material& m){
     for(int i=0;i<m.stages;++i){const auto& t=m.stage[i];GXSetTevOrder(GXTevStageID(i),GXTexCoordID(t.coord),GXTexMapID(t.map),GXChannelID(t.channel));}
-    for(int i=0;i<4;++i)GXSetTevColorS10(i!=3?GXTevRegID(i+1):GX_TEVPREV,m.tevColor[i]);
+    if(!coloursApart)for(int i=0;i<4;++i)GXSetTevColorS10(i!=3?GXTevRegID(i+1):GX_TEVPREV,m.tevColor[i]);
     GXSetNumTevStages(m.stages);
     for(int i=0;i<m.stages;++i){
         const auto& t=m.stage[i];const auto id=GXTevStageID(i);
@@ -73,7 +77,7 @@ void tevAndPe(const Material& m){
         GXSetTevAlphaOp(id,GXTevOp(t.aop),GX_TB_ZERO,GXTevScale(t.ascale),GX_TRUE,GXTevRegID(t.areg));
         GXSetTevKColorSel(id,GXTevKColorSel(t.kc));GXSetTevKAlphaSel(id,GXTevKAlphaSel(t.ka));
     }
-    for(int i=0;i<4;++i)GXSetTevKColor(GXTevKColorID(i),m.kColor[i]);
+    if(!coloursApart)for(int i=0;i<4;++i)GXSetTevKColor(GXTevKColorID(i),m.kColor[i]);
     for(int i=0;i<m.stages;++i)GXSetTevSwapMode(GXTevStageID(i),GXTevSwapSel(m.stage[i].ras),GXTevSwapSel(m.stage[i].tex));
     for(int i=0;i<4;++i)GXSetTevSwapModeTable(GXTevSwapSel(i),GXTevColorChan(m.swap[i][0]),GXTevColorChan(m.swap[i][1]),
                                               GXTevColorChan(m.swap[i][2]),GXTevColorChan(m.swap[i][3]));
@@ -83,20 +87,36 @@ void tevAndPe(const Material& m){
     GXSetDither(GXBool(m.dither));
 }
 void original(const Material& m){colorAndTexGen(m);textures(m);tevAndPe(m);}
+// nativeIssueColours: the writes the blocks left out, in their own order.
+void issueColours(const Material& m){
+    for(int i=0;i<2;++i)GXSetChanMatColor(GXChannelID(GX_COLOR0A0+i),m.matColor[i]);
+    for(int i=0;i<4;++i)GXSetTevColorS10(i!=3?GXTevRegID(i+1):GX_TEVPREV,m.tevColor[i]);
+    for(int i=0;i<4;++i)GXSetTevKColor(GXTevKColorID(i),m.kColor[i]);
+}
 MaterialMemoVerdict lastVerdict;
 // nativeMaterialSetGX: the key is the material identity and bytes.
 MaterialMemoAction memoized(const Material& m,const void* identity){
     auto& s=current();assert(s.finish());
-    if(materialMemoGivenUp(identity)){original(m);return MaterialMemoAction::plain;}
-    MaterialMemoSum sum;materialMemoChecksum(sum,&identity,sizeof(identity));materialMemoChecksum(sum,&m,sizeof(m));
-    const auto ticket=materialMemoLookup(s.registers(),identity,sum,m.stages,m.texGens);
-    if(ticket.action==MaterialMemoAction::replay){materialMemoReplay(ticket,0);textures(m);materialMemoReplay(ticket,1);}
-    else if(ticket.action==MaterialMemoAction::record){colorAndTexGen(m);materialMemoSplit();textures(m);tevAndPe(m);lastVerdict=materialMemoFinish(ticket);}
-    else original(m);
+    if(materialMemoGivenUp(identity)){const bool apart=coloursApart;coloursApart=false;original(m);coloursApart=apart;return MaterialMemoAction::plain;}
+    MaterialMemoSum sum;materialMemoChecksum(sum,&identity,sizeof(identity));
+    const bool apart=coloursApart;
+    if(apart){
+        // The key without the colours (another key space than the full one).
+        Material key=m;std::memset(key.matColor,0,sizeof(key.matColor));std::memset(key.tevColor,0,sizeof(key.tevColor));
+        std::memset(key.kColor,0,sizeof(key.kColor));
+        const u32 word=0x4c495645;materialMemoChecksum(sum,&word,sizeof(word));materialMemoChecksum(sum,&key,sizeof(key));
+    }else materialMemoChecksum(sum,&m,sizeof(m));
+    const auto ticket=materialMemoLookup(s.registers(),identity,sum,m.stages,m.texGens,apart);
+    if(ticket.action==MaterialMemoAction::replay){materialMemoReplay(ticket,0);textures(m);materialMemoReplay(ticket,1);if(apart)issueColours(m);}
+    else if(ticket.action==MaterialMemoAction::record){
+        colorAndTexGen(m);materialMemoSplit();textures(m);tevAndPe(m);lastVerdict=materialMemoFinish(ticket);if(apart)issueColours(m);
+    }else{coloursApart=false;original(m);coloursApart=apart;}
     return ticket.action;
 }
 // J2DPane::draw and J2DPictureEx::drawSelf around setGX: cull mode before,
 // vertex setup, position matrix and pane alpha after (no geometry here).
+// The original setters, whatever the memo does.
+void plainOriginal(const Material& m){const bool apart=coloursApart;coloursApart=false;original(m);coloursApart=apart;}
 void before(const Material& m){GXSetCullMode(GXCullMode(m.cull==GX_CULL_NONE?GX_CULL_NONE:GX_CULL_BACK));}
 void after(unsigned pane,u8 alpha){
     GXClearVtxDesc();GXSetVtxDesc(GX_VA_POS,GX_DIRECT);GXSetVtxDesc(GX_VA_CLR0,GX_DIRECT);GXSetVtxDesc(GX_VA_TEX0,GX_DIRECT);
@@ -179,7 +199,7 @@ int main(){
             for(unsigned pane=0;pane<panes.size();++pane){
                 const auto& m=panes[pane];
                 assert(setCommandStream(&memoStream));before(m);const auto action=memoized(m,&panes[pane]);after(pane,alpha[pane]);
-                assert(setCommandStream(&plainStream));before(m);original(m);after(pane,alpha[pane]);
+                assert(setCommandStream(&plainStream));before(m);plainOriginal(m);after(pane,alpha[pane]);
                 same(memoProcessor,plainProcessor,"pane",pane);
                 if(counts&&frame>=2){++(*counts)[unsigned(action)];++perPane[pane][unsigned(action)];}
             }
@@ -215,11 +235,28 @@ int main(){
         (unsigned long long)s.replays,(unsigned long long)s.mismatches);
     assert(s.verified>0&&s.replays>0&&s.mismatches==0);
     setMaterialMemo(true,false);
+    // Colours apart (liveColours): the same banks, epochs, key hashes and
+    // command counts as the setters, and the panes whose material or TEV
+    // colour animates (6 and 8) replay in every settled frame instead of
+    // missing, as does the pane after each of them.
+    coloursApart=true;perPane={};
+    std::array<std::uint64_t,3> apartCounts{};run(8,&apartCounts);
+    materialMemoStatistics(s,true);
+    printf("HUD frames, colours apart: hits=%llu recorded=%llu volatile=%llu; frames 3-8 plain=%llu replay=%llu record=%llu\n",
+        (unsigned long long)s.replays,(unsigned long long)s.records,(unsigned long long)s.volatileSkips,
+        (unsigned long long)apartCounts[0],(unsigned long long)apartCounts[1],(unsigned long long)apartCounts[2]);
+    for(const unsigned pane:{1u,2u,3u,4u,6u,7u,8u})assert(perPane[pane][unsigned(A::replay)]==6);
+    assert(s.mismatches==0&&s.volatileSkips==0);
+    setMaterialMemo(true,true);run(6,nullptr);
+    materialMemoStatistics(s,true);
+    printf("HUD frames verified, colours apart: checks=%llu mismatches=%llu\n",(unsigned long long)s.verified,(unsigned long long)s.mismatches);
+    assert(s.verified>0&&s.mismatches==0);
+    setMaterialMemo(true,false);coloursApart=false;
     // A BP mask left pending by other code: the memo stays out of the way.
     assert(setCommandStream(&memoStream));assert(current().writeBp(0xfe,0xff));
     assert(memoized(panes[0],&panes[0])==A::plain);
     assert(setCommandStream(&plainStream));assert(current().writeBp(0xfe,0xff));original(panes[0]);
     same(memoProcessor,plainProcessor,"pending mask",0);
     assert(setCommandStream(nullptr));
-    puts("PASS material memo with the native typed setters: memoized J2D materials leave the same registers, epochs and command counts as the setters across a multi-frame HUD, animated and refused panes, verification and a pending BP mask");
+    puts("PASS material memo with the native typed setters: memoized J2D materials leave the same registers, epochs and command counts as the setters across a multi-frame HUD, animated and refused panes, verification, colours issued apart and a pending BP mask");
 }

@@ -18,6 +18,10 @@ its own process and directory:
                       earlier lists, the 300-picture line;
   coarse              SD switch gpu-canary-coarse.txt;
   hang-attributed, hang-other-list, journal-learn   the hang protocol;
+  hang-span-record    a silent list's record: the state its span began with
+                      and its lists (PREG/PLST/PICT), the probe (PROB), RAM
+                      after an invalidate against the CPU's view (MEMV/CMDR);
+  previous-stop       the resume question asked before and after the guard starts;
   session-word        the word of a start (core2) found in every record format;
   font-oom-session    worker attribution with Alpha 17 OOM and GPU evidence;
   benchmark           host timing of both parses (information only).
@@ -39,7 +43,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / 'Source/platforms/3ds'
 CASES = ('parse-equivalence', 'signature-groups', 'verified-store', 'canary-flow', 'coarse',
          'hang-attributed', 'hang-other-list', 'journal-learn', 'session-word', 'font-oom-session',
-         'watchdog-only', 'benchmark')
+         'watchdog-only', 'hang-span-record', 'previous-stop', 'benchmark')
 STUBS = {
     '3ds.h': '''#pragma once
 #include <stdint.h>
@@ -55,6 +59,7 @@ typedef int32_t s32; typedef int64_t s64; typedef s32 Result; typedef u32 Handle
 #define OS_FCRAM_PADDR 0x20000000u
 #define OS_OLD_FCRAM_VADDR 0x14000000u
 #define OS_FCRAM_VADDR 0x30000000u
+#define CUR_PROCESS_HANDLE 0xFFFF8001u
 #define GPUREG_EARLYDEPTH_CLEAR 0x0063
 #define GPUREG_FRAMEBUFFER_INVALIDATE 0x0110
 #define GPUREG_FRAMEBUFFER_FLUSH 0x0111
@@ -71,6 +76,7 @@ extern "C" {
 #endif
 u64 svcGetSystemTick(void);
 Result svcQueryMemory(MemInfo*, PageInfo*, u32);
+Result svcInvalidateProcessDataCache(Handle process, u32 addr, u32 size);
 u32 osConvertVirtToPhys(const void*);
 void GPUCMD_GetBuffer(u32** addr, u32* size, u32* offset);
 void GPUCMD_SetBuffer(u32* addr, u32 size, u32 offset);

@@ -18,11 +18,11 @@ def main():
     source=ROOT/'Source/platforms/3ds'
     inputs=[source/'runtime/gx_vertex_decode.cpp',source/'runtime/gx_vertex_decode.hpp',
             source/'tests/gx_vertex_decode_test.cpp',Path(__file__).resolve(),source/'runtime/gx_rigid_decode.cpp',
-            source/'runtime/gx_rigid_vertex.hpp',source/'runtime/gx_gpu_geometry.hpp',source/'runtime/gx_raster_color.hpp',source/'tests/gx_rigid_reference.hpp',source/'runtime/gx_vertex_transform.cpp',source/'runtime/gx_pica_math.cpp',source/'runtime/gx_compact_cache.hpp',source/'runtime/gx_bytes_equal.hpp']
+            source/'runtime/gx_rigid_vertex.hpp',source/'runtime/gx_gpu_geometry.hpp',source/'runtime/gx_raster_color.hpp',source/'tests/gx_rigid_reference.hpp',source/'runtime/gx_vertex_transform.cpp',source/'runtime/gx_pica_math.cpp',source/'runtime/gx_compact_cache.hpp',source/'runtime/gx_bytes_equal.hpp',source/'runtime/gx_raster_color.cpp']
     common=['-std=c++20','-O1','-g','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1',
             '-I'+str(ROOT/'Source/extern/aurora/include'),'-Wall','-Wextra','-Werror']
     commands=[['clang++',*common,'-fsanitize=address,undefined','-fno-omit-frame-pointer',
-               str(inputs[0]),str(inputs[2]),str(inputs[4]),str(source/'runtime/gx_vertex_transform.cpp'),str(source/'runtime/gx_pica_math.cpp'),'-o',str(OUT/'test')],
+               str(inputs[0]),str(inputs[2]),str(inputs[4]),str(source/'runtime/gx_vertex_transform.cpp'),str(source/'runtime/gx_pica_math.cpp'),str(source/'runtime/gx_raster_color.cpp'),'-o',str(OUT/'test')],
               [str(Path(os.environ.get('DEVKITARM',Path.home()/'devkitpro/devkitARM'))/'bin/arm-none-eabi-g++'),*common,'-O2','-march=armv6k',
                '-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage',
                '-c',str(inputs[0]),'-o',str(OUT/'vertex-arm.o')]]

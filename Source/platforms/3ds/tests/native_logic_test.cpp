@@ -488,6 +488,40 @@ void testConfig() {
         dNativeLogic::Config d;
         assert(d.crrSkip == 1);  // on since the 30-zone verify tour (0 mismatches)
         assert(dNativeLogic::parseConfig("crrskip=0", d) == 0 && d.crrSkip == 0);
+        // crrall: on by default (sampled), its own word, off with none, verify with verify.
+        assert(d.crrAll == 1 && d.crrSkip == 0);
+        assert(dNativeLogic::parseConfig("crrall=0", d) == 0 && d.crrAll == 0 && d.crrSkip == 0);
+        assert(dNativeLogic::parseConfig("verify", d) == 0 && d.crrAll == 2);
+        assert(dNativeLogic::parseConfig("none", d) == 0 && d.crrAll == 0);
+    }
+    {
+        // crowd: verify only; 0 and 1 leave features::crowdJoints in charge.
+        dNativeLogic::Config e;
+        assert(e.crowdVerify == 0);
+        assert(dNativeLogic::parseConfig("crowd=2", e) == 0 && e.crowdVerify == 2);
+        assert(dNativeLogic::parseConfig("crowd=1", e) == 0 && e.crowdVerify == 0);
+        assert(dNativeLogic::parseConfig("verify", e) == 0 && e.crowdVerify == 2);
+        assert(dNativeLogic::parseConfig("none", e) == 0 && e.crowdVerify == 0);
+        assert(dNativeLogic::parseConfig("crowd=3", e) == 1 && e.crowdVerify == 0);
+        // drawcalc: on by default, off with none, verify with verify.
+        dNativeLogic::Config f;
+        assert(f.drawCalc == 1);
+        assert(dNativeLogic::parseConfig("drawcalc=0", f) == 0 && f.drawCalc == 0);
+        assert(dNativeLogic::parseConfig("verify", f) == 0 && f.drawCalc == 2);
+        assert(dNativeLogic::parseConfig("none drawcalc=1", f) == 0 && f.drawCalc == 1 && f.crrSkip == 0);
+        // anmcache and calcwait: on by default, each with its own word.
+        dNativeLogic::Config g;
+        assert(g.anmCache == 1 && g.calcWait == 1 && g.anmHeap == 1);
+        assert(dNativeLogic::parseConfig("anmheap=0", g) == 0 && g.anmHeap == 0 && g.anmCache == 1);
+        assert(dNativeLogic::parseConfig("anmcache=2 calcwait=0", g) == 0 && g.anmCache == 2 && g.calcWait == 0);
+        assert(dNativeLogic::parseConfig("none", g) == 0 && g.anmCache == 0 && g.calcWait == 0);
+        assert(dNativeLogic::parseConfig("verify", g) == 0 && g.anmCache == 2 && g.calcWait == 2);
+        assert(dNativeLogic::parseConfig("none calcwait=1", g) == 0 && g.calcWait == 1 && g.anmCache == 0);
+        assert(dNativeLogic::parseConfig("anmcache=3", g) == 1 && g.anmCache == 0);
+        dNativeLogic::Config h;
+        assert(h.rdJoints == 1);
+        assert(dNativeLogic::parseConfig("rdjoints=2", h) == 0 && h.rdJoints == 2 && h.calcWait == 1);
+        assert(dNativeLogic::parseConfig("none", h) == 0 && h.rdJoints == 0);
     }
     std::printf("logic.txt parser ok\n");
 }

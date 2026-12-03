@@ -54,6 +54,7 @@ def check_start_points(g):
     assert ('F_SP118', 3, 4) in g.SPECIAL_STARTS
     assert sp('F_SP118', 3, [point(0, 5, 3), point(4, 0), point(5, 0)]) == 5
     assert sp('F_SP115', 0, [point(2, 0), point(3, 0)]) == 3
+    assert sp('D_MN08', 10, [point(0), point(1)]) == 1
     # Nothing usable at all: still a point of the room.
     assert sp('F_SP118', 3, [point(4, 0)]) == 4
 
@@ -294,6 +295,12 @@ def main():
         record['cases']['review_fixes'] = 'PASS'
         check_resume_rule(out)
         record['cases']['resume_rule'] = 'PASS'
+        street = out / 'street_survey'
+        subprocess.run(['clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        '-I', str(RUNTIME), str(RUNTIME.parent / 'tests/street_survey_test.cpp'),
+                        '-o', str(street)], check=True)
+        subprocess.run([str(street)], check=True)
+        record['cases']['castle_street_survey'] = 'PASS'
         if args.spawns:
             table = out / 'zone_table.inc'
             sys.argv = ['generate_zone_table.py', '--spawns', str(args.spawns), '--output', str(table)]

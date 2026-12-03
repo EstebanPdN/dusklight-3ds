@@ -1,8 +1,15 @@
+#include "../runtime/retained_draw.hpp"
+#include "../runtime/model_lod.hpp"
+#include "../runtime/model_lod_store.hpp"
+#include "../runtime/gx_state_serial.hpp"
 #include "../gx_command_draw.hpp"
+#include "../runtime/gx_worker.hpp"
 #include "../gx_geometry_pica.hpp"
 #include "../gx_texture_pica.hpp"
 #include "../gx_pica.hpp"
 #include "../runtime/gx_stream.hpp"
+#include "../runtime/shadow_floor_wire.hpp"
+#include <dolphin/gx/GXAurora.h>
 #include "../runtime/gx_raster_plan.hpp"
 #include "../runtime/gx_raster_color.hpp"
 #include "../runtime/gx_fog.hpp"
@@ -12,7 +19,9 @@
 #include "../runtime/gx_clip_geometry.hpp"
 #include "../runtime/gx_compact_cache.hpp"
 #include "../runtime/gx_framebuffer.hpp"
+#include "../runtime/perf_features.hpp"
 #include "gx_rigid_reference.hpp"
+#include <aurora/dl.hpp>
 #include <dolphin/gd.h>
 #include <dolphin/gx.h>
 #include <dolphin/os.h>
@@ -97,8 +106,11 @@ extern "C" void OSReport(const char*,...){}
 namespace dusk::native {
 std::uint64_t gxProfileTick(){return std::chrono::steady_clock::now().time_since_epoch().count();}
 std::uint32_t residentIndexEpoch(){assert(nativeReplayFixture&&"resident replay is outside this adapter fixture");return 7;}
+bool springFoliageCandidate(const RasterPlan&,const void*,unsigned){return false;}
 unsigned gxShadowCasterSlot(){return 0;}
 void setGxShadowCasterSlot(unsigned){}
+unsigned gxDrawFade(){return 255;}
+void setGxDrawFade(unsigned){}
 void runGxShadowCasterJob(const void*,std::size_t){}
 void runGxCopyTexJob(const void*,std::size_t,const gx::CommandRegisters&){}
 void runGxBloomJob(const void*,std::size_t){}
@@ -112,16 +124,23 @@ void invalidateGxTextures(){}
 [[gnu::weak]] FramebufferHandle activeFramebuffer(){return nullptr;}
 [[gnu::weak]] bool alphaIntervalCopySafe(){return true;}
 [[gnu::weak]] void invalidatePicaCommandState(){}
-std::uint16_t* allocateResidentIndices(const std::uint16_t* indices,unsigned count){
+const std::uint16_t* allocateResidentIndices(const std::uint16_t* indices,unsigned count){
     assert(nativeReplayFixture&&"resident replay is outside this adapter fixture");
     residentIndices.emplace_back(indices,indices+count);return residentIndices.back().data();
 }
+static unsigned refuseResidentAt{};
+static const uint16_t* expectedRecipe;
+static unsigned receivedRecipes;
 bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p,const void* vertices,const std::uint16_t* indices,unsigned count,unsigned,bool chained,
                        const NativeRigidLevels* levels){
     assert(nativeReplayFixture&&nativeCaptures&&"resident replay is outside this adapter fixture");
-    // No levels of detail here (runtime/model_lod.hpp): the record's own list only.
-    assert(!levels);
+    if (levels) {
+        assert(expectedRecipe && levels->foliage==expectedRecipe && levels->foliageWords==3);
+        assert(!levels->scene && !levels->caster);
+        ++receivedRecipes;
+    }
     assert(p.multiTexture&&p.compact&&p.staticVertices==vertices&&vertices&&indices&&count&&p.lights&&p.matrices);
+    if(refuseResidentAt&&nativeCaptures->size()+1==refuseResidentAt){refuseResidentAt=0;return false;}
     nativeCaptures->push_back({captureRows(r,m,p),vertices,indices,count,chained});
     return true;
 }
@@ -891,7 +910,63 @@ static void indirectInvisibleCases(const CommandDraw& draw){
     rigidTestMode=false;
     std::printf("PASS invisible indirect: captured clip quad, base/source/both nonpositive q, clip policies, exact surviving attributes; %u fatal injections\n",fatalCases);
 }
+// Capture the actual typed GX path and the bulk writer at the command processor's
+// draw sink. Small stream scratch forces splits inside a 60-corner block.
+static void shadowFloorWireTest() {
+    CommandMemory memory;
+    CommandProcessor processor(memory);
+    u8 scratch[257];
+    CommandStream stream(processor, scratch);
+    assert(setCommandStream(&stream));
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+    assert(stream.finish());
+    for (const unsigned count : {3u, 57u, 60u, 63u, 120u, 123u, 2049u}) {
+        using Draws = std::vector<std::vector<u8>>;
+        Draws result[2];
+        unsigned char bank[sizeof(CommandRegisters)];
+        for (unsigned batch = 0; batch < 2; ++batch) {
+            processor.setSink([](const CommandDraw& draw, void* context) {
+                assert(draw.primitive == GX_TRIANGLES && draw.vertexCount * 24 == draw.vertices.size());
+                static_cast<Draws*>(context)->emplace_back(draw.vertices.begin(), draw.vertices.end());
+                return true;
+            }, &result[batch]);
+            GXBegin(GX_TRIANGLES, GX_VTXFMT0, GX_AUTO);
+            ShadowFloorBlock block;
+            auto write = [&](const void* words, unsigned bytes) {
+                assert(stream.write({static_cast<const u8*>(words), bytes}));
+            };
+            for (unsigned i = 0; i < count; ++i) {
+                const float x = -37.125f * i, y = i ? 71.5f/i : -0.f, z = i - .25f;
+                const float u = float(i & 7)/16, v = float(i & 3)/8;
+                const auto alpha = u8(i * 37);
+                if (batch) {
+                    block.append(x, y, z, alpha, u, v);
+                    if (block.count == block.capacity) block.flush(write);
+                } else {
+                    GXPosition3f32(x, y, z);
+                    GXColor4u8(0, 0, 0, alpha);
+                    GXTexCoord2f32(u, v);
+                }
+            }
+            block.flush(write);
+            GXEnd();
+            assert(stream.finish());
+            if (!batch) std::memcpy(bank, &processor.registers(), sizeof(bank));
+            else assert(!std::memcmp(bank, &processor.registers(), sizeof(bank)));
+        }
+        assert(!result[0].empty() && result[0] == result[1]);
+    }
+    assert(setCommandStream(nullptr));
+    std::puts("PASS shadow floor: scalar/bulk FIFO bytes, primitive splits and post-draw bank");
+}
 int main(){
+    shadowFloorWireTest();
     // Every constant byte and comparison: preserve early depth when alpha
     // discards all color; admit known-passing tests, refuse unknown textures.
     for(unsigned value=0;value<256;++value)for(unsigned comparison=0;comparison<8;++comparison){
@@ -1817,6 +1892,143 @@ int main(){
         // fog when its words moved; every other lean plan from the caches.
         assert(s2.projectionPlanned-s1.projectionPlanned==2&&s2.fogPlanned-s1.fogPlanned==2);
         assert(s2.projectionEpochHits+s2.projectionEqualHits>s1.projectionEpochHits+s1.projectionEqualHits);
+        std::vector<RigidCapture> referenceDraws;rigidCaptures=&referenceDraws;
+        // Compare aged plans directly to the complete planner with each
+        // list under a different pose. The two-light frame moves a light,
+        // subsequent frames alter texgen, fog, projection and the palette.
+        for(const auto* list:{&listA,&listB}){
+            shapeMatrix(list==&listA?-20.f:-14.f);
+            duskNativeStaticGeometry(generation,list->data());assert(processor.execute(*list));duskNativeStaticGeometry(0,nullptr);
+        }
+        rigidCaptures=nullptr;
+        setNativeShapeChain(false);
+        const auto reused=retainedDraw::baseHits;
+        retainedDraw::compiled=false;
+        const auto rebuilt=run(true);
+        retainedDraw::compiled=true;
+        const auto fromCache=run(true);
+        assert(retainedDraw::baseHits>reused&&rebuilt.size()==fromCache.size());
+        for(unsigned n=0;n<rebuilt.size();++n){
+            assert(sameRows(rebuilt[n].rows,fromCache[n].rows,"retained base vs live planner",n));
+            assert(sameMaterialPlan(rebuilt[n].rows.material,fromCache[n].rows.material));
+        }
+        {
+            rigidCaptures=&referenceDraws;
+            auto archive=textures[0];TextureHandle handle{};GXTexObj obj;
+            assert(registerTexture(archive,handle,true));
+            GXInitTexObj(&obj,archive.data()+32,8,8,GX_TF_I8,GX_CLAMP,GX_CLAMP,GX_FALSE);
+            GXLoadTexObj(&obj,GX_TEXMAP0);assert(stream.finish());shapeMatrix(-20.f);
+            constexpr auto id=generation+80;
+            for(unsigned pass=0;pass<2;++pass){
+                assert(arena.end()&&arena.begin());duskNativeStaticGeometry(id,listA.data());
+                assert(processor.execute(listA));duskNativeStaticGeometry(0,nullptr);
+            }
+            std::vector<NativeCapture> drawn;nativeCaptures=&drawn;setNativeShapeChain(true);
+            assert(duskNativeDrawShape(id,listA.data(),listA.size()));
+            const auto serial=textureRegistrationSerial();
+            assert(unregisterTexture(handle)&&serial!=textureRegistrationSerial());
+            assert(!duskNativeDrawShape(id,listA.data(),listA.size())&&drawn.size()==1);
+            nativeCaptures=nullptr;GXLoadTexObj(&objects[0],GX_TEXMAP0);assert(stream.finish());
+            rigidCaptures=nullptr;
+            std::puts("PASS retained texture lifetime: retiring the CPU token invalidates a warm continuation before another submit");
+        }
+        {
+            // An unread BP change misses Alpha26's stock key. The cached
+            // translation must submit through the original geometry route,
+            // then learn exactly the record the full translator would store.
+            constexpr auto id=generation+81;
+            std::vector<RigidCapture> original;rigidCaptures=&original;
+            for(unsigned pass=0;pass<2;++pass){
+                assert(arena.end()&&arena.begin());duskNativeStaticGeometry(id,listA.data());
+                assert(processor.execute(listA));duskNativeStaticGeometry(0,nullptr);
+            }
+            const auto ref=original.back();
+            auto noise=[&](u32 n){
+                const auto& r=stream.registers();
+                assert(stream.writeBp(0x53,0x595000u+n)&&stream.writeBp(0x54,0x150000u+n));
+                assert(stream.writeBp(0x96,0x123400u+n)&&stream.writeBp(0x8a,0x0ffc00u+n));
+                assert(stream.writeBp(0xc4,0x08fff0u+n)&&stream.writeBp(0xc5,0x08ffc0u+n)&&stream.writeBp(0x12,n));
+                assert(stream.writeBp(0x29,0x000249u+n)&&stream.writeBp(0xf7,(r.bp[0xf7]&0xfu)|((0x155u+n)<<4)));
+                assert(stream.writeBp(0x34,0x0000ffu+n)&&stream.writeBp(0x30,(r.bp[0x30]&0xffffffu)^(1u<<16)));
+                assert(stream.finish());
+            };
+            std::vector<NativeCapture> unread;
+            noise(1);
+            CommandProcessor scratch(memory);scratch.setSink(drawGxCommand,&record);setNativeListProcessor(&scratch);
+            gxworker::QueuedShape shape{listA.data(),unsigned(listA.size()),id};
+            auto queued=[&]{assert(arena.end()&&arena.begin());
+                nativeWorkerAdapter().draw(shape,processor.registers(),processor.arrayBindings(),currentTargetExtent);};
+            const auto before=retainedDraw::translatedMisses;
+            std::vector<NativeCapture> resident;nativeCaptures=&resident;original.clear();
+            queued();assert(retainedDraw::translatedMisses==before+1&&original.size()==1&&resident.empty());
+            assert(sameRows(ref,original[0],"stock-key miss versus original submit",0));
+            queued();assert(original.size()==1&&resident.size()==1);
+            GXSetAlphaCompare(GX_GREATER,10,GX_AOP_AND,GX_ALWAYS,0);assert(stream.finish());
+            queued();assert(retainedDraw::translatedMisses==before+1&&original.size()==2&&resident.size()==1);
+            GXSetAlphaCompare(GX_ALWAYS,0,GX_AOP_AND,GX_ALWAYS,0);assert(stream.finish());
+            nativeCaptures=nullptr;rigidCaptures=nullptr;setNativeListProcessor(nullptr);
+            std::puts("PASS stock miss: unchanged translation uses original geometry submission, next draw is resident, changed alpha recompiles");
+        }
+        // The first batch can commit before the second refuses. The worker
+        // must draw the second through the original cursor, exactly once.
+        {
+            auto both=listA;both.push_back(GX_NOP);both.insert(both.end(),listB.begin(),listB.end());
+            constexpr unsigned multiGeneration=generation+100;
+            std::vector<RigidCapture> plain;rigidCaptures=&plain;
+            for(unsigned pass=0;pass<3;++pass){
+                assert(arena.end()&&arena.begin());duskNativeStaticGeometry(multiGeneration,both.data());
+                assert(processor.execute(both));duskNativeStaticGeometry(0,nullptr);
+            }
+            assert(plain.size()==6);
+            CommandProcessor scratch(memory);scratch.setSink(drawGxCommand,&record);setNativeListProcessor(&scratch);
+            gxworker::QueuedShape two{both.data(),unsigned(both.size()),multiGeneration};
+            std::vector<NativeCapture> captured;nativeCaptures=&captured;plain.clear();
+            auto queued=[&]{
+                assert(arena.end()&&arena.begin());
+                nativeWorkerAdapter().draw(two,processor.registers(),processor.arrayBindings(),currentTargetExtent);
+            };
+            queued();assert(captured.size()==2&&plain.empty());
+            const uint16_t recipe[]{0,1,0};
+            model_lod::Batch batches[2]{};
+            for (unsigned i=0;i<2;++i) {
+                auto& b=batches[i];
+                const auto& draw=captured[i];
+                b.vertexCount=1+*std::max_element(draw.indices,draw.indices+draw.indexCount);
+                b.fullIndices=draw.indexCount;b.fullHash=modelLodIndexHash(draw.indices,draw.indexCount);
+                b.foliage=true;b.source[0]=recipe;b.count[0]=3;
+            }
+            model_lod::Group group{both.data(),unsigned(both.size()),2,batches};
+            two.lodGroup=&group;two.lodLevels=model_lod::foliageSelection;expectedRecipe=recipe;
+            queued();
+            assert(receivedRecipes==2);
+            batches[0].checked=0;batches[0].fullHash^=1;
+            queued();
+            assert(receivedRecipes==3 && batches[0].checked==2);
+            two.lodGroup=nullptr;two.lodLevels=0;expectedRecipe=nullptr;
+            std::puts("PASS verified foliage recipes on worker replay; a mismatched batch draws the original list");
+            captured.clear();refuseResidentAt=2;queued();
+            assert(captured.size()==1&&plain.size()==1&&!refuseResidentAt);
+            setNativeListProcessor(nullptr);nativeCaptures=nullptr;rigidCaptures=nullptr;
+            std::puts("PASS multi-batch worker: two resident submissions, then a refused second batch drawn once by the translator");
+        }
+        setNativeShapeChain(true);
+        {
+            shapeMatrix(-20.f);rigidCaptures=&referenceDraws;
+            for(unsigned pass=0;pass<2;++pass){
+                assert(arena.end()&&arena.begin());
+                duskNativeStaticGeometry(generation,listA.data());assert(processor.execute(listA));duskNativeStaticGeometry(0,nullptr);
+            }
+            rigidCaptures=nullptr;
+            std::vector<NativeCapture> c;nativeCaptures=&c;
+            assert(duskNativeDrawShape(generation,listA.data(),listA.size()));
+            ++gxTextureStorageSerial;
+            assert(duskNativeDrawShape(generation,listA.data(),listA.size())&&!c.back().chained);
+            assert(!duskNativeDrawShape(generation+1,listA.data(),listA.size()));
+            ++pool.epoch;
+            assert(!duskNativeDrawShape(generation,listA.data(),listA.size()));
+            nativeCaptures=nullptr;
+        }
+        std::printf("PASS retained base: live light/texgen/fog/projection/pose and palette rows; storage, generation and arena invalidation\n");
         processor.setSink(nullptr);setStaticCompactCache(nullptr);nativeReplayFixture=false;
         std::printf("PASS native shape replay: %zu replays over %zu frames (%u continuations), lean equal to the complete replay "
                     "(uniform rows, plans, vertices, indices) and to the recorded draws\n",lean.size(),std::size(frames),chained);
@@ -1987,6 +2199,20 @@ int main(){
     // gets the CPU route's position and colour, the runs' triangles are the
     // draw's in order, and every row outside the palette is the same in all runs.
     {
+        using Triangle = std::array<u16, 3>;
+        const auto checkRange=[](GXPrimitive primitive,u16 vertices,std::initializer_list<Triangle> expected){
+            std::vector<Triangle> triangles;
+            auto collect=[&](u16 a,u16 b,u16 c){triangles.push_back({a,b,c});};
+            assert(aurora::gx::dl::expand_triangle_range(primitive,vertices,1,3,collect));
+            assert(triangles==std::vector<Triangle>(expected));
+            assert(!aurora::gx::dl::expand_triangle_range(primitive,vertices,1,9,collect));
+            assert(triangles.size()==2);
+        };
+        checkRange(GX_TRIANGLES,9,{{3,4,5},{6,7,8}});
+        checkRange(GX_TRIANGLESTRIP,5,{{2,1,3},{2,3,4}});
+        checkRange(GX_TRIANGLEFAN,5,{{0,2,3},{0,3,4}});
+        checkRange(GX_QUADS,8,{{2,3,0},{4,5,6}});
+
         setImmediateDrawRecords(false);
         GXSetNumTexGens(1);GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2x4,GX_TG_TEX0,GX_IDENTITY,GX_FALSE,GX_PTIDENTITY);
         GXLoadTexObj(&objects[0],GX_TEXMAP0);
@@ -2046,6 +2272,32 @@ int main(){
         assert(joined==cpuIndices);
         for(unsigned k=6;k<43;++k)assert(runs[0].rows[k]==runs[1].rows[k]);
         for(unsigned k=0;k<5;++k)assert(runs[0].rows[runs[0].rows.size()-5+k]==runs[1].rows[runs[1].rows.size()-5+k]);
+        // A skinned shape may exceed the PICA palette even at a reduced scene
+        // level. Every run must draw the selected triangle order, including
+        // the later runs whose GPU arena reservation has been recycled.
+        auto reducedIndices=cpuIndices;
+        reducedIndices.erase(reducedIndices.begin()+3,reducedIndices.begin()+6);
+        model_lod::Batch lodBatch{};
+        lodBatch.vertexCount=30;lodBatch.fullIndices=cpuIndices.size();
+        lodBatch.fullHash=modelLodIndexHash(cpuIndices.data(),cpuIndices.size());
+        lodBatch.source[0]=reducedIndices.data();lodBatch.count[0]=reducedIndices.size();
+        model_lod::Group lodGroup{list.data(),unsigned(list.size()),1,&lodBatch};
+        gxworker::QueuedShape queued{list.data(),unsigned(list.size()),18765};
+        queued.lodGroup=&lodGroup;queued.lodLevels=1;
+        CommandProcessor scratch(memory);scratch.setSink(drawGxCommand,&split);setNativeListProcessor(&scratch);
+        auto checkQueuedIndices=[&](const std::vector<u16>& expected){
+            std::vector<RigidCapture> captured;rigidCaptures=&captured;
+            assert(arena.end()&&arena.begin());
+            nativeWorkerAdapter().draw(queued,processor.registers(),processor.arrayBindings(),currentTargetExtent);
+            rigidCaptures=nullptr;std::vector<u16> actual;
+            for(const auto& part:captured)actual.insert(actual.end(),part.indices.begin(),part.indices.end());
+            assert(actual==expected);
+        };
+        checkQueuedIndices(reducedIndices);
+        lodBatch.checked=0;lodBatch.fullHash^=1;
+        checkQueuedIndices(cpuIndices);
+        assert(lodBatch.checked==2);
+        setNativeListProcessor(nullptr);
         processor.setSink(nullptr);setImmediateDrawRecords(true);
         std::printf("PASS palette split: six lights and ten matrices drawn as %zu runs; every vertex as the CPU route (position, lit colour), "
                     "triangle order kept, rows outside the palette equal\n",runs.size());

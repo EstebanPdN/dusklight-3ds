@@ -212,6 +212,11 @@ void palettePlacement(){
             }
             CHECK(gx::skinRecordRow(p,3*n)==-1&&gx::skinRecordRow(p,1)==-1);
             for(unsigned row=0;row<94;++row)if(!written[row])for(float v:p.uniforms[row])CHECK(v==-7);
+            CHECK(gx::placeReusedSkinPalette(r,generation,p));
+            for(unsigned row=p.paletteBase();row<std::min(p.paletteEnd,skin::paletteRow);++row)
+                for(float v:p.uniforms[row])CHECK(v==0);
+            for(unsigned k=0;k<n;++k)
+                CHECK(p.uniforms[skin::row(k)][0]==100.0f*k+0.25f);
         }
         // One entry more than fits.
         auto p=planWith(lights,units);auto r=bankWith(generation,capacity+1);
@@ -227,6 +232,30 @@ void palettePlacement(){
     CHECK(!gx::placeSkinPalette(r,generation,p,&why)&&why==gx::SkinRefusal::program);
     p=planWith(2,1);r.xfValid.reset(skin::xfMatrices+12*2+5);
     CHECK(!gx::placeSkinPalette(r,generation,p,&why)&&why==gx::SkinRefusal::matrix);
+    // Inactive portal selectors can coexist with eight lights. The retained
+    // record must address the same rows when the light count falls again.
+    skin::MergedHeader wide;
+    wide.paletteBase=skin::eightLightRow;
+    wide.textureSelectors=2;
+    auto wideBank=bankWith(generation,skin::capacityForUnits(1,wide.paletteBase));
+    setWord(wideBank,0x103f,1);
+    wideBank.bp[0]=1;wideBank.bpValid.set(0);
+    auto widePlan=planWith(8,1);
+    CHECK(gx::placeSkinPalette(wideBank,generation,widePlan,&why,&wide));
+    CHECK(gx::skinRecordRow(widePlan,6)==int(skin::eightLightRow));
+    CHECK(widePlan.uniformCount()<=widePlan.paletteLimit());
+    widePlan=planWith(4,1);
+    CHECK(gx::placeReusedSkinPalette(wideBank,generation,widePlan,&wide));
+    CHECK(gx::skinRecordRow(widePlan,6)==int(skin::eightLightRow));
+    CHECK(widePlan.uniforms[skin::eightLightRow][0]==200.25f);
+    CHECK(widePlan.uniforms[skin::paletteRow][0]==0);
+    wideBank.bp[0]=2;
+    CHECK(!gx::placeReusedSkinPalette(wideBank,generation,widePlan,&wide));
+    setWord(wideBank,0x103f,2);
+    CHECK(!gx::placeReusedSkinPalette(wideBank,generation,widePlan,&wide));
+    wideBank.bpValid.reset(0);
+    setWord(wideBank,0x103f,1);
+    CHECK(!gx::placeReusedSkinPalette(wideBank,generation,widePlan,&wide));
     p=planWith(2,1);r=bankWith(generation,3);r.xf[skin::xfMatrices+7]=std::bit_cast<std::uint32_t>(std::numeric_limits<float>::infinity());
     CHECK(!gx::placeSkinPalette(r,generation,p,&why)&&why==gx::SkinRefusal::matrix);
     // Merged generations never meet vertex data or instance-batch lists.

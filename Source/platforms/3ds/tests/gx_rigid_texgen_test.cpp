@@ -6,8 +6,12 @@
 // scale, vertical flip) are printed as JSON; Tools/3ds/test_gx_rigid_texgen.py
 // runs gx_rigid_mt.v.pica on them and compares. Host floats only: PICA
 // float24 rounding is an Azahar/console check.
+// Lit-alpha cases (RigidVertexPlan::litAlpha: the combiner reads the lit alpha
+// alone, Midna's shadow form) also print the CPU route's alpha
+// (evaluateRasterColor), which the script compares with the program's.
 #include "../runtime/gx_vertex_decode.hpp"
 #include "../runtime/gx_rigid_vertex.hpp"
+#include "../runtime/gx_vertex_variant.hpp"
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -17,11 +21,49 @@
 using namespace dusk::native::gx;
 namespace {
 struct Unit {unsigned coordinate,source,matrix,post;}; // source: GX row (0 position, 1 normal, 5 TEX0, 6 TEX1)
-struct Case {const char* name;bool lit;std::array<Unit,3> units;unsigned count;unsigned refused=0;bool normalOff=false;unsigned reverseFog=0;bool sewersFog=false;};
+// litAlpha: 1 one spot light on the alpha channel, 2 two (one saturating) and
+// the material alpha from the vertex, 3 the alpha lit by its ambient only.
+struct Case {const char* name;bool lit;std::array<Unit,3> units;unsigned count;unsigned refused=0;bool normalOff=false;unsigned reverseFog=0;bool sewersFog=false;unsigned litAlpha=0;bool viewPosition=false;};
 void setf(CommandRegisters& r,unsigned at,float v){r.xf[at]=std::bit_cast<u32>(v);r.xfValid.set(at);}
 void row(const std::array<float,4>& v){std::printf("[%.9g,%.9g,%.9g,%.9g]",double(v[0]),double(v[1]),double(v[2]),double(v[3]));}
 }
 int main(){
+    {
+        // The unnormalised environment coordinate must keep its magnitude.
+        // Equal 3x3 rows may share PICA uniforms even with bone translation.
+        CommandRegisters r{};
+        r.xfValid.set(0x1050);r.xf[0x1050]=61;
+        for(float scale:{1.f,1.25f}){
+            RigidVertexPlan plan{};
+            plan.matrixOffsets.fill(-1);plan.normalOffsets.fill(-1);
+            plan.compactPalette=plan.multiTexture=true;
+            plan.matrices=1;plan.matrixOffsets[0]=0;plan.normalOffsets[0]=3;
+            plan.pairedUnits=1;
+            for(unsigned row=0;row<3;++row){
+                for(unsigned c=0;c<4;++c){
+                    setf(r,12+4*row+c,c==3?50.f:float(c==row));
+                    setf(r,4*33+4*row+c,c==row?scale:0.f);
+                }
+                for(unsigned c=0;c<3;++c)setf(r,0x400+9+3*row+c,c==row?scale:0.f);
+            }
+            assert(pairedTexgenRows(r,0,3,plan.pairedRows[0]));
+            assert(addRigidMatrix(r,3,plan));
+            assert((plan.normalOffsets[1]==plan.matrixOffsets[1])==(scale==1.f));
+        }
+        // A post-texgen combines the copied normal's first two components
+        // with the authored texture translation and both post offsets.
+        setf(r,4*33+1,.5f);setf(r,0x400+9+1,.5f);
+        setf(r,4*33+3,2.f);setf(r,4*33+7,-3.f);r.xf[0x1050]=3;
+        for(unsigned i=0;i<8;++i)setf(r,0x500+12+i,float(i+1));
+        std::array<std::array<float,4>,2> rows{};
+        assert(pairedTexgenRows(r,0,3,rows));
+        assert((rows==std::array<std::array<float,4>,2>{{{1,2,0,3},{5,6,0,7}}}));
+        setf(r,0x400+9+8,0);
+        assert(pairedTexgenRows(r,0,3,rows));
+        assert((rows==std::array<std::array<float,4>,2>{{{1,2,0,3},{5,6,0,7}}}));
+        setf(r,4*33+1,.25f);
+        assert(!pairedTexgenRows(r,0,3,rows));
+    }
     std::mt19937 rng(1116);
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};
     // Units sample coordinates 0..2; matrix 60 is identity, 30/33/36 TEXMTX0-2,
@@ -31,6 +73,7 @@ int main(){
         {"freezard: normal on unit 0",true,{{{1,1,33,61},{0,5,60,61},{0,0,0,0}}},2},
         {"effect: TEX0, TEX0, normal on unit 2",true,{{{0,5,30,61},{1,5,33,61},{2,1,36,61}}},3},
         {"normal with a post matrix",true,{{{0,6,60,61},{1,1,30,3},{0,0,0,0}}},2},
+        {"Zant ambush: affine texgen from view position",true,{{{1,0,0,3},{0,5,60,61},{0,0,0,0}}},2,0,false,0,false,0,true},
         // J3D post-texmtx models: identity first stage, the matrix in post.
         {"normal, identity texgen, post matrix",true,{{{0,5,60,61},{1,1,60,6},{0,0,0,0}}},2},
         {"unlit normal texgen",false,{{{0,1,36,61},{1,6,33,61},{0,0,0,0}}},2},
@@ -44,6 +87,9 @@ int main(){
         // A/B switch mt-normal-texgen-off.txt: the normal unit is refused as
         // before (reject 15).
         {"normal texgen switched off",true,{{{0,5,60,61},{1,1,33,61},{0,0,0,0}}},2,15,true},
+        {"lit alpha alone: one spot light",false,{{{0,5,60,61},{0,0,0,0},{0,0,0,0}}},1,0,false,0,false,1},
+        {"lit alpha alone: two lights, vertex alpha, normal texgen",false,{{{0,5,60,61},{1,1,33,61},{0,0,0,0}}},2,0,false,0,false,2},
+        {"lit alpha alone: ambient only",false,{{{0,6,30,61},{0,0,0,0},{0,0,0,0}}},1,0,false,0,false,3},
     };
     std::printf("{\"cases\":[");
     bool firstCase=true;
@@ -73,6 +119,13 @@ int main(){
         for(unsigned c=0;c<3;++c)if(!r.xfValid[0x1040+c]){r.xf[0x1040+c]=5u<<7;r.xfValid.set(0x1040+c);r.xf[0x1050+c]=61;r.xfValid.set(0x1050+c);coordinateGen[c]=60;}
         r.matrixIndex[0]=0|(u32(coordinateGen[0])<<6)|(u32(coordinateGen[1])<<12)|(u32(coordinateGen[2])<<18)|(60u<<24);
         r.matrixIndexValid.set(0);
+        if(test.viewPosition){
+            r.xf[0x1041]|=2;
+            r.xf[0x1051]=3;
+            for(unsigned k=0;k<4;++k)setf(r,0x500+4*5+k,float(k==3));
+            for(unsigned k=0;k<12;++k)setf(r,12+k,position[k]+(k%4==3?2.f:.125f));
+            for(unsigned k=0;k<9;++k)setf(r,0x400+9+k,position[k/3*4+k%3]);
+        }
         std::uint8_t mask=0;for(unsigned u=0;u<test.count;++u)mask|=std::uint8_t(1u<<test.units[u].coordinate);
         VertexTransformPlan transform;VertexTransformError error{};
         if(!planVertexTransform(r,mask,transform,&error)){std::fprintf(stderr,"%s: transform plan %d\n",test.name,int(error));return 1;}
@@ -83,10 +136,24 @@ int main(){
             color.lights[0].color={.6f,.5f,.4f,1};color.lights[0].position={10,20,-30};
             color.lights[0].direction={0,0,1};color.lights[0].cosine={1,0,0};color.lights[0].distance={1,0,0};
         }
+        if(test.litAlpha){
+            // RGB that differs from the alpha everywhere: a program reading
+            // the wrong lane cannot pass.
+            color.required=2;color.lit=2;color.material={.3f,.5f,.9f,.8f};color.ambient={.2f,.25f,.3f,.15f};
+            color.lights[0].color={.6f,.5f,.4f,.7f};color.lights[0].position={10,20,-30};
+            color.lights[0].direction={0,.6f,.8f};color.lights[0].cosine={.5f,.5f,0};color.lights[0].distance={1,.01f,.0001f};
+            color.lights[2].color={.1f,.2f,.3f,1};color.lights[2].position={-25,5,-50};
+            color.lights[2].direction={.6f,0,.8f};color.lights[2].cosine={1,0,0};color.lights[2].distance={.5f,0,0};
+            if(test.litAlpha==1)color.channels[1]={1,2,1};
+            if(test.litAlpha==2){color.channels[1]={5,2,1};color.vertex=2;}
+            if(test.litAlpha==3){color.channels[1]={0,2,1};color.ambient[3]=.6f;}
+        }
         PicaMaterialPlan material{};material.textureCount=std::uint8_t(test.count);
+        material.projectiveTexture0=test.viewPosition;
         for(unsigned u=0;u<test.count;++u)material.textures[u]={std::uint8_t(u),std::uint8_t(test.units[u].coordinate)};
         const std::array<std::array<float,2>,3> scales{{{.5f,.25f},{1,1},{.75f,.125f}}};
         DecodedVertex first{};first.present=(1u<<GX_VA_POS)|(1u<<GX_VA_NRM)|(1u<<GX_VA_TEX0)|(1u<<GX_VA_TEX1);first.normalCount=1;
+        if(test.viewPosition)first.present|=(1u<<GX_VA_PNMTXIDX)|(1u<<GX_VA_TEX1MTXIDX);
         RigidVertexPlan rigid;
         const auto plansBefore=gxRigidNormalTexgenPlans;
         VertexFogPlan fog;
@@ -168,15 +235,32 @@ int main(){
             assert(gxRigidLastRefusedTexgen.gen==r.xf[0x1041]&&gxRigidLastRefusedTexgen.post==r.xf[0x1051]&&gxRigidNormalTexgenPlans==plansBefore);
             continue;
         }
-        if(!planRigidMultiVertex(r,first,transform,color,fog,false,400,material,test.count,scales,fogUnit,rigid)){
+        const auto litAlphaPlans=gxRigidLitAlphaPlans;
+        if(!planRigidMultiVertex(r,first,transform,color,fog,false,400,material,test.count,scales,fogUnit,rigid,test.viewPosition)){
             std::fprintf(stderr,"%s: planner refused\n",test.name);
             for(unsigned c=0;c<64;++c)if(gxRigidPlanRejects[c])std::fprintf(stderr,"  reject %u=%u\n",c,unsigned(gxRigidPlanRejects[c]));
             return 1;
         }
+        if(test.viewPosition){
+            assert(rigid.viewPositionTexgen&&!rigid.multiProjected&&rigid.pairedSelectors==2);
+            const auto key=vertexPlanKey(rigid.uniforms,rigid.lights,false);
+            assert(vertexKey::role(key,0)==vertexKey::roleViewPosition&&vertexVariantFor(key)==0);
+            RigidVertexPlan invalid;
+            auto changed=r;
+            setf(changed,0x500+4*5,0.001f);
+            assert(!planRigidMultiVertex(changed,first,transform,color,fog,false,400,material,test.count,scales,fogUnit,invalid,true));
+            changed=r;
+            changed.xf[0x1051]|=0x100;
+            assert(!planRigidMultiVertex(changed,first,transform,color,fog,false,400,material,test.count,scales,fogUnit,invalid,true));
+            auto unpaired=first;
+            unpaired.matrix[2]=3;
+            assert(!planRigidMultiVertex(r,unpaired,transform,color,fog,false,400,material,test.count,scales,fogUnit,invalid,true));
+            assert(addRigidMatrix(r,3,rigid));
+        }
         bool normalUnit=false;
         for(unsigned u=0;u<test.count;++u){
             const float role=multiRole(rigid,u);
-            assert(role==(test.units[u].source==1?-1.f:1.f));normalUnit|=role<0;
+            assert(role==(test.viewPosition&&u==0?viewPositionRole:test.units[u].source==1?-1.f:1.f));normalUnit|=role<0;
         }
         assert(gxRigidNormalTexgenPlans==plansBefore+(normalUnit?1:0));
         if(test.reverseFog||test.sewersFog){
@@ -186,8 +270,18 @@ int main(){
         // The compact decoder's part: s16 normals (14 fraction bits), s16
         // TEX0 (10 bits), s16 TEX1 (8 bits), positions relative to the origin.
         rigid.decodedNormalScale=std::ldexp(1.f,-14);rigid.decodedTex0Scale=std::ldexp(1.f,-10);rigid.decodedTex1Scale=std::ldexp(1.f,-8);
-        rigid.origin={0,0,0};
+        rigid.origin=test.viewPosition?std::array{512.f,-256.f,0.f}:std::array{0.f,0.f,0.f};
         if(!finishCompactRigidUniforms(rigid,{1,1})){std::fprintf(stderr,"%s: finish refused\n",test.name);return 1;}
+        assert(rigid.litAlpha==bool(test.litAlpha)&&gxRigidLitAlphaPlans==litAlphaPlans+(test.litAlpha?1:0));
+        if(test.litAlpha){
+            // The program starts its loop from the ambient alpha: the decoders
+            // fold nothing into the material alpha, and no variant runs it.
+            assert(rigid.uniforms[17][3]==-1&&rigid.uniforms[93][3]==color.material[3]);
+            assert(rigid.uniforms[15][3]==(test.litAlpha==2?1.f:-1.f));
+            for(unsigned c=0;c<3;++c)assert(rigid.uniforms[10][c]==color.ambient[3]);
+            const auto key=vertexPlanKey(rigid.uniforms,rigid.lights,false);
+            assert((key&vertexKey::litAlpha)&&!(key&vertexKey::ambientVertex)&&vertexVariantFor(key)==0);
+        }
         std::printf("%s{\"name\":\"%s\",\"lights\":%u,\"units\":%u,\"uniforms\":[",firstCase?"":",",test.name,rigid.lights,test.count);firstCase=false;
         for(unsigned n=0;n<94;++n){if(n)std::printf(",");row(rigid.uniforms[n]);}
         std::printf("],\"vertices\":[");
@@ -200,13 +294,23 @@ int main(){
             const std::array<int,2> t0{int(rng()%4096)-2048,int(rng()%4096)-2048},t1{int(rng()%1024)-512,int(rng()%1024)-512};
             const std::array<float,3> p{uni(-20,20),uni(-20,20),uni(-20,20)};
             DecodedVertex v=first;
-            for(unsigned c=0;c<3;++c){v.position[c]=p[c];v.normal[0][c]=float(normal[c])*rigid.decodedNormalScale;}
+            const unsigned slot=test.viewPosition?i%2:0;
+            if(test.viewPosition)v.matrix[0]=v.matrix[2]=std::uint8_t(3*slot);
+            for(unsigned c=0;c<3;++c){v.position[c]=p[c]+rigid.origin[c];v.normal[0][c]=float(normal[c])*rigid.decodedNormalScale;}
             for(unsigned c=0;c<2;++c){v.texcoord[0][c]=float(t0[c])*rigid.decodedTex0Scale;v.texcoord[1][c]=float(t1[c])*rigid.decodedTex1Scale;}
             TransformedVertex cpu;
-            if(!transformVertex(transform,v,cpu,&error,false)){std::fprintf(stderr,"%s: CPU transform %d\n",test.name,int(error));return 1;}
-            std::printf("%s{\"v0\":[%.9g,%.9g,%.9g,1],\"v1\":[%d,%d,%d,1],\"v2\":[%d,%d,0,1],\"v3\":[255,255,255,255],\"v4\":[%d,%d,0,1],\"v5\":[%d,%d,0,1],",
-                i?",":"",double(p[0]),double(p[1]),double(p[2]),normal[0],normal[1],normal[2],t0[0],t0[1],
-                int(rigid.matrixOffsets[0]),int(rigid.normalOffsets[0]),t1[0],t1[1]);
+            if(!transformVertex(transform,v,cpu,&error,test.litAlpha!=0)){std::fprintf(stderr,"%s: CPU transform %d\n",test.name,int(error));return 1;}
+            const unsigned alphaByte=test.litAlpha==2?unsigned(rng()%256):255;
+            std::printf("%s{\"v0\":[%.9g,%.9g,%.9g,1],\"v1\":[%d,%d,%d,1],\"v2\":[%d,%d,0,1],\"v3\":[255,255,255,%u],\"v4\":[%d,%d,0,1],\"v5\":[%d,%d,0,1],",
+                i?",":"",double(p[0]),double(p[1]),double(p[2]),normal[0],normal[1],normal[2],t0[0],t0[1],alphaByte,
+                int(rigid.matrixOffsets[slot]),int(rigid.normalOffsets[slot]),t1[0],t1[1]);
+            if(test.litAlpha){
+                // The CPU vertex route's colour of the same vertex.
+                v.present|=1u<<GX_VA_CLR0;for(unsigned c=0;c<3;++c)v.color[0][c]=1;v.color[0][3]=float(alphaByte)/255;
+                std::array<float,4> rgba;RasterColorError colorError{};
+                if(!evaluateRasterColor(color,v,rgba,&colorError,&cpu)){std::fprintf(stderr,"%s: CPU colour %d\n",test.name,int(colorError));return 1;}
+                std::printf("\"alpha\":%.9g,",double(rgba[3]));
+            }
             std::printf("\"clip\":");row(cpu.clip);
             std::printf(",\"expected\":[");
             // The CPU route's final coordinate: uv scaled, vertical flip (q=1).
@@ -223,5 +327,48 @@ int main(){
         std::printf("]}");
     }
     std::printf("]}\n");
+    {
+        // What the lit-alpha plan refuses, and the folding it leaves alone.
+        CommandRegisters r{};
+        for(unsigned i=0;i<6;++i)setf(r,0x1020+i,std::array{1.2f,0.f,1.6f,0.f,-1.0001f,-0.20001f}[i]);
+        r.xf[0x1026]=0;r.xfValid.set(0x1026);
+        for(unsigned i=0;i<6;++i)setf(r,0x101a+i,std::array{160.f,-120.f,0.f,502.f,462.f,16777215.f}[i]);
+        r.xf[0x103f]=1;r.xfValid.set(0x103f);
+        for(unsigned k=0;k<12;++k)setf(r,k,k%5==0?1.f:0.f);
+        for(unsigned k=0;k<9;++k)setf(r,0x400+k,k%4==0?1.f:0.f);
+        r.xf[0x1040]=5u<<7;r.xfValid.set(0x1040);r.xf[0x1050]=61;r.xfValid.set(0x1050);
+        r.matrixIndex[0]=60u<<6;r.matrixIndexValid.set(0);
+        VertexTransformPlan transform;
+        if(!planVertexTransform(r,1,transform,nullptr)){std::fprintf(stderr,"lit alpha refusals: transform plan\n");return 1;}
+        PicaMaterialPlan material{};material.textureCount=1;material.textures[0]={0,0};
+        const std::array<std::array<float,2>,3> scales{{{1,1},{1,1},{1,1}}};
+        DecodedVertex first{};first.present=(1u<<GX_VA_POS)|(1u<<GX_VA_NRM)|(1u<<GX_VA_TEX0);first.normalCount=1;
+        RasterColorPlan color{};color.required=2;color.lit=2;color.channels[1]={1,2,1};
+        color.material={1,1,1,.8f};color.ambient={0,0,0,.5f};
+        color.lights[0].color={0,0,0,1};color.lights[0].position={0,0,10};color.lights[0].direction={0,0,1};
+        color.lights[0].cosine={1,0,0};color.lights[0].distance={1,0,0};
+        RigidVertexPlan rigid;
+        auto refuses=[&](const RasterColorPlan& c,unsigned code){
+            const auto before=gxRigidPlanRejects[code];
+            assert(!planRigidMultiVertex(r,first,transform,c,VertexFogPlan{},false,400,material,1,scales,-1,rigid));
+            assert(gxRigidPlanRejects[code]==before+1);
+            if(code!=6)assert(gxRigidLastRefusedLitAlpha.code==code);
+        };
+        assert(planRigidMultiVertex(r,first,transform,color,VertexFogPlan{},false,400,material,1,scales,-1,rigid)&&rigid.litAlpha);
+        // Switch off: the CPU route as before Alpha 22 (reject 4).
+        dusk::native::features::chosen[unsigned(dusk::native::features::Id::litAlpha)]=false;refuses(color,4);
+        dusk::native::features::chosen[unsigned(dusk::native::features::Id::litAlpha)]=true;
+        auto changed=color;changed.channels[1].diffuse=1;refuses(changed,62);
+        changed=color;changed.channels[1].attenuation=0;refuses(changed,63);
+        changed=color;changed.ambientVertex=2;refuses(changed,6);
+        // RGB lit with an alpha channel lit by its ambient alone keeps the
+        // decoders' folding (u[93].w = material alpha x ambient alpha).
+        changed=color;changed.required=3;changed.lit=3;changed.channels[0]={1,2,1};changed.channels[1]={0,2,1};
+        changed.lights[0].color={.5f,.5f,.5f,0};
+        assert(planRigidMultiVertex(r,first,transform,changed,VertexFogPlan{},false,400,material,1,scales,-1,rigid)&&!rigid.litAlpha);
+        rigid.decodedNormalScale=1;rigid.origin={0,0,0};
+        assert(finishCompactRigidUniforms(rigid,{1,1})&&rigid.uniforms[93][3]==.8f*.5f&&rigid.uniforms[17][3]==0);
+        std::fprintf(stderr,"PASS lit alpha refusals (4 switched off, 62, 63, 6) and folding\n");
+    }
     return 0;
 }
