@@ -42,7 +42,10 @@ lower screen and written into every dump.
 | `OFF`: **Public Beta 01** | `runtime/beta_screen.cpp`: the DuskLight wordmark, the frame rate, the game speed and the frame time, refreshed four times a second. Touching the bar at the bottom writes a full dump (its progress, then DONE or FAILED, in the bar); the eye icon at the top right hides and shows the screen. There is no automatic test in this flavour. An empty `dev-console.txt` on the SD leaves the screen off. |
 | `ON`: the test build (**Alpha 21** in this source) | The developer console of `runtime/dev_console.cpp`: the STATS, ZONES and TEST pages, START+SELECT to start or stop the automatic test, A during a test for a snapshot. |
 
-`L+R+A` requests a full dump in both flavours.
+`L+R+A` requests a full dump in the test build. With the public lower screen
+on, the DUMP bar is the only way to dump and `L+R+A` stays with the game. In
+both flavours only the complete chord takes the pad: L+R alone is ordinary
+play (L-targeting with the shield, the shield attack).
 
 ## Capture limits
 

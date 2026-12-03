@@ -17,6 +17,12 @@ situation at 25 FPS or less. Large overworld areas still dip to 16-20 FPS.
 
 Fixed
 - C-Stick: the horizontal camera axis was inverted in Beta 01.
+- Shield attack and other L+R moves with L-Targeting set to Hold: holding L
+  and R together cut all input in Beta 01 because the full-dump chord
+  (L+R+A) took the pad on L+R alone. Only the complete chord does now. While
+  the public lower screen is on, dumps come from its DUMP bar only and L+R+A
+  stays with the game; an empty `dev-console.txt`, which turns that screen
+  off, brings the L+R+A dump back.
 - Palace of Twilight freezes (Zant's ground search is bounded) and the Magic
   Armor crash (models without TEX1).
 - Console GPU stops from shader outputs written twice; Midna's eye.
