@@ -32,6 +32,7 @@ bool skinMatrixRunsEnabled() {
 #if defined(DUSK_TARGET_3DS)
 // Paint attribution (named sections, read only in profiled pictures).
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #define NATIVE_MTX_PROFILE(name) static const auto nativeMtxIndex=dusk::native::registerGxNamedProfile(name);\
     dusk::native::GxNamedProfileScope nativeMtxScope(nativeMtxIndex)
 #else
@@ -477,6 +478,7 @@ void J3DShapeMtxMulti::calcNBTScale(Vec const& param_0, Mtx33* param_1, Mtx33* p
 }
 
 void J3DShapeMtxMultiConcatView::load() const {
+    NATIVE_MTX_PROFILE("mtx.multi");
     static u8 mtxCache[20] = {
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
@@ -487,14 +489,14 @@ void J3DShapeMtxMultiConcatView::load() const {
 
     if (!sLODFlag) {
 #if defined(DUSK_TARGET_3DS)
-        // PNGP without differed texgen, NBT or a normal-to-texture load
-        // writes only position and normal XF memory for each populated slot.
         if (mUseMtxNum > 1 && mUseMtxNum <= skinMatrixSlots && sCurrentPipeline == 0 &&
-            !J3DDifferedTexMtx::sTexGenBlock && !sNBTFlag && sTexMtxLoadType != 0x2000 &&
-            skinMatrixRunsEnabled()) {
+            !sNBTFlag && skinMatrixRunsEnabled()) {
+            const SkinTextureLoads textures{J3DDifferedTexMtx::sTexGenBlock != NULL, sTexMtxLoadType == 0x2000,
+                                           j3dSys.checkFlag(J3DSysFlag_PostTexMtx) != 0};
             loadSkinMatrixRuns(mUseMtxIndexTable, mUseMtxNum, sCurrentScaleFlag,
                                *j3dSys.getShapePacket()->getBaseMtxPtr(),
-                               *j3dSys.getModel()->getModelData(), sMtxPtrTbl);
+                               *j3dSys.getModel()->getModelData(), sMtxPtrTbl,
+                               !dusk::native::features::on(dusk::native::features::Id::packetPaint), textures);
             return;
         }
 #endif

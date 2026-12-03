@@ -221,10 +221,24 @@ public:
         void* context;
     };
     static const NativeScreenHooks* sNativeHooks;
+    // Panes drawn through drawSelf (the report's plain panes of a screen).
+    static unsigned sNativeDrawSelfCalls;
+    // Keep the animated subtree separate from its siblings in retained draws.
+    void isolateNativeAnimation() {
+        for (J2DPane* pane = this; pane != NULL; pane = pane->getParentPane()) {
+            pane->mNativeSplitChildren = true;
+        }
+    }
+    bool nativeSplitsChildren() const { return mNativeSplitChildren; }
 #endif
 
 public:
     /* 0x04 */ u16 field_0x4;
+#if defined(DUSK_TARGET_3DS)
+private:
+    bool mNativeSplitChildren = false;
+public:
+#endif
     /* 0x08 */ int mKind;
     /* 0x10 */ u64 mInfoTag;
     /* 0x18 */ u64 mUserInfoTag;

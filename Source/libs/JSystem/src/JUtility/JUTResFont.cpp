@@ -10,6 +10,7 @@
 #include "dusk/version.hpp"
 #if defined(DUSK_TARGET_3DS)
 #include "../../../../platforms/3ds/runtime/font_pages.hpp"
+static constexpr int nativeAtlasPage = -2;
 #endif
 
 JUTResFont::JUTResFont() {
@@ -25,7 +26,7 @@ JUTResFont::JUTResFont(const ResFONT* pFont, JKRHeap* pHeap) {
 
 JUTResFont::~JUTResFont() {
 #if defined(DUSK_TARGET_3DS)
-    if(!dusk::native::releaseFontPages(this))OSPanic(__FILE__,__LINE__,"Native font page release failed");
+    if(!mValid && !dusk::native::releaseFontPages(this))OSPanic(__FILE__,__LINE__,"Native font page release failed");
 #endif
 #if TARGET_PC
     mJoinedTextureObject.reset();
@@ -38,6 +39,12 @@ JUTResFont::~JUTResFont() {
 }
 
 void JUTResFont::deleteMemBlocks_ResFont() {
+#if defined(DUSK_TARGET_3DS)
+    if (mMemBlocks && !dusk::native::releaseFontPages(this))
+        OSPanic(__FILE__, __LINE__, "Native font page release failed");
+    mNativeAtlasChecked = false;
+    mNativeAtlasImage = nullptr;
+#endif
     JKR_DELETE_ARRAY(mMemBlocks);
 }
 
@@ -305,6 +312,9 @@ f32 JUTResFont::drawChar_scale(f32 pos_x, f32 pos_y, f32 scale_x, f32 scale_y, i
     if (texH == 0) texH = 1;
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    if (mTexPageIdx == nativeAtlasPage) texW = texH = dusk::native::FontAtlas::size;
+#endif
     u16 cellW = mpGlyphBlocks[field_0x66]->cellWidth;
     u16 cellH = mpGlyphBlocks[field_0x66]->cellHeight;
     s32 u1 = (mWidth * 0x8000) / texW;
@@ -524,6 +534,30 @@ void JUTResFont::loadImage(int code, GXTexMapID id FONT_DRAW_CTX){
         field_0x66 = i;
 #else
 #if defined(DUSK_TARGET_3DS)
+        if (context && mGly1BlockNum == 1 && pageIdx >= 0 && pageIdx < 9) {
+            if (!mNativeAtlasChecked) {
+                const auto* block = mpGlyphBlocks[i];
+                mNativeAtlasImage = dusk::native::registerFontAtlas(
+                    this, {reinterpret_cast<const u8*>(block), block->size});
+                mNativeAtlasChecked = true;
+                if (mNativeAtlasImage) {
+                    constexpr auto size = dusk::native::FontAtlas::size;
+                    GXInitTexObj(&mJoinedTextureObject, mNativeAtlasImage, size, size,
+                                 GX_TF_I4, GX_CLAMP, GX_CLAMP, false);
+                    GXInitTexObjLOD(&mJoinedTextureObject, GX_LINEAR, GX_LINEAR,
+                                    0, 0, 0, 0, 0, GX_ANISO_1);
+                }
+            }
+            if (mNativeAtlasImage) {
+                if (context->nativeBatch.selectTexture(mNativeAtlasImage))
+                    GXLoadTexObj(&mJoinedTextureObject, id);
+                mWidth += dusk::native::FontAtlas::pageX(pageIdx);
+                mHeight += dusk::native::FontAtlas::pageY(pageIdx);
+                mTexPageIdx = nativeAtlasPage;
+                field_0x66 = i;
+                return;
+            }
+        }
         // Submit the old page before registration can recycle its native image.
         const void* image=&mpGlyphBlocks[i]->data[pageIdx * texSize];
         const bool bindPage=!context||context->nativeBatch.selectTexture(image);

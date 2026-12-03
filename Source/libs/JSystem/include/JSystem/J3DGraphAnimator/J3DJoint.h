@@ -69,6 +69,10 @@ public:
     J3DJoint();
     void entryIn();
     void recursiveCalc();
+#if defined(DUSK_TARGET_3DS)
+    // Includes each requested joint and its ancestors in a tree of at most 64 joints.
+    unsigned long long nativeRequiredJoints(unsigned long long needed) const;
+#endif
 
     u32 getType() const { return 'NJNT'; }
 

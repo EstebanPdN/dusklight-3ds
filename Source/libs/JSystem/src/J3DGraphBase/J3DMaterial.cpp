@@ -7,6 +7,12 @@
 #if TARGET_PC
 #include "JSystem/J3DGraphAnimator/J3DMaterialAnm.h"
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_tick_profile.h"
+#define J3D_MAT_PROFILE(var, name) DUSK_TICK_PROFILE(var, name)
+#else
+#define J3D_MAT_PROFILE(var, name)
+#endif
 
 J3DColorBlock* J3DMaterial::createColorBlock(u32 flags) {
     J3DColorBlock* rv = NULL;
@@ -254,15 +260,24 @@ void J3DMaterial::diff(u32 diffFlags) {
     if (j3dSys.getMatPacket()->isEnabled_Diff()) {
         j3dSys.getMatPacket()->beginDiff();
 
-        mTevBlock->diff(diffFlags);
-        mIndBlock->diff(diffFlags);
-        mPEBlock->diff(diffFlags);
+        {
+            J3D_MAT_PROFILE(tev_profile, "j3d.diff.tev");
+            mTevBlock->diff(diffFlags);
+            mIndBlock->diff(diffFlags);
+            mPEBlock->diff(diffFlags);
+        }
         if (diffFlags & J3DDiffFlag_KonstColor) {
             J3DGDSetGenMode_3Param(mTexGenBlock->getTexGenNum(), mTevBlock->getTevStageNum(), mIndBlock->getIndTexStageNum());
             J3DGDSetNumTexGens(mTexGenBlock->getTexGenNum());
         }
-        mTexGenBlock->diff(diffFlags);
-        mColorBlock->diff(diffFlags);
+        {
+            J3D_MAT_PROFILE(texgen_profile, "j3d.diff.texGen");
+            mTexGenBlock->diff(diffFlags);
+        }
+        {
+            J3D_MAT_PROFILE(color_profile, "j3d.diff.color");
+            mColorBlock->diff(diffFlags);
+        }
 
         j3dSys.getMatPacket()->endDiff();
     }

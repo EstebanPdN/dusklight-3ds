@@ -514,8 +514,10 @@ void JFWDisplay::clearEfb(GXColor color) {
 
 void JFWDisplay::clearEfb(int param_0, int param_1, int param_2, int param_3, GXColor color) {
 #if defined(DUSK_TARGET_3DS)
-    const auto extent=dusk::native::gx::currentTargetExtent;
+    // The stream first: it brings the front end back to this thread if the
+    // second painter's thread still owns it, with the current render target.
     auto* stream=dusk::native::gx::commandStream();
+    const auto extent=dusk::native::gx::currentTargetExtent;
     // All original callers clear the complete logical EFB. Drain the CPU list
     // before the real queued color/depth fill; the GCN depth-texture quad is
     // unnecessary for this operation and cannot be sent to PICA as a color BTI.

@@ -646,14 +646,14 @@ static void native_batch_uv(const ParticleDrawCtx* ctx, const Vec& p, f32 rawS, 
 static u8 sNativeBatchBytes[32 * 24];
 static unsigned sNativeBatchUsed;
 
+// The second painter (platforms/3ds/runtime/gx_front_wrap.cpp): raw
+// command bytes, written for its front thread or into the stream at once.
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
 static void native_batch_flush() {
     if (sNativeBatchUsed == 0) {
         return;
     }
-    auto* stream = dusk::native::gx::commandStream();
-    if (stream == NULL || !stream->write({sNativeBatchBytes, sNativeBatchUsed})) {
-        OSPanic(__FILE__, __LINE__, "Native particle batch stream failed");
-    }
+    duskNativeStreamWrite(sNativeBatchBytes, sNativeBatchUsed);
     sNativeBatchUsed = 0;
 }
 

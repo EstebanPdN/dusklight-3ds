@@ -9,6 +9,10 @@
 #include "m_Do/m_Do_mtx.h"
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_native_logic.h"
+#include "d/d_tick_profile.h"
+#define J3D_ENTRY_PROFILE(var, name) DUSK_TICK_PROFILE(var, name)
+#else
+#define J3D_ENTRY_PROFILE(var, name)
 #endif
 
 void J3DMtxCalcJ3DSysInitBasic::init(Vec const& scale, Mtx const& mtx) {
@@ -172,6 +176,7 @@ void J3DJoint::entryIn() {
             J3DShapePacket* shapePacket =
                 j3dSys.getModel()->getShapePacket(mesh->getShape()->getIndex());
             if (!matPacket->isLocked()) {
+                J3D_ENTRY_PROFILE(calc_profile, "j3d.entry.calc");
                 if (mesh->getMaterialAnm()) {
                     mesh->getMaterialAnm()->calc(mesh);
                 }
@@ -181,8 +186,17 @@ void J3DJoint::entryIn() {
             matPacket->setMaterialAnmID(mesh->getMaterialAnm());
             matPacket->setShapePacket(shapePacket);
             bool isDrawModeOpaTexEdge = mesh->isDrawModeOpaTexEdge() == FALSE;
-            u8 r24 = matPacket->entry(j3dSys.getDrawBuffer(isDrawModeOpaTexEdge));
+#if defined(DUSK_TARGET_3DS)
+            if (shapePacket->mRoomDetail == J3DShapePacket::originalRoomDetail && shapePacket->mRoomOpacity < 255)
+                isDrawModeOpaTexEdge = true; // translucent draw buffer for a fading actor part
+#endif
+            u8 r24;
+            {
+                J3D_ENTRY_PROFILE(sort_profile, "j3d.entry.sort");
+                r24 = matPacket->entry(j3dSys.getDrawBuffer(isDrawModeOpaTexEdge));
+            }
             if (r24) {
+                J3D_ENTRY_PROFILE(make_profile, "j3d.entry.makeDL");
                 j3dSys.setMatPacket(matPacket);
                 J3DDrawBuffer::entryNum++;
                 mesh->makeDisplayList();
@@ -193,6 +207,66 @@ void J3DJoint::entryIn() {
 }
 
 DUSK_GAME_DATA J3DMtxCalc* J3DJoint::mCurrentMtxCalc;
+
+#if defined(DUSK_TARGET_3DS)
+// logic.txt rdjoints (include/d/d_native_logic.h): recursiveCalc for the
+// joints of `visit` only (bit = joint number; a set closed under parents).
+// A joint outside it is left with its subtree: the original visits it and
+// restores the matrix stack, the scales and the current calc before the next
+// sibling, so the siblings that are visited see the same state; their own
+// work is the original's, step for step.
+unsigned long long J3DJoint::nativeRequiredJoints(unsigned long long needed) const {
+    unsigned long long included = 0;
+    for (const J3DJoint* joint = this; joint != NULL; joint = joint->mYounger) {
+        const unsigned long long bit = 1ull << joint->mJntNo;
+        const unsigned long long children = joint->mChild ? joint->mChild->nativeRequiredJoints(needed) : 0;
+        if ((needed & bit) || children)
+            included |= bit | children;
+    }
+    return included;
+}
+
+void J3DNativeRecursiveCalcMasked(J3DJoint* joint, unsigned long long visit) {
+    for (; joint != NULL; joint = joint->getYounger()) {
+        if (!((visit >> joint->getJntNo()) & 1)) {
+            continue;
+        }
+        dNativeLogic::census.j3dJoints++;
+        J3DMtxCalc* prevMtxCalc = NULL;
+        Mtx prevCurrentMtx;
+        MTXCopy(J3DSys::mCurrentMtx, prevCurrentMtx);
+        const Vec current = J3DSys::mCurrentS;
+        const Vec parent = J3DSys::mParentS;
+        if (joint->getMtxCalc() != NULL) {
+            prevMtxCalc = joint->getCurrentMtxCalc();
+            J3DMtxCalc* own = joint->getMtxCalc();
+            joint->setCurrentMtxCalc(own);
+            J3DMtxCalc::setJoint(joint);
+            own->calc();
+        } else if (joint->getCurrentMtxCalc() != NULL) {
+            J3DMtxCalc* inherited = joint->getCurrentMtxCalc();
+            J3DMtxCalc::setJoint(joint);
+            inherited->calc();
+        }
+        const J3DJointCallBack callback = joint->getCallBack();
+        if (callback != NULL) {
+            (*callback)(joint, 0);
+        }
+        if (joint->getChild() != NULL) {
+            J3DNativeRecursiveCalcMasked(joint->getChild(), visit);
+        }
+        MTXCopy(prevCurrentMtx, J3DSys::mCurrentMtx);
+        J3DSys::mCurrentS = current;
+        J3DSys::mParentS = parent;
+        if (prevMtxCalc != NULL) {
+            joint->setCurrentMtxCalc(prevMtxCalc);
+        }
+        if (callback != NULL) {
+            (*callback)(joint, 1);
+        }
+    }
+}
+#endif
 
 void J3DJoint::recursiveCalc() {
 #if defined(DUSK_TARGET_3DS)

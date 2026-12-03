@@ -11,6 +11,7 @@
 #include "JSystem/JSupport/JSUMemoryStream.h"
 #include <types.h>
 #if defined(DUSK_TARGET_3DS)
+#include <bitset>
 #include <cstdlib>
 #include <cstring>
 #include <typeinfo>
@@ -21,6 +22,7 @@
 #include "../../../../platforms/3ds/runtime/gx_state.hpp"
 #include "../../../../platforms/3ds/runtime/gx_stream.hpp"
 #include "../../../../platforms/3ds/runtime/screen_tape.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
 
 // Retained 2D screens (platforms/3ds/runtime/screen_tape.hpp): the
 // fingerprint of a screen. Everything the draw of the pane tree reads goes
@@ -42,6 +44,10 @@ namespace nativegx = dusk::native::gx;
 struct NativeScreenMeasure {
     u32 a = 2166136261u, b = 0x9e3779b9u;
     bool recordable = true;
+    // It holds an image the game can rewrite by its pixel sum: such a
+    // recording is checked against this picture's measured images, which the
+    // synced recording path does (duskScreenTapeBegin's bit 2).
+    bool rewritable = false;
     // Why not (the first cause): 1 a pane of another class, 4 an image the
     // game can rewrite that could not be read, 5 a TEV block of another kind,
     // 6 an indirect block of another kind, 7 a text with no end, 8 nested too
@@ -63,7 +69,14 @@ inline void nativeMix(NativeScreenMeasure& m, u32 word) {
     m.a = ((m.a << 5) | (m.a >> 27)) + word;
     m.b = ((m.b << 13) | (m.b >> 19)) ^ word;
 }
+// Report counts (duskScreenTapeNoteDraw): words mixed by the screen being
+// measured, by what they came from (0 panes, 1 materials, 2 TEV blocks,
+// 3 textures and palettes, 4 text), the image lookups and the pixel sums.
+u32 nativeMixedWords, nativeWordsBy[5], nativeImageLookups, nativePixelSums;
+unsigned nativeWordKind;
 void nativeMixBytes(NativeScreenMeasure& m, const void* data, size_t size) {
+    nativeMixedWords += u32(size / 4);
+    nativeWordsBy[nativeWordKind] += u32(size / 4);
     const u8* bytes = static_cast<const u8*>(data);
     size_t i = 0;
     u32 a = m.a, b = m.b;
@@ -114,6 +127,9 @@ void nativeMeasurePalette(NativeScreenMeasure& m, const JUTPalette* palette) {
     }
 }
 void nativeMeasureTexture(NativeScreenMeasure& m, const JUTTexture* texture) {
+    const unsigned outerKind = nativeWordKind;
+    nativeWordKind = 3;
+    struct Restore { unsigned kind; ~Restore() { nativeWordKind = kind; } } restore{outerKind};
     if (texture == NULL) {
         nativeMix(m, 0);
         return;
@@ -127,6 +143,7 @@ void nativeMeasureTexture(NativeScreenMeasure& m, const JUTTexture* texture) {
     }
     const ResTIMG* const info = texture->getTexInfo();
     nativeMixBytes(m, info, sizeof(ResTIMG));
+    ++nativeImageLookups;
     // The image the draw binds for it (JUTTexture::storeTIMG) and what the
     // port holds for that image now. A GX object keeps the answer of the day
     // it was initialised, often before its image was first loaded, so it is
@@ -150,6 +167,7 @@ void nativeMeasureTexture(NativeScreenMeasure& m, const JUTTexture* texture) {
         return;
     }
     if (!registered.immutablePixels) {
+        ++nativePixelSums;
         std::uint64_t sum = 0;
         if (!dusk::native::screenTapeTextureSum(registered, sum)) {
             m.refuse(4);
@@ -157,6 +175,7 @@ void nativeMeasureTexture(NativeScreenMeasure& m, const JUTTexture* texture) {
         }
         nativeMix(m, u32(sum));
         nativeMix(m, u32(sum >> 32));
+        m.rewritable = true;
     }
     nativeMix(m, u32(registered.handle));
     nativeMix(m, u32(u64(registered.handle) >> 32));
@@ -167,6 +186,8 @@ void nativeMeasureMaterial(NativeScreenMeasure& m, J2DMaterial* material) {
         nativeMix(m, 0);
         return;
     }
+    nativeWordKind = 1;
+    struct Restore { ~Restore() { nativeWordKind = 0; } } restore;
     nativeMixBytes(m, material, sizeof(J2DMaterial));
     for (u32 i = 0; i < 8; i++) {
         if (const J2DTexMtx* texMtx = material->getTexGenBlock()->nativeTexMtx(i)) {
@@ -184,6 +205,7 @@ void nativeMeasureMaterial(NativeScreenMeasure& m, J2DMaterial* material) {
         case 'TV16': size = sizeof(J2DTevBlock16); textures = 8; break;
         default: m.refuse(5); return;
         }
+        nativeWordKind = 2;
         nativeMixBytes(m, tev, size);
         for (u32 i = 0; i < textures; i++) {
             nativeMeasureTexture(m, tev->getTexture(i));
@@ -207,6 +229,8 @@ void nativeMeasureText(NativeScreenMeasure& m, const J2DTextBox& box) {
     // A text box holds a C string in a buffer of text.size bytes (the box
     // itself gives 0xffff for a string it does not own). One with no end in
     // reach is not something to keep a recording of.
+    nativeWordKind = 4;
+    struct Restore { ~Restore() { nativeWordKind = 0; } } restore;
     const size_t reach = text.size != 0 && text.size < 4096 ? text.size : 4096;
     const void* end = std::memchr(text.buffer, 0, reach);
     if (end == NULL) {
@@ -245,6 +269,7 @@ struct NativeScreenPass {
         u8 state;           // run start only, drawing pass: 0 draw, 1 recording, 2 replayed
         bool inRun;         // settled and recordable: part of a run
         bool sealedHere;    // this child sealed its subtree
+        bool rewritable;    // run start: an image the game rewrites is in the run
     };
     Child children[384];
     unsigned childCount = 0;
@@ -256,6 +281,14 @@ struct NativeScreenPass {
     // Where the drawing pass found its last child (they come in the same order).
     unsigned cursor = 0;
     bool overflow = false;
+    bool groupedLayout = false;
+    // Report counts (duskScreenTapeNoteDraw).
+    unsigned panes = 0, drawn = 0, childrenPlain = 0, runs = 0, runsReplayed = 0, runsRecorded = 0;
+    int whole = -1;
+    u64 measuredAt = 0;
+    // Profiled pictures: the same walk without the fingerprint (what the
+    // pane tree's own computing costs), for the report.
+    u64 walkTicks = 0;
 };
 // Panes whose children are separate recordings. The marks outlive their
 // panes; a new pane at a marked address is split from its first draw, which
@@ -267,6 +300,9 @@ inline unsigned nativeSplitHome(const J2DPane* pane) {
     return unsigned((at >> 4) ^ (at >> 12)) & 255u;
 }
 bool nativeIsSplit(const J2DPane* pane) {
+    if (pane->nativeSplitsChildren()) {
+        return true;
+    }
     if (nativeSplitCount == 0) {
         return false;
     }
@@ -337,7 +373,7 @@ NativeHistory* nativeHistoryEntry(const J2DPane* pane, u16 picture, bool& found)
     if (second.pane == NULL || u16(picture - second.seen) > 2) return &second;
     return first.changes >= second.changes ? &first : &second;
 }
-bool nativeSettled(const J2DPane* pane, u32 a, u32 b, bool& keepsChanging) {
+bool nativeSettled(const J2DPane* pane, u32 a, u32 b, bool groupedLayout, bool& keepsChanging) {
     keepsChanging = false;
     const u16 picture = u16(duskScreenTapePicture());
     bool found = false;
@@ -357,11 +393,22 @@ bool nativeSettled(const J2DPane* pane, u32 a, u32 b, bool& keepsChanging) {
         if (h->changes != 0) {
             --h->changes;
         }
-        return h->changes == 0;
+        // Explicit groups are already isolated from the animated branches.
+        // A matching fingerprint permits a new run on the very next draw.
+        return groupedLayout || h->changes == 0;
     }
     h->a = a;
     h->b = b;
-    h->changes = h->changes > 247 ? 255 : u8(h->changes + 8);
+    // Alpha 26 (features::Id::screenSettle): the count stops at 40 (five
+    // changed draws). It rose to 255, so a child that had changed for a while
+    // (a message being typed, the HUD fading in at a zone's arrival or back
+    // after a dialogue) was drawn pane by pane for up to 255 draws after it
+    // had stopped: a finished message cost 1.4 ms a draw in the emulator
+    // instead of a replay. A child that changes again within eight draws
+    // still never gets back to zero, and four changes in a row still reach
+    // 32 (keepsChanging).
+    const unsigned cap = dusk::native::features::on(dusk::native::features::Id::screenSettle) ? 40u : 255u;
+    h->changes = u8(h->changes + 8u > cap ? cap : h->changes + 8u);
     keepsChanging = h->changes >= 32;
     return false;
 }
@@ -406,10 +453,78 @@ void nativeNoteBase(const J2DScreen* screen, const NativeScreenMeasure& base) {
     place->a = a;
     place->b = b;
 }
+// Verify mode (screen-tape.txt v): the pane objects as the measure read them,
+// compared after the screen was drawn with what a fresh walk reads. A draw
+// that changes members the next measure reads (rather than recomputing them)
+// lets two pictures with one fingerprint draw differently: the verify mode
+// then reports words that differ under an equal fingerprint, and this says
+// which pane and which bytes.
+struct NativeDriftCopy {
+    const J2DPane* pane;
+    u32 at, size;
+};
+constexpr u32 nativeDriftCapacity = 160 * 1024;
+constexpr unsigned nativeDriftMax = 640;
+u8* nativeDriftBytes;
+NativeDriftCopy* nativeDriftPanes;
+unsigned nativeDriftCount, nativeDriftCursor, nativeDriftReports;
+u32 nativeDriftUsed;
+bool nativeDriftOn;
+size_t nativePaneSize(const std::type_info* type) {
+    if (type == &typeid(J2DPictureEx)) return sizeof(J2DPictureEx);
+    if (type == &typeid(J2DPane)) return sizeof(J2DPane);
+    if (type == &typeid(J2DTextBoxEx)) return sizeof(J2DTextBoxEx);
+    if (type == &typeid(J2DWindowEx)) return sizeof(J2DWindowEx);
+    if (type == &typeid(J2DPicture)) return sizeof(J2DPicture);
+    if (type == &typeid(J2DTextBox)) return sizeof(J2DTextBox);
+    if (type == &typeid(J2DWindow)) return sizeof(J2DWindow);
+    if (type == &typeid(J2DScreen)) return sizeof(J2DScreen);
+    return 0;
+}
+void nativeDriftKeep(const J2DPane* pane) {
+    const size_t size = nativePaneSize(&typeid(*pane));
+    if (!size || nativeDriftCount >= nativeDriftMax || nativeDriftUsed + size > nativeDriftCapacity) {
+        return;
+    }
+    nativeDriftPanes[nativeDriftCount++] = {pane, nativeDriftUsed, u32(size)};
+    std::memcpy(nativeDriftBytes + nativeDriftUsed, pane, size);
+    nativeDriftUsed += u32(size);
+}
+void nativeDriftCompare(J2DPane* pane, bool, void*) {
+    if (nativeDriftCursor >= nativeDriftCount || nativeDriftReports >= 24) {
+        return;
+    }
+    const NativeDriftCopy& copy = nativeDriftPanes[nativeDriftCursor++];
+    if (copy.pane != pane) {
+        nativeDriftCursor = nativeDriftCount; // another tree than the measured one
+        return;
+    }
+    const u8* const was = nativeDriftBytes + copy.at;
+    const u8* const now = reinterpret_cast<const u8*>(pane);
+    for (u32 at = 0; at + 4 <= copy.size; at += 4) {
+        if (std::memcmp(was + at, now + at, 4) != 0) {
+            u32 a, b;
+            std::memcpy(&a, was + at, 4);
+            std::memcpy(&b, now + at, 4);
+            const u64 tag = pane->getUserInfo();
+            OSReport("Native retained screens verify: pane %p tag %08lx%08lx changed by its own draw at byte 0x%03lx (%08lx -> %08lx)\n", pane,
+                     static_cast<unsigned long>(tag >> 32), static_cast<unsigned long>(tag), static_cast<unsigned long>(at),
+                     static_cast<unsigned long>(a), static_cast<unsigned long>(b));
+            ++nativeDriftReports;
+            return;
+        }
+    }
+}
+bool nativeDriftSplit(J2DPane*, void*) { return false; }
 void nativeMeasurePane(J2DPane* pane, bool drawn, void* context) {
     NativeScreenPass& pass = *static_cast<NativeScreenPass*>(context);
+    if (nativeDriftOn) {
+        nativeDriftKeep(pane);
+    }
     NativeScreenMeasure& m = pass.stack[pass.depth];
     ++m.panes;
+    ++pass.panes;
+    pass.drawn += drawn;
     nativeMix(m, drawn);
     // One type_info object per class in this program: the addresses compare.
     const std::type_info* const type = &typeid(*pane);
@@ -554,8 +669,9 @@ void nativeMeasureChildEnd(J2DPane* child, int begun, void* context) {
     entry.runLast = index;
     entry.state = 0;
     entry.sealedHere = sealedHere;
+    entry.rewritable = m.rewritable;
     bool keepsChanging = false;
-    const bool settled = nativeSettled(child, entry.a, entry.b, keepsChanging);
+    const bool settled = nativeSettled(child, entry.a, entry.b, pass.groupedLayout, keepsChanging);
     // Something in it keeps changing, or cannot be recorded (a texture the
     // game rewrites): its children are told apart from the next picture on,
     // so that only the one holding it is drawn every time.
@@ -566,6 +682,7 @@ void nativeMeasureChildEnd(J2DPane* child, int begun, void* context) {
     if (!entry.inRun) {
         pass.runOpen[level] = 0xffff;
         if (sealedHere) {
+            duskScreenTapeNotePlainChild(child, child->getUserInfo(), m.panes, m.drawn, m.recordable ? 1 : 0);
             duskScreenTapeNote(m.recordable ? duskScreenNoteUnsettled : duskScreenNoteUnrecordable);
             if (!m.recordable) {
                 nativeReportRefused(child, m);
@@ -582,6 +699,7 @@ void nativeMeasureChildEnd(J2DPane* child, int begun, void* context) {
     NativeScreenPass::Child& first = pass.children[pass.runOpen[level]];
     entry.runFirst = pass.runOpen[level];
     first.runLast = index;
+    first.rewritable |= entry.rewritable;
     first.a = ((first.a << 7) | (first.a >> 25)) + entry.a * 0x9e3779b1u;
     first.b = ((first.b << 11) | (first.b >> 21)) ^ (entry.b + 0x85ebca6bu);
 }
@@ -611,6 +729,7 @@ int nativeDrawChildBegin(J2DPane* child, void* context) {
     }
     if (!entry->inRun) {
         if (entry->sealedHere) {
+            ++pass.childrenPlain;
             ++pass.sealed;
             return 4;
         }
@@ -619,7 +738,13 @@ int nativeDrawChildBegin(J2DPane* child, void* context) {
     NativeScreenPass::Child& first = pass.children[entry->runFirst];
     if (entry == &first) {
         // The run's owner is its first child; its length is part of the key.
-        first.state = u8(duskScreenTapeBegin(child, first.a + (first.runLast - entry->runFirst), first.b, 1));
+        first.state = u8(duskScreenTapeBegin(child, first.a + (first.runLast - entry->runFirst), first.b, first.rewritable ? 3 : 1));
+        ++pass.runs;
+        pass.runsReplayed += first.state == 2;
+        if (first.state == 1) {
+            ++pass.runsRecorded;
+            duskScreenTapeNoteOwnerTag(child, child->getUserInfo());
+        }
     }
     if (first.state == 2) {
         return 2;
@@ -647,6 +772,9 @@ void nativeDrawChildEnd(J2DPane* child, int begun, void* context) {
         first.state = 0;
     }
 }
+// The report's walk without a fingerprint (nativeScreenTapeBegin).
+void nativeWalkPane(J2DPane*, bool, void*) {}
+bool nativeWalkSplit(J2DPane*, void*) { return false; }
 // GX state the panes draw under and do not set themselves. A word the bank
 // does not know mixes as such.
 void nativeMeasureAmbient(NativeScreenMeasure& m, const nativegx::CommandRegisters& r) {
@@ -684,6 +812,7 @@ int nativeScreenTapeBegin(J2DScreen* screen, f32 x, f32 y, const J2DGrafContext*
     if (stream == NULL || !stream->finish()) {
         return 0;
     }
+    pass.groupedLayout = screen->nativeSplitsChildren();
     static const auto measureIndex = dusk::native::registerGxNamedProfile("j2d.screenMeasure");
     {
         dusk::native::GxNamedProfileScope scope(measureIndex);
@@ -706,14 +835,37 @@ int nativeScreenTapeBegin(J2DScreen* screen, f32 x, f32 y, const J2DGrafContext*
         nativeNoteBase(screen, base);
         pass.stack[0] = base;
         hooks = {nativeMeasurePane, nativeSplitHook, nativeMeasureChildBegin, nativeMeasureChildEnd, &pass};
+        nativeDriftOn = false;
+        if (dusk::native::screenTapeMode() == dusk::native::ScreenTapeMode::verify) {
+            if (nativeDriftBytes == NULL) {
+                nativeDriftBytes = static_cast<u8*>(std::malloc(nativeDriftCapacity));
+                nativeDriftPanes = static_cast<NativeDriftCopy*>(std::malloc(nativeDriftMax * sizeof(NativeDriftCopy)));
+            }
+            nativeDriftOn = nativeDriftBytes != NULL && nativeDriftPanes != NULL;
+            nativeDriftCount = 0;
+            nativeDriftUsed = 0;
+        }
         J2DPane::sNativeHooks = &hooks;
         screen->J2DPane::draw(x, y, grafCtx, screen->mScissor, true);
         J2DPane::sNativeHooks = NULL;
+        nativeDriftOn = false;
+    }
+    pass.measuredAt = dusk::native::gxSparseVertexProfiling ? dusk::native::gxProfileTick() : 0;
+    if (dusk::native::gxSparseVertexProfiling && dusk::native::screenTapeWalkTiming()) {
+        // The walk again with hooks that only stop the drawing: what the
+        // pane tree costs apart from the fingerprint (the walk recomputes the
+        // same matrices and alphas from the same members).
+        const J2DPane::NativeScreenHooks walk = {nativeWalkPane, nativeWalkSplit, NULL, NULL, NULL};
+        J2DPane::sNativeHooks = &walk;
+        screen->J2DPane::draw(x, y, grafCtx, screen->mScissor, true);
+        J2DPane::sNativeHooks = NULL;
+        pass.walkTicks = dusk::native::gxProfileTick() - pass.measuredAt;
     }
     if (nativeIsSplit(screen)) {
         // Each child subtree asks for itself while the tree is drawn.
         hooks = {NULL, nativeSplitHook, nativeDrawChildBegin, nativeDrawChildEnd, &pass};
         duskScreenTapeNote(duskScreenNoteSplitScreens);
+        pass.whole = 3;
         return 3;
     }
     static const auto tapeIndex = dusk::native::registerGxNamedProfile("j2d.screenTape");
@@ -726,9 +878,92 @@ int nativeScreenTapeBegin(J2DScreen* screen, f32 x, f32 y, const J2DGrafContext*
     }
     u32 a, b;
     nativeFinish(m, a, b);
-    return duskScreenTapeBegin(screen, a, b, m.recordable && !pass.overflow);
+    pass.whole = duskScreenTapeBegin(screen, a, b, (m.recordable && !pass.overflow ? 1 : 0) | (m.rewritable ? 2 : 0));
+    if (pass.whole == 1) {
+        J2DPane* const first = screen->getFirstChildPane();
+        duskScreenTapeNoteOwnerTag(screen, first != NULL ? first->getUserInfo() : 0);
+    }
+    return pass.whole;
+}
+// Alpha 26 (features::Id::pictureTape): a J2DPicture drawn directly
+// (J2DPicture::draw with a position and a size: the HUD's item counts, the
+// meter's sparkles) set its whole GX state and sent its quad through the GX
+// layer in every picture, about 0.1 ms each in the emulator, unchanged in
+// most. It becomes a retained owner like a screen. Its fingerprint holds what
+// the draw reads: its arguments, the picture object, its textures (as a pane's
+// are measured) and the register bank as it stands before the draw, every
+// register but the position and normal matrix memory (the draw loads the
+// first position matrix itself and selects it; no other matrix slot, normal
+// or light is read with lighting off, and those are mixed anyway where a
+// texgen could read them). With the bank in the key, a replay starts from the
+// bank its recording started from, so the bank words it applies leave the
+// bank exactly as the draw would.
+template <size_t N>
+void nativeMixValid(NativeScreenMeasure& m, const std::bitset<N>& valid, unsigned first, unsigned end) {
+    u32 bits = 0;
+    unsigned count = 0;
+    for (unsigned i = first; i < end; i++) {
+        bits = (bits << 1) | u32(valid[i]);
+        if (++count == 32) {
+            nativeMix(m, bits);
+            bits = 0;
+            count = 0;
+        }
+    }
+    nativeMix(m, bits ^ (count << 24));
+}
+void nativeMeasureBank(NativeScreenMeasure& m, const nativegx::CommandRegisters& r) {
+    nativeMixBytes(m, r.cp.data(), sizeof(r.cp));
+    nativeMixValid(m, r.cpValid, 0, 256);
+    nativeMixBytes(m, r.bp.data(), sizeof(r.bp));
+    nativeMixValid(m, r.bpValid, 0, 256);
+    // Texture matrices, post-transform matrices, lights, then the registers.
+    static constexpr unsigned ranges[][2] = {{0x078, 0x100}, {0x500, 0x600}, {0x600, 0x680}, {0x1000, 0x1058}};
+    for (const auto& range : ranges) {
+        nativeMixBytes(m, r.xf.data() + range[0], (range[1] - range[0]) * sizeof(u32));
+        nativeMixValid(m, r.xfValid, range[0], range[1]);
+    }
+    nativeMixBytes(m, r.tevColor.data(), sizeof(r.tevColor));
+    nativeMixValid(m, r.tevColorValid, 0, 16);
+    for (const auto& load : r.tluts) {
+        nativeMix(m, load.token);
+        nativeMix(m, load.offset);
+        nativeMix(m, load.entries);
+    }
+    nativeMix(m, r.tlutOverflow);
+    nativeMixBytes(m, r.matrixIndex.data(), sizeof(r.matrixIndex));
+    nativeMixValid(m, r.matrixIndexValid, 0, 2);
+    nativeMix(m, r.bpMask);
 }
 }  // namespace
+
+// J2DPicture.cpp: 0 draw it, 1 draw it and end the recording, 2 replayed.
+int j2dNativePictureTapeBegin(J2DPicture& picture, f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mirrorY, bool rotate90) {
+    namespace native = dusk::native;
+    if (!native::features::on(native::features::Id::pictureTape) || native::screenTapeMode() == native::ScreenTapeMode::off ||
+        J2DPane::sNativeHooks != NULL || &typeid(picture) != &typeid(J2DPicture)) {
+        return 0;
+    }
+    nativegx::CommandStream* stream = nativegx::commandStream();
+    if (stream == NULL || !stream->finish()) {
+        return 0;
+    }
+    NativeScreenMeasure m;
+    const f32 place[4] = {x, y, width, height};
+    nativeMixBytes(m, place, sizeof(place));
+    nativeMix(m, 0x50494300u | u32(mirrorX) | (u32(mirrorY) << 1) | (u32(rotate90) << 2));
+    nativeMixBytes(m, &picture, sizeof(J2DPicture));
+    for (u8 i = 0; i < picture.getTextureCount(); i++) {
+        nativeMeasureTexture(m, picture.getTexture(i));
+    }
+    nativeMeasureBank(m, stream->registers());
+    if (!m.recordable) {
+        return 0;
+    }
+    u32 a, b;
+    nativeFinish(m, a, b);
+    return duskScreenTapeBegin(&picture, a, b, 1 | (m.rewritable ? 2 : 0));
+}
 #endif
 
 J2DScreen::J2DScreen()
@@ -963,7 +1198,21 @@ void J2DScreen::draw(f32 x, f32 y, J2DGrafContext const* grafCtx) {
     // The closing state below is always set for real.
     NativeScreenPass nativePass;
     J2DPane::NativeScreenHooks nativeHooks;
+    // Timed only in profiled pictures (a system call each): counted in all.
+    const bool nativeTimed = dusk::native::gxSparseVertexProfiling;
+    const u64 nativeStart = nativeTimed ? dusk::native::gxProfileTick() : 0;
+    nativeMixedWords = 0;
+    nativeWordKind = 0;
+    nativeImageLookups = 0;
+    nativePixelSums = 0;
+    for (u32& words : nativeWordsBy) {
+        words = 0;
+    }
     const int nativeTape = grafCtx != NULL ? nativeScreenTapeBegin(this, x, y, grafCtx, nativePass, nativeHooks) : 0;
+    // The walk the report adds in profiled pictures is not part of the draw.
+    const u64 nativeMeasured = nativePass.measuredAt != 0 ? nativePass.measuredAt : nativeStart;
+    const unsigned nativeSelfBefore = J2DPane::sNativeDrawSelfCalls;
+    const u32 nativeWords = nativeMixedWords;
     if (nativeTape == 3) {
         J2DPane::sNativeHooks = &nativeHooks;
     }
@@ -981,12 +1230,32 @@ void J2DScreen::draw(f32 x, f32 y, J2DGrafContext const* grafCtx) {
     if (nativeTape == 3) {
         J2DPane::sNativeHooks = NULL;
     }
+    if (nativeDriftCount != 0 && grafCtx != NULL && dusk::native::screenTapeMode() == dusk::native::ScreenTapeMode::verify) {
+        // The tree again as the next measure will walk it (verify mode only).
+        const J2DPane::NativeScreenHooks compare = {nativeDriftCompare, nativeDriftSplit, NULL, NULL, NULL};
+        nativeDriftCursor = 0;
+        J2DPane::sNativeHooks = &compare;
+        J2DPane::draw(x, y, grafCtx, mScissor, true);
+        J2DPane::sNativeHooks = NULL;
+        nativeDriftCount = 0;
+    }
     if (nativeTape == 1) {
         static const auto tapeEndIndex = dusk::native::registerGxNamedProfile("j2d.screenTape");
         dusk::native::GxNamedProfileScope scope(tapeEndIndex);
         if (duskScreenTapeEnd()) {
             nativeKeepsChanging(this);
         }
+    }
+    if (grafCtx != NULL) {
+        J2DPane* const first = getFirstChildPane();
+        const DuskScreenTapeDraw note = {this, first != NULL ? first->getUserInfo() : 0, nativeTimed ? nativeMeasured - nativeStart : 0,
+                                         nativeTimed ? dusk::native::gxProfileTick() - nativeStart - nativePass.walkTicks : 0, nativePass.panes, nativePass.drawn, nativeWords,
+                                         nativePass.childrenPlain, nativePass.runs, nativePass.runsReplayed, nativePass.runsRecorded,
+                                         nativePass.whole,
+                                         {nativeWordsBy[0], nativeWordsBy[1], nativeWordsBy[2], nativeWordsBy[3], nativeWordsBy[4]},
+                                         nativeImageLookups, nativePixelSums, nativeTimed,
+                                         J2DPane::sNativeDrawSelfCalls - nativeSelfBefore, nativePass.walkTicks};
+        duskScreenTapeNoteDraw(&note);
     }
 #endif
 

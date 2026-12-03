@@ -241,6 +241,12 @@ extern "C" { std::uint32_t duskNativeHeapEpoch = 1; }
 // the game thread only; a no-op elsewhere and when nothing is pending).
 #define DUSK_HEAP_MUTATION() do { (void)__atomic_fetch_add(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED); \
     dusk::native::syncGxOverlap(1); } while (0)
+// logic.txt anmheap (include/d/d_native_logic.h): a heap whose memory no
+// queued shape reads, named by the game thread for the one freeAll it makes
+// (the player's animation heaps in daPy_anmHeap_c::loadData). Its freeAll
+// still ends every array proof (the epoch) but does not take the worker's
+// shapes. Game thread only: set and cleared around that call.
+extern "C" { JKRHeap* duskNativeWorkerBlindHeap = NULL; }
 #else
 #define DUSK_HEAP_MUTATION() ((void)0)
 #endif
@@ -321,6 +327,13 @@ void JKRHeap::freeAll() {
     if (mInitFlag) {
         JUT_WARN(493, "freeAll in heap %x", this);
     }
+#if defined(DUSK_TARGET_3DS)
+    if (this == duskNativeWorkerBlindHeap) {
+        (void)__atomic_fetch_add(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED);
+        do_freeAll();
+        return;
+    }
+#endif
     DUSK_HEAP_MUTATION();
     do_freeAll();
 }

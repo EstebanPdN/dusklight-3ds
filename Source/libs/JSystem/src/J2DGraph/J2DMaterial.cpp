@@ -10,6 +10,7 @@
 #include <cstdio>
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../../../platforms/3ds/runtime/gx_stream.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #endif
 
 J2DMaterial::J2DMaterial() {
@@ -123,8 +124,81 @@ void nativeMaterialReport() {
              hash.firstComponent ? " first=" : "", hash.firstComponent ? hash.firstComponent : ' ');
 }
 
+// The second painter is writing the GX calls (gx_front_ctru.cpp).
+extern "C" bool duskFrontWriting(void);
+// Alpha 26 (features::Id::liveColours): a material whose colours animate (a
+// pane fading in or out, a pulsing cursor, the map's markers) had a new key
+// in every picture and ran its 40 to 80 setters through the stream, and the
+// material drawn after it missed too (the colours it left in the bank were
+// part of that one's key). Its colours are therefore not part of the key and
+// not in the recording: the colour and TEV blocks leave them out while they
+// record (j2dNativeColoursApart), and every call issues them itself after the
+// replay or the recording, as the original setters would. They go to their
+// own registers (channel material colours, TEV and konst colour banks), which
+// no other setter of a material writes or reads, so the bank ends as the
+// original setters leave it; the order among them is the setters' own.
+void nativeColourBytes(nativegx::MaterialMemoSum& sum, const void* object, size_t size, const void* colours, size_t coloursSize) {
+    const u8* const begin = static_cast<const u8*>(object);
+    const u8* const skip = static_cast<const u8*>(colours);
+    if (skip == NULL || skip < begin || skip + coloursSize > begin + size) {
+        nativegx::materialMemoChecksum(sum, object, size);
+        return;
+    }
+    nativegx::materialMemoChecksum(sum, begin, size_t(skip - begin));
+    nativegx::materialMemoChecksum(sum, skip + coloursSize, size_t(begin + size - (skip + coloursSize)));
+}
+// The TEV block without its two colour arrays (nativeTevColoursInside holds).
+void nativeTevBytes(nativegx::MaterialMemoSum& sum, J2DTevBlock* tev, size_t size) {
+    const u8* const begin = reinterpret_cast<const u8*>(tev);
+    const u8* first = reinterpret_cast<const u8*>(tev->getTevColor(0));
+    const u8* second = reinterpret_cast<const u8*>(tev->getTevKColor(0));
+    size_t firstSize = 4 * sizeof(J2DGXColorS10), secondSize = 4 * sizeof(JUtility::TColor);
+    if (second < first) {
+        const u8* const at = first; first = second; second = at;
+        const size_t bytes = firstSize; firstSize = secondSize; secondSize = bytes;
+    }
+    nativegx::materialMemoChecksum(sum, begin, size_t(first - begin));
+    nativegx::materialMemoChecksum(sum, first + firstSize, size_t(second - (first + firstSize)));
+    nativegx::materialMemoChecksum(sum, second + secondSize, size_t(begin + size - (second + secondSize)));
+}
+// The colour writes the blocks left out, as they make them.
+void nativeIssueColours(J2DMaterial& material, J2DTevBlock* tev) {
+    for (int i = 0; i < 2; i++) {
+        GXSetChanMatColor(GXChannelID(GX_COLOR0A0 + i), *material.getColorBlock()->getMatColor(i));
+    }
+    if (tev != NULL) {
+        for (int i = 0; i < 4; i++) {
+            GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, *tev->getTevColor(i));
+        }
+        for (int i = 0; i < 4; i++) {
+            GXSetTevKColor(GXTevKColorID(i), *tev->getTevKColor(i));
+        }
+    }
+}
+// The TEV block keeps its colours in two arrays of four that lie inside it.
+bool nativeTevColoursInside(J2DTevBlock* tev, size_t size) {
+    if (tev == NULL) {
+        return true;
+    }
+    const u8* const begin = reinterpret_cast<const u8*>(tev);
+    const u8* const colours = reinterpret_cast<const u8*>(tev->getTevColor(0));
+    const u8* const konst = reinterpret_cast<const u8*>(tev->getTevKColor(0));
+    const size_t coloursSize = 4 * sizeof(J2DGXColorS10), konstSize = 4 * sizeof(JUtility::TColor);
+    return colours != NULL && konst != NULL && colours >= begin && colours + coloursSize <= begin + size && konst >= begin &&
+           konst + konstSize <= begin + size && (colours + coloursSize <= konst || konst + konstSize <= colours) &&
+           reinterpret_cast<const u8*>(tev->getTevColor(3)) == colours + 3 * sizeof(J2DGXColorS10) &&
+           reinterpret_cast<const u8*>(tev->getTevKColor(3)) == konst + 3 * sizeof(JUtility::TColor);
+}
+
 // Returns false when the original setters must run unrecorded.
 bool nativeMaterialSetGX(J2DMaterial& material) {
+    // While the second painter writes the GX calls (platforms/3ds/runtime/
+    // gx_front.hpp) the memo, which reads and records the register bank as
+    // the setters run, is left out: the original setters are written and
+    // made, as the memo's own verification compares them.
+    if (duskFrontWriting()) {
+        return false;
+    }
     nativegx::CommandStream* stream = nativegx::commandStream();
     if (stream == NULL) {
         return false;
@@ -155,17 +229,30 @@ bool nativeMaterialSetGX(J2DMaterial& material) {
     // J2DTexMtx objects: J2DTexGenBlock::setGX declares each one to the
     // recorder, and a replay requires the same object bytes (gx_commands.cpp).
     // The TEV block's texture and palette pointers only feed the live loads.
+    const bool coloursApart = dusk::native::features::on(dusk::native::features::Id::liveColours) && nativeTevColoursInside(tev, tevSize);
     nativegx::MaterialMemoSum sum;
     const void* identity[3] = {&material, tev, ind};
     nativegx::materialMemoChecksum(sum, identity, sizeof(identity));
-    nativegx::materialMemoChecksum(sum, &material.mColorBlock, sizeof(material.mColorBlock));
+    if (coloursApart) {
+        // Another key space than the recordings that hold their colours.
+        const u32 apart = 0x4c495645;
+        nativegx::materialMemoChecksum(sum, &apart, sizeof(apart));
+        nativeColourBytes(sum, &material.mColorBlock, sizeof(material.mColorBlock), material.getColorBlock()->getMatColor(0),
+                          2 * sizeof(JUtility::TColor));
+    } else {
+        nativegx::materialMemoChecksum(sum, &material.mColorBlock, sizeof(material.mColorBlock));
+    }
     nativegx::materialMemoChecksum(sum, &material.mTexGenBlock, sizeof(material.mTexGenBlock));
     if (tev != NULL) {
-        nativegx::materialMemoChecksum(sum, tev, tevSize);
+        if (coloursApart) {
+            nativeTevBytes(sum, tev, tevSize);
+        } else {
+            nativegx::materialMemoChecksum(sum, tev, tevSize);
+        }
     }
     nativegx::materialMemoChecksum(sum, &material.mPEBlock, sizeof(material.mPEBlock));
     const nativegx::MaterialMemoTicket ticket = nativegx::materialMemoLookup(
-        stream->registers(), &material, sum, stages, material.getTexGenBlock()->getTexGenNum());
+        stream->registers(), &material, sum, stages, material.getTexGenBlock()->getTexGenNum(), coloursApart);
     if (ticket.action == nativegx::MaterialMemoAction::replay) {
         static const auto replayIndex = dusk::native::registerGxNamedProfile("j2d.material.replay");
         dusk::native::GxNamedProfileScope replayScope(replayIndex);
@@ -176,11 +263,15 @@ bool nativeMaterialSetGX(J2DMaterial& material) {
             tev->loadTexture(GXTexMapID(i), i);
         }
         nativegx::materialMemoReplay(ticket, 1);
+        if (coloursApart) {
+            nativeIssueColours(material, tev);
+        }
         return true;
     }
     if (ticket.action == nativegx::MaterialMemoAction::record) {
         static const auto recordIndex = dusk::native::registerGxNamedProfile("j2d.material.record");
         dusk::native::GxNamedProfileScope recordScope(recordIndex);
+        j2dNativeColoursApart = coloursApart;
         material.getColorBlock()->setGX();
         material.getTexGenBlock()->setGX();
         nativegx::materialMemoSplit();
@@ -191,7 +282,11 @@ bool nativeMaterialSetGX(J2DMaterial& material) {
             ind->setGX();
         }
         material.getPEBlock()->setGX();
+        j2dNativeColoursApart = false;
         const nativegx::MaterialMemoVerdict verdict = nativegx::materialMemoFinish(ticket);
+        if (coloursApart) {
+            nativeIssueColours(material, tev);
+        }
         static unsigned reported;
         if (verdict.mismatch && reported < 16 && ++reported) {
             OSReport("Native J2D material memo mismatch: material=%p reason=%s at %c%03x original=%08lx replay=%08lx\n",

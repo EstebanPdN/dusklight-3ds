@@ -124,6 +124,16 @@ J3DModelData* J3DModelLoader::load(void const* i_data, u32 i_flags) {
         }
         block = (J3DModelBlock*)((uintptr_t)block + block->mBlockSize);
     }
+#if defined(DUSK_TARGET_3DS)
+    // A model without a TEX1 block gets an empty texture table, as a material
+    // table does (readMaterialTable below): dRes_info_c's warp material
+    // (addWarpMaterial, 'BMWR'/'BMWE' models) appends its texture to it. The
+    // console stopped there loading Link with a random test loadout
+    // (forge.test, F_SP108 room 2, 2026-12-01: J3DTexture::getNum on null).
+    if (mpMaterialTable->mTexture == NULL) {
+        mpMaterialTable->mTexture = JKR_NEW J3DTexture(0, NULL);
+    }
+#endif
     J3DModelHierarchy const* hierarchy = mpModelData->getHierarchy();
     mpModelData->makeHierarchy(NULL, &hierarchy);
     mpModelData->getShapeTable()->sortVcdVatCmd();
@@ -232,6 +242,16 @@ J3DModelData* J3DModelLoader::loadBinaryDisplayList(void const* i_data, u32 i_fl
         }
         block = (J3DModelBlock*)((uintptr_t)block + block->mBlockSize);
     }
+#if defined(DUSK_TARGET_3DS)
+    // A model without a TEX1 block gets an empty texture table, as a material
+    // table does (readMaterialTable below): dRes_info_c's warp material
+    // (addWarpMaterial, 'BMWR'/'BMWE' models) appends its texture to it. The
+    // console stopped there loading Link with a random test loadout
+    // (forge.test, F_SP108 room 2, 2026-12-01: J3DTexture::getNum on null).
+    if (mpMaterialTable->mTexture == NULL) {
+        mpMaterialTable->mTexture = JKR_NEW J3DTexture(0, NULL);
+    }
+#endif
     J3DModelHierarchy const* hierarchy = mpModelData->getHierarchy();
     mpModelData->makeHierarchy(NULL, &hierarchy);
     mpModelData->getShapeTable()->sortVcdVatCmd();

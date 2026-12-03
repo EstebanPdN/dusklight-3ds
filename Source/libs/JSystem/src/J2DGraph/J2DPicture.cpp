@@ -8,6 +8,10 @@
 #include "JSystem/JUtility/JUTResource.h"
 #include "JSystem/JSupport/JSURandomInputStream.h"
 #include <gx.h>
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/screen_tape.hpp"
+int j2dNativePictureTapeBegin(J2DPicture& picture, f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mirrorY, bool rotate90);
+#endif
 
 J2DPicture::J2DPicture() : mPalette(NULL) {
     for (u32 i = 0; i < 2; i++) {
@@ -530,6 +534,16 @@ void J2DPicture::draw(f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mi
                       bool rotate90) {
     GX_AND_TRACY_SCOPED("J2DPicture::draw")
     if (isVisible() && mTextureNum != 0 && mTexture[0] != NULL) {
+#if defined(DUSK_TARGET_3DS)
+        // Retained like a screen (J2DScreen.cpp j2dNativePictureTapeBegin).
+        const int nativeTape = j2dNativePictureTapeBegin(*this, x, y, width, height, mirrorX, mirrorY, rotate90);
+        if (nativeTape == 2) {
+            // Replayed: what the draw leaves in the object.
+            mColorAlpha = mAlpha;
+            makeMatrix(x, y, 0.0f, 0.0f);
+            return;
+        }
+#endif
         f32 x2 = x + width;
         f32 y2 = y + height;
         for (u8 i = 0; i < mTextureNum; i++) {
@@ -585,6 +599,11 @@ void J2DPicture::draw(f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mi
         GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE,
                       GX_AF_NONE);
         GXSetVtxDesc(GX_VA_TEX0, GX_NONE);
+#if defined(DUSK_TARGET_3DS)
+        if (nativeTape == 1 && duskScreenTapeEnd()) {
+            duskScreenTapeRest(this);
+        }
+#endif
     }
 }
 

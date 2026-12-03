@@ -13,6 +13,13 @@ struct ResFONT;
 struct ResTIMG;
 struct ResTLUT;
 
+#if defined(DUSK_TARGET_3DS)
+// J2D material memo with live colours (J2DMaterial.cpp, features::Id::
+// liveColours): while set, the colour and TEV blocks' setGX leave out their
+// material, TEV and konst colour writes, which the caller then issues itself.
+extern bool j2dNativeColoursApart;
+#endif
+
 /**
  * @ingroup jsystem-j2d
  * 

@@ -8,6 +8,7 @@
 #if defined(DUSK_TARGET_3DS)
 #include "JSystem/J3DGraphAnimator/J3DModel.h"
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #endif
 
 #if TARGET_PC
@@ -324,6 +325,10 @@ void J3DShape::loadCurrentMtx() const {
 
 void J3DShape::loadPreDrawSetting() const {
     if (sOldVcdVatCmd != mVcdVatCmd) {
+#if defined(DUSK_TARGET_3DS)
+        static const auto vtxIndex = dusk::native::registerGxNamedProfile("j3d.preDraw.vtx");
+        dusk::native::GxNamedProfileScope vtxScope(vtxIndex);
+#endif
         J3D_CALL_VERTEX_SETUP(mVcdVatCmd, kVcdVatDLSize);
         sOldVcdVatCmd = mVcdVatCmd;
     }
@@ -398,8 +403,9 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation);  // J3DNativeSkinPalett
 // groups and a merged run has none. So a far shape sends fewer indices and a
 // near one (drawn whole anyway) fewer draws.
 void J3DShape::drawMtxGroups(u16 first, bool firstLoaded, u32 generation) const {
-    const bool reducedScene = sNativeLod.shape != NULL && sNativeLod.scene != 0;
-    if (first == 0 && !firstLoaded && generation != 0 && !reducedScene &&
+    const bool reduced = sNativeLod.shape != NULL &&
+        (sNativeLod.scene != 0 || (dusk::native::features::diababaStage && sNativeLod.shadow != 0));
+    if (first == 0 && !firstLoaded && generation != 0 && !reduced &&
         J3DNativeSkinDraw(const_cast<J3DShape*>(this), generation))
         return;
     for (u16 n = mMtxGroupNum, i = first; i < n; i++) {

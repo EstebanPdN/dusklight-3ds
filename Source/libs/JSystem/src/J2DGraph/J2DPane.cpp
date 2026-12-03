@@ -16,6 +16,7 @@
 
 #if defined(DUSK_TARGET_3DS)
 const J2DPane::NativeScreenHooks* J2DPane::sNativeHooks = NULL;
+unsigned J2DPane::sNativeDrawSelfCalls = 0;
 #endif
 
 J2DPane::J2DPane() : mBounds(), mGlobalBounds(), mClipRect(), mPaneTree(this) {
@@ -283,9 +284,22 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
         if (parent != NULL) {
             mGlobalBounds.addPos(JGeometry::TVec2<f32>(parent->mGlobalBounds.i.x - parent->mBounds.i.x, parent->mGlobalBounds.i.y - parent->mBounds.i.y));
 #if !PLATFORM_GCN
+#if defined(DUSK_TARGET_3DS)
+            // The widescreen scale below multiplies the first row; it is
+            // undone after the concatenation. The desktop code kept the first
+            // column ([1][0] and [2][0], never scaled) and left [0][1] and
+            // [0][2] scaled, so a rotated or sheared n_43 pane took the scale
+            // again in every draw: its matrix drifted from picture to picture
+            // (the screen-tape verify mode caught its recordings differing
+            // under an equal fingerprint). The first row is kept here.
+            f32 f28 = mPositionMtx[0][0];
+            f32 f27 = mPositionMtx[0][1];
+            f32 f26 = mPositionMtx[0][2];
+#else
             f32 f28 = mPositionMtx[0][0];
             f32 f27 = mPositionMtx[1][0];
             f32 f26 = mPositionMtx[2][0];
+#endif
             if (getUserInfo() == 'n_43' && p_grafCtx->getGrafType() == 1) {
                 JGeometry::TBox2<f32>* bounds = ((J2DOrthoGraph*)p_grafCtx)->getBounds();
                 const JGeometry::TBox2<f32>* ortho = ((J2DOrthoGraph*)p_grafCtx)->getOrtho();
@@ -297,9 +311,15 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
 #endif
             MTXConcat(parent->mGlobalMtx, mPositionMtx, mGlobalMtx);
 #if !PLATFORM_GCN
+#if defined(DUSK_TARGET_3DS)
+            mPositionMtx[0][0] = f28;
+            mPositionMtx[0][1] = f27;
+            mPositionMtx[0][2] = f26;
+#else
             mPositionMtx[0][0] = f28;
             mPositionMtx[1][0] = f27;
             mPositionMtx[2][0] = f26;
+#endif
 #endif
 
             if (param_4) {
@@ -357,6 +377,7 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
 #if defined(DUSK_TARGET_3DS)
             static const auto selfIndex = dusk::native::registerGxNamedProfile("j2d.drawSelf");
             dusk::native::GxNamedProfileScope selfScope(selfIndex);
+            ++sNativeDrawSelfCalls;
 #endif
             drawSelf(x, y, &tmpGraf.mPosMtx);
         }

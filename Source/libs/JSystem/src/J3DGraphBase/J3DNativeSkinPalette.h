@@ -10,10 +10,17 @@
 // entry's normal is exact or within the bound (skin_palette.hpp); otherwise
 // its groups are drawn the original way, with J3D's normals. Per picture each run costs one matrix product
 // per palette entry (the groups loaded a slot again whenever they named a
-// bone the slot no longer held), one XF write and one queue entry, where its
-// groups cost a load and a queue entry each.
+// bone the slot no longer held), one XF write and one draw, where its
+// groups cost a load and a draw each.
+//
+// The section j3d.skinPalette is inclusive: with the worker off its draws
+// are drawn inside it (Alpha 21's console run, worker off, put 1.25 ms per
+// call there against 0.25 ms in the emulator, which only queued them).
+// j3d.skinMatrices is this file's own arithmetic, j3d.skinGroups the runs
+// drawn group by group.
 #include "../../../../platforms/3ds/runtime/skin_palette.hpp"
 #include "../../../../platforms/3ds/runtime/perf_features.hpp"
+#include "../../../../platforms/3ds/runtime/gx_commands.hpp"
 #include "JSystem/J3DGraphBase/J3DShapeDraw.h"
 #include "JSystem/J3DGraphBase/J3DTransform.h"
 #include <cmath>
@@ -32,7 +39,8 @@ struct SkinShape {
     const void* firstList;  // group 0's list when planned
     u32 vertexGeneration;   // the model data's arrays when planned
     u32 lastUse;            // picture
-    u8 runs, capacity;
+    u8 runs, capacity, textureSelectors;
+    bool allowUnusedSelectors;
     const char* refused;    // why the shape stays on the original path; null: planned
     skin::MergedHeader* run[skin::maxRuns];
 };
@@ -49,14 +57,16 @@ u32 sSkinGeneration;
 
 struct SkinCounts {
     u32 shapes, runs, groups, entries;            // shapes on this path and their runs (per report period)
-    u32 mergedShapes, mergedRuns, mergedGroups;   // runs queued as one draw
-    u32 notQueued;                                // runs drawn group by group: not queued
+    u32 mergedShapes, mergedRuns, mergedGroups;   // runs drawn as one draw
+    u32 drawnHere;                                // of them: drawn by this thread's command processor
+    u32 notQueued;                                // runs drawn group by group: not queued, replayed or drawn here
     u32 boundShapes, boundRuns;                   // runs drawn group by group: an entry over the normal limit
     u32 exactEntries, boundedEntries;             // entries of merged runs
     f32 boundedSum, boundedMax;                   // their bounds (sine of the angle)
     u32 buckets[6];                               // runs by worst bound: <=1, 2, 4, 8, 16 degrees, more
     u32 state, refusedShapes;                     // shapes drawn the original way, by reason
     u32 planned, planRefusals, replans, arenaResets;
+    u32 mergedWithUnusedSelectors;
     const char* lastRefusal;
 };
 SkinCounts sSkinCounts;
@@ -71,13 +81,22 @@ bool skinStateAllows() {
 
 // Palette entries a draw of `material` holds (runtime/skin_palette.hpp
 // capacityForUnits): its texture units take the rows above the palette.
-u8 skinCapacity(J3DMaterial* material) {
+u8 skinCapacity(J3DMaterial* material, unsigned paletteBase) {
     unsigned units = 0;
     if (material != NULL) {
         for (u32 i = 0; i < 8; i++)
             units += material->getTexNo(i) != 0xFFFF;
     }
-    return u8(skin::capacityForUnits(units));
+    return u8(skin::capacityForUnits(units, paletteBase));
+}
+
+unsigned skinTextureSelectors(J3DShape* shape) {
+    unsigned mask = 0;
+    for (const GXVtxDescList* d = shape->getVtxDesc(); d != NULL && d->attr != GX_VA_NULL; d++) {
+        if (d->type != GX_NONE && d->attr >= GX_VA_TEX0MTXIDX && d->attr <= GX_VA_TEX7MTXIDX)
+            mask |= 1u << (d->attr - GX_VA_TEX0MTXIDX);
+    }
+    return mask;
 }
 
 void skinArenaReset() {
@@ -89,10 +108,12 @@ void skinArenaReset() {
 
 // The shape's runs and their merged lists; the reason when it stays on the
 // original path.
-const char* skinPlan(J3DShape* shape, u32 generation, u8 capacity, SkinShape& e) {
+const char* skinPlan(J3DShape* shape, u32 generation, u8 capacity, unsigned selectors, SkinShape& e) {
     const u16 groupNum = shape->getMtxGroupNum();
     if (groupNum < 2 || groupNum > skin::maxGroups)
         return "groups";
+    if (selectors && !e.allowUnusedSelectors)
+        return "texture matrix per bone";
     skin::VertexLayout layout{};
     bool matrix = false;
     for (const GXVtxDescList* d = shape->getVtxDesc(); d != NULL && d->attr != GX_VA_NULL; d++) {
@@ -105,7 +126,9 @@ const char* skinPlan(J3DShape* shape, u32 generation, u8 capacity, SkinShape& e)
             layout.stride += 1;
             matrix = true;
         } else if (d->attr >= GX_VA_TEX0MTXIDX && d->attr <= GX_VA_TEX7MTXIDX) {
-            return "texture matrix per bone";
+            if (d->type != GX_DIRECT)
+                return "layout";
+            layout.stride += 1;  // The original vertex byte is preserved.
         } else if (d->attr < GX_VA_POS || d->attr > GX_VA_TEX7 || (d->type != GX_INDEX8 && d->type != GX_INDEX16)) {
             return "layout";
         } else {
@@ -152,6 +175,8 @@ const char* skinPlan(J3DShape* shape, u32 generation, u8 capacity, SkinShape& e)
         header->generation = skin::generationBit | (++sSkinGeneration & 0x3FFFFFFFu);
         header->groups = u8(run.groups);
         header->entries = run.matrices;
+        header->textureSelectors = u8(selectors);
+        header->paletteBase = u8(selectors ? skin::eightLightRow : skin::paletteRow);
         header->listBytes = skin::mergedBytes(run);
         for (u32 g = 0; g < run.groups; g++) {
             const u32 group = run.firstGroup + g;
@@ -197,8 +222,9 @@ SkinShape* skinShapeOf(const J3DShape* shape) {
 
 // Plans `e` (again) with `capacity`; an arena without room empties first
 // when nothing in it can still be read.
-void skinReplan(J3DShape* shape, u32 generation, u8 capacity, SkinShape*& e) {
-    e->refused = skinPlan(shape, generation, capacity, *e);
+void skinReplan(J3DShape* shape, u32 generation, u8 capacity, unsigned selectors, SkinShape*& e) {
+    const bool allowUnusedSelectors = e->allowUnusedSelectors;
+    e->refused = skinPlan(shape, generation, capacity, selectors, *e);
     if (e->refused != NULL && !std::strcmp(e->refused, "arena")) {
         bool quiet = true;
         for (u32 i = 0; i < kSkinShapes && quiet; i++)
@@ -208,12 +234,14 @@ void skinReplan(J3DShape* shape, u32 generation, u8 capacity, SkinShape*& e) {
             e = skinShapeOf(shape);
             if (e == NULL)
                 return;
-            e->refused = skinPlan(shape, generation, capacity, *e);
+            e->allowUnusedSelectors = allowUnusedSelectors;
+            e->refused = skinPlan(shape, generation, capacity, selectors, *e);
         }
     }
     e->firstList = shape->getShapeDraw(0)->getDisplayList();
     e->vertexGeneration = generation;
     e->capacity = capacity;
+    e->textureSelectors = u8(selectors);
     if (e->refused != NULL) {
         e->runs = 0;
         sSkinCounts.planRefusals++;
@@ -227,6 +255,16 @@ void skinReplan(J3DShape* shape, u32 generation, u8 capacity, SkinShape*& e) {
 // loadSkinMatrixRuns makes them), then each group's list.
 void skinDrawGroups(J3DShape* shape, const skin::MergedHeader& run, u32 firstGroup, const u32* palette, u32 generation,
                     const u8* scale) {
+    static const auto profileIndex = dusk::native::registerGxNamedProfile("j3d.skinGroups");
+    dusk::native::GxNamedProfileScope profile(profileIndex);
+    // paintMemo: an entry's normal matrix depends on its palette words and
+    // its scale flag only, which stay as they are for the whole run; the
+    // groups name the same entries again and again, so each one's inverse
+    // transpose is made once (the same function on the same words).
+    const bool keepNormals = dusk::native::features::on(dusk::native::features::Id::paintMemo);
+    const bool verify = keepNormals && dusk::native::gx::compiledListsVerifying();
+    u32 keptNormal[skin::maxMatrices][9];
+    bool kept[skin::maxMatrices] = {};
     for (u32 g = 0; g < run.groups; g++) {
         for (u32 s = 0; s < skin::slots; s++) {
             const u8 entry = run.group[g].entry[s];
@@ -234,7 +272,10 @@ void skinDrawGroups(J3DShape* shape, const skin::MergedHeader& run, u32 firstGro
                 continue;
             const u32* position = palette + 12 * entry;
             u32 normal[9];
-            if (scale[run.keys[entry] & 0xFFFF] == 1) {
+            if (keepNormals && entry < skin::maxMatrices && kept[entry] && !verify) {
+                std::memcpy(normal, keptNormal[entry], sizeof(normal));
+                ++dusk::native::gx::lightMemoCounts.skinReused;
+            } else if (scale[run.keys[entry] & 0xFFFF] == 1) {
                 for (u32 row = 0; row < 3; row++)
                     for (u32 c = 0; c < 3; c++)
                         normal[3 * row + c] = position[4 * row + c];
@@ -244,6 +285,16 @@ void skinDrawGroups(J3DShape* shape, const skin::MergedHeader& run, u32 firstGro
                 std::memcpy(m, position, sizeof(m));
                 J3DPSCalcInverseTranspose(m, inverseTranspose);
                 std::memcpy(normal, inverseTranspose, sizeof(normal));
+            }
+            if (keepNormals && entry < skin::maxMatrices) {
+                if (!kept[entry]) {
+                    std::memcpy(keptNormal[entry], normal, sizeof(normal));
+                    kept[entry] = true;
+                } else if (verify) {
+                    ++dusk::native::gx::lightMemoCounts.skinVerified;
+                    if (std::memcmp(keptNormal[entry], normal, sizeof(normal)) != 0)
+                        ++dusk::native::gx::lightMemoCounts.skinMismatches;
+                }
             }
             GXNativeLoadXf(u16(12 * s), position, 12);
             GXNativeLoadXf(u16(0x400 + 9 * s), normal, 9);
@@ -269,9 +320,9 @@ void skinPicture() {
         const f32 degrees = 57.29578f;
         // Three lines: OSReport cuts one line at its buffer size.
         OSReport("Native skin palette, last 300 pictures, per picture: shapes %.1f in %.1f runs for %.1f groups, %.1f entries; "
-                 "merged %.1f runs (%.1f queue entries saved), not queued %.1f; original way: state %.1f, refused %.1f\n",
+                 "merged %.1f runs (%.1f queue entries saved), drawn here %.1f, not queued %.1f; original way: state %.1f, refused %.1f\n",
                  c.shapes * n, c.runs * n, c.groups * n, c.entries * n, c.mergedRuns * n, (c.mergedGroups - c.mergedRuns) * n,
-                 c.notQueued * n, c.state * n, c.refusedShapes * n);
+                 c.drawnHere * n, c.notQueued * n, c.state * n, c.refusedShapes * n);
         OSReport("Native skin palette normals, per picture: shapes merged %.1f, over the limit %.1f (%.1f runs); merged entries exact "
                  "%.1f, bounded %.1f: largest %.2f deg, mean %.2f deg; runs by worst bound <=1 %.1f <=2 %.1f <=4 %.1f <=8 %.1f "
                  "<=16 %.1f more %.1f\n",
@@ -282,6 +333,9 @@ void skinPicture() {
         OSReport("Native skin palette, shapes planned %u, refused %u (last: %s), planned again %u; arena %u/%u bytes, emptied %u\n",
                  c.planned, c.planRefusals, c.lastRefusal != NULL ? c.lastRefusal : "-", c.replans, sSkinArenaUsed, kSkinArena,
                  c.arenaResets);
+        if (c.mergedWithUnusedSelectors != 0)
+            OSReport("Native skin palette: placed %u merged runs with unused texture selectors in the last 300 pictures\n",
+                     c.mergedWithUnusedSelectors);
         duskNativeSkinDrawReport();
     }
     const char* last = c.lastRefusal;
@@ -303,13 +357,20 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
     J3DShapeDraw* first = shape->getShapeDraw(0);
     if (first == NULL)
         return false;
-    if (e->runs == 0 && e->refused == NULL)
-        skinReplan(shape, generation, skinCapacity(shape->getMaterial()), e);
-    else if (e->firstList != first->getDisplayList() || e->vertexGeneration != generation) {
-        // Another model's data at this shape's address, or its arrays made again.
+    const bool allowUnusedSelectors = dusk::native::features::diababaStage;
+    const bool newPlan = e->firstList != first->getDisplayList() || e->vertexGeneration != generation ||
+                         e->allowUnusedSelectors != allowUnusedSelectors;
+    const unsigned selectors = newPlan ? skinTextureSelectors(shape) : e->textureSelectors;
+    J3DMaterial* material = shape->getMaterial();
+    if (allowUnusedSelectors && selectors &&
+        (material == NULL || !skin::unusedTextureSelectors(selectors, material->getTexGenNum())))
+        return false;
+    const unsigned paletteBase = selectors ? skin::eightLightRow : skin::paletteRow;
+    if (newPlan) {
         *e = SkinShape{};
         e->shape = shape;
-        skinReplan(shape, generation, skinCapacity(shape->getMaterial()), e);
+        e->allowUnusedSelectors = allowUnusedSelectors;
+        skinReplan(shape, generation, skinCapacity(material, paletteBase), selectors, e);
     }
     if (e == NULL)
         return false;
@@ -330,7 +391,8 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
             const u32 used = e->lastUse;
             *e = SkinShape{};
             e->shape = shape;
-            skinReplan(shape, generation, u8(fits), e);
+            e->allowUnusedSelectors = allowUnusedSelectors;
+            skinReplan(shape, generation, u8(fits), selectors, e);
             if (e == NULL)
                 return false;
             e->lastUse = used;
@@ -348,6 +410,7 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
     }
 
     static const auto profileIndex = dusk::native::registerGxNamedProfile("j3d.skinPalette");
+    static const auto matricesIndex = dusk::native::registerGxNamedProfile("j3d.skinMatrices");
     dusk::native::GxNamedProfileScope profile(profileIndex);
     J3DModel* model = j3dSys.getModel();
     const u8* scale = J3DShapeMtx::sCurrentScaleFlag;
@@ -361,6 +424,7 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
     bool merged = false, overLimit = false;
     for (u32 r = 0; r < e->runs; r++) {
         const skin::MergedHeader& run = *e->run[r];
+        dusk::native::GxNamedProfileSpan matrices(matricesIndex);
         words[0] = (skin::headerMagic << 16) | run.entries;
         words[1] = run.generation;
         words[2] = words[3] = 0;
@@ -389,14 +453,34 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
         }
         const u8* list = reinterpret_cast<const u8*>(&run) + sizeof(skin::MergedHeader);
         if (worst > limit2) {
+            matrices.stop();
             sSkinCounts.boundRuns++;
             overLimit = true;
             skinDrawGroups(shape, run, group, words + 4, generation, scale);
         } else {
             GXNativeLoadXf(skin::xfHeader, words, 4 + 12 * run.entries);
-            if (duskNativeDrawShape(run.generation, list, run.listBytes)) {
+            matrices.stop();
+            bool drawn = duskNativeDrawShape(run.generation, list, run.listBytes);
+            if (!drawn) {
+                // Neither queued nor replayed: the worker is off or rests, or
+                // the painter is closed. Drawn here as the instance batches
+                // draw theirs: this thread's skin route plans the list with
+                // its palette and records it, so the next pictures replay it.
+                // Alpha 21 drew the groups instead and never recorded the
+                // list: its console run, worker off, merged no run at all.
+                // The route draws nothing of a list it refuses (one batch,
+                // skin_palette.hpp) and counts the refusal in the header.
+                const u32 refusals = run.refusals.load(std::memory_order_relaxed);
+                duskNativeStaticGeometry(run.generation, list);
+                GXCallDisplayList(list, run.listBytes);
+                duskNativeStaticGeometry(0, NULL);
+                drawn = run.refusals.load(std::memory_order_relaxed) == refusals;
+                sSkinCounts.drawnHere += drawn;
+            }
+            if (drawn) {
                 merged = true;
                 sSkinCounts.mergedRuns++;
+                sSkinCounts.mergedWithUnusedSelectors += selectors != 0;
                 sSkinCounts.mergedGroups += run.groups;
                 sSkinCounts.exactEntries += run.entries - bounded;
                 sSkinCounts.boundedEntries += bounded;
@@ -408,8 +492,9 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
                     sSkinCounts.boundedMax = sine > sSkinCounts.boundedMax ? sine : sSkinCounts.boundedMax;
                 }
             } else {
-                // Neither queued nor drawn from a record (the worker rests and
-                // this list was never drawn whole): its groups.
+                // Refused by this thread's skin route: its groups, with J3D's
+                // normals; the next picture plans again or keeps the shape on
+                // the original path (the refusal check above).
                 sSkinCounts.notQueued++;
                 skinDrawGroups(shape, run, group, words + 4, generation, scale);
             }

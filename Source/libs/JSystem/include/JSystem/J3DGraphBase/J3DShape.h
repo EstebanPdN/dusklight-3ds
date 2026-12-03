@@ -205,6 +205,11 @@ public:
     }
 
     void setCurrentMtx(J3DCurrentMtx& mtx) { mCurrentMtx = mtx; }
+#if defined(DUSK_TARGET_3DS)
+    // Packet join (J3DDrawBuffer.cpp): a joined shape keeps the matrix index
+    // registers its packet's first shape loaded.
+    const J3DCurrentMtx& getCurrentMtx() const { return mCurrentMtx; }
+#endif
 
     void setScaleFlagArray(u8* pScaleFlagArray) {
         J3D_ASSERT_NULLPTR(595, pScaleFlagArray != NULL);

@@ -12,6 +12,7 @@
 #include "global.h"
 #if defined(DUSK_TARGET_3DS)
 #include "../../../../platforms/3ds/runtime/gx_state.hpp"
+#include "../../../../platforms/3ds/runtime/gx_commands.hpp"
 #include "../../../../platforms/3ds/runtime/gx_transform_commands.hpp"
 #endif
 

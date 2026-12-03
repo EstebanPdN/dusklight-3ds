@@ -245,7 +245,11 @@ public:
     // the original layout holds it.
     enum { NATIVE_ROOM_MODEL = 0x01 };
     /* 0x14 */ u32 mNativeFlags;
-    /* 0x18 */ char unk_0x18[0x20 - 0x18];
+    // Packet tapes (platforms/3ds/runtime/packet_tape.hpp): the place of a
+    // material packet's tape, plus one (0: none). The tape checks that it
+    // still belongs to this packet.
+    /* 0x18 */ u32 mNativeTape;
+    /* 0x1C */ char unk_0x1C[0x20 - 0x1C];
 #else
     /* 0x14 */ char unk_0x14[0x20 - 0x14];
 #endif
@@ -303,6 +307,10 @@ public:
     const void* mNativeLodShape;
     u32 mNativeLodPhase;
     u8 mNativeLod;
+    enum RoomDetail : u8 { originalRoomDetail, distantDecoration, distantBackdrop };
+    RoomDetail mRoomDetail;
+    u8 mRoomOpacity;
+    u8 mRoomProxyLevel;
 #endif
 };  // Size: 0x3C
 

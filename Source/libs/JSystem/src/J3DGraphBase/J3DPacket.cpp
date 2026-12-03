@@ -15,6 +15,11 @@
 #include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #include "../../../../include/d/d_native_lod.h"
 #include "JSystem/J3DGraphBase/J3DNativeInstances.h"
+#if defined(DUSK_TARGET_3DS)
+// The label of what is drawn next, on this thread and on the second
+// painter's front thread (platforms/3ds/runtime/gx_front_wrap.cpp).
+extern "C" void duskNativePaintOwner(unsigned owner);
+#endif
 #define NATIVE_J3D_PROFILE(name) static const auto nativeProfileIndex_##__LINE__=dusk::native::registerGxNamedProfile(name);\
     dusk::native::GxNamedProfileScope nativeProfileScope(nativeProfileIndex_##__LINE__)
 // Native model shadows: PICA draws of a tagged model are remembered so the
@@ -24,6 +29,7 @@ extern "C" void duskNativeShadowCaster(unsigned slot);
 // work of a material packet is captured instead of run here; the original
 // code below runs unchanged in between.
 extern "C" bool duskNativePacketBegin(int kind);
+extern "C" bool duskNativePacketsOn(void);
 extern "C" void duskNativePacketEnd(void);
 extern "C" bool duskNativeDirectEnabled(void);
 extern "C" bool duskNativeDirectVerifying(void);
@@ -34,6 +40,69 @@ extern "C" void duskNativeDirectEnd(u32 stateHash);
 extern "C" void duskNativeDirectAbort(const char* why);
 extern "C" void duskNativeDirectFallback(const char* why);
 extern "C" void duskNativeDirectRealState(u32 stateHash);
+// Packet tapes (platforms/3ds/runtime/packet_tape.hpp): the GX calls of a
+// material packet are noted while the original code below runs, and where
+// they repeat the ones kept from an earlier picture the packet is painted
+// from what was kept.
+extern "C" int duskNativeTapeBegin(const void* packet, u32* slot, u32 picture);
+extern "C" bool duskNativeTapeEnd(const void* packet, u32* slot, u32 stateHash);
+extern "C" void duskNativeTapeVerified(u32 stateHash);
+extern "C" void duskNativeTapeDifferential(int on);
+extern "C" void duskNativeDrawFade(unsigned fade);
+// Rule "fade" (include/d/d_native_lod.h): the opacity the packet's model was
+// entered with in the latest draw phase, given to the draws of its shape
+// (255, the original draw, asks nothing of the native layer).
+struct NativeFadeScope {
+    unsigned fade;
+    explicit NativeFadeScope(const J3DShapePacket& packet) : fade(255) {
+        const J3DModel* model = packet.mpModel;
+        if (model != NULL && model->mNativeFade != 255 && model->mNativeFadePhase == dNativeLod::drawPhase) {
+            fade = model->mNativeFade;
+        }
+        if (packet.mRoomDetail != J3DShapePacket::distantBackdrop)
+            fade = std::min(fade, unsigned(packet.mRoomOpacity));
+        if (fade != 255)
+            duskNativeDrawFade(fade);
+    }
+    ~NativeFadeScope() {
+        if (fade != 255) {
+            duskNativeDrawFade(255);
+        }
+    }
+};
+
+static bool hasFarSheenLod(const J3DShapePacket& packet) {
+    return packet.mpModel && packet.mpModel->mNativeFarSheen &&
+           packet.mpModel->mNativeFadePhase == dNativeLod::drawPhase &&
+           packet.getBaseMtxPtr() == (Mtx*)j3dSys.getViewMtx();
+}
+
+// zrA_body_m and zrA_face_m share one indirect stage. At small screen
+// sizes keep their original textures and lighting but sample the sheen
+// directly. Restore the original GX state before the next shape packet,
+// including when several instances share one material packet.
+struct NativeFarSheenScope {
+    bool direct = false;
+    explicit NativeFarSheenScope(const J3DShapePacket& packet) {
+        if (!hasFarSheenLod(packet)) return;
+        auto* material = packet.getShape()->getMaterial();
+        auto* tev = material->getTevBlock();
+        if (material->getIndBlock()->getIndTexStageNum() != 1 || tev->getTevStageNum() < 2) return;
+        for (unsigned i = 0; i < tev->getTevStageNum(); ++i) {
+            const auto* stage = tev->getIndTevStage(i);
+            if (!stage || stage->mInfo != (i == 1 ? 0x270u : 0u)) return;
+        }
+        GXSetTevDirect(GX_TEVSTAGE1);
+        GXSetNumIndStages(0);
+        direct = true;
+    }
+    ~NativeFarSheenScope() {
+        if (!direct) return;
+        GXSetNumIndStages(1);
+        GXSetTevIndirect(GX_TEVSTAGE1, GX_INDTEXSTAGE0, GX_ITF_8, GX_ITB_STU, GX_ITM_0,
+                         GX_ITW_OFF, GX_ITW_OFF, GX_FALSE, GX_FALSE, GX_ITBA_OFF);
+    }
+};
 #else
 #define NATIVE_J3D_PROFILE(name)
 #endif
@@ -73,6 +142,14 @@ void drawNativeGameShape(const J3DShapePacket& packet){
 // through an Aurora command), or a shape without matrices (its display list
 // draws directly).
 static int nativePacketKind(const J3DMatPacket& packet) {
+    // A shape with levels of detail this picture (nativeLodOf) draws them on
+    // the original path: neither a capture nor a direct record carries the
+    // levels (Alpha 26: native-packets.txt `a` drew such shapes at full detail).
+    for (const J3DShapePacket* lod = packet.getShapePacket(); lod != NULL;
+         lod = static_cast<const J3DShapePacket*>(lod->getNextPacket())) {
+        if (hasFarSheenLod(*lod) || lod->mRoomOpacity != 255 || (lod->mNativeLodShape != NULL && lod->mNativeLodPhase == dNativeLod::drawPhase))
+            return 0;
+    }
     if (packet.mNativeFlags & J3DDrawPacket::NATIVE_ROOM_MODEL)
         return 1;
     const J3DShapePacket* shapePacket = packet.getShapePacket();
@@ -304,6 +381,7 @@ J3DDrawPacket::J3DDrawPacket() {
     mFlags = 0;
 #if defined(DUSK_TARGET_3DS)
     mNativeFlags = 0;
+    mNativeTape = 0;
 #endif
     mpDisplayListObj = NULL;
     mpTexMtxObj = NULL;
@@ -400,11 +478,21 @@ void J3DMatPacket::draw() {
     }
     static const auto kindIndex = dusk::native::registerGxNamedProfile("j3d.packetKind");
     dusk::native::GxNamedProfileSpan kindSpan(kindIndex);
-    const int nativeKind = nativePacketKind(*this);
+    // paintCalls: the kind matters only to native packets; while they are
+    // off (the default: native-packets.txt) begin and the direct records
+    // refuse every packet before they look at it, so it is not worked out.
+    const bool nativePackets = !dusk::native::features::on(dusk::native::features::Id::paintCalls) || duskNativePacketsOn();
+    const int nativeKind = nativePackets ? nativePacketKind(*this) : 0;
     if (nativeKind != 0 && duskNativeDirectEnabled() && drawNativeDirect(nativeKind))
         return;
-    const bool nativePacket = duskNativePacketBegin(nativeKind);
+    const bool nativePacket = nativePackets && duskNativePacketBegin(nativeKind);
     kindSpan.stop();
+    // 1: the packet's GX calls are noted; 2: the same in the tapes' verify
+    // mode, which runs the packet a second time on the original path.
+    const int tape = nativePacket ? 0 : duskNativeTapeBegin(this, &mNativeTape, dNativeLod::drawPhase);
+    NativeJ3DState tapeBefore;
+    if (tape == 2)
+        tapeBefore.save();
 #endif
 #if TARGET_PC 
     j3dSys.setTexture(mpTexture);
@@ -419,6 +507,19 @@ void J3DMatPacket::draw() {
         if (duskNativeDirectVerifying())
             duskNativeDirectRealState(NativeJ3DState().save().hash());
         duskNativePacketEnd();
+    }
+    if (tape != 0) {
+        NATIVE_J3D_PROFILE("j3d.tapeEnd");
+        if (duskNativeTapeEnd(this, &mNativeTape, tape == 2 ? NativeJ3DState().save().hash() : 0)) {
+            // Verify mode: the packet was applied from its tape to a scratch
+            // bank. The original code now runs on the real one, from the J3D
+            // state the packet began with, and the two are compared.
+            tapeBefore.restore();
+            j3dSys.setTexture(mpTexture);
+            mpMaterial->load();
+            drawAfterLoad();
+            duskNativeTapeVerified(NativeJ3DState().save().hash());
+        }
     }
 #endif
 #endif
@@ -452,7 +553,15 @@ void J3DMatPacket::drawAfterLoad() {
     while (packet != NULL) {
         if (packet->getDisplayListObj() != NULL) {
             NATIVE_J3D_PROFILE("j3d.shapeDL");
+#if defined(DUSK_TARGET_3DS)
+            // A packet tape keeps this list's shape, not its values: J3D
+            // writes them again every picture.
+            duskNativeTapeDifferential(1);
             packet->getDisplayListObj()->callDL();
+            duskNativeTapeDifferential(0);
+#else
+            packet->getDisplayListObj()->callDL();
+#endif
         }
 
         {
@@ -572,6 +681,7 @@ int J3DShapePacket::drawNativeDirect() {
         mpModel != NULL && mpBaseMtxPtr == (Mtx*)j3dSys.getViewMtx() ? mpModel->mNativeShadowSlot : 0;
     if (casterSlot != 0)
         duskNativeShadowCaster(casterSlot);
+    const NativeFadeScope fadeScope(*this);
     const J3DShape::NativeDirect result = mpShape->nativeDirectDrawFast();
     if (casterSlot != 0)
         duskNativeShadowCaster(0);
@@ -589,6 +699,9 @@ J3DShapePacket::J3DShapePacket() {
     mNativeLodShape = NULL;
     mNativeLodPhase = 0;
     mNativeLod = 0;
+    mRoomDetail = originalRoomDetail;
+    mRoomOpacity = 255;
+    mRoomProxyLevel = 0;
 #endif
 }
 
@@ -675,7 +788,7 @@ int J3DShapePacket::newDifferedDisplayList(u32 diffFlags) {
 void J3DShapePacket::prepareDraw() const {
 #if defined(DUSK_TARGET_3DS)
     // Measured dump: what this shape issues belongs to its model's owner.
-    dusk::native::gxPaintOwner = mpModel->mNativeOwner;
+    duskNativePaintOwner(mpModel->mNativeOwner);
 #endif
     mpModel->getVertexBuffer()->setArray();
     j3dSys.setModel(mpModel);
@@ -731,7 +844,15 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
     }
     const auto& shape = *static_cast<const dusk::native::model_lod::Shape*>(packet.mNativeLodShape);
     lod.shape = &shape;
-    lod.scene = features::on(features::Id::modelLod) ? packet.mNativeLod : 0;
+    if (shape.foliage) {
+        if (features::on(features::Id::modelLod) && features::on(features::Id::roomFoliage) &&
+            dNativeLod::config().levelPixels > 0.f)
+            lod.scene = dusk::native::model_lod::foliageSelection;
+        return lod;
+    }
+    if (features::on(features::Id::modelLod))
+        lod.scene = shape.protectedRim ? std::max(packet.mNativeLod, std::min(shape.levels, packet.mRoomProxyLevel))
+                                       : packet.mNativeLod;
     if (casterSlot != 0 && features::on(features::Id::shadowLod)) {
         const Vec& scale = *packet.mpModel->getBaseScale();
         f32 s = std::fabs(scale.x);
@@ -746,6 +867,7 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
     }
     return lod;
 }
+
 #endif
 
 void J3DShapePacket::draw() {
@@ -767,6 +889,7 @@ void J3DShapePacket::draw() {
         }
 
 #if defined(DUSK_TARGET_3DS)
+        const NativeFadeScope fadeScope(*this);
         if (const J3DNativeInstances* instances = J3DNativeInstancesOf(mpModel)) {
             // J3DShape::draw for every model of the batch (J3DNativeInstances.h).
             J3DShape::resetVcdVatCache();
@@ -783,6 +906,7 @@ void J3DShapePacket::draw() {
             duskNativeShadowCaster(casterSlot);
         }
         J3DShape::sNativeLod = nativeLodOf(*this, casterSlot);
+        const NativeFarSheenScope sheen(*this);
         mpShape->draw();
         J3DShape::sNativeLod = J3DShape::NativeLod();
         if (casterSlot != 0) {
@@ -818,6 +942,7 @@ void J3DShapePacket::drawFast() {
         }
 
 #if defined(DUSK_TARGET_3DS)
+        const NativeFadeScope fadeScope(*this);
         if (const J3DNativeInstances* instances = J3DNativeInstancesOf(mpModel)) {
             prepareSpan.stop();
             // drawFast for every model of the batch (J3DNativeInstances.h).
@@ -834,6 +959,7 @@ void J3DShapePacket::drawFast() {
             duskNativeShadowCaster(casterSlot);
         }
         J3DShape::sNativeLod = nativeLodOf(*this, casterSlot);
+        const NativeFarSheenScope sheen(*this);
         mpShape->drawFast();
         J3DShape::sNativeLod = J3DShape::NativeLod();
         if (casterSlot != 0) {
