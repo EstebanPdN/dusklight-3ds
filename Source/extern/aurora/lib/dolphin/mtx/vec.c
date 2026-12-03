@@ -99,6 +99,11 @@ void C_VECNormalize(const Vec* src, Vec* unit) {
   unit->z = src->z * mag;
 }
 
+#if defined(DUSK_TARGET_3DS) && !defined(NDEBUG)
+// Diagnostic builds can persist the caller before an unattended tour restarts.
+extern void duskNativeZeroNormalize(const void* caller, float x, float y, float z) __attribute__((weak));
+#endif
+
 void PSVECNormalize(const Vec* src, Vec* unit) {
   f32 sqsum;
   f32 rsqrt;
@@ -107,6 +112,10 @@ void PSVECNormalize(const Vec* src, Vec* unit) {
   assert(unit && "VECNormalize():  NULL VecPtr 'unit' ");
 
   sqsum = (src->z * src->z + src->x * src->x) + src->y * src->y;
+#if defined(DUSK_TARGET_3DS) && !defined(NDEBUG)
+  if (sqsum == 0.0f && duskNativeZeroNormalize)
+    duskNativeZeroNormalize(__builtin_extract_return_addr(__builtin_return_address(0)), src->x, src->y, src->z);
+#endif
   assert(0.0f != sqsum && "VECNormalize():  zero magnitude vector ");
 
   rsqrt = ppc_rsqrte(sqsum);

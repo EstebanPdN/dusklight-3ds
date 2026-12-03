@@ -87,48 +87,74 @@ private:
 };
 
 template <typename F>
-bool expand_triangles(GXPrimitive prim, u16 vtxCount, F&& f) {
+bool expand_triangle_range(GXPrimitive prim, u16 vtxCount, unsigned first, unsigned end, F&& f) {
+  if (first > end) {
+    return false;
+  }
   switch (prim) {
   case GX_TRIANGLES:
-    if (vtxCount < 3 || vtxCount % 3 != 0) {
+    if (vtxCount < 3 || vtxCount % 3 != 0 || end > unsigned(vtxCount) / 3) {
       return false;
     }
-    for (u16 v = 0; v < vtxCount; v += 3) {
-      f(v, static_cast<u16>(v + 1), static_cast<u16>(v + 2));
+    for (unsigned v = 3 * first; v < 3 * end; v += 3) {
+      f(static_cast<u16>(v), static_cast<u16>(v + 1), static_cast<u16>(v + 2));
     }
     return true;
   case GX_TRIANGLESTRIP:
-    if (vtxCount < 3) {
+    if (vtxCount < 3 || end > unsigned(vtxCount) - 2) {
       return false;
     }
-    for (u16 v = 2; v < vtxCount; ++v) {
+    for (unsigned v = first + 2; v < end + 2; ++v) {
       if ((v & 1) == 0) {
-        f(static_cast<u16>(v - 2), static_cast<u16>(v - 1), v);
+        f(static_cast<u16>(v - 2), static_cast<u16>(v - 1), static_cast<u16>(v));
       } else {
-        f(static_cast<u16>(v - 1), static_cast<u16>(v - 2), v);
+        f(static_cast<u16>(v - 1), static_cast<u16>(v - 2), static_cast<u16>(v));
       }
     }
     return true;
   case GX_TRIANGLEFAN:
-    if (vtxCount < 3) {
+    if (vtxCount < 3 || end > unsigned(vtxCount) - 2) {
       return false;
     }
-    for (u16 v = 2; v < vtxCount; ++v) {
-      f(0, static_cast<u16>(v - 1), v);
+    for (unsigned v = first + 2; v < end + 2; ++v) {
+      f(0, static_cast<u16>(v - 1), static_cast<u16>(v));
     }
     return true;
   case GX_QUADS:
-    if (vtxCount < 4 || vtxCount % 4 != 0) {
+    if (vtxCount < 4 || vtxCount % 4 != 0 || end > unsigned(vtxCount) / 2) {
       return false;
     }
-    for (u16 v = 0; v < vtxCount; v += 4) {
-      f(v, static_cast<u16>(v + 1), static_cast<u16>(v + 2));
-      f(static_cast<u16>(v + 2), static_cast<u16>(v + 3), v);
+    if ((first & 1) && first < end) {
+      const unsigned v = 2 * (first - 1);
+      f(static_cast<u16>(v + 2), static_cast<u16>(v + 3), static_cast<u16>(v));
+      ++first;
+    }
+    for (; first + 1 < end; first += 2) {
+      const unsigned v = 2 * first;
+      f(static_cast<u16>(v), static_cast<u16>(v + 1), static_cast<u16>(v + 2));
+      f(static_cast<u16>(v + 2), static_cast<u16>(v + 3), static_cast<u16>(v));
+    }
+    if (first < end) {
+      const unsigned v = 2 * first;
+      f(static_cast<u16>(v), static_cast<u16>(v + 1), static_cast<u16>(v + 2));
     }
     return true;
   default:
     return false;
   }
+}
+
+template <typename F>
+bool expand_triangles(GXPrimitive prim, u16 vtxCount, F&& f) {
+  unsigned end;
+  switch (prim) {
+  case GX_TRIANGLES: end = vtxCount / 3; break;
+  case GX_QUADS: end = vtxCount / 2; break;
+  case GX_TRIANGLESTRIP:
+  case GX_TRIANGLEFAN: end = vtxCount >= 3 ? vtxCount - 2 : 0; break;
+  default: return false;
+  }
+  return expand_triangle_range(prim, vtxCount, 0, end, f);
 }
 
 /**
