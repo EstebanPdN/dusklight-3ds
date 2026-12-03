@@ -50,7 +50,7 @@ This project was developed with the help of [OpenAI Codex](https://openai.com/co
 ## Installation
 
 1. Open [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest), select **DuskLight**, and choose the ISO or RVZ from your own disc.
-2. Copy the generated `zelda.twilight` to `sdmc:/3ds/DuskLight/zelda.twilight`.
+2. Copy the generated `zelda.twilight` to `sdmc:/3ds/DuskLight/`, and `zelda.lod` next to it if the converter made one (1.4 or newer). `zelda.lod` is optional: it lets far models and shadow casters use fewer triangles ([measured results](docs/STATUS.md)). Without it the game draws every model at full detail.
 3. For a HOME Menu install, use FBI to install the CIA from the SD card, or go to **Remote Install → Scan QR Code** in FBI and scan the release QR.
 
 [FBI installation QR](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-02/QR-beta-02-github.png)
