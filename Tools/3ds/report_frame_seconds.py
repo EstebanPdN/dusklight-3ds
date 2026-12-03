@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rank submitted pictures by room and activity. Input: a frame-seconds CSV or an SD dump root."""
+"""Rank submitted frames by room and activity. Input: a frame-seconds CSV or an SD dump root."""
 from contextlib import redirect_stdout
 from io import StringIO
 import argparse
@@ -38,9 +38,9 @@ class Stats:
         return self.slow or self.frames * CLOCK <= self.ticks * 25
 
 
-def table(title, groups, key_label='Sala'):
+def table(title, groups, key_label='Room'):
     print(f'\n## {title}\n')
-    print(f'| {key_label} | Situación | Estado de la muestra | Muestra (s) | Imágenes | FPS | Peor ms | >50 ms | CPU / GPU ms | Draws | Paint / update / draw / audio / espera GPU ms (n) | Evidencia del pico |')
+    print(f'| {key_label} | Situation | Sample status | Sample (s) | Frames | FPS | Worst ms | >50 ms | CPU / GPU ms | Draws | Paint / update / draw / audio / GPU wait ms (n) | Peak evidence |')
     print('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|')
     for (room, situation), s in sorted(groups.items(), key=lambda x: (
             not x[1].alert, -x[1].worst, x[1].frames / x[1].ticks, x[0])):
@@ -50,24 +50,24 @@ def table(title, groups, key_label='Sala'):
         parts = ('paint','update','draw','audio','wait')
         sampled = s.costs.get('paint', (0, 0))[1]
         subsystems = (' / '.join(mean(k) for k in parts) + f' ({sampled})') if sampled else '—'
-        status = 'umbral excedido' if s.alert else 'dentro en muestra'
+        status = 'threshold exceeded' if s.alert else 'within threshold in sample'
         print(f'| {room} | {situation} | {status} | {s.ticks/CLOCK:.3f} | {s.frames} | {s.frames*CLOCK/s.ticks:.2f} | '
               f'{s.worst*1000/CLOCK:.2f} | {s.slow} | {mean("cpu")} / {mean("gpu")} | '
               f'{mean("draws")} | {subsystems} | {s.evidence} |')
 
 
 def operation(flags):
-    return '+'.join(name for bit, name in enumerate(('diag', 'captura', 'escritor SD', 'dump')) if flags & 1 << bit)
+    return '+'.join(name for bit, name in enumerate(('diag', 'capture', 'SD writer', 'dump')) if flags & 1 << bit)
 
 
 def scene_label(scene):
     if scene == 255:
-        return 'escena sin medir'
-    return '+'.join(name for bit, name in enumerate(('demo', 'evento', 'transición')) if scene & 1 << bit)
+        return 'scene not measured'
+    return '+'.join(name for bit, name in enumerate(('demo', 'event', 'transition')) if scene & 1 << bit)
 
 
 def add(groups, room, activity, diag, *args):
-    category = 'diagnóstico' if diag else 'sin marca diagnóstica'
+    category = 'diagnostic' if diag else 'no diagnostic mark'
     rooms, situations = groups
     rooms[room, category].add(*args)
     situations[room, ' · '.join(filter(None, (activity, diag)))].add(*args)
@@ -97,13 +97,13 @@ def bursts(root, tour):
         for block in blocks(text):
             b = parse_block(block)
             lo, hi = map(int, b['head']['frames'].split('-'))
-            kind = 'medición'
+            kind = 'measurement'
             if b['reference']:
-                kind += ' referencia'
+                kind += ' reference'
             elif b['without']:
-                kind += ' sin ' + b['without']
+                kind += ' without ' + b['without']
             if path.name == 'info.txt':
-                kind += ' de dump'
+                kind += ' from dump'
             step = int(b['label'].get('zone', info.get('test_zone', 0)))
             for frame in range(lo, hi + 1):
                 intervals[step, frame] = kind
@@ -124,9 +124,9 @@ def archive(root, groups):
         receipts = {int(r['zone']): r for r in csv_rows(tour/'summary.csv')}
         diagnostic, measured = bursts(root, tour)
         owners.extend(measured)
-        print(f"\n**Tour {tour.name}** · {meta.get('build')} · {meta.get('result','cierre ausente')} · "
-              f"{meta.get('zones_finished','?')}/{meta['zones']} casos terminados. "
-              f"El dispositivo declarado es new3ds={meta.get('new3ds','?')}.")
+        print(f"\n**Tour {tour.name}** · {meta.get('build')} · {meta.get('result','no closing record')} · "
+              f"{meta.get('zones_finished','?')}/{meta['zones']} cases finished. "
+              f"Declared device: new3ds={meta.get('new3ds','?')}.")
         tour_outcomes(tour, meta, receipts.values())
         available = set()
         previous = None
@@ -135,9 +135,9 @@ def archive(root, groups):
             try:
                 rows = list(read_step(path, step))
                 if any(r.ticks <= 0 for r in rows):
-                    raise ValueError('intervalo no positivo')
+                    raise ValueError('non-positive interval')
             except ValueError as err:
-                print(f'\n- Traza parcial o inválida {tour.name}/{path.name} ({err}).')
+                print(f'\n- Partial or invalid trace {tour.name}/{path.name} ({err}).')
                 continue
             available.add(step)
             local = {}
@@ -146,14 +146,14 @@ def archive(root, groups):
                     local[int(row['frame']),row['stage'],int(row['room'])] = row
             for r in rows:
                 if previous is not None and previous + 1 != r.frame:
-                    print(f'\n- Discontinuidad en {tour.name}/{path.name}, imagen {r.frame} tras {previous}.')
+                    print(f'\n- Discontinuity in {tour.name}/{path.name}, frame {r.frame} after {previous}.')
                 previous = r.frame
                 room = (r.stage.rstrip(bytes(1)).decode() or '?') + '/' + str(r.room)
-                phase = ('entre zonas (sin etiqueta)' if r.phase == 255 else
-                         ('carga', 'juego', 'llegada', 'evidencia')[r.phase]
-                         if step in plan and r.phase < 4 else f'fase {r.phase}')
+                phase = ('between zones (unlabelled)' if r.phase == 255 else
+                         ('load', 'game', 'arrival', 'evidence')[r.phase]
+                         if step in plan and r.phase < 4 else f'phase {r.phase}')
                 diag = '+'.join(filter(None,(operation(r.flags), diagnostic.get((step, r.frame)),
-                                             'evidencia' if phase == 'evidencia' else '')))
+                                             'evidence' if phase == 'evidence' else '')))
                 activity = ' · '.join(filter(None,(f"{tour.name}/{step:03} {plan.get(step, {}).get('step', '')}",
                                                     phase, scene_label(r.scene))))
                 evidence = f'{tour.name}/{path.name} #{r.frame}'
@@ -167,28 +167,28 @@ def archive(root, groups):
                     costs)
         missing = set(range(1, int(meta['zones'])+1))-available
         unfinished = sorted(available - receipts.keys())
-        print(f"\n{len(available)} trazas íntegras. Con traza y sin recibo de zona: {unfinished or 'ninguna'}. "
-              f"Faltan {len(missing)} trazas.")
+        print(f"\n{len(available)} complete traces. With trace but no zone receipt: {unfinished or 'none'}. "
+              f"{len(missing)} traces missing.")
         for step in sorted(missing & (plan.keys() | zones.keys())):
             record = plan.get(step, zones.get(step))
-            print(f"\n- Sin muestra {step:03} {record.get('step','')} ({record['stage']}/{record['room']}).")
+            print(f"\n- No sample {step:03} {record.get('step','')} ({record['stage']}/{record['room']}).")
         unnamed = sorted(missing - plan.keys() - zones.keys())
         if unnamed:
-            print('\nCasos sin traza ni sala en el manifiesto: ' + ranges(unnamed) + '.')
+            print('\nCases with no trace and no room in the manifest: ' + ranges(unnamed) + '.')
     if not any(groups):
-        raise ValueError('ninguna traza utilizable')
+        raise ValueError('no usable trace')
     report_gpu_owners(owners)
 
 
 def report_gpu_owners(owners):
     if owners:
-        print('\n## Propietario de GPU medido por sala\n')
-        print('Máximo entre las medias de las ráfagas instrumentadas. El propietario puede ser un '
-              'proceso o una pasada del renderer. El material individual no figura en estas tablas.\n')
+        print('\n## Measured GPU owner per room\n')
+        print('Maximum of the means of the instrumented bursts. The owner can be a '
+              'process or a renderer pass. Individual materials are not listed in these tables.\n')
         seen = set()
         for area, ms, owner, path, lo, hi in sorted(owners, key=lambda x: -x[1]):
             if area not in seen:
-                print(f'- {area} · {owner} · {ms:.3f} ms/imagen de GPU · {path} #{lo}–{hi}')
+                print(f'- {area} · {owner} · {ms:.3f} ms/frame of GPU · {path} #{lo}–{hi}')
                 seen.add(area)
 
 
@@ -207,10 +207,10 @@ def foliage(root):
             room = f"{h['stage']}/{h['room']}"
         duration = float(r['frame_ms'])
         ticks = round(duration*CLOCK/1000)
-        label = f"follaje A/B · pose {r['pose']} · {r['arm']} · warm={r['warm']}"
+        label = f"foliage A/B · pose {r['pose']} · {r['arm']} · warm={r['warm']}"
         cases[room,label].add(1,ticks,ticks,int(duration>50),f"{path.name} #{r['frame']}",
                               {'cpu':float(r['cpu_exec_ms']), 'gpu':float(r['gpu_busy_ms']), 'draws':int(r['draws'])})
-    table('Ensayo diagnóstico de follaje (frame_ms propio, fuera del tour)',cases)
+    table('Foliage diagnostic trial (own frame_ms, outside the tour)',cases)
 
 
 def missing_rooms(groups):
@@ -218,7 +218,7 @@ def missing_rooms(groups):
     rooms, stages = inventory.read_text().split('inline constexpr ZoneStage')
     numbers = re.findall(r'\{(-?\d+),\d+\}', rooms)
     observed = {room for room, _ in groups[0]}
-    print('\n## Salas del inventario actual sin imágenes en las trazas de cadencia\n')
+    print('\n## Rooms in the current inventory with no frames in the cadence traces\n')
     for stage, name, first, count in re.findall(r'\{"([^"]+)","([^"]+)",(\d+),(\d+),', stages):
         absent = sorted(int(r) for r in numbers[int(first):int(first)+int(count)] if f'{stage}/{r}' not in observed)
         if absent:
@@ -243,14 +243,14 @@ def seconds(path, groups, per_second=False):
         header = stream.readline().rstrip().split(',')
         for number, line in enumerate(stream, 2):
             if not line.endswith('\n'):
-                print(f'\nCola sin confirmar en línea {number}.')
+                print(f'\nUnconfirmed tail at line {number}.')
                 break
             if footer:
-                raise ValueError('datos tras cierre')
+                raise ValueError('data after closing record')
             if line.startswith('#'):
                 footer = re.fullmatch(r'# end frames=(\d+) dropped=(\d+)\n',line)
                 if not footer:
-                    raise ValueError('cierre inválido')
+                    raise ValueError('invalid closing record')
                 continue
             fields = line.rstrip('\n').split(',')
             r = dict(zip(header, fields, strict=True))
@@ -258,47 +258,47 @@ def seconds(path, groups, per_second=False):
                 ('frames','elapsed_ticks','worst_ticks','over50','first','last','worst_frame'))
             if not (last-first+1 == n > 0 and first <= peak <= last and ticks >= worst > 0 and
                     0 <= slow <= n and bool(slow) == (worst*20 > CLOCK)):
-                raise ValueError(f'segmento inválido en línea {number}')
+                raise ValueError(f'invalid segment at line {number}')
             if previous is not None and first != previous+1:
                 gaps.append(f'{previous}→{first}')
             previous = last
             count += n
             costs = {k:int(r[k+'_ticks'])*1000/CLOCK for k in ('cpu','gpu','paint','update','draw','audio','wait')}
             costs['draws'] = int(r['draws'])
-            situation = f"{r['activity'] or 'actividad sin etiqueta'} · paso {r['step']} zona {r['zone']} fase {r['phase']}"
+            situation = f"{r['activity'] or 'unlabelled activity'} · step {r['step']} zone {r['zone']} phase {r['phase']}"
             situation += ' ' + scene_label(int(r['scene']))
-            evidence = f"{path.name} s{r['second']} #{peak} (línea {number})"
+            evidence = f"{path.name} s{r['second']} #{peak} (line {number})"
             evidence += (f" · CPU {int(r['worst_cpu_ticks'])*1000/CLOCK:.2f} / "
                          f"GPU {int(r['worst_gpu_ticks'])*1000/CLOCK:.2f} ms · {r['worst_draws']} draws")
             if int(r['create_max_ticks']):
-                evidence += f" · creación máx. del segmento perfil {r['create_process']}"
+                evidence += f" · segment max creation, profile {r['create_process']}"
             if per_second:
                 windows[int(r['second'])].add(n,ticks,worst,slow,evidence,costs)
             diag = operation(int(r['flags']))
             if int(r['diagnostic']):
-                diag = '+'.join(filter(None, ('actividad diagnóstica',diag)))
+                diag = '+'.join(filter(None, ('diagnostic activity',diag)))
             add(groups, f"{r['stage'] or '?'}/{r['room']}", situation.strip(), diag,
                 n,ticks,worst,slow,evidence,costs)
     if per_second and windows:
-        print('\n## Fotogramas enviados por segundo\n')
-        print('Cada fila cubre un segundo del reloj de la consola. El último puede ser parcial. '
-              'El intervalo más lento conserva toda su duración en el segundo en que termina. '
-              'Los costes de CPU y GPU son medias por imagen enviada.\n')
-        print('| Segundo | Imágenes enviadas | Peor intervalo (ms) | CPU (ms) | GPU (ms) | Dibujos/imagen |')
+        print('\n## Frames submitted per second\n')
+        print('Each row covers one second of the console clock. The last one may be partial. '
+              'The slowest interval keeps its whole duration in the second where it ends. '
+              'CPU and GPU costs are means per submitted frame.\n')
+        print('| Second | Frames submitted | Worst interval (ms) | CPU (ms) | GPU (ms) | Draws/frame |')
         print('|---:|---:|---:|---:|---:|---:|')
         lost = bool(gaps or (footer and int(footer[2])))
         for second in range(max(windows)+1):
             s = windows.get(second)
             if not s:
-                print(f"| {second} | {'sin datos' if lost else '0'} | — | — | — | — |")
+                print(f"| {second} | {'no data' if lost else '0'} | — | — | — | — |")
                 continue
             mean = [s.costs[k][0]/s.costs[k][1] for k in ('cpu','gpu','draws')]
             print(f'| {second} | {s.frames} | {s.worst*1000/CLOCK:.2f} | '
                   f'{mean[0]:.2f} | {mean[1]:.2f} | {mean[2]:.1f} |')
     if footer and count + int(footer[2]) != int(footer[1]):
-        raise ValueError('recuento de cierre inconsistente')
-    print(f"\n{count} imágenes guardadas; " + (f"cierre registrado, {footer[2]} imágenes perdidas." if footer else
-          'captura parcial sin recibo final.') + (' Discontinuidades: ' + ', '.join(gaps) if gaps else ''))
+        raise ValueError('inconsistent closing count')
+    print(f"\n{count} frames saved; " + (f"closing record found, {footer[2]} frames lost." if footer else
+          'partial capture without final receipt.') + (' Discontinuities: ' + ', '.join(gaps) if gaps else ''))
 
 
 def tour_outcomes(tour, meta, receipts):
@@ -309,19 +309,19 @@ def tour_outcomes(tour, meta, receipts):
         for _, run in groupby(enumerate(sorted(numbers)), lambda entry: entry[1] - entry[0]):
             values = [value for _, value in run]
             spans.append(str(values[0]) if len(values) == 1 else f"{values[0]}–{values[-1]}")
-        return ', '.join(spans) or 'ninguno'
+        return ', '.join(spans) or 'none'
 
     if (tour/'zones.csv').is_file():
         starts = [int(row['zone']) for row in csv_rows(tour/'zones.csv')]
         ends = [int(row['zone']) for row in receipts]
         first, last = int(meta.get('first_case', 1)), int(meta.get('last_case', meta.get('zones', 0)))
         expected = set(range(first, last + 1))
-        print(f"Ordinales con entrada: {ranges(set(starts))}. Con recibo: {ranges(set(ends))}. "
-              f"Pendientes dentro del tramo {first}–{last}: {ranges(expected - set(ends))}.")
+        print(f"Cases entered: {ranges(set(starts))}. With receipt: {ranges(set(ends))}. "
+              f"Pending within range {first}–{last}: {ranges(expected - set(ends))}.")
         if ends != list(dict.fromkeys(ends)) or set(ends) - set(starts):
-            print("Hay recibos repetidos o sin entrada correspondiente.")
+            print("Some receipts are repeated or have no matching entry.")
         if 'zones_finished' in meta and int(meta['zones_finished']) != len(set(ends)):
-            print(f"El manifiesto declara {meta['zones_finished']} casos terminados.")
+            print(f"The manifest declares {meta['zones_finished']} cases finished.")
     plan = tour/'story-plan.csv'
     story = ({int(row['zone']) for row in csv_rows(plan)} if plan.is_file()
              else range(1, int(meta.get('last_step', 0)) + 1))
@@ -340,46 +340,46 @@ def tour_outcomes(tour, meta, receipts):
                 continue
             end = properties(report.read_text(errors='replace'))
             if end.get('life_at_end') == '-1' or end.get('final_room') == '-1':
-                reason = 'sin jugador o sin sala al cierre'
+                reason = 'no player or no room at the end'
             elif any(end.get(k) is None for k in ('final_stage', 'final_room', 'life_at_end')):
                 unknown.append(case)
                 continue
             elif (end['final_stage'], end['final_room']) != (row['stage'], row['room']):
-                reason = f"cierre en {end['final_stage']}/{end['final_room']}"
+                reason = f"ended in {end['final_stage']}/{end['final_room']}"
             else:
                 continue
         problems.append(f"{case} {row['stage']}/{row['room']} ({reason})")
-    print(f"Casos con resultado fallido o cierre incompatible: {len(problems)}. "
-          f"Fallos que declaró la build: {meta.get('failures', 'sin cierre')}.")
+    print(f"Cases with a failed result or incompatible ending: {len(problems)}. "
+          f"Failures declared by the build: {meta.get('failures', 'no closing record')}.")
     for item in problems:
         print(f"- {item}")
     if unknown:
-        print("Recibos de visita sin datos suficientes para comprobar el cierre: " + ', '.join(map(str, unknown)) + ".")
+        print("Visit receipts without enough data to check the ending: " + ', '.join(map(str, unknown)) + ".")
 
 
 def main(path, per_second=False):
-    print('# Rendimiento por sala y situación\n')
-    print('Alerta si una imagen supera 50 ms o la media es de 25 FPS o menos. FPS = imágenes / '
-          'suma de intervalos entre envíos en segundos. Orden por alerta y luego por peor intervalo. '
-          'CPU y GPU son medias y pueden solaparse. Un resultado dentro de umbral solo describe las imágenes observadas.')
+    print('# Performance per room and situation\n')
+    print('Alert if a frame exceeds 50 ms or the mean is 25 FPS or less. FPS = frames / '
+          'sum of submit intervals in seconds. Ordered by alert, then by worst interval. '
+          'CPU and GPU are means and may overlap. A result within the threshold only describes the observed frames.')
     notes = StringIO()
     sessions = sorted(path.glob('frame-seconds-*.csv')) if path.is_dir() else []
     if sessions:
         for session in sessions:
-            print(f'\n### Sesión {session.name}\n')
+            print(f'\n### Session {session.name}\n')
             groups = defaultdict(Stats), defaultdict(Stats)
             seconds(session, groups, per_second)
-            table('Salas', groups[0])
-            table('Situaciones', groups[1])
+            table('Rooms', groups[0])
+            table('Situations', groups[1])
             missing_rooms(groups)
         for manifest in sorted((path/'tour').glob('*/tour.txt')):
             meta = properties(manifest.read_text())
-            print(f"\n### Recorrido {manifest.parent.name} · {meta.get('build', 'build sin identificar')}\n")
+            print(f"\n### Tour {manifest.parent.name} · {meta.get('build', 'unidentified build')}\n")
             summary = manifest.parent/'summary.csv'
             receipts = csv_rows(summary) if summary.is_file() else []
             received = len(receipts) if summary.is_file() else None
-            print(f"{received if received is not None else '?'} de {meta.get('zones', '?')} casos con recibo. "
-                  f"Resultado {meta.get('result', 'en curso')}.")
+            print(f"{received if received is not None else '?'} of {meta.get('zones', '?')} cases with receipt. "
+                  f"Result: {meta.get('result', 'in progress')}.")
             tour_outcomes(manifest.parent, meta, receipts)
             report_gpu_owners(bursts(path, manifest.parent)[1])
         return
@@ -387,20 +387,20 @@ def main(path, per_second=False):
     if path.is_dir():
         with redirect_stdout(notes):
             archive(path, groups)
-        print(f'\nFuente: {path.name}/tour. Reproducir desde la raíz con '
+        print(f'\nSource: {path.name}/tour. Reproduce from the repository root with '
               f'`python3 Tools/3ds/report_frame_seconds.py {path.as_posix()}`. '
-              'Los recibos de los recorridos y los casos faltantes figuran después de las tablas.')
+              'Tour receipts and missing cases are listed after the tables.')
         for line in notes.getvalue().splitlines():
             if line.startswith('**Tour'):
                 print('\n' + line)
 
     else:
         seconds(path, groups, per_second)
-    table('Salas', groups[0])
-    table('Situaciones', groups[1])
+    table('Rooms', groups[0])
+    table('Situations', groups[1])
     if path.is_dir():
         foliage(path)
-        print('\n## Cobertura de los recorridos')
+        print('\n## Tour coverage')
         print(notes.getvalue())
         missing_rooms(groups)
 
@@ -409,10 +409,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('path',type=Path)
     try:
-        parser.add_argument('--per-second', action='store_true', help='añadir ventanas de un frame-seconds CSV')
+        parser.add_argument('--per-second', action='store_true', help='add per-second windows from a frame-seconds CSV')
         args = parser.parse_args()
         if args.per_second and args.path.is_dir() and not any(args.path.glob('frame-seconds-*.csv')):
-            parser.error('--per-second requiere al menos un CSV de sesión')
+            parser.error('--per-second requires at least one session CSV')
         main(args.path, args.per_second)
     except (KeyError, ValueError, OSError) as err:
         parser.exit(2, f'{err}\n')

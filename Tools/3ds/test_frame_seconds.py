@@ -20,6 +20,8 @@ FIXTURE = r'''
 #include <filesystem>
 #include <thread>
 #include <string_view>
+// tour_cadence.cpp reports through OSReport; the host fixture discards it.
+extern "C" void OSReport(const char*, ...) {}
 using namespace dusk::native;
 bool asyncWriter;
 bool driveWorker;
@@ -82,11 +84,11 @@ def main():
                 seconds(path, groups, True)
             result = output.getvalue()
             if mode == 'overflow':
-                assert '64 imágenes perdidas' in result
+                assert '64 frames lost' in result
                 continue
-            a = groups[0]['A/1','sin marca diagnóstica']
+            a = groups[0]['A/1','no diagnostic mark']
             assert (a.frames,a.slow,a.worst) == (3,2,CLOCK//2)
-            b = groups[0]['B/2','diagnóstico']
+            b = groups[0]['B/2','diagnostic']
             assert (b.frames,b.worst,b.ticks) == (1,2*CLOCK,2*CLOCK)
             assert '#4' in b.evidence and 's2' in b.evidence
             assert '| 1 | 0 | — | — | — | — |' in result
@@ -94,17 +96,17 @@ def main():
             with path.open() as f:
                 rows = list(csv.DictReader(line for line in f if not line.startswith('#')))
             assert all(int(r['paint_ticks'])==int(r['frames'])*123 for r in rows)
-            assert 'escritor SD+dump' in str(groups[1].keys())
+            assert 'SD writer+dump' in str(groups[1].keys())
             if mode == 'interrupt':
-                assert 'captura parcial' in result and '6 imágenes guardadas' in result
+                assert 'partial capture' in result and '6 frames saved' in result
                 with path.open('a') as f:
                     f.write('3,B,2,incomplete')
                 with redirect_stdout(output):
                     seconds(path, (defaultdict(Stats), defaultdict(Stats)))
-                assert 'Cola sin confirmar' in output.getvalue()
+                assert 'Unconfirmed tail' in output.getvalue()
             else:
-                assert '6 imágenes guardadas' in result and '0 imágenes perdidas' in result
-                clean = groups[0]['B/2','sin marca diagnóstica']
+                assert '6 frames saved' in result and '0 frames lost' in result
+                clean = groups[0]['B/2','no diagnostic mark']
                 assert clean.frames == 2 and clean.ticks == CLOCK//2
             if mode == 'complete':
                 multi = tmp/'two-sessions'
@@ -119,9 +121,9 @@ def main():
                 with redirect_stdout(comparison):
                     report(multi, True)
                 text = comparison.getvalue()
-                assert text.count('## Situaciones\n') == 2
-                assert text.count('| A/1 | sin marca diagnóstica | umbral excedido | 0.600 | 3 |') == 2
-                assert 'Recorrido 011 · alpha31-r17-mud' in text and '1 de 399 casos con recibo' in text
+                assert text.count('## Situations\n') == 2
+                assert text.count('| A/1 | no diagnostic mark | threshold exceeded | 0.600 | 3 |') == 2
+                assert 'Tour 011 · alpha31-r17-mud' in text and '1 of 399 cases with receipt' in text
                 # A same-stage reload can remove Link before the recorded room number changes.
                 receipts = []
                 for case, (status, final_room, life) in enumerate([
@@ -135,8 +137,8 @@ def main():
                 with redirect_stdout(outcomes):
                     tour_outcomes(tour, {'mode':'everything', 'failures':'0'}, receipts)
                 audit = outcomes.getvalue()
-                assert 'incompatible: 4.' in audit and audit.count('sin jugador o sin sala') == 2
-                assert 'cierre en D_MN08/11' in audit and '86 D_MN08/10 (moved)' in audit
+                assert 'incompatible ending: 4.' in audit and audit.count('no player or no room') == 2
+                assert 'ended in D_MN08/11' in audit and '86 D_MN08/10 (moved)' in audit
                 assert '85 D_MN08' not in audit
     print('Frame seconds: weighted intervals, strict threshold, multi-second stall, context, checkpoints and losses OK')
 
