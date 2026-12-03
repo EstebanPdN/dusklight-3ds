@@ -1076,7 +1076,11 @@ void writeBenchmarkCapturePending(){
 
 void updateApplicationDumpInput(std::uint32_t held) {
     if(!held)resumeBlocked=false;
-    if(trigger.update(held,svcGetSystemTick()/(SYSCLOCK_ARM11/1000),active.load()))requestApplicationDump(true);
+    // Public builds dump from the DUMP button on the lower screen. There
+    // L+R+A stays with the game: holding L-targeting and the shield while
+    // pressing A must not stop the game for a dump.
+    const std::uint32_t chordKeys=betaScreenEnabled()?0u:held;
+    if(trigger.update(chordKeys,svcGetSystemTick()/(SYSCLOCK_ARM11/1000),active.load()))requestApplicationDump(true);
     suppressed.store(trigger.suppress() || requested || active.load() || resumeBlocked);
 }
 bool applicationDumpInputSuppressed(){return suppressed.load();}

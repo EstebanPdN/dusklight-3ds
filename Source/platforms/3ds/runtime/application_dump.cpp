@@ -29,7 +29,8 @@ bool validRegion(const Region& r,std::uint32_t cursor) {
 }
 bool Trigger::update(std::uint32_t keys,std::uint64_t ms,bool busy) {
     const auto held=keys&chord;
-    if ((held&((1u<<8)|(1u<<9)))==((1u<<8)|(1u<<9))) suppress_=true;
+    // L+R alone is ordinary play (L-targeting held while R raises the shield
+    // or starts the shield attack): only the complete chord takes the pad.
     if (!held && !busy) {ready_=true;timing_=suppress_=false;return false;}
     if (busy) {ready_=timing_=false;suppress_=true;return false;}
     // Instant: the frame the third button joins the other two (owner's
