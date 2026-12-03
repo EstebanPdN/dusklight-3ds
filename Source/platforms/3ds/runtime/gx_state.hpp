@@ -93,8 +93,16 @@ bool advanceTextureIdentityCountersForTest(TextureHandle nextImageId,std::uint64
 #endif
 // Only image registration consumes the monotonic 23-bit command ID space.
 // Exhaustion fails without publishing a registration; IDs are never recycled.
+// Threads (the second-core worker, gx_worker.hpp): the lookups below may run
+// on the game thread and on the thread that draws queued shapes at the same
+// time. registerTexture may run on either while the other reads; the other
+// changes (unregister, alias, block release) draw what is queued first and
+// belong to the game thread.
 bool registerTexture(std::span<const std::uint8_t> bti, TextureHandle& handle,bool immutablePixels=false);
 bool unregisterTexture(TextureHandle handle);
+// Game thread, with nothing queued for the worker (once a picture): takes
+// the places unregistered images left out of the lookup indexes.
+void compactTextureRegistry();
 // EFB copies use an opaque original Aurora destination identity. The copy
 // owner retains the real validated BTI; the identity is never dereferenced.
 bool aliasTextureImage(TextureHandle handle,const void* identity);
@@ -123,6 +131,8 @@ bool textureBinding(unsigned unit,Texture& output);
 // Private diagnostic snapshots on the render owner, between frames only.
 // Borrowed spans remain valid until the next registry mutation. Empty slots
 // clear output; this does not change bindings, counters or registration order.
+// Registration, retirement and image alias changes are synchronized with the drawing side.
+std::uint64_t textureRegistrationSerial();
 std::size_t textureRegistrationCapacity();
 bool registeredTextureAt(std::size_t slot,Texture& output);
 // Reflect initialized dimensions and wrap modes even before image registration.
@@ -132,6 +142,36 @@ bool registeredTextureAt(std::size_t slot,Texture& output);
 // known empty descriptor: width/height queries return zero, binding still fails.
 // Diagnostic: live GX texture objects and the table size.
 void textureObjectUsage(unsigned& used,unsigned& capacity,unsigned* reclaimed=nullptr);
+// Reclaims the records of objects the game cannot reach again (the sweep of
+// initTextureObject); the number reclaimed.
+unsigned reclaimTextureObjects();
+// The fields of a texture object's record that its GXInitTexObj(CI) and
+// GXInitTexObjLOD calls decide from their arguments and the image
+// registrations: what queryTextureObject answers and a load binds. The
+// record's own calls use them, and so does the second painter's game-side
+// answer for an object whose written call is not made yet (gx_front_wrap.cpp).
+struct TextureObjectFields {
+    Texture texture{};
+    bool supported=false,baseSupported=false,metadataValid=false,samplerValid=true,indexed=false;
+    unsigned tlut=0;
+};
+// False: an indexed init with a bad format or palette slot (invalid; the
+// fields stand as set so far).
+bool initTextureObjectFields(TextureObjectFields& fields,const void* image,std::uint16_t width,std::uint16_t height,
+                             unsigned format,unsigned wrapS,unsigned wrapT,unsigned mipmap,bool palette,unsigned tlut=0);
+void lodTextureObjectFields(TextureObjectFields& fields,unsigned minFilter,unsigned magFilter,float minLod,float maxLod,
+                            float lodBias,unsigned biasClamp,unsigned edgeLod,unsigned anisotropy);
+// The record of the object at `address`; false when there is none.
+bool textureObjectFields(const void* address,TextureObjectFields& output);
+// The second painter (gx_front_wrap.cpp): a written texture object call the
+// front thread has not made yet, so that the game thread's queries answer
+// as the record will. False: no room (the caller takes the front end back
+// and makes the call).
+bool noteWrittenTextureInit(const void* address,const void* image,std::uint16_t width,std::uint16_t height,unsigned format,
+                            unsigned wrapS,unsigned wrapT,unsigned mipmap,bool palette,unsigned tlut);
+bool noteWrittenTextureLod(const void* address,unsigned minFilter,unsigned magFilter,float minLod,float maxLod,float lodBias,
+                           unsigned biasClamp,unsigned edgeLod,unsigned anisotropy);
+bool noteWrittenTextureDestroy(const void* address);
 // Development switch (texture-object-limit.txt): run the stale-record sweep
 // once this many records are in use, to exercise it in a short session.
 void setTextureObjectSoftLimit(unsigned limit);
@@ -141,6 +181,10 @@ void setTextureObjectSoftLimit(unsigned limit);
 inline bool (*textureObjectStorageLive)(const void* address)=nullptr;
 inline void (*textureObjectReclaimed)(const void* address)=nullptr;
 bool queryTextureObject(const void* object,Texture& output);
+// Why queryTextureObject fails for this object, for reports: "inside a
+// primitive" (the init ran between GXBegin and GXEnd and was dropped), "no
+// object", "invalid metadata", or nullptr when the query succeeds.
+const char* textureObjectProblem(const void* object);
 // Native display lists encode a bounded registration identity, never an ARM
 // address. Tokens are not reused; owner unregister invalidates every old list.
 bool textureCommandToken(const void* image,std::uint32_t& token);

@@ -445,6 +445,27 @@ public:
     Quaternion* getOldQuaternion() { return mpQuat; }
     void offTranslate() { mTranslate = true; }
     void setTranslateScale(const cXyz& scale) { mTranslateScale = scale; }
+#if defined(DUSK_TARGET_3DS)
+    // features::crowdJoints (d/d_native_crowd.h): keeps the pose (transforms
+    // and quaternions) a calc outside a blend would keep at the current frame,
+    // without making the matrices. False (nothing done) for a morph with a
+    // joint callback, whose calc the rule never leaves out.
+    bool nativeStorePose() { return nativePose(mpTransformInfo, mpQuat, 0xFFFF); }
+    bool nativePose(J3DTransformInfo* o_info, Quaternion* o_quat, u16 i_capacity);
+    bool nativeHasCallbacks() const { return mpCallback1 != NULL || mpCallback2 != NULL; }
+    // logic.txt rdjoints (d_a_e_rd.cpp): modelCalc for the joints of `visit`
+    // only, outside a blend (false, nothing done, when one runs or the morph
+    // or model cannot take it: the caller makes the whole calc).
+    bool nativeModelCalcPartial(unsigned long long visit);
+    // The whole calc the original made where the rule made a partial one: with
+    // `anm` at `frame` outside a blend; the animation, frame and morph state
+    // of now are put back after.
+    void nativeCalcAs(J3DAnmTransform* anm, f32 frame);
+    // The pose a calc outside a blend with `anm` at `frame` keeps, for the
+    // joints of `mask` (those a partial calc did not make).
+    void nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned long long mask);
+    f32 nativeFrame() { return mFrameCtrl.getFrame(); }
+#endif
 
 private:
     /* 0x38 */ mDoExt_McaMorfCallBack1_c* mpCallback1;
@@ -621,6 +642,13 @@ public:
 
     cXyz* getPos(int i_idx) { return mpLines[i_idx].field_0x0; }
     f32* getSize(int i_idx) { return mpLines[i_idx].field_0x4; }
+#if defined(DUSK_TARGET_3DS)
+    // Instance batches for lines (m_Do_ext.cpp): this material and the ones
+    // after it in the sort packet that set the same state drawn as one strip;
+    // returns the first material after them.
+    mDoExt_3DlineMat_c* nativeDrawRun();
+    bool nativeSameDraw(const mDoExt_3DlineMat1_c& other) const;
+#endif
 
 private:
     /* 0x08 */ TGXTexObj mTextureObject;
@@ -857,6 +885,20 @@ void mDoExt_removeMesgFont();
 
 void mDoExt_modelUpdate(J3DModel* i_model);
 void mDoExt_modelUpdateDL(J3DModel* i_model);
+#if defined(DUSK_TARGET_3DS)
+struct J3DNativeInstances;
+// Instance batches (sdmc:/3ds/DuskLight/batch-instances.txt: 0 off, v verify;
+// JSystem/J3DGraphBase/J3DNativeInstances.h). In place of, for i = 0 to
+// count - 1, in the current draw lists:
+//     g_env_light.setLightTevColorType_MAJI(models[i], tevStr);
+//     mDoExt_modelUpdateDL(models[i]);
+// every model is calculated, the light is set once and only the last model
+// is entered; its shapes draw them all where the original entries would have
+// been drawn. `batch` (the actor's) and `models` stay valid until the
+// picture is painted. False: nothing was done; the caller runs that code.
+bool mDoExt_nativeInstancesUpdateDL(J3DModel* const* models, int count, dKy_tevstr_c* tevStr,
+                                    J3DNativeInstances* batch);
+#endif
 J3DModel* mDoExt_J3DModel__create(J3DModelData* i_modelData, u32 i_modelFlag,
                                   u32 i_differedDlistFlag);
 

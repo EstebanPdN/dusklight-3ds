@@ -1,0 +1,1072 @@
+#include "packet_tape.hpp"
+#include "native_packets.hpp"
+#include "gx_bank_delta.hpp"
+#include "gx_profile.hpp"
+#include "gx_target_extent.hpp"
+#include "perf_features.hpp"
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+
+namespace dusk::native::tape {
+namespace {
+using gx::CommandProcessor;using gx::CommandRegisters;using gx::CommandStream;using gx::PacketOp;
+using gxworker::QueuedShape;
+using Binding=CommandProcessor::TapeBinding;
+// A packet's notes: a J3D material packet makes 20 to 60 calls (lists by
+// reference) and a skinned shape a few hundred matrix words. A packet that
+// needs more ends its capture ("record full") and runs on the original path.
+constexpr std::uint32_t captureCapacity=6*1024,bodyCapacity=8*1024;
+constexpr std::uint32_t pendingCapacity=64*1024;
+constexpr unsigned tapeCapacity=640,segmentHeads=256;
+// A list's template: two words per command (a material list has 60 to 120).
+constexpr unsigned templateEntries=1024,scratchBindings=64;
+constexpr std::uint32_t defaultStoreWords=96*1024,defaultBuilds=24;
+constexpr std::size_t shapeWords=(sizeof(QueuedShape)+3)/4;
+static_assert(std::is_trivially_copyable_v<QueuedShape>&&sizeof(QueuedShape)%4==0);
+// Items of a record's body behind its two header words (the tape's place in
+// the store, its serial): `kind | words << 8`, then
+//   segment  first entry | entries << 16      entries of the tape, as kept
+//   op       one captured operation, as the capture wrote it (gx_stream.hpp)
+//   list     entry, bytes, the list's bytes (padded)   a list of the tape with this picture's values
+//   shape    entry, the queued shape
+enum Item:std::uint32_t {itemSegment=1,itemOp,itemList,itemShape};
+// The word of the tape's shape entry being drawn (shapeWord()).
+thread_local std::uint32_t* drawnShapeWord{};
+
+// ---- the store ----
+// One allocation of 32-bit words, cut into blocks: two header words (the
+// block's words, header included, with bit 31 set while it is free; the
+// second word is not used) so that a block's contents are 8-byte aligned.
+constexpr std::uint32_t freeBit=0x80000000u,blockHeader=2;
+struct Store {
+    std::uint32_t* words{};std::uint32_t capacity{},used{},peak{},rover{};
+    bool failed{};
+    void format(){words[0]=capacity|freeBit;words[1]=0;used=0;rover=0;}
+    std::uint32_t sizeAt(std::uint32_t at)const{return words[at]&~freeBit;}
+    bool freeAt(std::uint32_t at)const{return (words[at]&freeBit)!=0;}
+    // The block at `at` joined with the free blocks behind it.
+    void join(std::uint32_t at){
+        std::uint32_t size=sizeAt(at);
+        while(at+size<capacity&&freeAt(at+size))size+=sizeAt(at+size);
+        words[at]=size|freeBit;
+        // The rover stood at a block this one swallowed.
+        if(rover>at&&rover<at+size)rover=at;
+    }
+    // `count` words (rounded up to a whole number of 8 bytes); 0: no room.
+    std::uint32_t allocate(std::uint32_t count){
+        if(!words)return 0;
+        const std::uint32_t need=blockHeader+((count+1)&~1u);
+        for(unsigned pass=0;pass<2;++pass){
+            std::uint32_t at=pass?0:rover;const std::uint32_t end=pass?rover:capacity;
+            while(at<end){
+                if(freeAt(at)){
+                    join(at);
+                    const std::uint32_t size=sizeAt(at);
+                    if(size>=need){
+                        if(size-need>=blockHeader+2){words[at+need]=(size-need)|freeBit;words[at+need+1]=0;words[at]=need;}
+                        else words[at]=size;
+                        used+=sizeAt(at);if(used>peak)peak=used;
+                        rover=at+sizeAt(at)<capacity?at+sizeAt(at):0;
+                        return at+blockHeader;
+                    }
+                }
+                at+=sizeAt(at);
+            }
+        }
+        return 0;
+    }
+    void release(std::uint32_t contents){
+        const std::uint32_t at=contents-blockHeader;
+        used-=sizeAt(at);words[at]|=freeBit;
+        // The rover may stand inside what the next join swallows.
+        if(rover>at)rover=at;
+    }
+    template<class T> T* contents(std::uint32_t at){return reinterpret_cast<T*>(words+at);}
+    template<class T> const T* contents(std::uint32_t at)const{return reinterpret_cast<const T*>(words+at);}
+};
+// A register list kept once for every tape that calls a list with these
+// bytes (a model's shapes share their vertex setup, instances of a model
+// their material lists). A differential list can repeat too, including
+// when animation rewrites its backing buffer. Share the private bytes.
+struct alignas(8) Segment {
+    std::uint32_t hash,references,next; // next: the chain of its hash (store place, 0 none)
+    std::uint32_t size;                 // the list's bytes
+    std::uint32_t commands;             // what a run of it counts
+    std::uint32_t registry;             // the memory registry's generation its bindings were resolved under
+    std::uint16_t templateCount,bindingCount;
+    std::int16_t lastBp;
+    bool transitionTried;
+    // Only the producer uses this copy. The worker reads the immutable
+    // list and template below, even while the producer learns a new input.
+    CommandProcessor::TapeTransition* producerTransition;
+    // behind it: the template (2 words an entry), the bindings, the bytes.
+    const std::uint32_t* entries()const{return reinterpret_cast<const std::uint32_t*>(this+1);}
+    const Binding* bindings()const{return reinterpret_cast<const Binding*>(entries()+2*templateCount);}
+    const std::uint8_t* bytes()const{return reinterpret_cast<const std::uint8_t*>(bindings()+bindingCount);}
+};
+static_assert(sizeof(Segment)%8==0&&alignof(Binding)<=8);
+// One call of a tape that a later picture can repeat.
+struct Entry {
+    std::uint8_t kind,slot,stride,little; // PacketOp; an array binding: its slot, stride, byte order
+    std::uint32_t a,b,c;                  // bp: reg, value | bpMasked: reg, mask, value | cp: reg, value
+                                          // bind: bytes, its place in the tape's bindings
+                                          // list, diff: its segment | tapeShape: bytes, generation
+    std::uint32_t consumer;               // tapeShape: the consumer's own word (shapeWord()); 0 when the tape is made
+    std::uintptr_t pointer;               // bind: the array | tapeShape: the list
+};
+struct TapeBlock {
+    std::uint32_t serial;
+    std::uint16_t entryCount,bindingCount;
+    const Entry* entries()const{return reinterpret_cast<const Entry*>(this+1);}
+    Entry* entries(){return reinterpret_cast<Entry*>(this+1);}
+    const Binding* bindings()const{return reinterpret_cast<const Binding*>(entries()+entryCount);}
+    Binding* bindings(){return reinterpret_cast<Binding*>(entries()+entryCount);}
+};
+static_assert(sizeof(TapeBlock)==8&&sizeof(Entry)%8==0);
+// The game thread's own record of a tape.
+struct Tape {
+    const void* packet{};
+    std::uint32_t block{};       // its TapeBlock in the store, 0 none
+    std::uint32_t lastPicture{}; // the picture it was last used or made in
+    std::uint32_t skipUntil{};   // a packet that keeps missing is left alone until this picture
+    std::uint32_t registry{},liveEpoch{}; // what its resolved bindings were proven under
+    std::uint32_t changedHash{};
+    std::uint8_t missStreak{},changedSame{};
+    bool refresh{},live{};       // live: a binding of it names a live array (proven again when the heap epoch moves)
+};
+
+struct Seen {std::uint32_t bank,arrays,fields;};
+constexpr unsigned seenCapacity=96;
+struct Game {
+    Mode mode=Mode::on;bool configured{},installed{};
+    Hooks hooks{};
+    gx::PacketCapture capture{};
+    CommandStream* stream{};
+    bool open{};
+    const void* packet{};
+    std::uint32_t picture{},builds{},buildLimit=defaultBuilds,storeWords=defaultStoreWords,sweep{};
+    std::uint32_t* captureWords{};std::uint32_t* body{};std::uint32_t* templates{};Binding* bindings{};
+    Tape* tapes{};std::uint32_t serial{};
+    std::uint32_t heads[segmentHeads]{};
+    bool cacheTransitions{true};
+    unsigned transitionCount{};
+    bool handoff{},endsWithFullMask{};
+    CommandStream* pendingStream{};
+    CommandProcessor::MaterialInputs materialInputs{};
+    CommandProcessor* materialProcessor{};
+    std::uint32_t* pendingBodies{};
+    std::uint32_t pendingWords{},pendingPackets{};
+    std::uint64_t pendingPublication{};
+    Store store{};
+    // Verify mode.
+    CommandProcessor* scratch{};Seen* expected{};Seen* real{};unsigned expectedCount{},realCount{};
+    std::uint32_t verifyState{};bool verifying{},verifyApplied{};
+    Statistics stats{},reported{};
+} game;
+// Written by the consumer, read by the report.
+std::atomic<std::uint64_t> consumerFailures{};
+bool timed{};
+struct Lap {
+    std::uint64_t& into;const std::uint64_t began;
+    explicit Lap(std::uint64_t& total):into(total),began(timed&&game.hooks.now?game.hooks.now():0){}
+    void stop(){if(timed&&game.hooks.now&&began){into+=game.hooks.now()-began;}}
+};
+// True while a packet's calls are noted: duskNativeDrawShape and
+// J3DMatPacket::draw ask on every shape and differential list.
+bool captureOpen{};
+
+const void* pointerAt(const std::uint32_t* at){
+    return reinterpret_cast<const void*>(static_cast<std::uintptr_t>(std::uint64_t(at[0])|(std::uint64_t(at[1])<<32)));
+}
+struct Reader {
+    const std::uint32_t* at;const std::uint32_t* end;
+    PacketOp kind{};std::uint32_t words{};const std::uint32_t* op{};
+    bool next(){
+        if(at>=end)return false;
+        op=at;kind=PacketOp(at[0]&0xff);words=at[0]>>8;
+        if(!words||words>std::size_t(end-at))return false;
+        at+=words;return true;
+    }
+};
+std::uint32_t mix(std::uint32_t h,const void* data,std::size_t bytes){
+    const auto* b=static_cast<const std::uint8_t*>(data);std::size_t i=0;
+    for(;i+4<=bytes;i+=4){std::uint32_t w;std::memcpy(&w,b+i,4);h=(h^w)*16777619u;}
+    for(;i<bytes;++i)h=(h^b[i])*16777619u;
+    return h;
+}
+std::uint32_t bankSum(const CommandRegisters& bank){return mix(0x811C9DC5u,&bank,sizeof(bank));}
+// The matrix index registers travel as values: J3D loads them or not by
+// what the shape before left (J3DShape::sEnvelopeFlag), so a tape that held
+// them would miss by the neighbour's doing.
+bool valueOp(PacketOp kind,const std::uint32_t* a){
+    return kind==PacketOp::xf||kind==PacketOp::bytes||kind==PacketOp::indexed||(kind==PacketOp::cp&&(a[1]==0x30||a[1]==0x40));
+}
+
+bool storage(){
+    if(game.store.words)return true;
+    if(game.store.failed)return false;
+    game.captureWords=new(std::nothrow)std::uint32_t[captureCapacity];
+    game.body=new(std::nothrow)std::uint32_t[bodyCapacity];
+    game.templates=new(std::nothrow)std::uint32_t[2*templateEntries];
+    game.bindings=new(std::nothrow)Binding[scratchBindings];
+    game.tapes=new(std::nothrow)Tape[tapeCapacity];
+    // 8-byte aligned: a block's contents hold 64-bit fields.
+    auto* words=static_cast<std::uint32_t*>(::operator new(std::size_t(game.storeWords)*4,std::align_val_t(8),std::nothrow));
+    if(!game.captureWords||!game.body||!game.templates||!game.bindings||!game.tapes||!words){
+        game.store.failed=true;
+        if(game.hooks.report)game.hooks.report("Native packet tapes: no memory for the store; every packet stays on the original path\n");
+        return false;
+    }
+    game.store.words=words;game.store.capacity=game.storeWords;game.store.format();
+    game.stats.storeWords=game.storeWords;
+    return true;
+}
+
+// ---- segments ----
+const Segment& segmentAt(std::uint32_t at){return *game.store.contents<Segment>(at);}
+void releaseSegment(std::uint32_t at){
+    auto* segment=game.store.contents<Segment>(at);
+    if(--segment->references)return;
+    std::uint32_t* link=&game.heads[segment->hash%segmentHeads];
+    while(*link&&*link!=at)link=&game.store.contents<Segment>(*link)->next;
+    if(*link)*link=segment->next;
+    if(segment->producerTransition){delete segment->producerTransition;--game.transitionCount;}
+    game.store.release(at);--game.stats.segments;
+}
+// The segment of a list: an existing one with these bytes, or a new one.
+// 0: the list cannot be kept (it
+// holds anything but register loads, an array of it is not live) or the
+// store is full (`full`).
+std::uint32_t internSegment(const CommandProcessor& p,const std::uint8_t* bytes,std::uint32_t size,bool differential,bool& full){
+    full=false;
+    if(!size||size>templateEntries*4)return 0;
+    unsigned bindingCount=0,commands=0;
+    const int count=p.tapeTemplate({bytes,size},{game.templates,2*templateEntries},{game.bindings,scratchBindings},bindingCount,commands);
+    if(count<0||(differential&&bindingCount))return 0;
+    const std::uint32_t registry=p.memoryRegistry().generation();
+    std::uint32_t hash=mix(0x811C9DC5u^size,bytes,size);
+    if(!hash)hash=1;
+    for(std::uint32_t at=game.heads[hash%segmentHeads];at;at=segmentAt(at).next){
+        auto* s=game.store.contents<Segment>(at);
+        if(s->hash!=hash||s->size!=size||s->templateCount!=count||s->registry!=registry)continue;
+        if(std::memcmp(s->bytes(),bytes,size)!=0)continue;
+        ++s->references;return at;
+    }
+    const std::uint32_t words=std::uint32_t((sizeof(Segment)+std::size_t(count)*8+bindingCount*sizeof(Binding)+size+3)/4);
+    const std::uint32_t at=game.store.allocate(words);
+    if(!at){full=true;return 0;}
+    auto* s=game.store.contents<Segment>(at);
+    *s={};s->hash=hash;s->references=1;s->size=size;s->commands=commands;s->registry=registry;
+    s->templateCount=std::uint16_t(count);s->bindingCount=std::uint16_t(bindingCount);
+    s->lastBp=static_cast<std::int16_t>(CommandProcessor::tapeLastBp(game.templates,count));
+    std::memcpy(const_cast<std::uint32_t*>(s->entries()),game.templates,std::size_t(count)*8);
+    if(bindingCount)std::memcpy(const_cast<Binding*>(s->bindings()),game.bindings,bindingCount*sizeof(Binding));
+    std::memcpy(const_cast<std::uint8_t*>(s->bytes()),bytes,size);
+    s->next=game.heads[hash%segmentHeads];game.heads[hash%segmentHeads]=at;
+    ++game.stats.segments;
+    return at;
+}
+
+// ---- tapes ----
+void freeTape(Tape& t){
+    if(t.block){
+        auto* block=game.store.contents<TapeBlock>(t.block);
+        for(unsigned i=0;i<block->entryCount;++i){
+            const Entry& e=block->entries()[i];
+            if(e.kind==std::uint8_t(PacketOp::list)||e.kind==std::uint8_t(PacketOp::diff))releaseSegment(e.a);
+        }
+        game.store.release(t.block);--game.stats.tapes;
+    }
+    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;
+}
+Tape* tapeOf(const void* packet,std::uint32_t slot){
+    if(!slot||slot>tapeCapacity||!game.tapes)return nullptr;
+    Tape& t=game.tapes[slot-1];
+    return t.packet==packet?&t:nullptr;
+}
+// The tape that was used longest ago and not in this picture: its words are
+// in no record the consumer can still read (packet_tape.hpp).
+Tape* oldestTape(bool withBlock){
+    Tape* oldest=nullptr;
+    for(unsigned i=0;i<tapeCapacity;++i){
+        Tape& t=game.tapes[i];
+        if(!t.packet)continue;
+        if(t.lastPicture==game.picture||(withBlock&&!t.block))continue;
+        if(!oldest||game.picture-t.lastPicture>game.picture-oldest->lastPicture)oldest=&t;
+    }
+    return oldest;
+}
+Tape* newTape(const void* packet,std::uint32_t& slot){
+    Tape* place=nullptr;
+    for(unsigned i=0;i<tapeCapacity&&!place;++i)if(!game.tapes[i].packet)place=&game.tapes[i];
+    if(!place){
+        place=oldestTape(false);
+        if(!place)return nullptr;
+        freeTape(*place);++game.stats.evicted;
+    }
+    *place={};place->packet=packet;
+    slot=std::uint32_t(place-game.tapes)+1;
+    return place;
+}
+std::uint32_t allocateEvicting(std::uint32_t words,const Tape* keep){
+    for(;;){
+        if(const std::uint32_t at=game.store.allocate(words))return at;
+        Tape* victim=oldestTape(true);
+        if(!victim||victim==keep)return 0;
+        freeTape(*victim);++game.stats.evicted;
+    }
+}
+// Every live array a tape's resolved bindings name is still an allocation
+// (what bindArray proves on the original path each time).
+bool prove(const Tape& t,const CommandProcessor& p){
+    const auto* block=game.store.contents<TapeBlock>(t.block);
+    auto alive=[&](const Binding& binding){
+        std::uint32_t size=0;const std::uint64_t address=CommandProcessor::tapeLiveAddress(binding,size);
+        return !address||p.liveArray(address,size);
+    };
+    for(unsigned i=0;i<block->bindingCount;++i)if(!alive(block->bindings()[i]))return false;
+    for(unsigned i=0;i<block->entryCount;++i){
+        const Entry& e=block->entries()[i];
+        if(e.kind!=std::uint8_t(PacketOp::list))continue;
+        const Segment& s=segmentAt(e.a);
+        for(unsigned b=0;b<s.bindingCount;++b)if(!alive(s.bindings()[b]))return false;
+    }
+    return true;
+}
+// A tape from the notes of a packet that just ran on the original path.
+// False: the packet cannot be kept (`full`: for want of room).
+bool build(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,bool& full){
+    full=false;
+    unsigned entryCount=0,bindingCount=0;
+    {
+        Reader r{c.words,c.words+c.used};
+        while(r.next()){
+            if(valueOp(r.kind,r.op))continue;
+            switch(r.kind){
+            case PacketOp::bp:case PacketOp::bpMasked:case PacketOp::cp:case PacketOp::list:case PacketOp::diff:case PacketOp::tapeShape:break;
+            case PacketOp::bind:++bindingCount;break;
+            default:return false;
+            }
+            ++entryCount;
+        }
+        if(r.at!=r.end||!entryCount||entryCount>0xffff||bindingCount>0xffff)return false;
+    }
+    const std::uint32_t words=std::uint32_t((sizeof(TapeBlock)+entryCount*sizeof(Entry)+bindingCount*sizeof(Binding)+3)/4);
+    const std::uint32_t at=allocateEvicting(words,&t);
+    if(!at){full=true;return false;}
+    auto* block=game.store.contents<TapeBlock>(at);
+    block->serial=++game.serial;block->entryCount=0;block->bindingCount=0;
+    t.block=at;++game.stats.tapes;
+    // The bindings lie behind all the entries (bindings() follows the count
+    // of the entries written so far).
+    Binding* const bindings=reinterpret_cast<Binding*>(block->entries()+entryCount);
+    bool live=false;
+    Reader r{c.words,c.words+c.used};
+    auto fail=[&](bool noRoom){
+        // Entries written so far name their segments: freeTape releases them.
+        freeTape(t);full=noRoom;return false;
+    };
+    while(r.next()){
+        if(valueOp(r.kind,r.op))continue;
+        const std::uint32_t* a=r.op;
+        Entry e{};e.kind=std::uint8_t(r.kind);
+        switch(r.kind){
+        case PacketOp::bp:case PacketOp::cp:e.a=a[1];e.b=a[2];break;
+        case PacketOp::bpMasked:e.a=a[1];e.b=a[2];e.c=a[3];break;
+        case PacketOp::bind:{
+            e.slot=std::uint8_t(a[1]);e.stride=std::uint8_t(a[1]>>8);e.little=std::uint8_t((a[1]>>16)&1);
+            e.pointer=reinterpret_cast<std::uintptr_t>(pointerAt(a+2));e.a=a[4];e.b=block->bindingCount;
+            Binding& resolved=bindings[block->bindingCount];
+            if(!p.tapeResolve(e.pointer,e.a,e.little!=0,resolved))return fail(false);
+            std::uint32_t size=0;live|=CommandProcessor::tapeLiveAddress(resolved,size)!=0;
+            ++block->bindingCount;
+            break;}
+        case PacketOp::list:case PacketOp::diff:{
+            bool noRoom=false;
+            const std::uint32_t segment=internSegment(p,static_cast<const std::uint8_t*>(pointerAt(a+1)),a[3],r.kind==PacketOp::diff,noRoom);
+            if(!segment)return fail(noRoom);
+            e.a=segment;
+            const Segment& s=segmentAt(segment);
+            for(unsigned b=0;b<s.bindingCount;++b){std::uint32_t size=0;live|=CommandProcessor::tapeLiveAddress(s.bindings()[b],size)!=0;}
+            break;}
+        case PacketOp::tapeShape:{
+            QueuedShape shape;std::memcpy(static_cast<void*>(&shape),a+1,sizeof(shape));
+            e.pointer=reinterpret_cast<std::uintptr_t>(shape.list);e.a=shape.listBytes;e.b=shape.generation;
+            break;}
+        default:return fail(false);
+        }
+        block->entries()[block->entryCount++]=e;
+    }
+    if(block->entryCount!=entryCount||block->bindingCount!=bindingCount)return fail(false);
+    t.registry=p.memoryRegistry().generation();t.liveEpoch=p.liveEpoch();t.live=live;
+    t.refresh=false;t.changedHash=0;t.changedSame=0;
+    ++game.stats.built;
+    return true;
+}
+
+// ---- applying a record ----
+using ShapeFn=void(*)(void* context,const QueuedShape&,const CommandRegisters&,const CommandProcessor::ArrayBindings&);
+// A masked BP write as its two plain writes: the same bank, epochs and
+// command count as writeBpMasked (gx_commands.hpp), without that call's
+// counters, which belong to the game thread's own typed setters (the
+// consumer makes these writes too).
+bool maskedBp(CommandProcessor& p,std::uint32_t reg,std::uint32_t mask,std::uint32_t value){
+    return p.writeBp(0xfe,mask&0xffffff)&&p.writeBp(std::uint8_t(reg),value);
+}
+// One captured operation on a processor, through the entry point the
+// original path ends in.
+bool applyOp(CommandProcessor& p,const std::uint32_t* a,std::uint32_t words){
+    const PacketOp kind=PacketOp(a[0]&0xff);
+    if((a[0]>>8)!=words)return false;
+    switch(kind){
+    case PacketOp::bp:return words==3&&p.writeBp(std::uint8_t(a[1]),a[2]);
+    case PacketOp::bpMasked:return words==4&&maskedBp(p,a[1],a[2],a[3]);
+    case PacketOp::cp:return words==3&&p.writeCp(std::uint8_t(a[1]),a[2]);
+    case PacketOp::xf:return words>=4&&a[2]==words-3&&p.writeXf(std::uint16_t(a[1]),{a+3,a[2]});
+    case PacketOp::bytes:return words>=3&&(a[1]+3)/4==words-2&&p.execute({reinterpret_cast<const std::uint8_t*>(a+2),a[1]});
+    case PacketOp::bind:return words==5&&p.bindArray(a[1]&0xff,pointerAt(a+2),a[4],std::uint8_t(a[1]>>8),(a[1]>>16)&1);
+    case PacketOp::indexed:{
+        const std::uint32_t count=((a[1]>>16)>>12)+1;
+        return words==4+count&&p.loadIndexedValues(std::uint8_t(a[1]),std::uint16_t(a[1]>>16),{reinterpret_cast<const std::uint8_t*>(a+4),count*4},a[3]!=0);}
+    default:return false;
+    }
+}
+bool applyEntry(CommandProcessor& p,const TapeBlock& block,const Entry& e,bool producer){
+    switch(PacketOp(e.kind)){
+    case PacketOp::bp:return p.writeBp(std::uint8_t(e.a),e.b);
+    case PacketOp::bpMasked:return maskedBp(p,e.a,e.b,e.c);
+    case PacketOp::cp:return p.writeCp(std::uint8_t(e.a),e.b);
+    case PacketOp::bind:return e.b<block.bindingCount&&p.tapeBind(e.slot,block.bindings()[e.b],e.stride);
+    case PacketOp::list:case PacketOp::diff:{
+        Segment& s=*game.store.contents<Segment>(e.a);
+        if(producer&&game.cacheTransitions&&s.templateCount>=8){
+            if(!s.transitionTried&&game.transitionCount<224){
+                s.transitionTried=true;
+                auto* t=new(std::nothrow) CommandProcessor::TapeTransition;
+                if(t&&t->prepare(s.entries(),s.templateCount)){s.producerTransition=t;++game.transitionCount;}
+                else delete t;
+            }
+            if(s.producerTransition){
+                bool reused=false;
+                const bool ok=p.tapeRunCached(*s.producerTransition,s.entries(),s.templateCount,s.commands,s.bytes(),s.bindings(),reused);
+                if(reused)++game.stats.transitionHits;else ++game.stats.transitionMisses;
+                return ok;
+            }
+        }
+        return p.tapeRun(s.entries(),s.templateCount,s.commands,s.bytes(),s.bindings());}
+    default:return false;
+    }
+}
+// A record on a processor: the consumer's copy of the bank, the game
+// thread's own bank, or verify mode's scratch. `shape` is called with each
+// shape under the bank and bindings of that moment.
+bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,ShapeFn shape,void* context,bool producer=false){
+    if(words<2||!game.store.words||body[0]<blockHeader||body[0]>=game.store.capacity)return false;
+    const auto& block=*game.store.contents<TapeBlock>(body[0]);
+    if(block.serial!=body[1])return false;
+    std::size_t at=2;
+    while(at<words){
+        const std::uint32_t* a=body+at;
+        const std::uint32_t count=a[0]>>8;
+        if(!count||count>words-at)return false;
+        switch(a[0]&0xff){
+        case itemSegment:{
+            const std::uint32_t first=a[1]&0xffff,entries=a[1]>>16;
+            if(count!=2||first+entries>block.entryCount)return false;
+            for(std::uint32_t i=0;i<entries;++i)if(!applyEntry(p,block,block.entries()[first+i],producer))return false;
+            break;}
+        case itemOp:
+            if(count<2||!applyOp(p,a+1,count-1))return false;
+            break;
+        case itemList:{
+            if(count<3||a[1]>=block.entryCount)return false;
+            const Entry& e=block.entries()[a[1]];
+            if(e.kind!=std::uint8_t(PacketOp::list)&&e.kind!=std::uint8_t(PacketOp::diff))return false;
+            const Segment& s=segmentAt(e.a);
+            // Only a list without array bases travels as values (compare()).
+            if(s.size!=a[2]||count!=3+(a[2]+3)/4||s.bindingCount)return false;
+            if(!p.tapeRun(s.entries(),s.templateCount,s.commands,reinterpret_cast<const std::uint8_t*>(a+3),nullptr))return false;
+            break;}
+        case itemShape:{
+            if(count!=2+shapeWords||a[1]>=block.entryCount)return false;
+            if(shape){
+                QueuedShape queued;std::memcpy(static_cast<void*>(&queued),a+2,sizeof(queued));
+                // The entry's consumer word belongs to whoever draws.
+                drawnShapeWord=const_cast<std::uint32_t*>(&block.entries()[a[1]].consumer);
+                shape(context,queued,p.registers(),p.currentArrayBindings());
+                drawnShapeWord=nullptr;
+            }
+            break;}
+        default:return false;
+        }
+        at+=count;
+    }
+    return at==words;
+}
+
+// A run belongs to the worker until the game next needs its bank. If the
+// worker already consumed that exact publication, acquire its final state.
+// Otherwise finish just the register writes on the game thread, without
+// parking the worker. The immutable segments live through the picture.
+void materialize(){
+    auto* stream=game.pendingStream;
+    if(!stream)return;
+    game.pendingStream=nullptr;
+    stream->setNativePending(false);
+    auto& p=stream->nativeProcessor();
+    p.onTapeRead(nullptr);
+    static const auto index=registerGxNamedProfile("tape.materialize");
+    GxNamedProfileScope scope(index);
+    if(gxworker::queue().takeCompletedTape(game.pendingPublication,p)){
+        game.stats.acquiredPackets+=game.pendingPackets;
+    }else{
+        const auto saved=p.tapeLogOff();
+        for(std::uint32_t at=0;at<game.pendingWords;){
+            const auto count=game.pendingBodies[at++];
+            if(!apply(game.pendingBodies+at,count,p,nullptr,nullptr,true)){
+                ++game.stats.applyFailures;stream->nativeReject();break;
+            }
+            at+=count;
+        }
+        p.tapeLogOn(saved);
+        game.stats.localPackets+=game.pendingPackets;
+    }
+    game.pendingWords=game.pendingPackets=0;
+}
+
+// ---- a packet's notes against its tape ----
+// Miss::none: a hit, and game.body holds its record (`bodyWords`).
+Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::uint32_t& bodyWords){
+    if(t.refresh)return Miss::refresh;
+    if(t.registry!=p.memoryRegistry().generation())return Miss::registry;
+    if(t.live&&t.liveEpoch!=p.liveEpoch()){
+        ++game.stats.reproofs;
+        if(!prove(t,p))return Miss::proof;
+        t.liveEpoch=p.liveEpoch();
+    }
+    const auto& block=*game.store.contents<TapeBlock>(t.block);
+    const Entry* entries=block.entries();
+    std::uint32_t* out=game.body;std::uint32_t used=2;
+    out[0]=t.block;out[1]=block.serial;
+    unsigned cursor=0;int first=-1;
+    bool fullMask=true;
+    std::uint32_t references=0,inlineOps=0,inlineLists=0,changedLists=0,changedOps=0,changed=0;
+    auto close=[&]{
+        if(first<0)return;
+        out[used]=itemSegment|(2u<<8);out[used+1]=std::uint32_t(first)|(std::uint32_t(cursor-first)<<16);used+=2;first=-1;
+    };
+    // Room for the item and a segment item behind it.
+    auto room=[&](std::uint32_t count){return bodyCapacity-used>=count+2;};
+    auto value=[&](const std::uint32_t* op,std::uint32_t count){
+        close();
+        if(!room(1+count))return false;
+        out[used]=itemOp|((1+count)<<8);std::memcpy(out+used+1,op,count*4);used+=1+count;
+        return true;
+    };
+    auto list=[&](std::uint32_t entry,const std::uint8_t* bytes,std::uint32_t size){
+        close();
+        const std::uint32_t count=3+(size+3)/4;
+        if(!room(count))return false;
+        out[used]=itemList|(count<<8);out[used+1]=entry;out[used+2]=size;out[used+count-1]=0;
+        std::memcpy(out+used+3,bytes,size);used+=count;
+        return true;
+    };
+    Reader r{c.words,c.words+c.used};
+    while(r.next()){
+        const std::uint32_t* a=r.op;
+        if(valueOp(r.kind,a)){
+            // Raw words may leave a mask. A later explicit BP write can still
+            // prove that the next packet starts with the full mask.
+            if(r.kind==PacketOp::bytes)fullMask=false;
+            if(!value(a,r.words))return Miss::recordFull;
+            ++inlineOps;continue;
+        }
+        if(cursor>=block.entryCount)return Miss::opCount;
+        const Entry& e=entries[cursor];
+        if(e.kind!=std::uint8_t(r.kind))return Miss::opKind;
+        switch(r.kind){
+        case PacketOp::bp:case PacketOp::cp:case PacketOp::bpMasked:{
+            if(r.kind!=PacketOp::cp)fullMask=a[1]!=0xfe||(a[r.kind==PacketOp::bp?2:3]&0xffffff)==0xffffff;
+            if(e.a!=a[1])return Miss::opKind;
+            const bool same=r.kind==PacketOp::bpMasked?e.b==a[2]&&e.c==a[3]:e.b==a[2];
+            if(same){if(first<0)first=int(cursor);++references;}
+            else{
+                if(!value(a,r.words))return Miss::recordFull;
+                ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+            }
+            break;}
+        case PacketOp::bind:{
+            if(e.slot!=std::uint8_t(a[1]))return Miss::opKind;
+            const bool same=e.stride==std::uint8_t(a[1]>>8)&&e.little==std::uint8_t((a[1]>>16)&1)&&
+                e.pointer==reinterpret_cast<std::uintptr_t>(pointerAt(a+2))&&e.a==a[4];
+            if(same){if(first<0)first=int(cursor);++references;}
+            else{
+                if(!value(a,r.words))return Miss::recordFull;
+                ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+            }
+            break;}
+        case PacketOp::list:case PacketOp::diff:{
+            const Segment& s=segmentAt(e.a);
+            const auto* bytes=static_cast<const std::uint8_t*>(pointerAt(a+1));
+            if(s.size!=a[3])return Miss::listSize;
+            if(s.lastBp>=0){
+                const auto* bp=bytes+s.lastBp;
+                fullMask=bp[1]!=0xfe||(bp[2]==255&&bp[3]==255&&bp[4]==255);
+            }
+            if(!std::memcmp(bytes,s.bytes(),s.size)){
+                if(first<0)first=int(cursor);
+                ++references;
+                if(r.kind==PacketOp::diff)++game.stats.referencedDiffs;
+                break;
+            }
+            // Its values moved: the list travels, if it still parses as kept.
+            if(s.bindingCount)return Miss::listBases;
+            if(!CommandProcessor::tapeTemplateMatches(s.entries(),s.templateCount,bytes))return Miss::listStructure;
+            if(!list(cursor,bytes,s.size))return Miss::recordFull;
+            if(r.kind==PacketOp::diff)++inlineLists;
+            else{++changedLists;changed=mix(changed^cursor,bytes,s.size);}
+            break;}
+        case PacketOp::tapeShape:{
+            QueuedShape shape;std::memcpy(static_cast<void*>(&shape),a+1,sizeof(shape));
+            if(e.pointer!=reinterpret_cast<std::uintptr_t>(shape.list)||e.a!=shape.listBytes||e.b!=shape.generation)return Miss::shape;
+            close();
+            if(!room(2+shapeWords))return Miss::recordFull;
+            out[used]=itemShape|(std::uint32_t(2+shapeWords)<<8);out[used+1]=cursor;std::memcpy(out+used+2,a+1,shapeWords*4);used+=2+shapeWords;
+            break;}
+        default:return Miss::opKind;
+        }
+        ++cursor;
+    }
+    if(r.at!=r.end||cursor!=block.entryCount)return Miss::opCount;
+    close();
+    bodyWords=used;
+    // A call or list that holds new values for good (a texture was swapped,
+    // an animation ended on other values) is kept again: two pictures with
+    // the same changed values, then the next picture makes the tape anew.
+    if(changedOps||changedLists){
+        if(!changed)changed=1;
+        if(changed==t.changedHash){if(++t.changedSame>=2)t.refresh=true;}
+        else{t.changedHash=changed;t.changedSame=0;}
+    }else{t.changedHash=0;t.changedSame=0;}
+    auto& st=game.stats;
+    st.referenced+=references;st.inlineOps+=inlineOps;st.inlineLists+=inlineLists;st.changedLists+=changedLists;st.changedOps+=changedOps;
+    st.bodyWords+=used;
+    game.endsWithFullMask=fullMask;
+    return Miss::none;
+}
+
+// The notes on the game thread's processor, in their order, through the
+// entry points the stream would have called: the original path, later.
+bool flush(CommandStream& s,const gx::PacketCapture& c){
+    materialize();
+    auto& p=s.nativeProcessor();
+    const bool fast=features::on(features::Id::packetPaint),direct=features::on(features::Id::paintCalls);
+    Reader r{c.words,c.words+c.used};
+    while(r.next()){
+        const std::uint32_t* a=r.op;bool ok=true;
+        switch(r.kind){
+        case PacketOp::list:case PacketOp::diff:
+            ok=p.executeList({static_cast<const std::uint8_t*>(pointerAt(a+1)),a[3]},fast,direct);break;
+        case PacketOp::indexed:
+            // Read again through the binding, as the original call.
+            ok=p.loadIndexed(std::uint8_t(a[1]),std::uint16_t(a[2]),std::uint16_t(a[1]>>16));break;
+        case PacketOp::tapeShape:{
+            QueuedShape shape;std::memcpy(static_cast<void*>(&shape),a+1,sizeof(shape));
+            if(game.hooks.drawShape)game.hooks.drawShape(shape);
+            break;}
+        // The original path itself: its own call, counters and all.
+        case PacketOp::bpMasked:ok=r.words==4&&p.writeBpMasked(std::uint8_t(a[1]),a[2],a[3]);break;
+        default:ok=applyOp(p,a,r.words);break;
+        }
+        if(!ok){s.nativeReject();return false;}
+    }
+    return true;
+}
+void touch(Tape& t){t.lastPicture=game.picture;t.missStreak=0;}
+void describe(const char* what,unsigned index,std::uint32_t expected,std::uint32_t real){
+    auto& st=game.stats;
+    if(st.firstMismatch[0])return;
+    std::snprintf(st.firstMismatch,sizeof(st.firstMismatch),"%s %u: tape %08lx original %08lx",what,index,
+                  static_cast<unsigned long>(expected),static_cast<unsigned long>(real));
+}
+std::uint32_t fieldsSum(const QueuedShape& shape){
+    QueuedShape fields=shape;fields.bankSum=0;
+    return mix(0x811C9DC5u,&fields,sizeof(fields));
+}
+void seeExpected(void*,const QueuedShape& shape,const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays){
+    if(game.expectedCount<seenCapacity)
+        game.expected[game.expectedCount]={bankSum(bank),mix(0x811C9DC5u,&arrays,sizeof(arrays)),fieldsSum(shape)};
+    ++game.expectedCount;
+}
+void seeReal(const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays,const gx::TargetExtent&,const QueuedShape& shape){
+    if(game.realCount<seenCapacity)
+        game.real[game.realCount]={bankSum(bank),mix(0x811C9DC5u,&arrays,sizeof(arrays)),fieldsSum(shape)};
+    ++game.realCount;
+}
+void hashTapeShape(void* context,const QueuedShape& shape,const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays){
+    static_cast<gxworker::Queue*>(context)->hashTapeShape(bank,arrays,gx::currentTargetExtent,shape);
+}
+}
+
+bool install(const Hooks& hooks){
+    game.hooks=hooks;game.installed=hooks.canQueue&&hooks.drawShape;
+    if(game.installed){
+        CommandStream::setPacketSettle(&settle);
+        gxworker::Queue::captureHook=endCapture;
+    }
+    return game.installed;
+}
+void configure(Mode mode,unsigned storeKilobytes,unsigned buildsPerPicture,bool handoff){
+    materialize();
+    game.handoff=handoff;
+    game.mode=mode;game.configured=true;
+    if(storeKilobytes&&!game.store.words)game.storeWords=storeKilobytes*256u;
+    if(buildsPerPicture)game.buildLimit=buildsPerPicture;
+}
+void configureFromSd(){
+    if(game.configured)return;
+    char text[64]{};
+    if(auto* file=std::fopen("sdmc:/3ds/DuskLight/packet-tape.txt","rb")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
+    Mode chosen=text[0] ? Mode::on : Mode::materialInputs;
+    if(text[0]=='0')chosen=Mode::off;
+    else if(text[0]=='c')chosen=Mode::census;
+    else if(text[0]=='v')chosen=Mode::verify;
+    else if(text[0]=='m')chosen=Mode::materialInputs;
+    unsigned kilobytes=0,builds=0;
+    if(const char* at=std::strstr(text,"kb="))kilobytes=unsigned(std::strtoul(at+3,nullptr,10));
+    if(const char* at=std::strstr(text,"builds="))builds=unsigned(std::strtoul(at+7,nullptr,10));
+    if(kilobytes&&(kilobytes<64||kilobytes>4096))kilobytes=0;
+    configure(chosen,kilobytes,builds,std::strstr(text,"handoff")!=nullptr);
+    game.cacheTransitions=std::strstr(text,"uncached")==nullptr;
+    if(game.hooks.report){
+        char line[200];
+        std::snprintf(line,sizeof(line),"Native packet tapes: %s, store %lu KiB, %lu made per picture at most (packet-tape.txt: m material inputs (default), 0 off, 1 full tape, c census, v verify, kb=N, builds=N; switch `tape`)\n",
+            chosen==Mode::off?"off":chosen==Mode::census?"census (nothing shipped)":chosen==Mode::verify?"verify (nothing shipped)":chosen==Mode::materialInputs?"material inputs":"on",
+            static_cast<unsigned long>(game.storeWords/256),static_cast<unsigned long>(game.buildLimit));
+        game.hooks.report(line);
+    }
+}
+Mode mode(){return game.mode;}
+bool capturing(){return captureOpen;}
+
+int begin(const void* packet,std::uint32_t& slot,std::uint32_t picture){
+    if(!game.installed||!features::on(features::Id::packetTape))return 0;
+    if(!game.configured)configureFromSd();
+    if(game.mode==Mode::off||packets::mode()!=packets::Mode::off)return 0;
+    auto& st=game.stats;
+    auto* s=gx::commandStream();
+    if(game.mode==Mode::materialInputs){
+        if(!s||game.materialProcessor||s->capturing()||s->nativePendingRun())return 0;
+        game.materialProcessor=&s->nativeProcessor();
+        game.materialProcessor->useMaterialInputs(&game.materialInputs);
+        return 3;
+    }
+    if(game.pendingStream&&(s!=game.pendingStream||picture!=game.picture))materialize();
+    if(!s||game.open||game.verifying||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||!s->nativeCaptureReady()||gx::materialMemoRecording()){
+        ++st.refusedStream;return 0;
+    }
+    if(!game.hooks.canQueue()){++st.refusedQueue;return 0;}
+    if(!storage()){++st.refusedStore;return 0;}
+    if(picture!=game.picture){
+        game.picture=picture;game.builds=0;++st.pictures;
+        // A tape nothing asked for in twenty seconds: its packet is gone.
+        Tape& old=game.tapes[game.sweep++%tapeCapacity];
+        if(old.packet&&picture-old.lastPicture>600){freeTape(old);old={};}
+    }
+    Tape* t=tapeOf(packet,slot);
+    if(t){
+        if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture){++st.refusedBackoff;return 0;}
+    }else if(game.builds>=game.buildLimit){++st.refusedBudget;return 0;}
+    auto& c=game.capture;
+    c={};c.words=game.captureWords;c.capacity=captureCapacity;c.tape=true;
+    game.stream=s;game.packet=packet;game.open=true;captureOpen=true;
+    s->setPacketCapture(&c);
+    return game.mode==Mode::verify?2:1;
+}
+void differential(bool on){if(captureOpen)game.capture.differential=on;}
+bool captureShape(const QueuedShape& shape){
+    if(!captureOpen)return false;
+    auto& c=game.capture;
+    if(!shape.list||!shape.listBytes||c.capacity-c.used<1+shapeWords){
+        if(!c.ended)c.ended=!shape.listBytes?"empty shape list":"record full";
+        endCapture();
+        return false;
+    }
+    std::uint32_t* at=c.words+c.used;
+    at[0]=std::uint32_t(PacketOp::tapeShape)|(std::uint32_t(1+shapeWords)<<8);
+    std::memcpy(at+1,&shape,sizeof(shape));
+    c.used+=1+shapeWords;++c.ops;++c.shapes;
+    return true;
+}
+bool settle(CommandStream& s){
+    if(game.open&&s.capturing()==&game.capture){
+        auto& st=game.stats;
+        ++st.ended;
+        if(!st.firstEnd)st.firstEnd=game.capture.ended?game.capture.ended:"GPU work";
+        s.setPacketCapture(nullptr);game.open=false;captureOpen=false;
+        return flush(s,game.capture);
+    }
+    if(game.pendingStream==&s){materialize();return s.error()==gx::StreamError::none;}
+    return packets::settleStream(s);
+}
+void endCapture(){
+    if(game.open&&game.stream)(void)settle(*game.stream);
+    else packets::endCapture();
+}
+bool end(const void* packet,std::uint32_t& slot,std::uint32_t stateHash){
+    if(game.materialProcessor){
+        game.materialProcessor->useMaterialInputs(nullptr);
+        game.materialProcessor=nullptr;
+        return false;
+    }
+    auto& st=game.stats;
+    Tape* t=tapeOf(packet,slot);
+    if(!game.open){
+        // The capture ended inside the packet (settle): its notes ran, the
+        // rest of the packet went the original way. A packet that does this
+        // (CPU-skinned arrays, an immediate draw inside it) is left alone
+        // for a while.
+        if(!t&&game.builds<game.buildLimit){t=newTape(packet,slot);++game.builds;}
+        if(t){
+            if(t->lastPicture!=game.picture)freeTape(*t);
+            if(t->missStreak<8)++t->missStreak;
+            t->skipUntil=game.picture+(8u<<t->missStreak);
+        }
+        ++st.untapeable;
+        return false;
+    }
+    auto& s=*game.stream;auto& c=game.capture;
+    s.setPacketCapture(nullptr);game.open=false;captureOpen=false;
+    auto& p=s.nativeProcessor();
+    ++st.packets;st.shapes+=c.shapes;st.captureWords+=c.used;
+    Miss miss=Miss::first;std::uint32_t words=0;
+    // Profiled pictures: where the end of a noted packet goes.
+    static const auto compareIndex=registerGxNamedProfile("tape.compare"),pushIndex=registerGxNamedProfile("tape.push"),
+        applyIndex=registerGxNamedProfile("tape.apply"),flushIndex=registerGxNamedProfile("tape.flush"),buildIndex=registerGxNamedProfile("tape.build");
+    if(t&&t->block){GxNamedProfileScope scope(compareIndex);Lap lap(st.ticksCompare);miss=compare(*t,c,p,words);lap.stop();}
+    if(miss==Miss::none){
+        if(game.mode==Mode::census){++st.census;touch(*t);GxNamedProfileScope scope(flushIndex);Lap lap(st.ticksFlush);(void)flush(s,c);lap.stop();return false;}
+        if(game.mode==Mode::verify){
+            // The record on a scratch processor that starts from this bank,
+            // then the original code (the caller runs it), compared in
+            // verified().
+            if(!game.scratch){
+                game.scratch=new(std::nothrow)CommandProcessor(p.memoryRegistry());
+                game.expected=new(std::nothrow)Seen[seenCapacity];game.real=new(std::nothrow)Seen[seenCapacity];
+                if(game.scratch)game.scratch->setLiveArrayResolver(p.liveResolver());
+            }
+            if(!game.scratch||!game.expected||!game.real||!game.scratch->adopt(p.registers(),p.arrayBindings())){
+                (void)flush(s,c);return false;
+            }
+            game.expectedCount=0;game.realCount=0;
+            game.verifyApplied=apply(game.body,words,*game.scratch,seeExpected,nullptr,true);
+            game.verifyState=stateHash;game.verifying=true;
+            touch(*t);
+            gxworker::Queue::shapeObserver=seeReal;
+            return true;
+        }
+        auto& queue=gxworker::queue();
+        bool handoff=game.handoff&&game.endsWithFullMask&&!queue.hashing();
+        if(handoff&&!game.pendingBodies){
+            game.pendingBodies=new(std::nothrow)std::uint32_t[pendingCapacity];
+            if(!game.pendingBodies){game.handoff=handoff=false;}
+        }
+        if(game.pendingStream&&(!handoff||1+words>pendingCapacity-game.pendingWords||game.pendingPublication!=queue.publication()))
+            materialize();
+        GxNamedProfileSpan pushSpan(pushIndex);
+        Lap pushLap(st.ticksPush);
+        const bool pushed=game.pendingStream
+            ?queue.continueTape(game.pendingPublication,gx::currentTargetExtent,game.body,words,c.shapes)
+            :queue.pushTape(p.registers(),p.bankStores(),p.currentArrayBindings(),gx::currentTargetExtent,game.body,words,c.shapes,handoff);
+        pushLap.stop();
+        pushSpan.stop();
+        if(pushed){
+            p.restartBankLog();
+            if(handoff){
+                game.pendingBodies[game.pendingWords++]=words;
+                std::memcpy(game.pendingBodies+game.pendingWords,game.body,words*sizeof(std::uint32_t));
+                game.pendingWords+=words;
+                ++game.pendingPackets;
+                game.pendingPublication=queue.publication();
+                game.pendingStream=&s;
+                s.setNativePending(true);
+                p.onTapeRead(materialize);
+                ++st.hits;touch(*t);
+                return false;
+            }
+            // The same record on this thread's own bank; the worker has its
+            // writes already, so the log takes none of them.
+            GxNamedProfileScope scope(applyIndex);
+            Lap applyLap(st.ticksApply);
+            const auto saved=p.tapeLogOff();
+            const bool ok=apply(game.body,words,p,queue.hashing()?hashTapeShape:nullptr,&queue,true);
+            p.tapeLogOn(saved);
+            applyLap.stop();
+            if(!ok){++st.applyFailures;s.nativeReject();}
+            ++st.hits;touch(*t);
+            return false;
+        }
+        // The ring would not take it now: the original path, the tape stays.
+        ++st.pushRefused;touch(*t);
+        GxNamedProfileScope scope(flushIndex);
+        (void)flush(s,c);
+        return false;
+    }
+    ++st.missBy[unsigned(miss)];
+    GxNamedProfileSpan flushSpan(flushIndex);
+    Lap flushLap(st.ticksFlush);
+    const bool ran=flush(s,c);
+    flushLap.stop();
+    flushSpan.stop();
+    GxNamedProfileScope buildScope(buildIndex);
+    struct BuildLap {Lap lap;~BuildLap(){lap.stop();}} buildLap{Lap(st.ticksBuild)};
+    // A packet drawn twice in one picture keeps the tape its first draw may
+    // have shipped: the consumer can still read it.
+    if(!ran||(t&&t->lastPicture==game.picture&&t->block))return false;
+    if(!t){
+        t=newTape(packet,slot);
+        if(!t){++st.storeFull;return false;}
+    }
+    ++game.builds;
+    const std::uint8_t streak=t->missStreak;
+    freeTape(*t);
+    bool full=false;
+    if(!build(*t,c,p,full)){
+        if(full)++st.storeFull;else ++st.refusedPackets;
+        t->missStreak=streak<8?streak+1:8;
+        t->skipUntil=game.picture+(16u<<t->missStreak);
+        t->lastPicture=game.picture;
+        return false;
+    }
+    t->lastPicture=game.picture;
+    // A packet whose calls differ in shape from picture to picture would be
+    // made again every time: after three misses in a row it rests.
+    t->missStreak=miss==Miss::first?0:std::uint8_t(streak<8?streak+1:8);
+    if(t->missStreak>=3)t->skipUntil=game.picture+(4u<<t->missStreak);
+    return false;
+}
+void verified(std::uint32_t stateHash){
+    gxworker::Queue::shapeObserver=nullptr;
+    if(!game.verifying)return;
+    game.verifying=false;
+    auto& st=game.stats;
+    ++st.verifyPackets;
+    if(!game.verifyApplied){++st.verifyCountMismatches;describe("record refused",0,0,0);}
+    if(game.expectedCount!=game.realCount){++st.verifyCountMismatches;describe("shapes",0,game.expectedCount,game.realCount);}
+    const unsigned count=game.expectedCount<game.realCount?game.expectedCount:game.realCount;
+    for(unsigned i=0;i<count&&i<seenCapacity;++i){
+        ++st.verifyShapes;
+        const Seen& e=game.expected[i];const Seen& r=game.real[i];
+        if(e.bank!=r.bank||e.arrays!=r.arrays||e.fields!=r.fields){
+            ++st.verifyShapeMismatches;
+            describe(e.bank!=r.bank?"shape bank":e.arrays!=r.arrays?"shape bindings":"shape fields",i,
+                     e.bank!=r.bank?e.bank:e.arrays!=r.arrays?e.arrays:e.fields,e.bank!=r.bank?r.bank:e.arrays!=r.arrays?r.arrays:r.fields);
+        }
+    }
+    auto* s=game.stream;
+    if(!s)return;
+    auto& p=s->nativeProcessor();
+    const std::size_t word=gx::firstBankDifference(game.scratch->registers(),p.registers());
+    if(word!=gx::bank_layout::words){
+        ++st.verifyBankMismatches;
+        describe("bank word",unsigned(word),gx::bankWordsOf(game.scratch->registers())[word],gx::bankWordsOf(p.registers())[word]);
+    }
+    if(std::memcmp(&game.scratch->currentArrayBindings(),&p.currentArrayBindings(),sizeof(CommandProcessor::ArrayBindings))){
+        ++st.verifyBindingMismatches;describe("bindings",0,0,0);
+    }
+    if(stateHash!=game.verifyState){++st.verifyStateMismatches;describe("J3D state",0,game.verifyState,stateHash);}
+}
+
+bool consume(const std::uint32_t* body,std::size_t words,CommandProcessor& processor,const gx::TargetExtent& extent,DrawShape draw){
+    struct Context {DrawShape draw;const gx::TargetExtent* extent;} context{draw,&extent};
+    const bool ok=apply(body,words,processor,+[](void* c,const QueuedShape& shape,const CommandRegisters& bank,
+                                                const CommandProcessor::ArrayBindings& arrays){
+        auto& use=*static_cast<Context*>(c);use.draw(shape,bank,arrays,*use.extent);},&context);
+    if(!ok){
+        // Never seen: the game thread made the same writes on its own bank.
+        // The copy is no longer the game's: the queue asks for a whole bank.
+        processor.clearFailure();consumerFailures.fetch_add(1,std::memory_order_relaxed);
+    }
+    return ok;
+}
+
+std::uint32_t* shapeWord(){return drawnShapeWord;}
+void timing(bool on){timed=on;}
+
+const Statistics& statistics(){
+    auto& st=game.stats;
+    st.consumerFailures=consumerFailures.load(std::memory_order_relaxed);
+    st.storeUsedWords=game.store.used;st.storePeakWords=game.store.peak;
+    return st;
+}
+void report(unsigned pictures){
+    if(!game.hooks.report||game.mode==Mode::off||!game.configured)return;
+    if(game.mode==Mode::materialInputs){
+        const auto& inputs=game.materialInputs;
+        char line[192];
+        std::snprintf(line,sizeof(line),"Native material inputs total: light reused %llu of %llu, TEV reused %llu of %llu, storage %lu bytes\n",
+            static_cast<unsigned long long>(inputs.lightHits),static_cast<unsigned long long>(inputs.lightRuns),
+            static_cast<unsigned long long>(inputs.colorHits),static_cast<unsigned long long>(inputs.colorRuns),
+            static_cast<unsigned long>(sizeof(inputs)));
+        game.hooks.report(line);
+        return;
+    }
+    const Statistics st=statistics();const Statistics& was=game.reported;
+    if(st.packets==was.packets&&st.refusedStream==was.refusedStream&&st.refusedQueue==was.refusedQueue&&st.refusedBudget==was.refusedBudget&&
+       st.refusedBackoff==was.refusedBackoff)return;
+    const double n=pictures?double(pictures):1.0;
+    auto per=[&](std::uint64_t now,std::uint64_t before){return double(now-before)/n;};
+    // The log keeps 254 characters of a line: a longer one is cut there.
+    char line[512];
+    auto say=[&](int length){
+        if(length<0)return;
+        if(length>253){line[252]='\n';line[253]=0;}
+        game.hooks.report(line);
+    };
+    const std::uint64_t taken=(st.hits-was.hits)+(st.census-was.census)+(st.verifyPackets-was.verifyPackets);
+    const std::uint64_t seen=(st.packets-was.packets)+(st.untapeable-was.untapeable)+(st.refusedBudget-was.refusedBudget)+
+        (st.refusedBackoff-was.refusedBackoff)+(st.refusedStream-was.refusedStream)+(st.refusedQueue-was.refusedQueue)+(st.refusedStore-was.refusedStore);
+    say(std::snprintf(line,sizeof(line),"Native packet tapes, last %u pictures, per picture: packets %.1f, captured %.1f, from tape %.1f (%.1f %%), "
+        "shapes %.1f, made %.1f, left alone: budget %.1f back-off %.1f stream %.1f queue %.1f, ended early %.1f, ring refused %.2f\n",
+        pictures,double(seen)/n,per(st.packets,was.packets),double(taken)/n,seen?100.0*double(taken)/double(seen):0.0,
+        per(st.shapes,was.shapes),per(st.built,was.built),per(st.refusedBudget,was.refusedBudget),per(st.refusedBackoff,was.refusedBackoff),
+        per(st.refusedStream,was.refusedStream),per(st.refusedQueue,was.refusedQueue),per(st.untapeable,was.untapeable),
+        per(st.pushRefused,was.pushRefused)));
+    auto miss=[&](Miss m){return per(st.missBy[unsigned(m)],was.missBy[unsigned(m)]);};
+    say(std::snprintf(line,sizeof(line),"Native packet tapes misses per picture: first sight %.1f, calls %.2f, call kind %.2f, list size %.2f, list shape %.2f, "
+        "list arrays %.2f, shapes %.2f, record full %.2f, array proof %.2f, registry %.2f, kept again %.2f, not kept %.2f, store full %.2f%s%s\n",
+        miss(Miss::first),miss(Miss::opCount),miss(Miss::opKind),miss(Miss::listSize),miss(Miss::listStructure),miss(Miss::listBases),
+        miss(Miss::shape),miss(Miss::recordFull),miss(Miss::proof),miss(Miss::registry),miss(Miss::refresh),
+        per(st.refusedPackets,was.refusedPackets),per(st.storeFull,was.storeFull),st.firstEnd?"; first early end: ":"",st.firstEnd?st.firstEnd:""));
+    const std::uint64_t hits=taken?taken:1;
+    say(std::snprintf(line,sizeof(line),"Native packet tapes per packet from tape: kept calls %.1f, values %.1f, differential lists %.2f, changed lists %.3f, "
+        "changed calls %.3f, record %.0f words (capture %.0f); store %lu of %lu KiB (peak %lu), tapes %lu, lists %lu, evicted %llu, proofs again %.1f a picture\n",
+        double(st.referenced-was.referenced)/double(hits),double(st.inlineOps-was.inlineOps)/double(hits),
+        double(st.inlineLists-was.inlineLists)/double(hits),double(st.changedLists-was.changedLists)/double(hits),
+        double(st.changedOps-was.changedOps)/double(hits),double(st.bodyWords-was.bodyWords)/double(hits),
+        double(st.captureWords-was.captureWords)/double(st.packets-was.packets?st.packets-was.packets:1),
+        static_cast<unsigned long>(st.storeUsedWords/256),static_cast<unsigned long>(st.storeWords/256),static_cast<unsigned long>(st.storePeakWords/256),
+        static_cast<unsigned long>(st.tapes),static_cast<unsigned long>(st.segments),static_cast<unsigned long long>(st.evicted),
+        per(st.reproofs,was.reproofs)));
+    if(st.transitionHits!=was.transitionHits||st.transitionMisses!=was.transitionMisses)
+        say(std::snprintf(line,sizeof(line),"Native packet list transitions per picture: reused %.1f, interpreted %.1f, allocated %u, identical differential lists %.1f\n",
+            per(st.transitionHits,was.transitionHits),per(st.transitionMisses,was.transitionMisses),game.transitionCount,
+            per(st.referencedDiffs,was.referencedDiffs)));
+    if(game.handoff)
+        say(std::snprintf(line,sizeof(line),"Native packet bank per picture: acquired %.1f packets from worker, %.1f finished locally\n",
+            per(st.acquiredPackets,was.acquiredPackets),per(st.localPackets,was.localPackets)));
+    if(game.mode==Mode::verify||st.applyFailures||st.consumerFailures){
+        say(std::snprintf(line,sizeof(line),"Native packet tapes verify (all so far): packets %llu shapes %llu, mismatches: shape %llu bank %llu bindings %llu "
+            "J3D state %llu count %llu; apply failures %llu, consumer failures %llu%s%s\n",
+            static_cast<unsigned long long>(st.verifyPackets),static_cast<unsigned long long>(st.verifyShapes),
+            static_cast<unsigned long long>(st.verifyShapeMismatches),static_cast<unsigned long long>(st.verifyBankMismatches),
+            static_cast<unsigned long long>(st.verifyBindingMismatches),static_cast<unsigned long long>(st.verifyStateMismatches),
+            static_cast<unsigned long long>(st.verifyCountMismatches),static_cast<unsigned long long>(st.applyFailures),
+            static_cast<unsigned long long>(st.consumerFailures),st.firstMismatch[0]?"; first: ":"",st.firstMismatch));
+    }
+    game.reported=st;
+}
+}

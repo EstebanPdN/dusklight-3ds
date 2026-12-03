@@ -9,6 +9,17 @@
 #include "JSystem/J3DGraphBase/J3DSys.h"
 #include "JSystem/JKernel/JKRHeap.h"
 
+#if defined(DUSK_TARGET_3DS)
+// Per-tick model timers on profiled pictures (include/d/d_tick_profile.h).
+#include "../../../../platforms/3ds/runtime/gx_profile.hpp"
+#define J3D_TICK_PROFILE(var, name)                                                                \
+    static const unsigned var##_profile = dusk::native::registerGxNamedProfile(name);              \
+    dusk::native::GxTickProfileScope var(var##_profile)
+#include "d/d_tick_profile.h"
+#else
+#define J3D_TICK_PROFILE(var, name)
+#endif
+
 #if TARGET_PC
 #include "dusk/interp/frame_interpolation.h"
 #include "dusk/interp/material.h"
@@ -17,6 +28,12 @@
 
 #define J3D_ASSERTMSG(LINE, COND, MSG) JUT_ASSERT_MSG(LINE, (COND) != 0, MSG)
 #define J3D_WARN1(LINE, MSG, ARG1) JUT_WARN(LINE, MSG, ARG1)
+
+#if defined(DUSK_TARGET_3DS)
+// The second-core worker's overlap hook (null in host builds and until set).
+#include "../../../../platforms/3ds/runtime/gx_worker_sync.hpp"
+#include "d/d_native_logic.h"
+#endif
 
 #if defined(DUSK_PICA_GAME_DRAW)
 bool J3DModel::copyNativePalette(const dusk::pica::UniformBinding& binding, dusk::pica::Palette& out) {
@@ -55,6 +72,13 @@ void J3DModel::initialize() {
     mUserArea = 0;
 #if defined(DUSK_TARGET_3DS)
     mNativeShadowSlot = 0;
+    mNativeEnvelopePending = 0;
+    mNativeOwner = 0;
+    mNativeShadowUnitPixels = 0.0f;
+    mNativeFadePhase = 0;
+    mNativeFade = 255;
+    mNativeFarSheen = false;
+    mNativeCalcSerial = 0;
 #endif
 
     mBaseScale.x = 1.0f;
@@ -328,6 +352,7 @@ void J3DModel::makeDL() {
 }
 
 void J3DModel::calcMaterial() {
+    J3D_TICK_PROFILE(tick_profile, "j3d.calcMaterial");
     j3dSys.setModel(this);
 
     if (checkFlag(J3DMdlFlag_SkinPosCpu)) {
@@ -393,6 +418,7 @@ void J3DModel::calcDiffTexMtx() {
 }
 
 void J3DModel::diff() {
+    J3D_TICK_PROFILE(tick_profile, "j3d.diff");
     u16 matNum = mModelData->getMaterialNum();
     for (u16 i = 0; i < matNum; i++) {
         j3dSys.setMatPacket(&mMatPacket[i]);
@@ -474,10 +500,23 @@ void J3DModel::calcAnmMtx() {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+u32 J3DModel::sNativePaintSerial = 1;
+bool J3DModel::sNativeDeferEnvelope;
+bool J3DModel::sNativeTickNoDraw;
+u32 J3DModel::sNativeEnvelopeCount[3];
+#endif
+
 void J3DModel::calcWeightEnvelopeMtx() {
+#if defined(DUSK_TARGET_3DS)
+    mNativeEnvelopePending = 0;
+#endif
     if (getModelData()->getWEvlpMtxNum() != 0 && !checkFlag(J3DMdlFlag_EnableLOD)) {
         if (!getModelData()->checkFlag(0x100)) {
             mMtxBuffer->calcWeightEnvelopeMtx();
+#if defined(DUSK_TARGET_3DS)
+            sNativeEnvelopeCount[0]++;
+#endif
         }
     }
 }
@@ -487,7 +526,51 @@ void J3DModel::update() {
     entry();
 }
 
+#if defined(DUSK_TARGET_3DS)
+void J3DNativeRecursiveCalcMasked(J3DJoint* joint, unsigned long long visit);  // J3DJoint.cpp
+
+bool J3DModel::nativeCalcPartial(unsigned long long visit) {
+    if (mDeformData || mSkinDeform || mVtxColorCalc || mUnkCalc1 || mUnkCalc2 || mCalcCallBack != NULL ||
+        checkFlag(J3DMdlFlag_SkinPosCpu | J3DMdlFlag_SkinNrmCpu) || getModelData()->getJointNum() > 64)
+    {
+        return false;
+    }
+    J3D_TICK_PROFILE(tick_profile, "j3d.calc");
+    j3dSys.setModel(this);
+    j3dSys.offFlag(J3DSysFlag_SkinPosCpu);
+    j3dSys.offFlag(J3DSysFlag_SkinNrmCpu);
+    mModelData->syncJ3DSysFlags();
+    mNativeCalcSerial = sNativePaintSerial;
+    mVertexBuffer.frameInit();
+    {
+        J3D_TICK_PROFILE(anm_profile, "j3d.calc.anmMtx");
+        J3DJointTree& tree = getModelData()->getJointTree();
+        if (checkFlag(J3DMdlFlag_UseDefaultJ3D)) {
+            tree.getBasicMtxCalc()->init(j3dDefaultScale, j3dDefaultMtx);
+        } else {
+            tree.getBasicMtxCalc()->init(mBaseScale, mBaseTransformMtx);
+        }
+        tree.getBasicMtxCalc()->setMtxBuffer(mMtxBuffer);
+        if (J3DJoint* root = tree.getRootNode()) {
+            root->setCurrentMtxCalc(tree.getBasicMtxCalc());
+            J3DNativeRecursiveCalcMasked(root, visit);
+        }
+    }
+    // The skin matrices read joints this calc left out: they wait for the next
+    // whole calc, or viewCalc() if a picture draws first (it never does: the
+    // rule's caller makes the whole calc before its draw).
+    mNativeEnvelopePending = getModelData()->getWEvlpMtxNum() != 0;
+    return true;
+}
+#endif
+
 void J3DModel::calc() {
+    J3D_TICK_PROFILE(tick_profile, "j3d.calc");
+#if defined(DUSK_TARGET_3DS)
+    // The share of the calcs made on ticks whose picture is not drawn.
+    static const unsigned nodraw_index = dusk::native::registerGxNamedProfile("j3d.calc.nodraw");
+    dusk::native::GxTickProfileScope nodraw_profile(sNativeTickNoDraw ? nodraw_index : ~0u);
+#endif
     j3dSys.setModel(this);
 
     if (checkFlag(J3DMdlFlag_SkinPosCpu)) {
@@ -503,6 +586,41 @@ void J3DModel::calc() {
     }
 
     mModelData->syncJ3DSysFlags();
+#if defined(DUSK_TARGET_3DS)
+    // The second-core worker may still draw this model's last picture from the
+    // arrays rewritten below (CPU skinning, deformers, vertex colours; their
+    // double buffers cover one calc, not two in one picture): it draws them
+    // first (4, only while it still draws the last picture).
+    //
+    // logic.txt calcwait: every one of those writers swaps its pair of arrays
+    // and writes the one the previous calc did not write (J3DDeformData::
+    // deform, J3DSkinDeform::deformVtxPos/Nrm, J3DVtxColorCalc::calc). The
+    // painted shapes read the arrays current when the painter ran, which the
+    // last calc before it made; nothing calcs between the draw phase and the
+    // painter. So the first calc of the model after the painter started
+    // writes the other array of each pair, and only a second calc in the same
+    // picture comes back to the painted ones. mUnkCalc1/2 (never set by the
+    // game) keep the wait.
+    J3DVertexBuffer::NativeArrays before{};
+    bool calcWaitCheck = false;
+    if (mDeformData || mSkinDeform || mVtxColorCalc || mUnkCalc1 || mUnkCalc2) {
+        const unsigned calcWaitMode = dNativeLogic::config().calcWait;
+        const bool first = mNativeCalcSerial != sNativePaintSerial && mUnkCalc1 == NULL && mUnkCalc2 == NULL;
+        if (first) {
+            dNativeLogic::census.calcFirst++;
+        } else {
+            dNativeLogic::census.calcAgain++;
+        }
+        if (calcWaitMode != dNativeLogic::On || !first) {
+            dusk::native::syncGxOverlap(4);
+        }
+        if (calcWaitMode == dNativeLogic::Verify && first) {
+            before = mVertexBuffer.nativeArrays();
+            calcWaitCheck = true;
+        }
+    }
+    mNativeCalcSerial = sNativePaintSerial;
+#endif
     mVertexBuffer.frameInit();
 
     if (mUnkCalc2 != NULL) {
@@ -521,8 +639,28 @@ void J3DModel::calc() {
         mUnkCalc1->calc(this);
     }
 
-    calcAnmMtx();
-    calcWeightEnvelopeMtx();
+    {
+        J3D_TICK_PROFILE(anm_profile, "j3d.calc.anmMtx");
+        calcAnmMtx();
+    }
+    {
+        J3D_TICK_PROFILE(envelope_profile, "j3d.calc.envelope");
+#if defined(DUSK_TARGET_3DS)
+        // A logic tick whose picture is not drawn: nothing reads the skin
+        // matrices before the next calc(), which makes them again. A model
+        // calculated on such a tick and drawn without a calc on the drawing
+        // tick gets them from viewCalc() instead, from its joint matrices as
+        // they are then. Made here as before for models whose calc reads them
+        // (CPU skinning, deformers, a calc callback).
+        if (sNativeDeferEnvelope && mSkinDeform == NULL && mUnkCalc1 == NULL && mUnkCalc2 == NULL &&
+            mCalcCallBack == NULL && getModelData()->getWEvlpMtxNum() != 0)
+        {
+            mNativeEnvelopePending = 1;
+            sNativeEnvelopeCount[1]++;
+        } else
+#endif
+        calcWeightEnvelopeMtx();
+    }
 
     if (mSkinDeform != NULL) {
         mSkinDeform->deform(this);
@@ -531,6 +669,28 @@ void J3DModel::calc() {
     if (mCalcCallBack != NULL) {
         mCalcCallBack(this, 0);
     }
+
+#if defined(DUSK_TARGET_3DS)
+    if (calcWaitCheck) {
+        // Every pair that swapped was written at its new first array: none of
+        // them may be an array the painted shapes read (the current ones
+        // before this calc).
+        const J3DVertexBuffer::NativeArrays after = mVertexBuffer.nativeArrays();
+        bool hazard = false;
+        for (int pair = 0; pair < J3DVertexBuffer::NativeArrays::pairs; pair++) {
+            void* written = after.pair[pair][0];
+            if (written != before.pair[pair][0] && written != NULL &&
+                (written == before.currentPos || written == before.currentNrm || written == before.currentCol))
+            {
+                hazard = true;
+            }
+        }
+        dNativeLogic::census.calcChecks++;
+        if (hazard && dNativeLogic::census.calcMismatches++ < 8) {
+            OSReport("Native logic calcwait mismatch: model %p wrote an array its painted shapes read\n", (void*)this);
+        }
+    }
+#endif
 
 #if TARGET_PC
     dusk::interp::vertex::capture(&mVertexBuffer, mDeformData);
@@ -546,7 +706,11 @@ void J3DModel::calc() {
 }
 
 void J3DModel::entry() {
+    DUSK_TICK_PROFILE(tick_profile, "j3d.entry");
     j3dSys.setModel(this);
+#if defined(DUSK_TARGET_3DS)
+    mNativeOwner = dusk::native::gxEntryOwner;
+#endif
 
     if (checkFlag(J3DMdlFlag_SkinPosCpu)) {
         j3dSys.onFlag(J3DSysFlag_SkinPosCpu);
@@ -578,6 +742,13 @@ void J3DModel::entry() {
 }
 
 void J3DModel::viewCalc() {
+    J3D_TICK_PROFILE(tick_profile, "j3d.viewCalc");
+#if defined(DUSK_TARGET_3DS)
+    if (mNativeEnvelopePending) {
+        sNativeEnvelopeCount[2]++;
+        calcWeightEnvelopeMtx();
+    }
+#endif
     mMtxBuffer->swapDrawMtx();
     mMtxBuffer->swapNrmMtx();
 
@@ -610,8 +781,14 @@ void J3DModel::viewCalc() {
         calcBBoardMtx();
         DCStoreRange(getDrawMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx));
     } else {
-        mMtxBuffer->calcDrawMtx(getMtxCalcMode(), mBaseScale, mBaseTransformMtx);
-        calcNrmMtx();
+        {
+            J3D_TICK_PROFILE(draw_profile, "j3d.viewCalc.drawMtx");
+            mMtxBuffer->calcDrawMtx(getMtxCalcMode(), mBaseScale, mBaseTransformMtx);
+        }
+        {
+            J3D_TICK_PROFILE(nrm_profile, "j3d.viewCalc.nrmMtx");
+            calcNrmMtx();
+        }
         calcBBoardMtx();
         calcBumpMtx();
         DCStoreRangeNoSync(getDrawMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx));

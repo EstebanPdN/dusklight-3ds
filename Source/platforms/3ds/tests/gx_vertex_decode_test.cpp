@@ -394,11 +394,31 @@ int main() {
     mixedDirectRigid();
     rigidBatches();
     VertexArrays arrays{};DecodedVertex out;VertexDecodeError error;
+    auto verifyBatchAlpha=[&](const VertexDecodePlan& batch,std::span<const u8> vertices,unsigned count){
+        float want=1.f;
+        bool agrees=count&&batch.packedStride()&&count<=vertices.size()/batch.packedStride();
+        for(unsigned i=0;agrees&&i<count;++i){
+            DecodedVertex vertex;
+            const auto stride=batch.packedStride();
+            agrees=decodeVertex(batch,vertices.subspan(i*stride,stride),arrays,vertex);
+            if(!agrees)break;
+            const float alpha=vertex.present&(1u<<GX_VA_CLR0)?vertex.color[0][3]:
+                vertex.present&(1u<<GX_VA_CLR1)?vertex.color[1][3]:1.f;
+            if(!i)want=alpha;
+            else agrees=alpha==want;
+        }
+        float got=-1.f;
+        assert(proveConstantVertexAlpha(batch,vertices,arrays,count,got)==agrees);
+        assert(got==(agrees?want:-1.f));
+    };
     auto direct=plan(GX_DIRECT,GX_F32,GX_POS_XYZ,0,12);
     const Bytes pos{0x3f,0x80,0,0,0xc0,0,0,0,0x40,0x60,0,0};
     assert(decodeVertex(direct,pos,arrays,out));near(out.position[0],1);near(out.position[1],-2);near(out.position[2],3.5);
+    verifyBatchAlpha(direct,pos,1);
+    verifyBatchAlpha(direct,pos,2);
     for(size_t n=0;n<pos.size();++n){out.present=99;assert(!decodeVertex(direct,{pos.data(),n},arrays,out,&error));assert(error==VertexDecodeError::packedBounds && out.present==0);}
     Bytes bad=pos;bad[0]=0x7f;bad[1]=0x80;assert(!decodeVertex(direct,bad,arrays,out,&error));assert(error==VertexDecodeError::nonfinite);
+    verifyBatchAlpha(direct,bad,1);
     // Index stream is BE regardless of host-endian array flag, including unaligned floats.
     auto indexed=plan(GX_INDEX16,GX_F32,GX_POS_XYZ,0,2);
     Bytes big(13,0xee);big.insert(big.end(),pos.begin(),pos.end());
@@ -428,6 +448,10 @@ int main() {
     near(out.normal[0][0],1);near(out.normal[0][1],-1);near(out.normal[0][2],0.5);
     near(out.color[0][0],1);near(out.color[0][1],0);near(out.color[0][2],1);near(out.color[1][3],1);
     near(out.texcoord[7][0],-0.5);near(out.texcoord[7][1],1);
+    auto twoVertices=packed;
+    twoVertices.insert(twoVertices.end(),packed.begin(),packed.end());
+    twoVertices[offset+lo.attrs[GX_VA_CLR1].offset+2]=0;
+    verifyBatchAlpha(p,twoVertices,2);
     // NBT3: separate indices plus the pinned Aurora per-slice offset in each record.
     VtxLayout nbt{};nbt.attrs[GX_VA_POS]={0,1,GX_INDEX8};nbt.attrs[GX_VA_NRM]={1,3,GX_INDEX8};nbt.stride=4;
     GXVtxAttrFmtList nf[]{{GX_VA_POS,GX_POS_XYZ,GX_F32,0},{GX_VA_NRM,GX_NRM_NBT3,GX_S16,0}};
@@ -435,7 +459,9 @@ int main() {
     normals[0]=0x40;normals[18+6+2]=0x40;normals[36+12+4]=0x40;
     arrays[GX_VA_NRM]={normals,18,false};const u8 ni[]{0,0,1,2};
     assert(decodeVertex(p,ni,arrays,out));near(out.normal[0][0],1);near(out.normal[1][1],1);near(out.normal[2][2],1);
+    verifyBatchAlpha(p,ni,1);
     arrays[GX_VA_NRM].bytes={normals.data(),53};assert(!decodeVertex(p,ni,arrays,out));
+    verifyBatchAlpha(p,ni,1);
     // Decode all packed color types, including byte-order-sensitive formats.
     for(auto type:{GX_RGB565,GX_RGB8,GX_RGBX8,GX_RGBA4,GX_RGBA6,GX_RGBA8}) {
         const unsigned size=type==GX_RGB565||type==GX_RGBA4?2:type==GX_RGB8||type==GX_RGBA6?3:4;
@@ -452,6 +478,19 @@ int main() {
         else {distinct={0x11,0x22,0x33,0x44};distinct.resize(size);for(unsigned j=0;j<3;++j)expected[j]=(17*(j+1))/255.0f;expected[3]=type==GX_RGBA8?68/255.0f:1;}
         arrays[GX_VA_CLR0]={distinct,size,true};assert(decodeVertex(p,ci,arrays,out));
         for(unsigned j=0;j<4;++j)near(out.color[0][j],expected[j]);
+        verifyBatchAlpha(p,ci,1);
+        distinct.insert(distinct.end(),white.begin(),white.end());
+        arrays[GX_VA_CLR0]={distinct,size,true};
+        const u8 differing[]{0,0,0,1};
+        verifyBatchAlpha(p,differing,2);
+        arrays[GX_VA_CLR0].bytes=std::span(distinct).first(size);
+        verifyBatchAlpha(p,differing,2);
+        c.attrs[GX_VA_CLR1]=c.attrs[GX_VA_CLR0];
+        c.attrs[GX_VA_CLR0]={};
+        cf[1].attr=GX_VA_CLR1;
+        assert(planVertexDecode(c,cf,p));
+        arrays[GX_VA_CLR1]={distinct,size,false};
+        verifyBatchAlpha(p,differing,2);
     }
     auto broken=lo;broken.attrs[GX_VA_CLR1].offset=0;assert(!planVertexDecode(broken,formats,p,&error));assert(error==VertexDecodeError::layout && p.packedStride()==0);
     assert(!decodeVertex(p,packed,arrays,out));

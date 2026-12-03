@@ -4,6 +4,7 @@
 #include "../runtime/texture_gx.hpp"
 #include <dolphin/os.h>
 #include <array>
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <stdexcept>
@@ -45,5 +46,33 @@ int main(){
     auto malformed=gly;put32(malformed,16,31);assert(!registerFontPage(&fontA,malformed,0));
     malformed=gly;put32(malformed,4,128);assert(!registerFontPage(&fontA,malformed,0));
     malformed=gly;malformed[21]=8;assert(!registerFontPage(&fontA,malformed,0));
+    // Distinct edge intensities catch nearest-page bleed and incorrect GX tile strides.
+    constexpr unsigned side = FontAtlas::pageSize, sheetBytes = side * side / 2;
+    std::vector<std::uint8_t> sheets(32 + 9 * sheetBytes);
+    put32(sheets, 0, 0x474c5931); put32(sheets, 4, sheets.size()); put32(sheets, 16, sheetBytes);
+    sheets[13] = sheets[15] = 24; sheets[23] = sheets[25] = 5;
+    sheets[27] = sheets[29] = side;
+    for (unsigned i = 32; i < sheets.size(); ++i) sheets[i] = (i ^ (i >> 3) ^ (i >> 11)) & 255;
+    auto* atlas = static_cast<std::uint8_t*>(registerFontAtlas(&fontA, sheets));
+    assert(atlas && registerFontAtlas(&fontB, sheets) == atlas);
+    assert(registerFontAtlas(&fontA, sheets) == atlas && fontPageBytes() == 131104);
+    auto sample = [](const std::uint8_t* data, unsigned width, unsigned x, unsigned y) {
+        const auto tile = (y / 8) * (width / 8) + x / 8;
+        const auto byte = data[tile * 32 + (y % 8) * 4 + (x % 8) / 2];
+        return (byte >> ((x % 2) ? 0 : 4)) & 15;
+    };
+    for (unsigned page = 0; page < 9; ++page) {
+        for (int y = -8; y < 136; ++y) for (int x = -8; x < 136; ++x) {
+            const auto* source = sheets.data() + 32 + page * sheetBytes;
+            assert(sample(source, side, std::clamp(x, 0, 127), std::clamp(y, 0, 127)) ==
+                   sample(atlas, FontAtlas::size, FontAtlas::pageX(page) + x, FontAtlas::pageY(page) + y));
+        }
+    }
+    assert(gx::textureCommandToken(atlas, token));
+    assert(releaseFontPages(&fontA) && gx::textureFromCommandToken(token, texture));
+    assert(releaseFontPages(&fontB) && !gx::textureFromCommandToken(token, texture));
+    assert(!registerFontAtlas(&fontA, gly) && fontPageBytes() == 0);
+    sheets[23] = 6;
+    assert(!registerFontAtlas(&fontA, sheets) && fontPageBytes() == 0);
     std::printf("Validated original page alias, tiled pixels, shared owners, bounds and completed-GPU release (%u completions)\n",completions);
 }

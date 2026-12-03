@@ -430,6 +430,10 @@ void daObjKABUTO_c::MoveAction() {
 }
 
 void daObjKABUTO_c::Z_BufferChk() {
+    if (!needsParticleDepth(mLocation)) {
+        return;
+    }
+
     cXyz vec2, vec1;
     vec1 = current.pos;
     vec1.y += 20.0f;

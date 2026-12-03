@@ -264,6 +264,10 @@ void daObjDAN_c::Insect_Release() {
 static u8 const l_dan_itemno[2] = {dItemNo_M_DANGOMUSHI_e, dItemNo_F_DANGOMUSHI_e};
 
 void daObjDAN_c::Z_BufferChk() {
+    if (!needsParticleDepth(mLocation)) {
+        return;
+    }
+
     cXyz vec2, vec1;
     vec1 = current.pos;
     vec1.y += 20.0f;

@@ -513,6 +513,10 @@ f32 floatDummy() {
 }
 
 void daObjKAM_c::Z_BufferChk() {
+    if (!needsParticleDepth(field_0x9c0)) {
+        return;
+    }
+
     cXyz currentProj;
     cXyz currentOffset;
     currentOffset = current.pos;

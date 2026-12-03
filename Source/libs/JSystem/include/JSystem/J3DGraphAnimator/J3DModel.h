@@ -149,6 +149,37 @@ public:
 #if defined(DUSK_TARGET_3DS)
     // Native model shadows: caster slot of this frame (0 = casts no shadow).
     u8 mNativeShadowSlot;
+    // Native level of detail, rule "skin" (include/d/d_native_lod.h): calc()
+    // left the skin (envelope) matrices to viewCalc(), the only reader.
+    u8 mNativeEnvelopePending;
+    // Measured dump: the process whose draw method entered the model this
+    // picture (profile name + 1, 0 none; platforms/3ds/runtime/gx_profile.hpp).
+    u16 mNativeOwner;
+    // Native model shadows: pixels of the caster's tile of the shadow image
+    // per world unit (d_drawlist.cpp imageDraw), for the shadow's level of
+    // detail; 0 when the model casts no shadow this frame.
+    f32 mNativeShadowUnitPixels;
+    // Rule "fade" (include/d/d_native_lod.h): the opacity the model was
+    // entered with in draw phase mNativeFadePhase (255: drawn as the
+    // original), and the state of the rule's hysteresis.
+    u32 mNativeFadePhase;
+    u8 mNativeFade;
+    bool mNativeFarSheen;  // Material LOD chosen at entry for this view.
+    // logic.txt calcwait (include/d/d_native_logic.h): sNativePaintSerial when
+    // calc() last ran; the painter of every picture advances the serial.
+    u32 mNativeCalcSerial;
+    static u32 sNativePaintSerial;
+    // logic.txt rdjoints (d_a_e_rd.cpp): calc() for the joints of `visit`
+    // (bit = joint number, closed under parents) of a model without CPU-written
+    // arrays or a calc callback; false (nothing done) for any other model.
+    bool nativeCalcPartial(unsigned long long visit);
+    // Set by the game loop while a logic tick whose picture is not drawn runs.
+    static bool sNativeDeferEnvelope;
+    // Set by the game loop while a logic tick whose picture is not drawn runs
+    // (measurement: j3d.calc.nodraw).
+    static bool sNativeTickNoDraw;
+    // Skin matrix sets made, left by calc(), made late by viewCalc().
+    static u32 sNativeEnvelopeCount[3];
 #endif
 #if TARGET_PC
     Mtx mPresentationBase;

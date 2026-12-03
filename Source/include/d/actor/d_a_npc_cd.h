@@ -45,6 +45,18 @@ public:
     /* 0x9E4 */ s16 field_0x9e4;
     /* 0x9E6 */ s16 field_0x9e6;
     /* 0x9E8 */ u8 mIsDarkWorld;
+#if defined(DUSK_TARGET_3DS)
+    // features::crowdJoints (d/d_native_crowd.h): the walkers that derive
+    // from this class call these where the original makes the joints.
+    bool nativeRestJoints(int i_type);
+    void nativeJointsMade();
+    void nativeJointsForDraw(int i_type);
+    void nativeJointsBeforeExecute();
+    u8 mNativeJoints = 0;
+    u8 mNativeVerifyTick = 0;
+    u8 mNativeArrivalTicks = 0;
+    cXyz mNativeEyeLocal;
+#endif
 };
 
 STATIC_ASSERT(sizeof(daNpcCd_c) == 0x9EC);

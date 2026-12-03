@@ -94,7 +94,13 @@ public:
     /* 0xA7C */ u32 mSmokeKey1;
     /* 0xA80 */ u32 mSmokeKey2;
     /* 0xA84 */ u32 mParticleKey[4];
+#if defined(DUSK_TARGET_3DS)
+    /* 0xA94 */ u32 mNativeGameplayJoints;
+    /* 0xA98 */ bool mNativePosePartial;
+    u8 field_0xa99[7];
+#else
     /* 0xA94 */ u8 field_0xa94[0xc];
+#endif
     /* 0xAA0 */ bool mHIOInit;
 };
 

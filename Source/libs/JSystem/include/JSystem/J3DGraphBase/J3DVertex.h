@@ -178,6 +178,26 @@ public:
         return mVtxColArray[index];
     }
 
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt calcwait's verify mode (J3DModel::calc): the five pairs of
+    // arrays a calc may swap and write, and the three arrays a draw reads.
+    struct NativeArrays {
+        static constexpr int pairs = 5;
+        void* pair[pairs][2];
+        void* currentPos;
+        void* currentNrm;
+        void* currentCol;
+    };
+    NativeArrays nativeArrays() const {
+        return NativeArrays{{{mVtxPosArray[0], mVtxPosArray[1]},
+                             {mVtxNrmArray[0], mVtxNrmArray[1]},
+                             {mVtxColArray[0], mVtxColArray[1]},
+                             {mTransformedVtxPosArray[0], mTransformedVtxPosArray[1]},
+                             {mTransformedVtxNrmArray[0], mTransformedVtxNrmArray[1]}},
+                            mCurrentVtxPos, mCurrentVtxNrm, mCurrentVtxCol};
+    }
+#endif
+
 private:
     /* 0x00 */ J3DVertexData* mVtxData;
     /* 0x04 */ void* mVtxPosArray[2];

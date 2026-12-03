@@ -9,7 +9,7 @@
 #endif
 
 #include "d/dolzel.h" // IWYU pragma: keep
-#include "d/d_native_lod.h"
+#include "d/d_native_actor_fade.h"
 
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
 #include "JSystem/JHostIO/JORServer.h"
@@ -1028,15 +1028,14 @@ DUSK_GAME_DATA cull_sphere l_cullSizeSphere[fopAc_CULLSPHERE_MAX_e] = {
 };
 
 #if defined(DUSK_TARGET_3DS)
-static s32 fopAcM_frustumCullingCheck(fopAc_ac_c const* i_actor);
-
-// Native cost reduction: after the original frustum test, skip drawing actors
-// that project below the detail threshold. The player and events are exempt.
-s32 fopAcM_cullingCheck(fopAc_ac_c const* i_actor) {
-    const s32 culled = fopAcM_frustumCullingCheck(i_actor);
-    if (culled || i_actor == (fopAc_ac_c*)dComIfGp_getPlayer(0) || dComIfGp_event_runCheck()) {
-        return culled;
-    }
+// Native level of detail, rule "actor" (include/d/d_native_lod.h): an actor
+// whose cull volume projects below the threshold is "tiny". fopAc_Draw still
+// runs its draw method and the original "not drawn" condition still follows
+// the frustum test alone (game logic reads it: actors that pause off screen,
+// room deletion, the goats), but its models are not entered
+// (m_Do_ext.cpp). Link, Epona, the locked-on actor and every actor during an
+// event are never tiny.
+static s32 fopAcM_lodCullingCheck(fopAc_ac_c const* i_actor) {
     Mtx concat_mtx;
     MtxP mtx_p = j3dSys.getViewMtx();
     if (fopAcM_GetMtx(i_actor) != NULL) {
@@ -1058,10 +1057,68 @@ s32 fopAcM_cullingCheck(fopAc_ac_c const* i_actor) {
     return dNativeLod::tooSmall(mtx_p, sphere->center, sphere->radius, dNativeLod::config().actorPixels);
 }
 
-static s32 fopAcM_frustumCullingCheck(fopAc_ac_c const* i_actor) {
-#else
-s32 fopAcM_cullingCheck(fopAc_ac_c const* i_actor) {
+bool fopAcM_nativeLodTiny(fopAc_ac_c const* i_actor) {
+    if (dNativeLod::config().actorPixels <= 0.0f || i_actor == dComIfGp_getPlayer(0) ||
+        i_actor == (fopAc_ac_c*)dComIfGp_getHorseActor() || dComIfGp_event_runCheck() ||
+        !fopAcM_lodCullingCheck(i_actor))
+    {
+        return false;
+    }
+    return dComIfGp_getAttention() == NULL || dComIfGp_getAttention()->LockonTarget(0) != i_actor;
+}
+
+u8 fopAcM_nativeLodOpacity(fopAc_ac_c const* i_actor) {
+    const dNativeLod::Config& cfg = dNativeLod::config();
+    if ((cfg.actorFade == 0.f && cfg.actorPixels <= 0.f && cfg.actorFar >= 1.e9f) ||
+        i_actor == dComIfGp_getPlayer(0) ||
+        i_actor == (fopAc_ac_c*)dComIfGp_getHorseActor() || dComIfGp_event_runCheck() ||
+        (dComIfGp_getAttention() != NULL && dComIfGp_getAttention()->LockonTarget(0) == i_actor))
+    {
+        return 255;
+    }
+    // Rule "farfade": where fopAcM_cullingCheck's far plane cuts this actor
+    // (the clipper's, times the actor's own cull distance factor).
+    f32 far = 1.0e9f;
+    if (dusk::native::features::on(dusk::native::features::Id::farFade)) {
+        far = mDoLib_clipper::getFar();
+        if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
+            far *= fopAcM_getCullSizeFar(i_actor);
+        }
+    }
+    // The cull volume of fopAcM_lodCullingCheck, measured by its distance.
+    Mtx concat_mtx;
+    MtxP mtx_p = j3dSys.getViewMtx();
+    if (fopAcM_GetMtx(i_actor) != NULL) {
+        cMtx_concat(j3dSys.getViewMtx(), fopAcM_GetMtx(i_actor), concat_mtx);
+        mtx_p = concat_mtx;
+    }
+    const int size = fopAcM_GetCullSize(i_actor);
+    if (fopAcM_CULLSIZE_IS_BOX(size)) {
+        const cull_box* box = size == fopAc_CULLBOX_CUSTOM_e ?
+            &i_actor->cull.box : &l_cullSizeBox[fopAcM_CULLSIZE_IDX(size)];
+        const unsigned sizeFade = dNativeLod::sphereOpacity(mtx_p, box->min, box->max, far);
+        if (sizeFade == 0 || far >= 1.e9f) return u8(sizeFade);
+        // If the box contains its origin, that point bounds the nearest distance.
+        const float start = far * (1.f - dNativeLod::farBand(cfg));
+        if (box->min.x <= 0 && box->max.x >= 0 && box->min.y <= 0 && box->max.y >= 0 &&
+            box->min.z <= 0 && box->max.z >= 0 &&
+            mtx_p[0][3]*mtx_p[0][3] + mtx_p[1][3]*mtx_p[1][3] + mtx_p[2][3]*mtx_p[2][3] < start * start)
+            return u8(sizeFade);
+        const float distance = dNativeLod::actorBoxDistance(mtx_p, box->min, box->max);
+        const unsigned clipFade = unsigned(255.f * dNativeLod::fadeRamp(
+            distance, far, dNativeLod::farBand(dNativeLod::config())) + .5f);
+        return u8(std::min(sizeFade, clipFade));
+    }
+    if (size == fopAc_CULLSPHERE_CUSTOM_e) {
+        return u8(dNativeLod::sphereOpacity(mtx_p, fopAcM_getCullSizeSphereCenter(i_actor),
+                                            fopAcM_getCullSizeSphereR(i_actor), far));
+    }
+    const cull_sphere* sphere = &l_cullSizeSphere[fopAcM_CULLSIZE_Q_IDX(size)];
+    return u8(dNativeLod::sphereOpacity(mtx_p, sphere->center, sphere->radius, far));
+}
 #endif
+
+s32 fopAcM_cullingCheck(fopAc_ac_c const* i_actor) {
     MtxP mtx_p;
 #if AVOID_UB
     Mtx concat_mtx;

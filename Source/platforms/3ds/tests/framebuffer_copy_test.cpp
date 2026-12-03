@@ -65,6 +65,18 @@ int main(){
             assert((depth?encodeDepthCopy:encodeColorCopy)(p,input,actual));
             assert((depth?referenceEncodeDepthCopy:referenceEncodeColorCopy)(p,input,expected));
             assert(actual==expected);++compared;
+            if(p.redChannel){
+                std::vector<std::byte> tiled(input.size());
+                for(unsigned y=0;y<e.pixelHeight;++y)for(unsigned x=0;x<e.pixelWidth;++x){
+                    const auto px=e.pixelHeight-1-y;
+                    const auto index=((x/8)*(e.pixelHeight/8)+px/8)*64+morton(px,x);
+                    std::memcpy(tiled.data()+index*4,input.data()+(x*e.pixelHeight+px)*4,4);
+                }
+                std::fill(actual.begin(),actual.end(),0xcd);
+                assert(encodeTiledRedCopy(p,tiled,actual)&&actual==expected);++compared;
+                assert(!encodeTiledRedCopy(p,std::span{tiled}.first(tiled.size()-1),actual));
+                assert(!encodeTiledRedCopy(p,tiled,{reinterpret_cast<std::uint8_t*>(tiled.data()),p.bytes}));
+            }
         }
     }
     std::printf("Exact copy comparisons: %u\n",compared);

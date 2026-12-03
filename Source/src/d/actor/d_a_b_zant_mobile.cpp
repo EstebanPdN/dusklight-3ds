@@ -189,9 +189,36 @@ f32 daB_ZANTZ_c::getGroundPos() {
     dBgS_ObjGndChk gndchk;
     sp88.y += 4000.0f;
 
+#if defined(DUSK_TARGET_3DS)
+    // Suspect of the Palace of Twilight console freezes (2026-12-03): this
+    // loop ends only when the ground below is not this actor's own collision
+    // or there is none; a ground check that keeps answering at or above its
+    // start never lets it end. It normally runs a few times; past 2000 it is
+    // stuck: leave with what it found and say so once.
+    unsigned duskTurns = 0;
+#endif
     while (1) {
+#if defined(DUSK_TARGET_3DS)
+        if (++duskTurns > 2000) {
+            static bool duskSaid = false;
+            if (!duskSaid) {
+                duskSaid = true;
+                OSReport("Native zant ground loop: stopped after 2000 turns at y=%d (start %d)\n", int(sp88.y), int(current.pos.y + 4000.0f));
+            }
+            break;
+        }
+        const f32 duskFrom = sp88.y;
+#endif
         gndchk.SetPos(&sp88);
         sp88.y = dComIfG_Bgsp().GroundCross(&gndchk);
+#if defined(DUSK_TARGET_3DS)
+        if (sp88.y != -G_CM3D_F_INF && sp88.y >= duskFrom) {
+            static unsigned duskAbove = 0;
+            if (duskAbove++ < 4) {
+                OSReport("Native zant ground loop: ground %d at or above the start %d\n", int(sp88.y), int(duskFrom));
+            }
+        }
+#endif
 
         if (sp88.y == -G_CM3D_F_INF) {
             break;

@@ -90,6 +90,10 @@ public:
     // text to be one draw call.
     TGXTexObj mJoinedTextureObject;
     u16 mJoinedTextureHeight;
+#if defined(DUSK_TARGET_3DS)
+    void* mNativeAtlasImage{};
+    bool mNativeAtlasChecked{};
+#endif
 
     void initJoinedTexture();
 #endif

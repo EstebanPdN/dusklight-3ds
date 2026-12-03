@@ -845,14 +845,14 @@ static void damage_check(e_yg_class* i_this) {
 static void ke_control(e_yg_class* i_this, yg_ke_s* yg_p, int param_3, f32 i_posZ) {
     UNUSED(param_3);
 
-    cXyz work, pos_offset;
+    cXyz pos_offset;
     int i;
     cXyz* pcVar1 = &yg_p->field_0x0[1];
     cXyz* pcVar2 = &yg_p->field_0x78[1];
 
-    work.x = 0.0f;
-    work.y = 0.0f;
-    work.z = i_posZ;
+#if !defined(DUSK_TARGET_3DS)
+    cXyz work(0.0f, 0.0f, i_posZ);
+#endif
 
     cXyz spc4;
     f32 var_f30;
@@ -901,9 +901,18 @@ static void ke_control(e_yg_class* i_this, yg_ke_s* yg_p, int param_3, f32 i_pos
         var_f30 = var_f28 - pcVar1[-1].y;
         x_rot = -cM_atan2s(var_f30, var_f29);
         y_rot = (s16)cM_atan2s(sp24, JMAFastSqrt(var_f30 * var_f30 + var_f29 * var_f29));
+#if defined(DUSK_TARGET_3DS)
+        // The strand offset lies on local Z. Only column 2 of Rx * Ry
+        // contributes, and ke_set restores the caller's matrix after each strand.
+        const f32 cosY = JMASCos(y_rot);
+        pos_offset.x = JMASSin(y_rot) * i_posZ;
+        pos_offset.y = (-JMASSin(x_rot) * cosY) * i_posZ;
+        pos_offset.z = (JMASCos(x_rot) * cosY) * i_posZ;
+#else
         cMtx_XrotS(*calc_mtx, x_rot);
         cMtx_YrotM(*calc_mtx, y_rot);
         MtxPosition(&work, &pos_offset);
+#endif
 
         *pcVar2 = *pcVar1;
         

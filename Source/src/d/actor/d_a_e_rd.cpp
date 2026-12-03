@@ -25,6 +25,9 @@
 #include "Z2AudioLib/Z2Instances.h"
 #include "f_op/f_op_actor_enemy.h"
 #include <cstring>
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#endif
 
 class daE_RD_HIO_c : public JORReflexible {
 public:
@@ -481,6 +484,207 @@ static int nodeCallBack_bow(J3DJoint* i_joint, int param_2) {
     return 1;
 }
 
+#if defined(DUSK_TARGET_3DS)
+namespace {
+// logic.txt rdjoints (include/d/d_native_logic.h). Every reader of an ordinary
+// Bulblin's joint matrices (actor_set NONE, model BMDR_RD; the debug registers
+// below are the constant 0 in this build, ENABLE_REGHIO is not defined):
+// - this file's execute after the calc: 13 (eyePos, the head collider, the
+//   eye models), 11 (field_0xa1f and the player check), 2, 22, 12, 10 (the
+//   body colliders), 24, 19, 11 (the weapon, the bow, the arrow);
+// - this file's action functions before the calc (the last calc's
+//   matrices): 11, 1, 13 (BREG_S(8) + 13), and the boar's own model;
+// - d_a_obj_key.cpp, a key a Bulblin carries, in its execute: 12
+//   (VREG_S(0) + 12); d_a_e_rdb.cpp reads eyePos only;
+// - drawn pictures only: this file's draw (the whole model) and the boar's
+//   draw (rein hands 19 and 24), after the whole calc.
+// Leaders and the King Bulblin (actor_set not NONE) also read 6, 15 and the
+// armour joints and keep the whole calc. E_RD has no joint collision (its
+// mJntCol is never initialised) and its morph no McaMorf callbacks; its joint
+// callbacks (nodeCallBack) read the inputs recorded below and nothing else.
+constexpr unsigned long long kRdRead = (1ull << 1) | (1ull << 2) | (1ull << 10) | (1ull << 11) | (1ull << 12) |
+                                       (1ull << 13) | (1ull << 19) | (1ull << 22) | (1ull << 24);
+// The joint callback inputs: aim_type to field_0xade, one run of fields.
+u8* rdInputs(e_rd_class* i_this) { return reinterpret_cast<u8*>(&i_this->aim_type); }
+size_t rdInputsSize(e_rd_class* i_this) {
+    return size_t(reinterpret_cast<u8*>(&i_this->field_0xade + 1) - rdInputs(i_this));
+}
+
+// The read joints and their parents, for one model data (all ordinary
+// Bulblins share it).
+unsigned long long rdVisit(J3DModelData* data) {
+    static J3DModelData* s_data;
+    static unsigned long long s_visit;
+    if (data != s_data) {
+        J3DJoint* root = data->getJointTree().getRootNode();
+        const unsigned long long visit = root ? root->nativeRequiredJoints(kRdRead) : 0;
+        s_data = data;
+        s_visit = visit;
+    }
+    return s_visit;
+}
+unsigned long long rdAll(J3DModelData* data) {
+    const u16 joints = data->getJointNum();
+    return joints >= 64 ? ~0ull : (1ull << joints) - 1;
+}
+
+void rdRecord(e_rd_class* i_this) {
+    e_rd_class::NativeJoints& nj = i_this->mNativeJoints;
+    J3DModel* model = i_this->anm_p->getModel();
+    nj.anm = i_this->anm_p->getAnm();
+    nj.frame = i_this->anm_p->nativeFrame();
+    MTXCopy(model->getBaseTRMtx(), nj.base);
+    nj.scale = *model->getBaseScale();
+    std::memcpy(nj.inputs, rdInputs(i_this), rdInputsSize(i_this));
+}
+
+// The whole calc of the recorded tick: its base matrix, scale, callback
+// inputs, animation and frame, outside a blend; what is current is put back.
+void rdWholeAsRecorded(e_rd_class* i_this) {
+    e_rd_class::NativeJoints& nj = i_this->mNativeJoints;
+    J3DModel* model = i_this->anm_p->getModel();
+    Mtx baseNow;
+    MTXCopy(model->getBaseTRMtx(), baseNow);
+    const Vec scaleNow = *model->getBaseScale();
+    u8 inputsNow[sizeof(nj.inputs)];
+    u8* inputs = rdInputs(i_this);
+    const size_t size = rdInputsSize(i_this);
+    std::memcpy(inputsNow, inputs, size);
+    std::memcpy(inputs, nj.inputs, size);
+    model->setBaseTRMtx(nj.base);
+    model->setBaseScale(nj.scale);
+    i_this->anm_p->nativeCalcAs(nj.anm, nj.frame);
+    model->setBaseTRMtx(baseNow);
+    model->setBaseScale(scaleNow);
+    std::memcpy(inputs, inputsNow, size);
+}
+
+// Verify: the rule's three results against the original's whole calc of
+// this tick, which stays.
+void rdVerify(e_rd_class* i_this, unsigned long long visit) {
+    dNativeLogic::Census& census = dNativeLogic::census;
+    mDoExt_McaMorfSO* morf = i_this->anm_p;
+    J3DModel* model = morf->getModel();
+    J3DModelData* data = model->getModelData();
+    const u16 joints = data->getJointNum();
+    Mtx read[64];
+    const bool partial = morf->nativeModelCalcPartial(visit);
+    if (partial) {
+        for (u16 j = 0; j < joints; j++) {
+            if ((kRdRead >> j) & 1) MTXCopy(model->getAnmMtx(j), read[j]);
+        }
+        rdRecord(i_this);
+    }
+    morf->modelCalc();
+    if (!partial) {
+        census.rdWhole++;
+        return;
+    }
+    census.rdChecks++;
+    bool same = true;
+    for (u16 j = 0; j < joints; j++) {
+        if (((kRdRead >> j) & 1) && std::memcmp(read[j], model->getAnmMtx(j), sizeof(Mtx)) != 0) same = false;
+    }
+    if (!same && census.rdMismatches++ < 8) {
+        OSReport("Native logic rdjoints mismatch: read joints of %p differ from the whole calc\n", (void*)i_this);
+    }
+    // The pose a blend start would keep for the joints left out.
+    J3DTransformInfo* info = morf->getOldTransInfo();
+    Quaternion* quat = morf->getOldQuaternion();
+    const unsigned long long stale = rdAll(data) & ~visit;
+    if (info != NULL && quat != NULL) {
+        J3DTransformInfo infoNow[64];
+        Quaternion quatNow[64];
+        std::memcpy(infoNow, info, joints * sizeof(J3DTransformInfo));
+        std::memcpy(quatNow, quat, joints * sizeof(Quaternion));
+        morf->nativeKeepPose(i_this->mNativeJoints.anm, i_this->mNativeJoints.frame, stale);
+        census.rdPoseChecks++;
+        if ((std::memcmp(infoNow, info, joints * sizeof(J3DTransformInfo)) != 0 ||
+             std::memcmp(quatNow, quat, joints * sizeof(Quaternion)) != 0) &&
+            census.rdPoseMismatches++ < 8)
+        {
+            OSReport("Native logic rdjoints pose mismatch: %p\n", (void*)i_this);
+        }
+        std::memcpy(info, infoNow, joints * sizeof(J3DTransformInfo));
+        std::memcpy(quat, quatNow, joints * sizeof(Quaternion));
+    }
+    // The whole calc a draw would make from the record.
+    Mtx all[64];
+    for (u16 j = 0; j < joints; j++) MTXCopy(model->getAnmMtx(j), all[j]);
+    J3DTransformInfo infoKept[64];
+    Quaternion quatKept[64];
+    if (info != NULL && quat != NULL) {
+        std::memcpy(infoKept, info, joints * sizeof(J3DTransformInfo));
+        std::memcpy(quatKept, quat, joints * sizeof(Quaternion));
+    }
+    rdWholeAsRecorded(i_this);
+    if (info != NULL && quat != NULL) {
+        std::memcpy(info, infoKept, joints * sizeof(J3DTransformInfo));
+        std::memcpy(quat, quatKept, joints * sizeof(Quaternion));
+    }
+    census.rdCatchChecks++;
+    bool sameAll = true;
+    for (u16 j = 0; j < joints; j++) {
+        if (std::memcmp(all[j], model->getAnmMtx(j), sizeof(Mtx)) != 0) sameAll = false;
+        MTXCopy(all[j], model->getAnmMtx(j));
+    }
+    if (!sameAll && census.rdCatchMismatches++ < 8) {
+        OSReport("Native logic rdjoints draw calc mismatch: %p\n", (void*)i_this);
+    }
+}
+}  // namespace
+
+// In place of the execute's anm_p->modelCalc().
+static void daE_RD_NativeModelCalc(e_rd_class* i_this) {
+    mDoExt_McaMorfSO* morf = i_this->anm_p;
+    e_rd_class::NativeJoints& nj = i_this->mNativeJoints;
+    dNativeLogic::Census& census = dNativeLogic::census;
+    const unsigned mode = dNativeLogic::config().rdJoints;
+    J3DModelData* data = morf->getModel()->getModelData();
+    const bool eligible = mode != dNativeLogic::Off && J3DModel::sNativeTickNoDraw &&
+                          i_this->actor_set == ACTOR_SET_NONE && data->getJointNum() <= 64 &&
+                          rdInputsSize(i_this) <= sizeof(nj.inputs) &&
+                          morf->getAnm() != NULL && morf->getMorfRatio() >= 1.0f && !morf->nativeHasCallbacks() &&
+                          !dComIfGp_event_runCheck();
+    if (eligible) {
+        const unsigned long long visit = rdVisit(data);
+        if (mode == dNativeLogic::Verify) {
+            rdVerify(i_this, visit);
+            nj.pending = 0;
+            return;
+        }
+        if (morf->nativeModelCalcPartial(visit)) {
+            rdRecord(i_this);
+            nj.pending = 1;
+            census.rdPartial++;
+            return;
+        }
+    }
+    if (nj.pending && morf->getMorfRatio() < 1.0f) {
+        // A blend starts from the pose the last calc kept; the partial one did
+        // not keep it for the joints it left out.
+        morf->nativeKeepPose(nj.anm, nj.frame, rdAll(data) & ~rdVisit(data));
+        census.rdPoseKept++;
+    }
+    morf->modelCalc();
+    nj.pending = 0;
+    if (J3DModel::sNativeTickNoDraw && i_this->actor_set == ACTOR_SET_NONE) {
+        census.rdWhole++;
+    }
+}
+
+// First thing of the draw: a picture that shows the Bulblin after a partial
+// calc gets that tick's whole calc (the execute of this tick did not calc).
+static void daE_RD_NativeJointsForDraw(e_rd_class* i_this) {
+    if (!i_this->mNativeJoints.pending || i_this->anm_p == NULL) {
+        return;
+    }
+    rdWholeAsRecorded(i_this);
+    i_this->mNativeJoints.pending = 0;
+    dNativeLogic::census.rdCatchUp++;
+}
+#endif
+
 static int daE_RD_Draw(e_rd_class* i_this) {
     fopEn_enemy_c* enemy = (fopEn_enemy_c*)&i_this->enemy;
     J3DModel* model;
@@ -492,6 +696,9 @@ static int daE_RD_Draw(e_rd_class* i_this) {
         return 1;
     }
 
+#if defined(DUSK_TARGET_3DS)
+    daE_RD_NativeJointsForDraw(i_this);
+#endif
     model = i_this->anm_p->getModel();
     g_env_light.settingTevStruct(0, &enemy->current.pos, &enemy->tevStr);
     g_env_light.setLightTevColorType_MAJI(model, &enemy->tevStr);
@@ -6578,7 +6785,11 @@ static int daE_RD_Execute(e_rd_class* i_this) {
             anm_init(i_this, anm, 10.0f, 2, 1.0f);
         }
 
+#if defined(DUSK_TARGET_3DS)
+        daE_RD_NativeModelCalc(i_this);
+#else
         i_this->anm_p->modelCalc();
+#endif
         
         if (i_this->anm == BCK_RD_SLEEP_WAIT || dComIfGp_checkPlayerStatus0(0, 0x200000)) {
             i_this->field_0x1297 = 0;

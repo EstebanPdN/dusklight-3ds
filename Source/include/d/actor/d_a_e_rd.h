@@ -184,6 +184,17 @@ public:
     /* 0x130C */ f32 demo_cam_morf;
     /* 0x1310 */ u8 field_0x1310[0x131c - 0x1310];
     /* 0x131C */ dMsgFlow_c MsgFlow;
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt rdjoints (d_a_e_rd.cpp): the last calc, when it was partial.
+    struct NativeJoints {
+        u8 pending = 0;        // the whole calc of that tick is owed to a draw
+        J3DAnmTransform* anm = nullptr;  // its animation and frame
+        f32 frame;
+        Mtx base;              // the model's base matrix and scale then
+        Vec scale;
+        u8 inputs[0x120];      // the joint callback inputs then (aim_type to field_0xade)
+    } mNativeJoints;
+#endif
 };
 
 STATIC_ASSERT(sizeof(e_rd_class) == 0x1368);

@@ -10,9 +10,31 @@
 #include "SSystem/SComponent/c_math.h"
 #include "d/d_bg_w.h"
 #include "d/d_com_inf_game.h"
+#if defined(DUSK_TARGET_3DS)
+#include "m_Do/m_Do_lib.h"
+#endif
 #include <cstring>
 
 static int daObj_Gb_Draw(obj_gb_class* i_this) {
+#if defined(DUSK_TARGET_3DS)
+    // Both Obj_gb models multiply their final alpha by the BRK's K2 alpha.
+    // At frame zero it is zero, both passes use source-alpha blending, and
+    // neither writes depth. Execute continues updating the switch and collision.
+    if (i_this->mBrkFrame == 0.0f) {
+        return 1;
+    }
+    // The straight segments of the final arena have one rigid joint. Their
+    // two material animations change texture coordinates and colour only.
+    if (i_this->field_0x57c == 1) {
+        J3DJoint* joint = i_this->mModel->getModelData()->getJointNodePointer(0);
+        Mtx modelView;
+        MTXConcat(j3dSys.getViewMtx(), i_this->mModel->getBaseTRMtx(), modelView);
+        if (mDoLib_clipper::withFar(dComIfGd_getView()->far_).clip(
+                modelView, joint->getMax(), joint->getMin())) {
+            return 1;
+        }
+    }
+#endif
     g_env_light.settingTevStruct(0x10, &i_this->current.pos, &i_this->tevStr);
     g_env_light.setLightTevColorType_MAJI(i_this->mModel, &i_this->tevStr);
     J3DModelData* modelData = (J3DModelData*)i_this->mModel->getModelData();

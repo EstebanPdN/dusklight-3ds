@@ -589,6 +589,10 @@ void daObjTEN_c::ObjHit() {
 }
 
 void daObjTEN_c::Z_BufferChk() {
+    if (!needsParticleDepth(field_0x624)) {
+        return;
+    }
+
     cXyz local_5c;
     cXyz cStack_68;
     cStack_68 = current.pos;

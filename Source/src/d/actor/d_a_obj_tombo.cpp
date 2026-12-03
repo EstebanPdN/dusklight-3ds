@@ -500,6 +500,10 @@ void daObjTOMBO_c::ObjHit() {
 }
 
 void daObjTOMBO_c::Z_BufferChk() {
+    if (!needsParticleDepth(field_0x75c)) {
+        return;
+    }
+
     cXyz local_5c;
     cXyz cStack_68;
     cStack_68 = current.pos;

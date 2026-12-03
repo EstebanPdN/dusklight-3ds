@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 import verify_application_dump as audit
+
+
+class PackedIndexWriterTests(unittest.TestCase):
+    def test_index_larger_than_fixed_workspace(self):
+        source = Path(__file__).resolve().parents[2] / 'Source/platforms/3ds/tests/packed_dump_index_test.cpp'
+        with tempfile.TemporaryDirectory() as temp:
+            exe = Path(temp) / 'packed-index'
+            subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(exe)], check=True)
+            subprocess.run([exe, Path(temp) / 'index.tmp'], check=True)
 
 
 def fnv(data):
@@ -115,7 +125,7 @@ except ImportError:
 @unittest.skipIf(_zstd is None, 'packed dumps need compression.zstd (Python 3.14 or later)')
 class PackedDumpTests(unittest.TestCase):
     """DUSKLIGHT_APPLICATION_DUMP_2: one file of blocks, a text index and a trailer."""
-    def build(self, corrupt=None, drop_trailer=False, extras=()):
+    def build(self, corrupt=None, drop_trailer=False, extras=(), performance=False):
         import struct
         from compression import zstd
         body = bytearray(b'DUSKDPK2' + bytes(8)); lines = []
@@ -134,22 +144,26 @@ class PackedDumpTests(unittest.TestCase):
         for at in range(0, len(top), 262144):
             record(f'blob lcd-top-left {at:08x} {min(262144, len(top) - at):08x}', top[at:at + 262144])
         record(f'blob lcd-bottom {0:08x} {320 * 240 * 2:08x}', bytes([7, 9]) * (320 * 240))
-        for at in range(0, 0x600000, 0x80000):
-            record(f'blob vram {at:08x} {0x80000:08x}', bytes(0x80000))
         for name, raw in extras:
             record(f'blob {name} {0:08x} {len(raw):08x}', raw)
-        lines.append('range base size perm state pageflags decision')
-        lines.append('range 00000000 00100000 0 0 00000000 not-readable')
-        lines.append('range 00100000 00002000 5 4 00000000 eligible')
-        record('block 00100000 00001000', bytes([17]) * 4096)
-        record('block 00101000 00001000', bytes(4096))
-        lines.append('range 00102000 006fe000 0 0 00000000 not-readable')
-        lines.append('range 00800000 00002000 3 5 00000000 eligible')
-        lines.append('exclude 00800000 00001000 diagnostic-workspace')
-        record('block 00801000 00001000', bytes(range(256)) * 16)
-        lines.append('range 00802000 3f7fe000 0 0 00000000 not-readable')
+        if performance:
+            lines.append('mode=performance-screens-and-telemetry\nram_bytes=0\nzero_bytes=0')
+        else:
+            for at in range(0, 0x600000, 0x80000):
+                record(f'blob vram {at:08x} {0x80000:08x}', bytes(0x80000))
+            lines.append('range base size perm state pageflags decision')
+            lines.append('range 00000000 00100000 0 0 00000000 not-readable')
+            lines.append('range 00100000 00002000 5 4 00000000 eligible')
+            record('block 00100000 00001000', bytes([17]) * 4096)
+            record('block 00101000 00001000', bytes(4096))
+            lines.append('range 00102000 006fe000 0 0 00000000 not-readable')
+            lines.append('range 00800000 00002000 3 5 00000000 eligible')
+            lines.append('exclude 00800000 00001000 diagnostic-workspace')
+            record('block 00801000 00001000', bytes(range(256)) * 16)
+            lines.append('range 00802000 3f7fe000 0 0 00000000 not-readable')
+            lines.append('ram_bytes=12288\nzero_bytes=4096')
         stored = len(body) - 16
-        lines.append(f'ram_bytes=12288\nzero_bytes=4096\nstored_bytes={stored}\nseconds_sd_write=0.250')
+        lines.append(f'stored_bytes={stored}\nseconds_sd_write=0.250')
         index = ('\n'.join(lines) + '\n').encode('ascii')
         if corrupt: body, index = corrupt(body, index)
         count = sum(1 for line in index.decode('ascii').splitlines() if line.startswith(('blob ', 'block ')))
@@ -160,6 +174,16 @@ class PackedDumpTests(unittest.TestCase):
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+
+    def test_performance_capture_forbids_memory(self):
+        result = audit.inspect_packed(self.build(performance=True, extras=[('frames-csv', b'frame\n300\n')]))
+        self.assertEqual(result['capture_mode'], 'performance')
+        self.assertEqual((result['ram_bytes'], result['regions']), (0, 0))
+        with self.assertRaisesRegex(ValueError, 'memory payloads'):
+            audit.inspect_packed(self.build(performance=True, extras=[('page-10002000', bytes(4096))]))
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            audit.inspect_packed(self.build(performance=True, corrupt=lambda body, index: (
+                body, index.replace(b'mode=performance-screens-and-telemetry\n', b''))))
 
     def test_valid_and_extract(self):
         receipt = audit.inspect_packed(self.build(), Path(self.temp.name) / 'out')

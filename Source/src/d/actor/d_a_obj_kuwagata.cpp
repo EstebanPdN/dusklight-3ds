@@ -523,6 +523,10 @@ static u8 const l_kuw_itemno[2] = {
 static f32 dummyFloat() { return -9.0f; }
 
 void daObjKUW_c::Z_BufferChk() {
+    if (!needsParticleDepth(field_0x9c0)) {
+        return;
+    }
+
     cXyz local_5c;
     cXyz cStack_68;
 

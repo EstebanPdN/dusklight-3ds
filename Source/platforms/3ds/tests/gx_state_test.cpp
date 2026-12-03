@@ -1,4 +1,6 @@
 #include "../runtime/gx_state.hpp"
+#include "../runtime/gx_front.hpp"
+#include "../runtime/gx_compact_cache.hpp"
 #include <JSystem/J2DGraph/J2DOrthoGraph.h>
 #include <dolphin/gx.h>
 #include <dolphin/gx/GXExtra.h>
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 // Host diagnostics for the original J2D/math units; failures remain fatal.
 extern "C" void OSReport(const char* message, ...) {
@@ -19,6 +22,9 @@ extern "C" void OSPanic(const char* file, int line, const char* message, ...) {
     va_list args; va_start(args, message); std::vfprintf(stderr, message, args); va_end(args);
     std::abort();
 }
+// The static geometry hint is defined in gx_rigid_decode.cpp, not built here
+// (the processor reads it per thread, as in the other host tests).
+thread_local dusk::native::gx::StaticGeometryHint dusk::native::gx::staticGeometryHint{};
 namespace gx = dusk::native::gx;
 namespace {
 struct Capture {
@@ -245,4 +251,70 @@ void textureLifetimesAndLimits() {
     std::puts("PASS validated texture registration, truncation, bounded pools, loaded sampler snapshots, stale generations and unregistered palette rejection");
 }
 }
-int main() { originalJ2D(); primitiveCapture(); activeStateAndMatrix(); protocol(); textureLifetimesAndLimits(); std::puts("GX/J2D state integration: PASS"); }
+// The second painter (runtime/gx_front.hpp): while its front thread owns the
+// front end, texture object calls are written for it and the game thread's
+// queries are answered from the written objects (gx_state.cpp
+// noteWrittenTexture*), computed by the functions the calls use. Deferred
+// mode: the game thread makes the written calls itself at the take, and a
+// check written at each query's place compares the answer given then with
+// the registry's at that point among the calls.
+unsigned viewChecks=0,viewWrong=0;
+void checkView(const void* object,bool found,gx::Texture view){
+    gx::Texture real{};const bool present=gx::queryTextureObject(object,real);
+    ++viewChecks;
+    const bool same=present==found&&(!found||(real.handle==view.handle&&real.image.data()==view.image.data()&&
+        real.image.size()==view.image.size()&&real.width==view.width&&real.height==view.height&&real.format==view.format&&
+        real.wrapS==view.wrapS&&real.wrapT==view.wrapT&&real.minFilter==view.minFilter&&real.magFilter==view.magFilter&&
+        real.mipCount==view.mipCount&&real.minLod==view.minLod&&real.maxLod==view.maxLod&&real.lodBias==view.lodBias));
+    if(!same)++viewWrong;
+}
+void frontTextureView() {
+    namespace front=dusk::native::front;
+    alignas(8) static std::uint8_t storage[front::Front::minimumStorage];
+    auto& f=front::front();
+    f.detachForTest();
+    front::Platform platform{};platform.toFront=+[]{};platform.toGame=+[]{};
+    assert(f.start(storage,sizeof(storage),platform,true));
+    reset();
+    auto bytes=smallBti(); gx::TextureHandle handle=0; assert(gx::registerTexture(bytes,handle));
+    const bool side=front::gameSide;front::gameSide=true;
+    GXTexObj objects[4]{};bool live[4]{};
+    std::uint32_t seed=0x2545F491u;
+    auto next=[&seed]{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;return seed;};
+    for(unsigned round=0;round<200;++round){
+        f.setPainting(true);assert(f.tryBegin()&&f.owns());
+        for(unsigned step=0;step<24;++step){
+            const unsigned n=next()%4;GXTexObj* o=&objects[n];
+            switch(next()%5){
+            case 0:{const GXTexWrapMode s=GXTexWrapMode(next()%3),t=GXTexWrapMode(next()%3);
+                assert(front::defer<&GXInitTexObj>(o,static_cast<const void*>(bytes.data()+32),u16(8),u16(8),GX_TF_I4,s,t,GXBool(GX_FALSE)));
+                gx::noteWrittenTextureInit(o,bytes.data()+32,8,8,GX_TF_I4,s,t,GX_FALSE,false,0);live[n]=true;break;}
+            case 1:{if(!live[n])break;
+                const GXTexFilter minFilter=next()%2?GX_LINEAR:GX_NEAR,magFilter=next()%2?GX_LINEAR:GX_NEAR;const f32 bias=f32(next()%5)*0.25f;
+                // As the wrapper: noted and written, or (an object this run
+                // did not write) taken back and made here.
+                if(gx::noteWrittenTextureLod(o,minFilter,magFilter,0.0f,0.0f,bias,GX_FALSE,GX_FALSE,GX_ANISO_1))
+                    assert(front::defer<&GXInitTexObjLOD>(o,minFilter,magFilter,0.0f,0.0f,bias,GXBool(GX_FALSE),GXBool(GX_FALSE),GX_ANISO_1));
+                else{
+                    f.take(front::EndCause::full,0);
+                    GXInitTexObjLOD(o,minFilter,magFilter,0.0f,0.0f,bias,GX_FALSE,GX_FALSE,GX_ANISO_1);
+                    f.setPainting(true);assert(f.tryBegin());
+                }
+                break;}
+            case 2:assert(front::defer<&GXDestroyTexObj>(o));gx::noteWrittenTextureDestroy(o);live[n]=false;break;
+            default:{gx::Texture view{};
+                // An object this run did not write is read from the registry
+                // after a take (the front end comes back): the run restarts.
+                const bool found=gx::queryTextureObject(o,view);
+                if(!f.owns()){f.setPainting(true);assert(f.tryBegin());}
+                assert(front::defer<&checkView>(static_cast<const void*>(o),found,view));break;}
+            }
+        }
+        f.setPainting(false);f.take(front::EndCause::other,0);
+    }
+    front::gameSide=side;
+    assert(viewChecks>500&&viewWrong==0);
+    std::printf("second painter texture view: %u answers given from the written objects, the same as the registry at their place\n",viewChecks);
+}
+
+int main() { originalJ2D(); primitiveCapture(); activeStateAndMatrix(); protocol(); textureLifetimesAndLimits(); frontTextureView(); std::puts("GX/J2D state integration: PASS"); }

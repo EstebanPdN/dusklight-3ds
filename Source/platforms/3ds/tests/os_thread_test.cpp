@@ -3,6 +3,7 @@
 #include "../runtime/os_sync.hpp"
 #include "../runtime/clock.hpp"
 #include "../runtime/thread_backend.hpp"
+#include "../runtime/light_lock_wait.hpp"
 #include "JSystem/JKernel/JKRThread.h"
 #include "JSystem/JKernel/JKRExpHeap.h"
 #include "JSystem/JKernel/JKRSolidHeap.h"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace dusk::native {
 int testLastRequestedCore();
@@ -135,6 +137,68 @@ void returningIOCommand(void* value) {
     // Return normally after real foreign I/O. Original PendingCommand cleanup
     // must free through its actual heap/mutex before the next OS wait cancels.
 }
+// As JKRDvdAramRipper::loadToAram on the console: an object of the worker's own
+// frame, its mutex held across the wait in which the worker is cancelled. The
+// unwind destroys the object; its destructor stands for what the reuse of that
+// stack memory did there (Alpha 21: "Corrupt native thread mutex ownership").
+struct StackFile {
+    OSMutex lock;
+    StackFile() { OSInitMutex(&lock); }
+    ~StackFile() { OSInitMutex(&lock); }
+};
+void* stackMutexEntry(void* argument) {
+    auto& work = *static_cast<Work*>(argument);
+    StackFile file;
+    OSLockMutex(&file.lock);
+    if (work.condition) {
+        // The same through a condition wait, which gives the mutex up itself.
+        ++work.calls;
+        for (;;) OSWaitCond(&work.cond, &file.lock);
+    }
+    ++work.calls;
+    OSReceiveMessage(&work.queue, nullptr, OS_MESSAGE_BLOCK);
+    OSUnlockMutex(&file.lock);
+    return argument;
+}
+// A worker that serves another (the JKR stream thread) and the worker that
+// asks it (the DVD thread) with an object of its own stack. The service is
+// inside foreign I/O (an SD read) when the exit barrier starts.
+struct Request {
+    std::atomic<bool>* gone;
+    explicit Request(std::atomic<bool>* gone) : gone(gone) {}
+    ~Request() { gone->store(true); }
+};
+struct Service {
+    Work work;
+    std::mutex lock;
+    std::condition_variable changed;
+    std::atomic<bool> entered{}, usedDestroyedRequest{};
+    bool released{};
+};
+void* serviceEntry(void* argument) {
+    auto& service = *static_cast<Service*>(argument);
+    for (;;) {
+        OSMessage message;
+        if (!OSReceiveMessage(&service.work.queue, &message, OS_MESSAGE_BLOCK)) return argument;
+        auto* gone = static_cast<Request*>(message)->gone;
+        {
+            std::unique_lock guard(service.lock);
+            service.entered = true;
+            service.changed.wait(guard, [&] { return service.released; });
+        }
+        // The read is over: the service goes on with the asker's object.
+        if (gone->load()) service.usedDestroyedRequest = true;
+        ++service.work.calls;
+    }
+}
+struct Asker { Work work; Service* service; std::atomic<bool>* gone; };
+void* askerEntry(void* argument) {
+    auto& asker = *static_cast<Asker*>(argument);
+    Request request{asker.gone};
+    assert(OSSendMessage(&asker.service->work.queue, &request, OS_MESSAGE_BLOCK));
+    OSReceiveMessage(&asker.work.queue, nullptr, OS_MESSAGE_BLOCK); // the answer that an exit never sends
+    return argument;
+}
 struct JoinWork { OSThread* child; std::atomic<bool> entered{}; };
 void* joining(void* value) {
     auto& work = *static_cast<JoinWork*>(value);
@@ -143,8 +207,104 @@ void* joining(void* value) {
     assert(OSJoinThread(work.child, &result));
     return result;
 }
+// Host model of the libctru LightLock (synchronization.c as disassembled from
+// libctru.a) and of the kernel address arbiter, to run the production
+// counted-waiter slice (light_lock_wait.hpp) against the real lock protocol.
+namespace model {
+std::mutex arbiter; std::condition_variable signalled;
+thread_local std::int32_t exclusive;
+std::atomic_ref<std::int32_t> at(std::int32_t* word) { return std::atomic_ref<std::int32_t>(*word); }
+struct Ops {
+    static std::int32_t load(std::int32_t* word) { return exclusive = at(word).load(std::memory_order_acquire); }
+    static bool store(std::int32_t* word, std::int32_t value) {
+        auto expected = exclusive; return !at(word).compare_exchange_strong(expected, value, std::memory_order_acq_rel);
+    }
+    static void clear() {}
+    static void barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+    static std::uint64_t now() { return dusk::native::platformThreadTime(); }
+    // Kernel WAIT_IF_LESS_THAN(0): the check and the sleep are atomic with respect to a signal.
+    static void wait(std::int32_t* word, std::int64_t nanoseconds) {
+        std::unique_lock lock(arbiter);
+        signalled.wait_for(lock, std::chrono::nanoseconds(nanoseconds), [&] { return at(word).load() >= 0; });
+    }
+};
+void lock(std::int32_t* word) { // LightLock_Lock
+    std::int32_t value; bool waiting;
+    do {
+        value = Ops::load(word); waiting = value < 0;
+        value = value == 0 ? -1 : waiting ? value - 1 : -value;
+    } while (Ops::store(word, value));
+    while (waiting) {
+        { std::unique_lock guard(arbiter); signalled.wait(guard, [&] { return at(word).load() >= 0; }); }
+        for (;;) {
+            value = Ops::load(word);
+            if (value < 0) break;
+            if (!Ops::store(word, 1 - value)) { waiting = false; break; }
+        }
+    }
+    Ops::barrier();
+}
+bool tryLock(std::int32_t* word) { // LightLock_TryLock (true when taken)
+    std::int32_t value;
+    do {
+        value = Ops::load(word);
+        if (value < 0) return false;
+    } while (Ops::store(word, value == 0 ? -1 : -value));
+    return true;
+}
+void unlock(std::int32_t* word) { // LightLock_Unlock: signal one waiter while any is counted
+    Ops::barrier();
+    std::int32_t value;
+    do value = Ops::load(word); while (Ops::store(word, -value));
+    if (value < -1) { std::lock_guard guard(arbiter); signalled.notify_one(); }
+}
+void lightLockModelTest() {
+    // Mutual exclusion and no lost wake-up between blocking lockers (the main
+    // thread's LightLock_Lock) and slice waiters (managed workers), with slices
+    // short enough that many end in a timeout; afterwards no waiter is still
+    // counted (the word is back to 1).
+    std::int32_t word = 1; long counter = 0; std::atomic<bool> inside{};
+    std::atomic<unsigned> timeouts{};
+    constexpr unsigned rounds = 3000;
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < 6; ++t) threads.emplace_back([&, t] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            if (t < 2) lock(&word);
+            else if (!tryLock(&word)) while (!dusk::native::lightLockWithin<Ops>(&word, t == 5 ? 1000 : 20000)) ++timeouts;
+            assert(!inside.exchange(true)); ++counter; inside = false;
+            unlock(&word);
+        }
+    });
+    for (auto& thread : threads) thread.join();
+    assert(counter == long(6 * rounds) && word == 1);
+    // A long hold: the slice waiter times out repeatedly, owes nothing, then
+    // is woken by the unlock and holds the lock.
+    lock(&word);
+    std::atomic<unsigned> slices{}; std::atomic<bool> taken{};
+    std::thread waiter([&] {
+        while (!dusk::native::lightLockWithin<Ops>(&word, 2000000)) { ++slices; assert(at(&word).load() == -1); }
+        taken = true; unlock(&word);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    assert(!taken && slices >= 3);
+    const auto released = dusk::native::platformThreadTime();
+    unlock(&word); waiter.join();
+    assert(taken && word == 1 && dusk::native::platformThreadTime() - released < 1000000000);
+    std::printf("LightLock model: %u lock rounds, %u slice timeouts, %u timeouts while held\n", 6 * rounds, timeouts.load(), slices.load());
+}
+}
+struct WatchWork { OSMutex* mutex; std::atomic<bool> started{}, held{}, release{}; bool hold{}; };
+void* watchedEntry(void* argument) {
+    auto& work = *static_cast<WatchWork*>(argument);
+    work.started = true;
+    OSLockMutex(work.mutex); work.held = true;
+    while (work.hold && !work.release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    OSUnlockMutex(work.mutex);
+    return nullptr;
+}
 }
 int main() {
+    model::lightLockModelTest();
     using namespace dusk::native;
     alignas(32) static std::array<unsigned char, 512 * 1024> memory;
     assert(initializeKernel(memory.data(), memory.size()));
@@ -209,6 +369,34 @@ int main() {
         assert(OSTryLockMutex(&work.lock)); OSUnlockMutex(&work.lock);
         assert(!record.queueMutex.head && !record.queue);
     }
+    {
+        // Wait accounting of a watched lock (the JAS exclusion in the game).
+        static OSMutex watched; OSInitMutex(&watched); watchLockWaits(&watched.nativeLock);
+        const auto first = watchedLockWaits();
+        OSLockMutex(&watched);
+        OSThread blocked{}; WatchWork behind{&watched};
+        assert(OSCreateThread(&blocked, watchedEntry, &behind, nullptr, 4096, 16, 0)); OSResumeThread(&blocked);
+        eventually([&] { return behind.started.load(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        assert(!behind.held);
+        OSUnlockMutex(&watched); assert(OSJoinThread(&blocked, nullptr));
+        const auto second = watchedLockWaits();
+        assert(second.workerWaits == first.workerWaits + 1 && second.workerNanoseconds - first.workerNanoseconds >= 20000000);
+        assert(second.mainWaits == first.mainWaits);
+        OSThread holder{}; WatchWork ahead{&watched}; ahead.hold = true;
+        assert(OSCreateThread(&holder, watchedEntry, &ahead, nullptr, 4096, 16, 0)); OSResumeThread(&holder);
+        eventually([&] { return ahead.held.load(); });
+        std::thread release([&] { std::this_thread::sleep_for(std::chrono::milliseconds(40)); ahead.release = true; });
+        OSLockMutex(&watched); OSUnlockMutex(&watched);
+        release.join(); assert(OSJoinThread(&holder, nullptr));
+        const auto third = watchedLockWaits();
+        assert(third.mainWaits == second.mainWaits + 1 && third.mainNanoseconds - second.mainNanoseconds >= 20000000);
+        assert(third.workerWaits == second.workerWaits);
+        OSLockMutex(&watched); OSUnlockMutex(&watched); // uncontended: not counted
+        assert(watchedLockWaits().mainWaits == third.mainWaits);
+        watchLockWaits(nullptr);
+        assert(threadStats().workers == 0);
+    }
     SleepWork sleep{}; OSInitThreadQueue(&sleep.queue); OSThread record{};
     assert(OSCreateThread(&record, sleeping, &sleep, nullptr, 4096, 16, 0));
     OSResumeThread(&record); eventually([&] { return threadStats().waitingQueues == 1; });
@@ -264,6 +452,13 @@ int main() {
     OSCancelThread(&blockedRecord); // Exit while contending for another owner's lock.
     assert(blockedWork.unwound == 1 && !blockedWork.locked && blockedWork.lock.thread == main);
     OSUnlockMutex(&blockedWork.lock);
+    for (unsigned kind = 0; kind < 2; ++kind) {
+        OSThread stackRecord{}; Work stackWork{}; init(stackWork); stackWork.condition = kind == 1;
+        assert(OSCreateThread(&stackRecord, stackMutexEntry, &stackWork, nullptr, 4096, 16, 0));
+        OSResumeThread(&stackRecord); eventually([&] { return stackWork.calls.load() == 1; });
+        OSCancelThread(&stackRecord); // The mutex goes before the unwind destroys the object that holds it.
+        assert(OSIsThreadTerminated(&stackRecord) && threadStats().workers == 0);
+    }
     for (unsigned i = 0; i < 8; ++i) {
         auto* poisoned = heap->alloc(sizeof(OriginalWorker), 8);
         assert(poisoned); std::memset(poisoned, 0xa5, sizeof(OriginalWorker)); heap->free(poisoned);
@@ -317,12 +512,33 @@ int main() {
     auto* task = JKR_NEW_ARGS(heap, 0) JASTaskThread(16, 4, 4096); assert(task);
     task->resume(); assert(task->sendCmdMsg(returningIOCommand, &io));
     eventually([&] { return io.entered.load(); });
+    // Made after the task thread, the service before the worker that asks it:
+    // the order in which the barrier must stop them.
+    std::atomic<bool> requestGone{};
+    OSThread serviceRecord{}, askerRecord{}, stackRecord{};
+    Service service{}; init(service.work);
+    Asker asker{{}, &service, &requestGone}; init(asker.work);
+    Work stackWork{}; init(stackWork);
+    assert(OSCreateThread(&serviceRecord, serviceEntry, &service, nullptr, 4096, 16, 0));
+    assert(OSCreateThread(&askerRecord, askerEntry, &asker, nullptr, 4096, 16, 0));
+    assert(OSCreateThread(&stackRecord, stackMutexEntry, &stackWork, nullptr, 4096, 16, 0));
+    OSResumeThread(&serviceRecord); OSResumeThread(&askerRecord); OSResumeThread(&stackRecord);
+    eventually([&] { return service.entered.load() && stackWork.calls.load() == 1; });
     const auto incomplete = shutdownWorkers(60000000);
-    assert(incomplete.status == WorkerShutdownStatus::timedOut && incomplete.remaining.workers == 1);
-    assert(incomplete.remaining.stackBytes && threadStats().workers == 1);
+    // The oldest worker is still inside its I/O: none of the younger ones was touched.
+    assert(incomplete.status == WorkerShutdownStatus::timedOut && incomplete.remaining.workers == 4);
+    assert(incomplete.remaining.stackBytes && threadStats().workers == 4 && !requestGone);
     { std::lock_guard guard(io.lock); io.released = true; io.changed.notify_all(); }
+    // The service's read ends while the barrier is already waiting for it.
+    std::thread reader([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::lock_guard guard(service.lock); service.released = true; service.changed.notify_all();
+    });
     const auto stopped = shutdownWorkers();
+    reader.join();
     assert(stopped.status == WorkerShutdownStatus::complete && !stopped.remaining.workers && !stopped.remaining.stackBytes && !stopped.remaining.waitingQueues);
+    // The asker unwound its request only after the service had left it.
+    assert(service.work.calls == 1 && !service.usedDestroyedRequest && requestGone);
     JKR_DELETE(task);
     assert(JASKernel::getSystemHeap()->getFreeSize() == commandFree);
     assert(shutdownWorkers(0).status == WorkerShutdownStatus::complete);
@@ -331,5 +547,5 @@ int main() {
     assert(kernelStats().free == before.free && kernelStats().healthy);
     assert(OSGetCurrentThread() == main && OSGetThreadSpecific(1) == heap);
     assert(threadStats().workers == 0 && !threadStats().stackBytes);
-    std::puts("PASS: actual host workers, original TLS, suspended start/nesting, full-width join/exit, cancellation/cleanup, predicate wake races, bounded capacity/stacks, original JKR destruction and real JAS command copy/pause/cancellation/heap restoration");
+    std::puts("PASS: actual host workers, original TLS, suspended start/nesting, full-width join/exit, cancellation/cleanup, a mutex in an unwound stack object, the exit barrier oldest first, predicate wake races, bounded capacity/stacks, original JKR destruction and real JAS command copy/pause/cancellation/heap restoration");
 }

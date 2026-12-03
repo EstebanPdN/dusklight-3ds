@@ -17,6 +17,10 @@
 #include "SSystem/SComponent/c_xyz.h"
 #include <utility>
 
+#if defined(DUSK_TARGET_3DS)
+#include <cstring>
+#endif
+
 #if TARGET_PC
 static void AssignMaterialNames(const J3DModelLoader& loader) {
     auto table = loader.mpMaterialTable;
@@ -120,6 +124,16 @@ J3DModelData* J3DModelLoader::load(void const* i_data, u32 i_flags) {
         }
         block = (J3DModelBlock*)((uintptr_t)block + block->mBlockSize);
     }
+#if defined(DUSK_TARGET_3DS)
+    // A model without a TEX1 block gets an empty texture table, as a material
+    // table does (readMaterialTable below): dRes_info_c's warp material
+    // (addWarpMaterial, 'BMWR'/'BMWE' models) appends its texture to it. The
+    // console stopped there loading Link with a random test loadout
+    // (forge.test, F_SP108 room 2, 2026-12-01: J3DTexture::getNum on null).
+    if (mpMaterialTable->mTexture == NULL) {
+        mpMaterialTable->mTexture = JKR_NEW J3DTexture(0, NULL);
+    }
+#endif
     J3DModelHierarchy const* hierarchy = mpModelData->getHierarchy();
     mpModelData->makeHierarchy(NULL, &hierarchy);
     mpModelData->getShapeTable()->sortVcdVatCmd();
@@ -228,6 +242,16 @@ J3DModelData* J3DModelLoader::loadBinaryDisplayList(void const* i_data, u32 i_fl
         }
         block = (J3DModelBlock*)((uintptr_t)block + block->mBlockSize);
     }
+#if defined(DUSK_TARGET_3DS)
+    // A model without a TEX1 block gets an empty texture table, as a material
+    // table does (readMaterialTable below): dRes_info_c's warp material
+    // (addWarpMaterial, 'BMWR'/'BMWE' models) appends its texture to it. The
+    // console stopped there loading Link with a random test loadout
+    // (forge.test, F_SP108 room 2, 2026-12-01: J3DTexture::getNum on null).
+    if (mpMaterialTable->mTexture == NULL) {
+        mpMaterialTable->mTexture = JKR_NEW J3DTexture(0, NULL);
+    }
+#endif
     J3DModelHierarchy const* hierarchy = mpModelData->getHierarchy();
     mpModelData->makeHierarchy(NULL, &hierarchy);
     mpModelData->getShapeTable()->sortVcdVatCmd();
@@ -751,6 +775,18 @@ void J3DModelLoader::readTexture(J3DTextureBlock const* i_block) {
     } else {
         mpMaterialTable->mTextureName = NULL;
     }
+#if defined(DUSK_TARGET_3DS)
+    // Mip 1 of Midna's eyeball is solid yellow. Clamp before J3D initializes
+    // the GX texture objects and records the sampler in shared material lists.
+    if (const auto* names = mpMaterialTable->mTextureName) {
+        for (u16 i = 0; i < texture_num; ++i) {
+            const char* name = names->getName(i);
+            if (name != nullptr && std::strcmp(name, "midona_eyeball") == 0) {
+                texture_res[i].maxLOD = 0;
+            }
+        }
+    }
+#endif
     mpMaterialTable->mTexture = JKR_NEW J3DTexture(texture_num, texture_res);
     J3D_ASSERT_ALLOCMEM(1084, mpMaterialTable->mTexture);
 }

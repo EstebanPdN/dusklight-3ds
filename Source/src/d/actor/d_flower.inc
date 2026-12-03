@@ -709,6 +709,52 @@ dFlower_packet_c::dFlower_packet_c() {
 }
 
 #if TARGET_PC
+#if defined(DUSK_TARGET_3DS)
+// The batch on the 3DS, with one colour channel. The batch below needs two
+// (the lit colour, whose ambient is the flower's own and travels as a vertex
+// colour, times the colour of the leaf vertex), and the PICA rasterizes one:
+// a material that reads two is drawn on the CPU vertex route, where the
+// flowers of a Faron Woods room cost 46 ms of a picture (2,200 vertices lit
+// by four lights). Both colour tables hold white and one other colour, so
+// the vertex colour carries the ambient and, in its alpha, which of the two
+// the vertex has; the combiner makes the colour from it:
+//   stage 0: alpha * (white - second)        (zero for a white vertex)
+//   stage 1: (1 - stage 0) * lit colour      = vertex colour * lit colour
+//   stage 2: (texture * stage 1 + C0) * 4    as below
+// The product is taken per pixel in both forms.
+static bool batch_one_channel(const GXColor* colors) {
+    return colors[0].r == 0xFF && colors[0].g == 0xFF && colors[0].b == 0xFF;
+}
+static void batch_setup_tev(u32 lightMask, const GXColor* colors) {
+    GXSetCullMode(GX_CULL_NONE);
+
+    GXSetNumChans(1);
+    GXSetChanMatColor(GX_COLOR0A0, GXColor{0xFF, 0xFF, 0xFF, 0xFF});
+    GXSetChanCtrl(GX_COLOR0, GX_TRUE, GX_SRC_VTX, GX_SRC_REG, lightMask, GX_DF_CLAMP, GX_AF_SPOT);
+    GXSetChanCtrl(GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, 0, GX_DF_NONE, GX_AF_NONE);
+    GXSetTevColor(GX_TEVREG2, GXColor{u8(0xFF - colors[1].r), u8(0xFF - colors[1].g), u8(0xFF - colors[1].b), 0});
+
+    GXSetNumTevStages(3);
+
+    GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+    GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_RASA, GX_CC_C2, GX_CC_ZERO);
+    GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+    GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+
+    GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+    GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_RASC, GX_CC_ZERO, GX_CC_CPREV, GX_CC_ZERO);
+    GXSetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO);
+    GXSetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+
+    GXSetTevOrder(GX_TEVSTAGE2, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+    GXSetTevColorIn(GX_TEVSTAGE2, GX_CC_ZERO, GX_CC_TEXC, GX_CC_CPREV, GX_CC_C0);
+    GXSetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_TRUE, GX_TEVPREV);
+    GXSetTevAlphaIn(GX_TEVSTAGE2, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+    GXSetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+}
+#endif
 static void batch_setup_tev(u32 lightMask) {
     GXSetCullMode(GX_CULL_NONE);
 
@@ -856,14 +902,42 @@ static GXColor hana01_amb_color(int idx, const dKy_tevstr_c* tevstr) {
     return amb;
 }
 
-static void flower_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos, GXColor amb) {
+// `oneChannel` (3DS, batch_one_channel): one direct colour, the ambient with
+// the vertex's entry of the two-colour table in its alpha.
+// The second painter (platforms/3ds/runtime/gx_front_wrap.cpp): raw
+// command bytes, written for its front thread or into the stream at once.
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
+static void flower_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos, GXColor amb, bool oneChannel = false) {
+#if defined(DUSK_TARGET_3DS)
+    if (oneChannel) {
+        // The one-channel vertex has the layout of the grass batch: one write
+        // per leaf instead of seven vertex calls per vertex (blade_emit).
+        std::array<u8, 18 * batch::LeafTemplate::kMaxVtx> bytes;
+        if (tpl.vtxCount > batch::LeafTemplate::kMaxVtx)
+            OSPanic(__FILE__, __LINE__, "Native flower leaf stream unavailable");
+        for (u32 i = 0; i < tpl.vtxCount; ++i) {
+            const auto& v = tpl.vtx[i];
+            const auto& p = xformedPos[v.pos];
+            const auto packed = dusk::native::gx::grassVertexWire(p.x, p.y, p.z, v.nrm,
+                {amb.r, amb.g, amb.b, u8(v.clr != 0 ? 0xFF : 0)}, v.tex);
+            std::memcpy(bytes.data() + 18 * i, packed.data(), packed.size());
+        }
+        // Inside the leaves' GX_AUTO draw (the stream checks that it is open).
+        duskNativeStreamWrite(bytes.data(), 18u * tpl.vtxCount);
+        return;
+    }
+#endif
     for (u32 i = 0; i < tpl.vtxCount; i++) {
         const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
         const Vec& p = xformedPos[v.pos];
         GXPosition3f32(p.x, p.y, p.z);
         GXNormal1x8(v.nrm);
-        GXColor1x8(v.clr);
-        GXColor4u8(amb.r, amb.g, amb.b, amb.a);
+        if (oneChannel) {
+            GXColor4u8(amb.r, amb.g, amb.b, v.clr != 0 ? 0xFF : 0);
+        } else {
+            GXColor1x8(v.clr);
+            GXColor4u8(amb.r, amb.g, amb.b, amb.a);
+        }
         GXTexCoord1x8(v.tex);
     }
 }
@@ -871,6 +945,10 @@ static void flower_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos, G
 void dFlower_packet_c::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
+#else
+    DUSK_PAINT_LABEL(duskPaintLabelFlowers);
+    // The l_flower tables are converted once at start and only read here.
+    const dusk::native_effects::StableArrays stableArrays;
 #endif
     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
     j3dSys.reinitGX();
@@ -904,6 +982,20 @@ void dFlower_packet_c::draw() {
         {GX_VA_TEX0, GX_INDEX8},
         {GX_VA_NULL, GX_NONE},
     };
+#if defined(DUSK_TARGET_3DS)
+    // The one-channel batch (batch_setup_tev above).
+    static GXVtxDescList oneChannelDescList[] = {
+        {GX_VA_POS, GX_DIRECT},
+        {GX_VA_NRM, GX_INDEX8},
+        {GX_VA_CLR0, GX_DIRECT},
+        {GX_VA_TEX0, GX_INDEX8},
+        {GX_VA_NULL, GX_NONE},
+    };
+    const bool oneChannel00 = batch_one_channel(reinterpret_cast<const GXColor*>(l_flowerColor));
+    const bool oneChannel01 = batch_one_channel(mp_colors);
+#else
+    const bool oneChannel00 = false, oneChannel01 = false;
+#endif
     static Vec xfPos[256];
     Mtx identity;
     MTXIdentity(identity);
@@ -944,10 +1036,19 @@ void dFlower_packet_c::draw() {
         dKy_setLight_nowroom_grass(tevstr->room_no, 1.0f);
 
         GXLoadTexObj(&mTexObj_l_J_Ohana00_64TEX, GX_TEXMAP0);
-        batch_setup_tev(lightCount <= 2 ? (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4) :
-                                          (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4 |
-                                              GX_LIGHT5 | GX_LIGHT6 | GX_LIGHT7));
-        GXSetVtxDescv(vtxDescList);
+        const u32 lightMask00 = lightCount <= 2 ? (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4) :
+                                                  (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4 |
+                                                      GX_LIGHT5 | GX_LIGHT6 | GX_LIGHT7);
+#if defined(DUSK_TARGET_3DS)
+        if (oneChannel00) {
+            batch_setup_tev(lightMask00, reinterpret_cast<const GXColor*>(l_flowerColor));
+            GXSetVtxDescv(oneChannelDescList);
+        } else
+#endif
+        {
+            batch_setup_tev(lightMask00);
+            GXSetVtxDescv(vtxDescList);
+        }
         GXLoadPosMtxImm(identity, GX_PNMTX0);
         GXLoadNrmMtxImm(j3dSys.getViewMtx(), 0);
 
@@ -956,7 +1057,20 @@ void dFlower_packet_c::draw() {
             const batch::LeafTemplate& tpl = cut ? mTplHana00Cut : mTplHana00;
 
             bool open = false;
+#if defined(DUSK_TARGET_3DS)
+            unsigned runOpacity = 255;
+#endif
             u32 emitted = 0;
+#if defined(DUSK_TARGET_3DS)
+            // One pass per fade step present (d_native_lod.h kFoliageRunLevels).
+            unsigned levels = 0;
+            for (dFlower_data_c* f = first; f != nullptr; f = f->mp_next) {
+                levels |= dNativeLod::foliageRunLevelMask(f->mDrawOpacity);
+            }
+            for (unsigned pass = 0; pass < dNativeLod::kFoliageRunLevelCount; pass++) {
+            if (!(levels & (1u << pass))) continue;
+            const unsigned level = dNativeLod::kFoliageRunLevels[pass];
+#endif
             for (dFlower_data_c* flower = first; flower != nullptr; flower = flower->mp_next) {
                 if (cLib_checkBit<u8>(flower->m_state, 4) ||
                     cLib_checkBit<u8>(flower->m_state, 0x40))
@@ -967,6 +1081,17 @@ void dFlower_packet_c::draw() {
                     continue;
                 }
 
+#if defined(DUSK_TARGET_3DS)
+                if (flower->mDrawOpacity == 0) continue;
+                if (dNativeLod::foliageRunLevelIndex(flower->mDrawOpacity) != pass) continue;
+                if (level != runOpacity) {
+                    if (open) GXEnd();
+                    open = false;
+                    emitted = 0;
+                    runOpacity = level;
+                    duskNativeDrawFade(runOpacity);
+                }
+#endif
                 if (!open) {
                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
                     open = true;
@@ -976,10 +1101,16 @@ void dFlower_packet_c::draw() {
                 Mtx interpMtx;
                 MtxP mtx = get_model_mtx(flower->m_modelMtx, interpMtx);
                 transform_positions(tpl, reinterpret_cast<Vec*>(l_flowerPos), mtx, xfPos);
-                flower_emit(tpl, xfPos, hana00_amb_color(flower, tevstr));
+                flower_emit(tpl, xfPos, hana00_amb_color(flower, tevstr), oneChannel00);
             }
+#if defined(DUSK_TARGET_3DS)
+            }
+#endif
             if (open) {
                 GXEnd();
+#if defined(DUSK_TARGET_3DS)
+                if (runOpacity != 255) duskNativeDrawFade(255);
+#endif
             }
         }
     }
@@ -1025,10 +1156,19 @@ void dFlower_packet_c::draw() {
         dKy_setLight_nowroom_grass(tevstr->room_no, 1.0f);
 
         GXLoadTexObj(&mTexObj_l_J_Ohana01_64128_0419TEX, GX_TEXMAP0);
-        batch_setup_tev(lightCount <= 2 ? (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4) :
-                                          (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4 |
-                                              GX_LIGHT5 | GX_LIGHT6 | GX_LIGHT7));
-        GXSetVtxDescv(vtxDescList);
+        const u32 lightMask01 = lightCount <= 2 ? (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4) :
+                                                  (GX_LIGHT1 | GX_LIGHT2 | GX_LIGHT3 | GX_LIGHT4 |
+                                                      GX_LIGHT5 | GX_LIGHT6 | GX_LIGHT7);
+#if defined(DUSK_TARGET_3DS)
+        if (oneChannel01) {
+            batch_setup_tev(lightMask01, mp_colors);
+            GXSetVtxDescv(oneChannelDescList);
+        } else
+#endif
+        {
+            batch_setup_tev(lightMask01);
+            GXSetVtxDescv(vtxDescList);
+        }
         GXLoadPosMtxImm(identity, GX_PNMTX0);
         GXLoadNrmMtxImm(j3dSys.getViewMtx(), 0);
 
@@ -1038,7 +1178,20 @@ void dFlower_packet_c::draw() {
             const batch::LeafTemplate& tpl = *buckets[bucket];
 
             bool open = false;
+#if defined(DUSK_TARGET_3DS)
+            unsigned runOpacity = 255;
+#endif
             u32 emitted = 0;
+#if defined(DUSK_TARGET_3DS)
+            // One pass per fade step present (d_native_lod.h kFoliageRunLevels).
+            unsigned levels = 0;
+            for (dFlower_data_c* f = first; f != nullptr; f = f->mp_next) {
+                levels |= dNativeLod::foliageRunLevelMask(f->mDrawOpacity);
+            }
+            for (unsigned pass = 0; pass < dNativeLod::kFoliageRunLevelCount; pass++) {
+            if (!(levels & (1u << pass))) continue;
+            const unsigned level = dNativeLod::kFoliageRunLevels[pass];
+#endif
             int idx = 0;
             for (dFlower_data_c* flower = first; flower != NULL; flower = flower->mp_next, idx++) {
                 if (cLib_checkBit<u8>(flower->m_state, 4) ||
@@ -1053,6 +1206,17 @@ void dFlower_packet_c::draw() {
                     continue;
                 }
 
+#if defined(DUSK_TARGET_3DS)
+                if (flower->mDrawOpacity == 0) continue;
+                if (dNativeLod::foliageRunLevelIndex(flower->mDrawOpacity) != pass) continue;
+                if (level != runOpacity) {
+                    if (open) GXEnd();
+                    open = false;
+                    emitted = 0;
+                    runOpacity = level;
+                    duskNativeDrawFade(runOpacity);
+                }
+#endif
                 if (!open) {
                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
                     open = true;
@@ -1062,10 +1226,16 @@ void dFlower_packet_c::draw() {
                 Mtx interpMtx;
                 MtxP mtx = get_model_mtx(flower->m_modelMtx, interpMtx);
                 transform_positions(tpl, mp_pos, mtx, xfPos);
-                flower_emit(tpl, xfPos, hana01_amb_color(idx, tevstr));
+                flower_emit(tpl, xfPos, hana01_amb_color(idx, tevstr), oneChannel01);
             }
+#if defined(DUSK_TARGET_3DS)
+            }
+#endif
             if (open) {
                 GXEnd();
+#if defined(DUSK_TARGET_3DS)
+                if (runOpacity != 255) duskNativeDrawFade(255);
+#endif
             }
         }
     }
@@ -1078,6 +1248,10 @@ void dFlower_packet_c::draw() {
 void dFlower_packet_c::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
+#else
+    DUSK_PAINT_LABEL(duskPaintLabelFlowers);
+    // The l_flower tables are converted once at start and only read here.
+    const dusk::native_effects::StableArrays stableArrays;
 #endif
     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
     j3dSys.reinitGX();
@@ -1437,6 +1611,11 @@ void dFlower_packet_c::update() {
     cXyz sp28;
     int sp14 = 0;
 
+#if defined(DUSK_TARGET_3DS)
+    const float clipEnd = dusk::native::features::on(dusk::native::features::Id::farFade) &&
+        dNativeLod::config().actorFade > 0.f ? mDoLib_clipper::getFar() + 260.f : 1.e9f;
+#endif
+
     for (int i = 0; i < 1000; i++) {
         if (cLib_checkBit<u8>(data_p->m_state, 2)) {
             cLib_calcTimer<u8>(&data_p->field_0x03);
@@ -1451,7 +1630,8 @@ void dFlower_packet_c::update() {
 
             if (mDoLib_clipper::clip(j3dSys.getViewMtx(), sp28, 260.0f)
 #if defined(DUSK_TARGET_3DS)
-                || dNativeLod::hideFoliage(j3dSys.getViewMtx(), sp28, i)
+                || dNativeLod::foliageDrawOpacity(j3dSys.getViewMtx(), sp28, i, false,
+                                                   &data_p->mDrawOpacity, clipEnd) == 0
 #endif
             ) {
                 cLib_onBit<u8>(data_p->m_state, 4);
@@ -1505,6 +1685,9 @@ void dFlower_packet_c::setData(dFlower_data_c* i_data, int i_dataNo, s8 param_2,
     i_data->m_tableNo = i_tableNo;
     i_data->field_0x03 = 0;
     i_data->field_0x04 = i_addCol;
+#if defined(DUSK_TARGET_3DS)
+    i_data->mDrawOpacity = 255;
+#endif
 
     if (m_room[i_roomNo].mp_data == NULL) {
         mp_pos = (Vec*)l_flowerPos2;

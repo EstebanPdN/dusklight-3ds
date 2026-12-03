@@ -535,6 +535,12 @@ public:
     /* 0x9C4 */ cXyz mForceNeckAimPos;
     /* 0x9D0 */ daKago_c* mpKago;
     /* 0x9D4 */ daMidna_func mpFunc;
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt drawcalc (d/d_native_logic.h): the demo face's calc waits for
+    // the draw method that enters it.
+    bool mNativeFaceCalcPending = false;
+    void nativeFaceCalcForDraw();
+#endif
 };
 
 STATIC_ASSERT(sizeof(daMidna_c) == 0x9E0);

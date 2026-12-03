@@ -122,6 +122,12 @@ void OSWaitCond(OSCond* condition, OSMutex* mutex) {
     owner(mutex).store(nullptr, std::memory_order_relaxed);
     try { waitSync(&condition->nativeCondition, &mutex->nativeLock); }
     catch (...) {
+#if defined(DUSK_NATIVE_THREAD_RUNTIME)
+        // A leaving worker owns no mutex (os_thread.cpp, leave): taking this
+        // one back would leave it locked for good, or linked through storage
+        // the unwind is about to destroy.
+        if (native::threadExiting()) { native::unlock(&mutex->nativeLock); throw; }
+#endif
         linkMutex(mutex, current);
         mutex->count = depth;
         owner(mutex).store(current, std::memory_order_relaxed);

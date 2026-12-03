@@ -5,7 +5,11 @@
 #include "JSystem/J3DGraphBase/J3DSys.h"
 #include "JSystem/J3DGraphBase/J3DTransform.h"
 #include "global.h"
+#if defined(DUSK_TARGET_3DS)
 #include <cstring>
+#include "../../../../platforms/3ds/runtime/gx_commands.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
+#endif
 
 inline void loadMatColors(const J3DGXColor* color) {
     J3DGDWriteXFCmdHdr(0x100C, 2);
@@ -29,6 +33,199 @@ inline void loadTevColor(u32 reg, const J3DGXColorS10& color) {
 
 inline void loadTevKColor(u32 reg, const J3DGXColor& color) {
     J3DGDSetTevKColor(GXTevKColorID(reg), color);
+}
+
+namespace {
+#if defined(DUSK_TARGET_3DS)
+// Use the original writer whenever its overflow callback could switch lists.
+// A hit can overwrite the current bytes unconditionally: other writers, a
+// buffer swap or a reused heap address cannot invalidate these owned bytes.
+GDLObj* materialSpan(unsigned maxBytes) {
+    GDLObj* dl = __GDCurrentDL;
+    return dusk::native::features::on(dusk::native::features::Id::paintMemo) &&
+           (dusk::native::gx::paintMemoParts & dusk::native::gx::paintMemoLights) &&
+           !dusk_native_gd_bytewise && dl && dl->ptr <= dl->top &&
+           static_cast<u32>(dl->top - dl->ptr) >= maxBytes ? dl : NULL;
+}
+
+// Debug-only second pass. Compare the bytes actually placed in the selected
+// GD buffer and leave the original writer's result there.
+template <unsigned Capacity, class Writer>
+[[gnu::noinline]] bool verifyMaterialBytes(GDLObj* dl, u8* start, Writer original) {
+    u8 produced[Capacity];
+    const unsigned size = dl->ptr - start;
+    if (size > Capacity)
+        OSPanic(__FILE__, __LINE__, "J3D material field exceeded its reserved span");
+    std::memcpy(produced, start, size);
+    dl->ptr = start;
+    original();
+    return dl->ptr == start + size && std::memcmp(produced, start, size) == 0;
+}
+
+#endif
+
+void writeLightObjects(J3DLightObj* const lights[8], u32 count) {
+    for (u32 i = 0; i < count; ++i) {
+        if (lights[i] != NULL)
+            lights[i]->load(i);
+    }
+}
+
+#if defined(DUSK_TARGET_3DS)
+constexpr unsigned lightBytes = 0x48;
+// XF command addresses depend on the physical light slot. Its retained
+// payload owns values, independent of every actor, model and GD buffer.
+struct LightInput {
+    alignas(4) u8 bytes[sizeof(J3DLightInfo)];
+    bool valid;
+};
+LightInput lightInputs[8];
+// The four XF headers come from J3DLightObj::load. When only the values
+// change, replace their wire payloads without re-entering GD for each word.
+struct LightCommands {
+    u8 positionHeader[5], position[12];
+    u8 attenuationHeader[5], cosine[12], distance[12];
+    u8 colorHeader[5], color[4];
+    u8 directionHeader[5], direction[12];
+
+    static void storeVector(u8* out, const Vec& v) {
+        u32 words[3];
+        static_assert(sizeof(v) == sizeof(words));
+        std::memcpy(words, &v, sizeof(words));
+        for (unsigned i = 0; i < 3; ++i) {
+            u32 bits = __builtin_bswap32(words[i]);  // the native 3DS is little endian
+            std::memcpy(out + 4 * i, &bits, sizeof(bits));
+        }
+    }
+
+    void update(const J3DLightInfo& info) {
+        storeVector(position, info.mLightPosition);
+        storeVector(cosine, info.mCosAtten);
+        storeVector(distance, info.mDistAtten);
+        std::memcpy(color, &info.mColor, sizeof(color));
+        storeVector(direction, info.mLightDirection);
+    }
+};
+static_assert(sizeof(LightCommands) == lightBytes && sizeof(GXColor) == 4);
+alignas(4) LightCommands lightCommands[8];
+
+void copyLightRun(GDLObj* dl, unsigned first, unsigned end) {
+    if (first == end)
+        return;
+    const unsigned bytes = (end - first) * lightBytes;
+    const u8* in = reinterpret_cast<const u8*>(&lightCommands[first]);
+    u8* out = dl->ptr;
+    // The ARMv6K libc memcpy uses a byte loop for an unaligned destination.
+    // Fixed-size copies use word loads/stores at every GD byte offset.
+    for (unsigned i = 0; i < bytes / 16; ++i)
+        std::memcpy(out + 16 * i, in + 16 * i, 16);
+    static_assert(lightBytes % 8 == 0);
+    if (bytes & 8)
+        std::memcpy(out + bytes - 8, in + bytes - 8, 8);
+    dl->ptr += bytes;
+}
+
+#endif
+
+void loadLightObjects(J3DLightObj* const lights[8], u32 count) {
+#if defined(DUSK_TARGET_3DS)
+    using namespace dusk::native;
+    if (count > 8)
+        OSPanic(__FILE__, __LINE__, "J3D light count exceeds the eight XF slots");
+    GDLObj* dl = materialSpan(count * lightBytes);
+    if (dl) {
+        u8* start = dl->ptr;
+        unsigned run = 0;
+        unsigned used = 0;
+        unsigned encoded = 0;
+        for (unsigned slot = 0; slot < count; ++slot) {
+            const J3DLightObj* light = lights[slot];
+            if (!light) {
+                copyLightRun(dl, run, slot);
+                run = slot + 1;
+                continue;
+            }
+            ++used;
+            LightInput& input = lightInputs[slot];
+            LightCommands& commands = lightCommands[slot];
+            if (!input.valid) {
+                u8* scratch = dl->ptr;
+                light->load(slot);
+                if (dl->ptr - scratch != sizeof(commands))
+                    OSPanic(__FILE__, __LINE__, "J3D light command size changed");
+                std::memcpy(&commands, scratch, sizeof(commands));
+                dl->ptr = scratch;
+                input.valid = true;
+            } else if (std::memcmp(input.bytes, &light->mInfo, sizeof(input.bytes)) == 0) {
+                continue;
+            } else {
+                commands.update(light->mInfo);
+            }
+            std::memcpy(input.bytes, &light->mInfo, sizeof(input.bytes));
+            ++encoded;
+        }
+        copyLightRun(dl, run, count);
+        gx::lightMemoCounts.copied += used - encoded;
+        gx::lightMemoCounts.encoded += encoded;
+        if (gx::compiledListsVerifying()) {
+            gx::lightMemoCounts.verified += used;
+            if (!verifyMaterialBytes<8 * lightBytes>(dl, start, [&] { writeLightObjects(lights, count); }))
+                ++gx::lightMemoCounts.mismatches;
+        }
+        return;
+    }
+#endif
+    writeLightObjects(lights, count);
+}
+
+void writeTevColors(const J3DGXColorS10* colors, const J3DGXColor* konst) {
+    for (unsigned i = 0; i < 3; ++i)
+        loadTevColor(i, colors[i]);
+    for (unsigned i = 0; i < 4; ++i)
+        loadTevKColor(i, konst[i]);
+}
+
+#if defined(DUSK_TARGET_3DS)
+void writeBP(u8*& out, u32 reg) {
+    *out++ = GX_LOAD_BP_REG;
+    const u32 bigEndian = __builtin_bswap32(reg);
+    std::memcpy(out, &bigEndian, sizeof(bigEndian));
+    out += sizeof(bigEndian);
+}
+#endif
+
+void loadTevColors(const J3DGXColorS10 (&colors)[4], const J3DGXColor (&konst)[4]) {
+#if defined(DUSK_TARGET_3DS)
+    // The original S10 writer sends BG three times for each of its three
+    // registers; each of the four konst registers sends RA and BG once.
+    constexpr unsigned size = (3 * 4 + 4 * 2) * 5;
+    if (GDLObj* dl = materialSpan(size)) {
+        u8* start = dl->ptr;
+        u8* out = start;
+        for (unsigned i = 0; i < 3; ++i) {
+            const GXColorS10& c = colors[i];
+            const unsigned reg = 0xE2 + 2 * i;
+            const u32 bg = BP_TEV_COLOR_REG_BG(c.b & 0x7FF, c.g & 0x7FF, 0, reg + 1);
+            writeBP(out, BP_TEV_COLOR_REG_RA(c.r & 0x7FF, c.a & 0x7FF, 0, reg));
+            writeBP(out, bg);
+            writeBP(out, bg);
+            writeBP(out, bg);
+        }
+        for (unsigned i = 0; i < 4; ++i) {
+            const GXColor& c = konst[i];
+            const unsigned reg = 0xE0 + 2 * i;
+            writeBP(out, BP_TEV_COLOR_REG_RA(c.r, c.a, 1, reg));
+            writeBP(out, BP_TEV_COLOR_REG_BG(c.b, c.g, 1, reg + 1));
+        }
+        dl->ptr = out;
+        if (dusk::native::gx::compiledListsVerifying() &&
+            !verifyMaterialBytes<size>(dl, start, [&] { writeTevColors(colors, konst); }))
+            OSPanic(__FILE__, __LINE__, "J3D TEV register list differs from its inputs");
+        return;
+    }
+#endif
+    writeTevColors(colors, konst);
+}
 }
 
 void J3DColorBlockLightOff::initialize() {
@@ -339,11 +536,7 @@ void J3DColorBlockLightOn::load() {
     mColorChan[1].load();
     mColorChan[3].load();
 
-    for (u32 i = 0; i < 8; i++) {
-        if (mLight[i] != NULL) {
-            mLight[i]->load(i);
-        }
-    }
+    loadLightObjects(mLight, 8);
 }
 
 void J3DColorBlockLightOff::patch() {
@@ -400,11 +593,7 @@ void J3DColorBlockLightOn::patchLight() {
     mColorChan[1].load();
     mColorChan[3].load();
 
-    for (u32 i = 0; i < 8; i++) {
-        if (mLight[i] != NULL) {
-            mLight[i]->load(i);
-        }
-    }
+    loadLightObjects(mLight, 8);
 
     void* end = GDGetCurrPointer();
     DCStoreRange(start, (uintptr_t)end - (uintptr_t)start);
@@ -467,11 +656,7 @@ void J3DColorBlockLightOn::diffColorChan() {
 }
 
 void J3DColorBlockLightOn::diffLightObj(u32 lightObjNum) {
-    for (u32 i = 0; i < lightObjNum; i ++) {
-        if (mLight[i] != NULL) {
-            mLight[i]->load(i);
-        }
-    }
+    loadLightObjects(mLight, lightObjNum);
 }
 
 void J3DTexGenBlock4::load() {
@@ -625,12 +810,7 @@ void J3DTevBlock2::load() {
 
     mTevRegOffset = GDGetCurrOffset();
 
-    for (u32 i = 0; i < 3; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < 4; i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
     for (u32 i = 0; i < tevStageNum; i++) {
         mTevStage[i].load(i);
         mIndTevStage[i].load(i);
@@ -693,12 +873,7 @@ void J3DTevBlock4::load() {
 
     mTevRegOffset = GDGetCurrOffset();
 
-    for (u32 i = 0; i < 3; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < 4; i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
     for (u32 i = 0; i < tevStageNum; i++) {
         mTevStage[i].load(i);
         mIndTevStage[i].load(i);
@@ -761,12 +936,7 @@ void J3DTevBlock16::load() {
 
     mTevRegOffset = GDGetCurrOffset();
 
-    for (u32 i = 0; i < 3; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < 4; i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
     for (u32 i = 0; i < tevStageNum; i++) {
         mTevStage[i].load(i);
         mIndTevStage[i].load(i);
@@ -814,12 +984,7 @@ void J3DTevBlockPatched::patchTevReg() {
     GDSetCurrOffset(mTevRegOffset);
     void* start = GDGetCurrPointer();
 
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 
     void* end = GDGetCurrPointer();
     DCStoreRange(start, (uintptr_t)end - (uintptr_t)start);
@@ -930,12 +1095,7 @@ void J3DTevBlock2::patchTevReg() {
     GDSetCurrOffset(mTevRegOffset);
     void* start = GDGetCurrPointer();
 
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 
     void* end = GDGetCurrPointer();
     DCStoreRange(start, (uintptr_t)end - (uintptr_t)start);
@@ -998,12 +1158,7 @@ void J3DTevBlock4::patchTevReg() {
     GDSetCurrOffset(mTevRegOffset);
     void* start = GDGetCurrPointer();
 
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 
     void* end = GDGetCurrPointer();
     DCStoreRange(start, (uintptr_t)end - (uintptr_t)start);
@@ -1068,12 +1223,7 @@ void J3DTevBlock16::patchTevReg() {
     GDSetCurrOffset(mTevRegOffset);
     void* start = GDGetCurrPointer();
 
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 
     void* end = GDGetCurrPointer();
     DCStoreRange(start, (uintptr_t)end - (uintptr_t)start);
@@ -1166,12 +1316,7 @@ void J3DTevBlockPatched::diffTevStageIndirect() {
 }
 
 void J3DTevBlockPatched::diffTevReg() {
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 }
 
 void J3DTevBlockPatched::diffTexCoordScale() {
@@ -1220,12 +1365,7 @@ void J3DTevBlock2::diffTexNo() {
 }
 
 void J3DTevBlock2::diffTevReg() {
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 }
 
 void J3DTevBlock2::diffTevStage() {
@@ -1262,12 +1402,7 @@ void J3DTevBlock4::diffTexNo() {
 }
 
 void J3DTevBlock4::diffTevReg() {
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 }
 
 void J3DTevBlock4::diffTevStage() {
@@ -1306,12 +1441,7 @@ void J3DTevBlock16::diffTexNo() {
 }
 
 void J3DTevBlock16::diffTevReg() {
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevColor) - 1; i++) {
-        loadTevColor(i, mTevColor[i]);
-    }
-    for (u32 i = 0; i < ARRAY_SIZEU(mTevKColor); i++) {
-        loadTevKColor(i, mTevKColor[i]);
-    }
+    loadTevColors(mTevColor, mTevKColor);
 }
 
 void J3DTevBlock16::diffTevStage() {

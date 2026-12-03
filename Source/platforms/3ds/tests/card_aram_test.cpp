@@ -1,4 +1,5 @@
 #include <dolphin/card.h>
+#include "../runtime/tour_card.hpp"
 #include <dolphin/ar.h>
 #include <cassert>
 #include <cstdio>
@@ -163,6 +164,16 @@ int main(){
         assert(CARDClose(&saved)==CARD_RESULT_READY);assert(CARDUnmount(0)==CARD_RESULT_READY);
         CARDInit("GZ2E","01");assert(CARDMount(0,nullptr,nullptr)==CARD_RESULT_READY);
         assert(CARDCheck(0)==CARD_RESULT_READY&&!exists(pendingPath)&&containerBytes()==bytes);
+        // A tour can start while a real card is mounted. Its writes and format
+        // must not reuse the cached save or the real card's replacement paths.
+        dusk::native::useTourCard();
+        assert(CARDOpen(0,"gczelda2",&saved)==CARD_RESULT_NOFILE);
+        assert(CARDCreate(0,"gczelda2",0x6000,&saved)==CARD_RESULT_READY);
+        assert(CARDWrite(&saved,data.data(),data.size(),0x4000)==CARD_RESULT_READY);
+        assert(CARDClose(&saved)==CARD_RESULT_READY);
+        assert(CARDFormat(0)==CARD_RESULT_READY);
+        assert(exists("sdmc:/3ds/dusklight/tour-card/native-card0.formatted"));
+        assert(containerBytes()==bytes);
         assert(CARDUnmount(0)==CARD_RESULT_READY);
         assert(std::remove(containerPath)==0);
     }

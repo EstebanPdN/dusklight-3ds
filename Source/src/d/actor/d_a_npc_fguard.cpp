@@ -1,5 +1,8 @@
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "d/actor/d_a_npc_fguard.h"
 
 int daNpcFgd_c::createHeap() {
@@ -158,6 +161,10 @@ void daNpcFgd_c::setCollision() {
 }
 
 int daNpcFgd_c::execute() {
+#if defined(DUSK_TARGET_3DS)
+    if (!mFlag) mNativeArrivalTicks = 0;
+    else if (mNativeArrivalTicks < dNativeLod::walkerArrivalTicks) ++mNativeArrivalTicks;
+#endif
     mAcchCir.SetWallH(Cd2_HIO_chkWallH(m_type));
     mAcchCir.SetWallR(Cd2_HIO_chkWallR(m_type));
 
@@ -185,6 +192,10 @@ int daNpcFgd_c::draw() {
         return 1;
     }
 
+#if defined(DUSK_TARGET_3DS)
+    const dNativeLod::ScopedActorOpacity arrivalFade(dNativeLod::actorTransitionEnabled(this) ?
+        dNativeLod::risingOpacity(mNativeArrivalTicks, 0, dNativeLod::walkerArrivalTicks) : 255);
+#endif
     drawNpc();
     drawObj(mObjNum, field_0xac8, Cd2_HIO_objScale(m_type));
     drawShadow(40.0f);

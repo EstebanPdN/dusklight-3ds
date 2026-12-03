@@ -13,6 +13,13 @@ struct ResFONT;
 struct ResTIMG;
 struct ResTLUT;
 
+#if defined(DUSK_TARGET_3DS)
+// J2D material memo with live colours (J2DMaterial.cpp, features::Id::
+// liveColours): while set, the colour and TEV blocks' setGX leave out their
+// material, TEV and konst colour writes, which the caller then issues itself.
+extern bool j2dNativeColoursApart;
+#endif
+
 /**
  * @ingroup jsystem-j2d
  * 
@@ -1029,6 +1036,10 @@ public:
     void getTexMtx(u32, J2DTexMtx&);
 
     u32 getTexGenNum() const { return mTexGenNum; }
+#if defined(DUSK_TARGET_3DS)
+    // Retained 2D screens: the matrix object itself, for the fingerprint.
+    const J2DTexMtx* nativeTexMtx(u32 i) const { return i < 8 ? mTexMtx[i] : NULL; }
+#endif
     void setTexGenNum(u32 num) { mTexGenNum = num; }
     void setTexCoord(u32 i, J2DTexCoord coord) {
         J3D_PANIC(101, i < 8, "Error : range over.");

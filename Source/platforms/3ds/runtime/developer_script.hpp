@@ -8,11 +8,11 @@ namespace gx {struct TargetExtent;}
 struct FramebufferDepthQuery;
 // Private development automation, read once from the SD card like
 // boot-stage.txt. Absent files keep ordinary input, presentation and exit.
-//   input-script.txt   FIRST LAST BUTTONS [CIRCLE_X CIRCLE_Y]  (frames inclusive)
+//   input-script.txt   FIRST LAST BUTTONS [CIRCLE_X CIRCLE_Y [CSTICK_X CSTICK_Y]]  (frames inclusive)
 //   capture-frames.txt frame numbers whose main framebuffer is written to captures/
 //   dump-frames.txt    frame numbers whose game arena is written to dumps/
 //   exit-frame.txt     frame number after which the game loop ends cleanly
-struct ScriptedInput {std::uint64_t first{},last{};std::uint32_t keys{};bool circle{};std::int16_t x{},y{};};
+struct ScriptedInput {std::uint64_t first{},last{};std::uint32_t keys{};bool circle{},cstick{};std::int16_t x{},y{},cx{},cy{};};
 bool parseInputScriptLine(std::string_view line,ScriptedInput& out);
 void loadDeveloperScripts();
 // True for developer runs (any script file, a profiling switch, or an explicit
@@ -24,6 +24,8 @@ void runDeveloperCalibration();
 void setDeveloperFrame(std::uint64_t frame);
 void setDeveloperDumpRegion(const void* data,std::size_t bytes);
 void applyScriptedInput(std::uint32_t& keys,std::int16_t& circleX,std::int16_t& circleY);
+// The C-stick of the same lines (a camera turn at fixed picture numbers).
+void applyScriptedCstick(std::int16_t& cstickX,std::int16_t& cstickY);
 bool developerCaptureRequested(std::uint64_t frame);
 bool developerDumpRequested(std::uint64_t frame);
 // Optional private depth-order evidence; absent frame list performs no readback.

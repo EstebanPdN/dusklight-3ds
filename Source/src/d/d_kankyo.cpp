@@ -1,4 +1,5 @@
 #include "d/dolzel.h" // IWYU pragma: keep
+#include "d/d_tick_profile.h"
 #include "d/d_native_lod.h"
 
 #include "d/d_kankyo.h"
@@ -3672,6 +3673,7 @@ void dScnKy_env_light_c::settingTevStruct_plightcol_plus(cXyz* pos_p, dKy_tevstr
 }
 
 void dScnKy_env_light_c::settingTevStruct(int tevstrType, cXyz* pos_p, dKy_tevstr_c* tevstr_p) {
+    DUSK_TICK_PROFILE(tick_profile, "draw.tevstr");
     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
 
@@ -11399,6 +11401,17 @@ void dKy_bg_MAxx_proc(void* bg_model_p) {
                                 spA0.g = g_env_light.bg_amb_col[2].g;
                                 spA0.b = g_env_light.bg_amb_col[2].b;
                                 spA0.a = g_env_light.bg_amb_col[2].a;
+#if defined(DUSK_TARGET_3DS)
+                                // At 400x240 the crosswise glints in the thawed Zora pool
+                                // form high-contrast bands. Keep their motion and coverage
+                                // while attenuating only this additive contribution.
+                                if (!strcmp(mat_name, "ce_MA03_TakiKasan_v_x") &&
+                                    !strcmp(dComIfGp_getStartStageName(), "F_SP113")) {
+                                    spA0.r /= 2;
+                                    spA0.g /= 2;
+                                    spA0.b /= 2;
+                                }
+#endif
 
                                 sp40.a = g_env_light.bg_amb_col[1].a;
                                 sp40.r = 0;

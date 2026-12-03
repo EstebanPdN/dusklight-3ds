@@ -1,4 +1,6 @@
 #include "../runtime/gx_stream.hpp"
+#include "../runtime/gx_compact_cache.hpp"
+#include "../runtime/gx_state.hpp"
 #include <dolphin/os.h>
 #include <array>
 #include <cassert>
@@ -9,6 +11,8 @@
 #include <stdexcept>
 #include <vector>
 using namespace dusk::native::gx;
+thread_local StaticGeometryHint dusk::native::gx::staticGeometryHint{};
+void dusk::native::gx::setStateResetObserver(void (*)()){}
 extern "C" void OSPanic(const char*,int,const char* message,...){
     char text[256];va_list args;va_start(args,message);std::vsnprintf(text,sizeof(text),message,args);va_end(args);
     throw std::runtime_error(text);

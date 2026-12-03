@@ -6,6 +6,14 @@
 #include "d/dolzel_rel.h" // IWYU pragma: keep
 
 #include "d/actor/d_a_midna.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#endif
+#if defined(DUSK_TARGET_3DS)
+#define MIDNA_HOT(tag, call) { const unsigned long long t0 = dNativeLogic::hotClock(); call; dNativeLogic::noteHot(tag, 0, dNativeLogic::hotClock() - t0); }
+#else
+#define MIDNA_HOT(tag, call) call;
+#endif
 #include "JSystem/J3DGraphLoader/J3DAnmLoader.h"
 #include "d/d_meter2_info.h"
 #include "d/actor/d_a_alink.h"
@@ -1161,7 +1169,13 @@ void daMidna_c::setBodyPartMatrix() {
 
     if (checkStateFlg0(FLG0_UNK_10)) {
         mpDemoFCBlendBmd->setBaseTRMtx(mpShadowModel->getAnmMtx(JNT_HEAD));
-        mpDemoFCBlendBmd->calc();
+#if defined(DUSK_TARGET_3DS)
+        if (dNativeLogic::config().drawCalc == dNativeLogic::On) {
+            mNativeFaceCalcPending = true;
+            dNativeLogic::census.faceDeferred++;
+        } else
+#endif
+        MIDNA_HOT("midna.calc.DemoFCBlend", mpDemoFCBlendBmd->calc());
 
         mpDemoFCTongueBmd->setBaseTRMtx(mpShadowModel->getAnmMtx(JNT_HEAD));
         if (mpDemoFCTmpBck != NULL) {
@@ -3422,8 +3436,56 @@ int daMidna_c::execute() {
 }
 
 static int daMidna_Execute(daMidna_c* i_this) {
+#if defined(DUSK_TARGET_3DS)
+    const unsigned long long hot_start = dNativeLogic::hotClock();
+    const int ret = i_this->execute();
+    dNativeLogic::noteHot("midna.all", 0, dNativeLogic::hotClock() - hot_start);
+    return ret;
+#else
     return i_this->execute();
+#endif
 }
+
+#if defined(DUSK_TARGET_3DS)
+namespace {
+// FNV-1a over the face's current vertices, normals and joint matrices.
+u64 nativeFaceHash(J3DModel* model) {
+    u64 h = 1469598103934665603ull;
+    auto mix = [&h](const void* data, u32 size) {
+        const u8* p = static_cast<const u8*>(data);
+        for (u32 i = 0; i < size; i++) {
+            h = (h ^ p[i]) * 1099511628211ull;
+        }
+    };
+    J3DVertexBuffer* buffer = model->getVertexBuffer();
+    if (buffer->getVtxPosArrayPointer(0) != NULL) {
+        mix(buffer->getVtxPosArrayPointer(0), buffer->getVertexData()->getVtxNum() * sizeof(Vec));
+    }
+    if (buffer->getVtxNrmArrayPointer(0) != NULL) {
+        mix(buffer->getVtxNrmArrayPointer(0), buffer->getVertexData()->getNrmNum() * sizeof(Vec));
+    }
+    for (u16 i = 0; i < model->getModelData()->getJointNum(); i++) {
+        mix(model->getAnmMtx(i), sizeof(Mtx));
+    }
+    return h;
+}
+}  // namespace
+
+// logic.txt drawcalc: the face calc the execute left, made just before the
+// face is entered (verify: made again beside the execute's and compared).
+void daMidna_c::nativeFaceCalcForDraw() {
+    if (mNativeFaceCalcPending) {
+        mNativeFaceCalcPending = false;
+        MIDNA_HOT("midna.calc.DemoFCBlend", mpDemoFCBlendBmd->calc());
+        dNativeLogic::census.faceMadeInDraw++;
+    } else if (dNativeLogic::config().drawCalc == dNativeLogic::Verify) {
+        const u64 before = nativeFaceHash(mpDemoFCBlendBmd);
+        mpDemoFCBlendBmd->calc();
+        dNativeLogic::census.faceChecks++;
+        dNativeLogic::census.faceMismatches += nativeFaceHash(mpDemoFCBlendBmd) != before;
+    }
+}
+#endif
 
 int daMidna_c::draw() {
     daAlink_c* link = daAlink_getAlinkActorClass();
@@ -3574,6 +3636,9 @@ int daMidna_c::draw() {
     }
 
     if (checkStateFlg0(FLG0_UNK_10)) {
+#if defined(DUSK_TARGET_3DS)
+        nativeFaceCalcForDraw();
+#endif
         g_env_light.setLightTevColorType_MAJI(mpDemoFCBlendBmd, &tevStr);
         if (mpDemoFCBlendBrk != NULL) {
             mpDemoFCBlendBmd->getModelData()->entryTevRegAnimator(mpDemoFCBlendBrk);

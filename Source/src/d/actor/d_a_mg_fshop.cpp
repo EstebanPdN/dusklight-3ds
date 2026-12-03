@@ -329,6 +329,14 @@ static int daFshop_Draw(fshop_class* i_this) {
         f32 fVar4 = i_this->mLure[i].field_0x00.x - camera->view.lookat.eye.x;
         f32 fVar5 = i_this->mLure[i].field_0x00.z - camera->view.lookat.eye.z;
         if (SQUARE(fVar4) + SQUARE(fVar5) > KREG_F(11) + 1200.0f) {
+#if defined(DUSK_TARGET_3DS)
+            // A lure outside the view draws nothing: leave its model and hooks
+            // out of the lists (48 models on the wall, ~2 ms of draw method and
+            // a J3D packet each in the painter).
+            if (mDoLib_clipper::clip(j3dSys.getViewMtx(), i_this->mLure[i].field_0x00, 60.0f)) {
+                continue;
+            }
+#endif
             g_env_light.setLightTevColorType_MAJI(i_this->mLure[i].model, &actor->tevStr);
             mDoExt_modelUpdateDL(i_this->mLure[i].model);
 
@@ -1086,12 +1094,46 @@ static int daFshop_Execute(fshop_class* i_this) {
 
         fs_weed_s* pWeed = i_this->mWeed;
         cXyz* local_148;
+#if defined(DUSK_TARGET_3DS)
+        // The 60 weeds each searched every process for a moving fish. The
+        // fish are listed once per tick in the search's own order, and each
+        // weed asks s_fish_sub of them in that order: the same first answer.
+        // Nothing in the loop creates or deletes a process.
+        struct FishList {
+            void* fish[64];
+            int count;
+            bool full;
+        } fishList = {};
+        fpcM_Search(
+            [](void* i_actor, void* i_data) -> void* {
+                FishList* list = (FishList*)i_data;
+                if (fopAcM_IsActor(i_actor) && fopAcM_GetName(i_actor) == fpcNm_MG_FISH_e) {
+                    if (list->count < 64) {
+                        list->fish[list->count++] = i_actor;
+                    } else {
+                        list->full = true;
+                    }
+                }
+                return NULL;
+            },
+            &fishList);
+#endif
         for (int i = 0; i < 60; i++, pWeed++) {
             weed_control(i_this, pWeed);
             local_148 = i_this->field_0x3f88.getPos(i);
             for (int local_150 = 0; local_150 < 15; local_150++, local_148++) {
                 *local_148 = pWeed->field_0x00[local_150];
             }
+#if defined(DUSK_TARGET_3DS)
+            if (!fishList.full) {
+                for (int k = 0; k < fishList.count; k++) {
+                    if (s_fish_sub(fishList.fish[k], pWeed) != NULL) {
+                        break;
+                    }
+                }
+                continue;
+            }
+#endif
             fpcM_Search(s_fish_sub, pWeed);
         }
 

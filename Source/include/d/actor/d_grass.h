@@ -31,7 +31,12 @@ public:
     /* 0x03 */ u8 m_tableNo;
     /* 0x04 */ u8 m_itemBitNo;
     /* 0x05 */ u8 field_0x05;
+#if defined(DUSK_TARGET_3DS)
+    /* 0x06 */ u8 mDrawOpacity;
+    /* 0x07 */ u8 mPadding;
+#else
     /* 0x06 */ u8 field_0x06[0x08 - 0x06];
+#endif
     /* 0x08 */ s16 m_addCol;
     /* 0x0C */ cXyz m_pos;
     /* 0x18 */ Mtx m_modelMtx;

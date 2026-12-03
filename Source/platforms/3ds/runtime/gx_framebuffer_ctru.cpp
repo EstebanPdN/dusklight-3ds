@@ -1,4 +1,5 @@
 #include "gx_framebuffer.hpp"
+#include "gx_front.hpp"
 #include "alpha_interval_target.hpp"
 #include "bootstrap.hpp"
 #include "../gx_pica.hpp"
@@ -71,7 +72,21 @@ bool retainedGenerationMatches(FramebufferHandle handle){
     return retainedTargetGeneration?(r&&r->generation==retainedTargetGeneration):!alphaIntervalTargets.enabled;
 }
 }
+namespace {
+void commitVideoModeWritten(unsigned width,unsigned height,bool black){
+    if(!configureMainFramebuffer(width,height))fatal("Native VI mode commit failed");
+    requestedBlack=black;
+}
+}
 bool platformCommitVideoMode(unsigned width,unsigned height,bool black){
+    // The second painter (gx_front.hpp): JUTVideo commits the mode at the end
+    // of every draw phase (mDoGph_AfterOfDraw -> VIFlush), while the front
+    // thread may still own the front end: the commit is written behind its
+    // calls (its failure ends the program there, as VIFlush's would here); the
+    // picture's close reads requestedBlack after taking the front end back.
+    if(dusk::native::front::gameSide&&dusk::native::front::front().owns()&&
+       dusk::native::front::defer<&commitVideoModeWritten>(width,height,black))return true;
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);
     if(!configureMainFramebuffer(width,height))return false;
     requestedBlack=black;return true;
 }
@@ -225,6 +240,23 @@ bool platformReadFramebufferColor(FramebufferHandle handle,std::span<const std::
         }
     }
     out={static_cast<const std::byte*>(readback),size};return true;
+}
+void configureFramebufferReadbackFromSd(){
+    readbackModeNow();
+}
+bool platformReadFramebufferColorView(FramebufferHandle handle,std::span<const std::byte>& out){
+    out={};
+    if(readbackModeNow()!=0||!alphaIntervalCopySafe()||!handle||!trackedTarget(handle)||
+       platformCompleteGpu(500000000)!=GpuCompletion::complete||!alphaIntervalCopySafe()||!trackedTarget(handle))return false;
+    const auto extent=gx::currentTargetExtent;
+    const auto& fb=*abi::frameBuf(handle);
+    if(!extent.valid()||abi::colorFormat(&fb)!=GPU_RB_RGBA8||abi::isBlock32(&fb)||(fb.width&7)||(fb.height&7)||
+       fb.width!=extent.pixelHeight||fb.height!=extent.pixelWidth)return false;
+    const std::size_t size=std::size_t(fb.width)*fb.height*4;
+    if(size>4*1024*1024||!inVram(fb.colorBuf,size))return false;
+    invalidateVram(fb.colorBuf,size);
+    out={static_cast<const std::byte*>(fb.colorBuf),size};
+    return true;
 }
 bool platformReadFramebufferDepthImage(FramebufferHandle handle,std::span<const std::byte>& out){
     out={};

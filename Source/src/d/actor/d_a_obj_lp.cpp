@@ -11,8 +11,13 @@
 #include "d/d_com_inf_game.h"
 #include "d/actor/d_a_player.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "Z2AudioLib/Z2Instances.h"
 #include <cstring>
+
+static constexpr float padRange = 5000.f;
 
 static int daObj_Lp_Draw(obj_lp_class* i_this) {
     fopAc_ac_c* a_this = (fopAc_ac_c*)&i_this->mActor;
@@ -26,8 +31,29 @@ static int daObj_Lp_Draw(obj_lp_class* i_this) {
     };
 
     J3DGXColorS10 color;
+#if defined(DUSK_TARGET_3DS)
+    const bool fade = dNativeLod::actorTransitionEnabled(a_this);
+    const cXyz& eye = dComIfGp_getCamera(0)->view.lookat.eye;
+    unsigned stemGroupOpacity = 255;
+#endif
 
     for (int i = 0; i < i_this->field_0xad98; i++, mWdSs++) {
+#if defined(DUSK_TARGET_3DS)
+        unsigned opacity = 255;
+        if (fade) {
+            opacity = mWdSs->field_0x4f ? 0u : std::min<unsigned>(mWdSs->mpModel->mNativeFade + 16u,
+                unsigned(255.f * dNativeLod::fadeRamp(mWdSs->field_0x10.absXZ(eye), padRange,
+                                                       dNativeLod::config().actorFade) + .5f));
+            if (mWdSs->field_0x4f) mWdSs->mpModel->mNativeFade = 0;
+        }
+        dNativeLod::ScopedActorOpacity scope(opacity);
+        if (i == 0) stemGroupOpacity = dNativeLod::drawOwnerFade;
+        if (i_this->field_0xadb1 && !i_this->field_0xadb2) {
+            f32* width = i_this->field_0xad7c.getSize(i);
+            const float scale = std::min<unsigned>(stemGroupOpacity, dNativeLod::drawOwnerFade) / 255.f;
+            width[0] = width[1] = width[2] = 1.3f * scale;
+        }
+#endif
         if (mWdSs->field_0x4e && !mWdSs->field_0x4f) {
             if (g_env_light.fishing_hole_season == 1) {
                 color.r = 6;
@@ -249,7 +275,7 @@ static int daObj_Lp_Execute(obj_lp_class* i_this) {
             f32 fVar1 = WdSs->field_0x10.x - camera->view.lookat.eye.x;
             f32 fVar2 = WdSs->field_0x10.z - camera->view.lookat.eye.z;
             fVar1 = JMAFastSqrt(fVar1 * fVar1 + fVar2 * fVar2);
-            if (fVar1 < 5000.0f) {
+            if (fVar1 < padRange) {
                 WdSs->field_0x4f = 0;
             } else {
                 WdSs->field_0x4f = 1;
@@ -328,6 +354,9 @@ static int useHeapInit(fopAc_ac_c* a_this) {
         if (i_this->mWdSs[i].mpModel == NULL) {
             return 0;
         }
+#if defined(DUSK_TARGET_3DS)
+        i_this->mWdSs[i].mpModel->mNativeFade = 0;
+#endif
     }
 
     if (i_this->field_0xadb1) {

@@ -8,6 +8,10 @@
 #include "d/actor/d_a_disappear.h"
 #include "d/d_com_inf_game.h"
 #include "f_pc/f_pc_name.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../../platforms/3ds/runtime/tour_load_cost.hpp"
+#include "../../../platforms/3ds/runtime/gx_profile.hpp"
+#endif
 
 static int daDisappear_Draw(disappear_class* i_this) {
     return 1;
@@ -68,33 +72,12 @@ static void ghost_disappear(disappear_class* i_this, f32 i_scale) {
     }
 }
 
-static void set_disappear(disappear_class* i_this, f32 i_scale) {
-    static u16 da_name[] = {0x0108, 0x0109, 0x010A, 0x010B, 0x010C, 0x0154, 0x0155};
-
-    dKy_Sound_set(i_this->current.pos, 120, fopAcM_GetID(i_this), 10);
-
-    fpcM_Search(s_ks_sub, i_this);
-
-    if (i_this->field_0x567 == 3) {
-        fopAcM_seStart(i_this, JA_SE_CM_MONS_EXPLODE, 0);
-        ghost_disappear(i_this, i_scale);
-    } else if (i_this->field_0x567 >= 1) {
-        fopAcM_seStart(i_this, Z2SE_DARK_VANISH, 0);
-        yami_disappear(i_this, i_scale * 1.666f);
-    } else {
-        fopAcM_seStart(i_this, JA_SE_CM_MONS_EXPLODE, 0);
-
-        cXyz scale;
-        scale.set(i_scale, i_scale, i_scale);
-
-        i_this->mDeleteTimer = 58;
-        for (int i = 0; i < 7; i++) {
-            dComIfGp_particle_set(da_name[i], &i_this->current.pos, NULL, &scale);
-        }
-    }
-}
-
 static int daDisappear_Create(fopAc_ac_c* i_this) {
+#if defined(DUSK_TARGET_3DS)
+    using namespace dusk::native;
+    const auto now = [] { return measureDisappearCost ? gxProfileTick() : 0; };
+    const auto start = now();
+#endif
     fopAcM_ct(i_this, disappear_class);
     disappear_class* this_ = (disappear_class*)i_this;
 
@@ -112,7 +95,45 @@ static int daDisappear_Create(fopAc_ac_c* i_this) {
         fopAcM_createItemFromEnemyID(enemy_id, &this_->current.pos, -1, -1, NULL, NULL, NULL, NULL);
     }
 
-    set_disappear(this_, particle_scale);
+    static u16 da_name[] = {0x0108, 0x0109, 0x010A, 0x010B, 0x010C, 0x0154, 0x0155};
+
+#if defined(DUSK_TARGET_3DS)
+    const auto afterDrop = now();
+#endif
+    dKy_Sound_set(this_->current.pos, 120, fopAcM_GetID(this_), 10);
+
+    fpcM_Search(s_ks_sub, this_);
+
+#if defined(DUSK_TARGET_3DS)
+    const auto afterSearch = now();
+#endif
+    const bool dark = this_->field_0x567 >= 1 && this_->field_0x567 != 3;
+    fopAcM_seStart(this_, dark ? Z2SE_DARK_VANISH : JA_SE_CM_MONS_EXPLODE, 0);
+#if defined(DUSK_TARGET_3DS)
+    const auto afterSound = now();
+#endif
+    if (this_->field_0x567 == 3) {
+        ghost_disappear(this_, particle_scale);
+    } else if (this_->field_0x567 >= 1) {
+        yami_disappear(this_, particle_scale * 1.666f);
+    } else {
+        cXyz scale;
+        scale.set(particle_scale, particle_scale, particle_scale);
+
+        this_->mDeleteTimer = 58;
+        for (int i = 0; i < 7; i++) {
+            dComIfGp_particle_set(da_name[i], &this_->current.pos, NULL, &scale);
+        }
+    }
+#if defined(DUSK_TARGET_3DS)
+    if (start) {
+        const auto end = now();
+        if (end - start > frameDisappearCost.total) {
+            frameDisappearCost = {end - start, afterDrop - start, afterSearch - afterDrop,
+                                  afterSound - afterSearch, end - afterSound, fopAcM_GetParam(this_)};
+        }
+    }
+#endif
     return cPhs_COMPLEATE_e;
 }
 

@@ -1,0 +1,164 @@
+#include "memory_peaks.hpp"
+
+#include "../gx_geometry_pica.hpp"
+#include "../gx_texture_pica.hpp"
+#include "font_pages.hpp"
+#include "gx_compact_cache.hpp"
+#include "gx_copy_images.hpp"
+#include "gx_framebuffer.hpp"
+#include "gx_state.hpp"
+#include "texture_resources.hpp"
+#include "JSystem/JKernel/JKRExpHeap.h"
+#include "JSystem/JKernel/JKRHeap.h"
+#include "m_Do/m_Do_ext.h"
+#include <3ds.h>
+#include <dolphin/os.h>
+#include <malloc.h>
+#include <unistd.h>
+
+extern "C" {
+extern char* fake_heap_start; // libctru: the libc heap, after the main stack it carves from the start
+extern char* fake_heap_end;
+extern u32 __ctru_heap_size, __ctru_linear_heap_size, __stacksize__;
+extern unsigned long __malloc_max_sbrked_mem; // newlib: the most the heap ever claimed
+extern u8 __start__[], __end__[];
+}
+
+namespace dusk::native::memory_peaks {
+namespace {
+struct Watched {
+    const char* name;
+    JKRHeap* (*heap)();
+    bool leaf; // its pages are its own: "system" and "root" hold the other heaps
+    Lowest free, largest;
+};
+// The game's heaps inside its arena (memory_budget.hpp). The own free bytes
+// of "system" and "root" are what was never given to a child heap.
+Watched watched[] = {
+    {"zelda", +[]() -> JKRHeap* { return mDoExt_getZeldaHeap(); }, true, {}, {}},
+    {"game", +[]() -> JKRHeap* { return mDoExt_getGameHeap(); }, true, {}, {}},
+    {"archive", +[]() -> JKRHeap* { return mDoExt_getArchiveHeap(); }, true, {}, {}},
+    {"j2d", +[]() -> JKRHeap* { return mDoExt_getJ2dHeap(); }, true, {}, {}},
+    {"command", +[]() -> JKRHeap* { return mDoExt_getCommandHeap(); }, false, {}, {}},
+    {"system", +[]() -> JKRHeap* { return JKRHeap::getSystemHeap(); }, false, {}, {}},
+    {"root", +[]() -> JKRHeap* { return JKRHeap::getRootHeap(); }, false, {}, {}},
+};
+Lowest linearFree, vramFree;
+Highest textures, geometry, copies, offscreen, fontPages, textureResources, textureObjects, staticGeometry;
+bool eachPicture;
+unsigned samples;
+
+void read(Watched& entry, JKRHeap* heap) {
+    entry.free.note(std::uint32_t(heap->getTotalFreeSize()));
+    entry.largest.note(std::uint32_t(heap->getFreeSize()));
+}
+// The arena comes from fresh pages (zeros) and JKernel fills nothing in this
+// build, so a page that is still all zeros was never used by anything, the
+// take-everything-then-give-back heaps of actor creation included: the size
+// less this is the most the heap ever held, to the page. `run`: the longest
+// stretch of such pages (what could leave the heap without moving a block).
+struct Untouched { std::uint32_t bytes, run; };
+Untouched untouched(JKRHeap* heap) {
+    constexpr std::uintptr_t page = 4096;
+    const auto begin = (reinterpret_cast<std::uintptr_t>(heap->getStartAddr()) + page - 1) & ~(page - 1);
+    const auto end = reinterpret_cast<std::uintptr_t>(heap->getEndAddr()) & ~(page - 1);
+    std::uint32_t pages = 0, run = 0, longest = 0;
+    for (auto at = begin; at < end; at += page) {
+        const auto* word = reinterpret_cast<const std::uint32_t*>(at);
+        const auto* const last = word + page / sizeof(*word);
+        while (word < last && !*word) ++word;
+        if (word == last) { ++pages; if (++run > longest) longest = run; }
+        else run = 0;
+    }
+    return {std::uint32_t(pages * page), std::uint32_t(longest * page)};
+}
+std::uint32_t libcBytes() { return std::uint32_t(fake_heap_end - fake_heap_start); }
+// The main thread's stack is the first __stacksize__ bytes of the libc heap
+// (libctru moves it there before main); it starts as zeros and grows down.
+std::uint32_t stackDeepest() {
+    const auto* bottom = reinterpret_cast<const std::uint32_t*>(fake_heap_start - __stacksize__);
+    const auto* top = reinterpret_cast<const std::uint32_t*>(fake_heap_start);
+    const auto* word = bottom;
+    while (word < top && !*word) ++word;
+    return std::uint32_t(reinterpret_cast<const char*>(top) - reinterpret_cast<const char*>(word));
+}
+}
+
+void setEveryPicture(bool on) { eachPicture = on; }
+bool everyPicture() { return eachPicture; }
+
+void sample() {
+    ++samples;
+    linearFree.note(linearSpaceFree());
+    vramFree.note(vramSpaceFree());
+    for (auto& entry : watched)
+        if (auto* heap = entry.heap()) read(entry, heap);
+    textures.note(std::uint32_t(gxTextureBytes()));
+    geometry.note(std::uint32_t(gxGeometryBytes()));
+    copies.note(std::uint32_t(copyImageBytes()));
+    offscreen.note(std::uint32_t(offscreenFramebufferBytes()));
+    fontPages.note(std::uint32_t(fontPageBytes()));
+    textureResources.note(std::uint32_t(textureResourceBytes()));
+    unsigned used = 0, capacity = 0;
+    gx::textureObjectUsage(used, capacity);
+    textureObjects.note(used);
+    if (const auto* cache = gx::staticCompactCache()) staticGeometry.note(std::uint32_t(cache->bytesUsed()));
+}
+
+void write(std::FILE* file) {
+    sample();
+    using ul = unsigned long;
+    const auto region = ul(osGetMemRegionSize(MEMREGION_APPLICATION)), used = ul(osGetMemRegionUsed(MEMREGION_APPLICATION));
+    // The packager's rule (Tools/3ds/memory_budget.py): 256 KiB of the region stay free.
+    constexpr ul reserve = 256 * 1024;
+    std::fprintf(file, "[memory peaks]\npeaks_read=%s (%u samples)\n"
+        "region_bytes=%lu\nregion_used=%lu\nregion_free=%lu\nimage_bytes=%lu\nimage_room_keeping_256k=%lu\n",
+        eachPicture ? "every picture (SD switch memory-peaks.txt)" : "every 30 pictures",
+        samples, region, used, region - used, ul(__end__ - __start__), region - used > reserve ? region - used - reserve : 0ul);
+    const auto heap = mallinfo();
+    const auto claimedPeak = ul(__malloc_max_sbrked_mem);
+    std::fprintf(file, "libc_heap_bytes=%lu\nlibc_claimed_peak=%lu\nlibc_never_claimed=%lu\nlibc_claimed_now=%lu\n"
+        "libc_in_use_now=%lu\nlibc_free_chunks_now=%lu\nmain_stack_bytes=%lu\nmain_stack_deepest=%lu\n",
+        ul(libcBytes()), claimedPeak, ul(libcBytes()) - claimedPeak, ul(heap.arena), ul(heap.uordblks), ul(heap.fordblks),
+        ul(__stacksize__), ul(stackDeepest()));
+    std::fprintf(file, "linear_heap_bytes=%lu\nlinear_free_lowest=%lu\nlinear_free_now=%lu\nvram_free_lowest=%lu\n",
+        ul(__ctru_linear_heap_size), ul(linearFree.value()), ul(linearSpaceFree()), ul(vramFree.value()));
+    for (auto& entry : watched)
+        if (auto* live = entry.heap()) {
+            std::fprintf(file, "lowest_heap_%s=size %lu free %lu block %lu (now free %lu block %lu)", entry.name,
+                ul(live->getHeapSize()), ul(entry.free.value()), ul(entry.largest.value()), ul(live->getTotalFreeSize()),
+                ul(live->getFreeSize()));
+            if (entry.leaf) {
+                const auto never = untouched(live);
+                std::fprintf(file, " never_written %lu longest_run %lu", ul(never.bytes), ul(never.run));
+            }
+            std::fputc('\n', file);
+        }
+    unsigned objects = 0, objectCapacity = 0;
+    gx::textureObjectUsage(objects, objectCapacity);
+    const auto* cache = gx::staticCompactCache();
+    std::fprintf(file, "texture_cache_peak=%lu\ngeometry_peak=%lu\ncopy_images_peak=%lu\noffscreen_peak=%lu\n"
+        "font_pages_peak=%lu\ntexture_resources_peak=%lu\ntexture_objects_peak=%lu of %u\nstatic_geometry_peak=%lu of %lu\n",
+        ul(textures.highest), ul(geometry.highest), ul(copies.highest), ul(offscreen.highest), ul(fontPages.highest),
+        ul(textureResources.highest), ul(textureObjects.highest), objectCapacity, ul(staticGeometry.highest),
+        ul(cache ? cache->capacity() : 0));
+}
+
+void log() {
+    using ul = unsigned long;
+    const auto find = [](const char* name) -> Watched& {
+        for (auto& entry : watched)
+            if (!__builtin_strcmp(entry.name, name)) return entry;
+        return watched[0];
+    };
+    const auto& zelda = find("zelda");
+    const auto& game = find("game");
+    const auto& archive = find("archive");
+    OSReport("Native memory peaks: libc claimed %lu of %lu; lowest free: linear %lu, zelda %lu (block %lu), game %lu (block %lu), "
+             "archive %lu (block %lu); region free %lu; %s\n",
+        ul(__malloc_max_sbrked_mem), ul(libcBytes()), ul(linearFree.value()), ul(zelda.free.value()), ul(zelda.largest.value()),
+        ul(game.free.value()), ul(game.largest.value()), ul(archive.free.value()), ul(archive.largest.value()),
+        ul(osGetMemRegionSize(MEMREGION_APPLICATION) - osGetMemRegionUsed(MEMREGION_APPLICATION)),
+        eachPicture ? "read every picture" : "read every 30 pictures");
+}
+}

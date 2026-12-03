@@ -23,6 +23,15 @@ public:
 
     virtual void Insect_Release() { field_0x56c = 1; }
     bool ChkGetDemo() { return m_mode > 0; }
+    bool needsParticleDepth(u8 location) {
+#if defined(DUSK_TARGET_3DS)
+        // The display behavior in Agitha's house draws the insect without
+        // its outdoor sparkle. Capture and release keep their depth tests.
+        return location != LOC_AGITHA || ChkGetDemo();
+#else
+        return true;
+#endif
+    }
     void setItemNo(u8 i_itemNo) { m_itemNo = i_itemNo; }
     void setSaveBitNo(s16 i_saveBitNo) { m_saveBitNo = i_saveBitNo; }
     bool CheckZ() { return (u32)field_0x57c > field_0x578; }

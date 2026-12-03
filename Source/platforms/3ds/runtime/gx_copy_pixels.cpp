@@ -15,6 +15,25 @@ bool planColorCopy(const gx::TargetExtent& extent,unsigned left,unsigned top,uns
     return true;
 }
 namespace {
+void tiledSampleOffsets(const ColorCopyPlan& p,std::array<std::uint32_t,1024>& columns,
+                       std::array<std::uint32_t,1024>& rows){
+    auto even=[](unsigned x){return (x&1)|((x&2)<<1)|((x&4)<<2);};
+    for(unsigned x=0;x<p.width;++x){
+        const unsigned lx=p.left+(std::uint64_t(2*x+1)*p.sourceWidth)/(2*p.width);
+        const unsigned py=std::uint64_t(lx)*p.extent.pixelWidth/p.extent.logicalWidth;
+        columns[x]=(py/8)*(p.extent.pixelHeight/8)*64+(even(py)<<1);
+    }
+    for(unsigned y=0;y<p.height;++y){
+        const unsigned ly=p.top+(std::uint64_t(2*y+1)*p.sourceHeight)/(2*p.height);
+        const unsigned px=p.extent.pixelHeight-1-std::uint64_t(ly)*p.extent.pixelHeight/p.extent.logicalHeight;
+        rows[y]=(px/8)*64+even(px);
+    }
+}
+bool disjoint(std::span<const std::byte> source,std::span<std::uint8_t> out){
+    const auto a=reinterpret_cast<std::uintptr_t>(source.data()),b=reinterpret_cast<std::uintptr_t>(out.data());
+    return a<=b?b-a>=source.size():a-b>=out.size();
+}
+
 template<unsigned Format,bool Red=false>
 void encodeColorTiles(const ColorCopyPlan& p,std::span<const std::byte> source,std::span<std::uint8_t> out,
                       const std::array<std::uint32_t,1024>& columns,const std::array<std::uint32_t,1024>& rows){
@@ -51,8 +70,7 @@ bool encodeColorCopy(const ColorCopyPlan& p,std::span<const std::byte> source,st
     ColorCopyPlan check;
     if(!planColorCopy(p.extent,p.left,p.top,p.sourceWidth,p.sourceHeight,p.width,p.height,p.redChannel?0x28:p.format,check)||
        check.bytes!=p.bytes||source.size()!=std::size_t(p.extent.pixelWidth)*p.extent.pixelHeight*4||out.size()!=p.bytes)return false;
-    const auto a=reinterpret_cast<std::uintptr_t>(source.data()),b=reinterpret_cast<std::uintptr_t>(out.data());
-    if((a<=b&&b-a<source.size())||(b<a&&a-b<out.size()))return false;
+    if(!disjoint(source,out))return false;
     // Preserve the exact integer sample locations, but divide once per axis
     // coordinate instead of four times per copied pixel on ARM11.
     std::array<std::uint32_t,1024> columns,rows;
@@ -79,6 +97,22 @@ bool encodeColorCopy(const ColorCopyPlan& p,std::span<const std::byte> source,st
     }
     return true;
 }
+bool encodeTiledRedCopy(const ColorCopyPlan& p,std::span<const std::byte> source,std::span<std::uint8_t> out){
+    GxProfileScope profile(GxProfilePart::encode);
+    ColorCopyPlan check;
+    if(!p.redChannel||p.format!=1||(p.extent.pixelWidth&7)||(p.extent.pixelHeight&7)||
+       !planColorCopy(p.extent,p.left,p.top,p.sourceWidth,p.sourceHeight,p.width,p.height,0x28,check)||
+       check.bytes!=p.bytes||source.size()!=std::size_t(p.extent.pixelWidth)*p.extent.pixelHeight*4||
+       out.size()!=p.bytes||!disjoint(source,out))return false;
+    std::array<std::uint32_t,1024> columns,rows;
+    tiledSampleOffsets(p,columns,rows);
+    if((p.width&7)||(p.height&3))std::fill(out.begin(),out.end(),0);
+    std::size_t tile=0;
+    for(unsigned by=0;by<p.height;by+=4)for(unsigned bx=0;bx<p.width;bx+=8,tile+=32)
+        for(unsigned y=0;y<4&&by+y<p.height;++y)for(unsigned x=0;x<8&&bx+x<p.width;++x)
+            out[tile+y*8+x]=std::to_integer<std::uint8_t>(source[(columns[bx+x]+rows[by+y])*4+3]);
+    return true;
+}
 bool planDepthCopy(const gx::TargetExtent& extent,unsigned left,unsigned top,unsigned sw,unsigned sh,
                    unsigned w,unsigned h,unsigned format,ColorCopyPlan& out){
     out={};
@@ -91,21 +125,10 @@ bool encodeDepthCopy(const ColorCopyPlan& p,std::span<const std::byte> source,st
     ColorCopyPlan check;
     if(p.format!=3||!planDepthCopy(p.extent,p.left,p.top,p.sourceWidth,p.sourceHeight,p.width,p.height,0x13,check)||
        check.bytes!=p.bytes||source.size()!=std::size_t(p.extent.pixelWidth)*p.extent.pixelHeight*4||out.size()!=p.bytes)return false;
-    const auto a=reinterpret_cast<std::uintptr_t>(source.data()),b=reinterpret_cast<std::uintptr_t>(out.data());
-    if((a<=b&&b-a<source.size())||(b<a&&a-b<out.size()))return false;
+    if(!disjoint(source,out))return false;
     std::fill(out.begin(),out.end(),0);
     std::array<std::uint32_t,1024> columns,rows;
-    auto even=[](unsigned x){return (x&1)|((x&2)<<1)|((x&4)<<2);};
-    for(unsigned x=0;x<p.width;++x){
-        const unsigned lx=p.left+(std::uint64_t(2*x+1)*p.sourceWidth)/(2*p.width);
-        const unsigned py=std::uint64_t(lx)*p.extent.pixelWidth/p.extent.logicalWidth;
-        columns[x]=(py/8)*(p.extent.pixelHeight/8)*64+(even(py)<<1);
-    }
-    for(unsigned y=0;y<p.height;++y){
-        const unsigned ly=p.top+(std::uint64_t(2*y+1)*p.sourceHeight)/(2*p.height);
-        const unsigned px=p.extent.pixelHeight-1-std::uint64_t(ly)*p.extent.pixelHeight/p.extent.logicalHeight;
-        rows[y]=(px/8)*64+even(px);
-    }
+    tiledSampleOffsets(p,columns,rows);
     std::size_t tile=0;
     for(unsigned by=0;by<p.height;by+=4)for(unsigned bx=0;bx<p.width;bx+=4,tile+=32)
     for(unsigned y=0;y<4&&by+y<p.height;++y)for(unsigned x=0;x<4&&bx+x<p.width;++x){

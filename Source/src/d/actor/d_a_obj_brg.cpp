@@ -14,6 +14,9 @@
 #include "d/d_path.h"
 #include "Z2AudioLib/Z2Instances.h"
 #include "f_op/f_op_camera_mng.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include <cstring>
 
 
@@ -98,6 +101,50 @@ static void ride_call_back(dBgW* i_bgw, fopAc_ac_c* i_bgActor, fopAc_ac_c* i_rid
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+// Instance batches: every plank is one model data lit by the actor's tevStr,
+// and so is every knot. The planks go to the BG list and the knots to the
+// ordinary one, so entering all planks, then all knots, keeps each list's
+// order. True: planks and knots are entered; false: nothing was.
+static bool daObj_Brg_nativeInstances(obj_brg_class* i_this) {
+    fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
+    const int count = i_this->field_0xb1ea;
+    if (count < 2 || count > 24) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        i_this->mNativePlanks[i] = i_this->mBr[i].mpBridgeModel;
+        i_this->mNativeKnots[2 * i] = i_this->mBr[i].mpKnotModels[0];
+        i_this->mNativeKnots[2 * i + 1] = i_this->mBr[i].mpKnotModels[1];
+    }
+    dComIfGd_setListBG();
+    const bool planks = mDoExt_nativeInstancesUpdateDL(i_this->mNativePlanks, count, &a_this->tevStr,
+                                                       &i_this->mNativePlankBatch);
+    dComIfGd_setList();
+    if (!planks) {
+        return false;
+    }
+    if ((i_this->mType & 8) && !mDoExt_nativeInstancesUpdateDL(i_this->mNativeKnots, 2 * count, &a_this->tevStr,
+                                                                &i_this->mNativeKnotBatch)) {
+        for (int i = 0; i < 2 * count; i++) {
+            g_env_light.setLightTevColorType_MAJI(i_this->mNativeKnots[i], &a_this->tevStr);
+            mDoExt_modelUpdateDL(i_this->mNativeKnots[i]);
+        }
+    }
+    return true;
+}
+#endif
+
+static f32 bridgeCullDistance(const obj_brg_class* i_this) {
+    if (i_this->field_0xb1ed == 2) {
+        return 5500.0f;
+    } else if (i_this->field_0xb1ed == 1) {
+        return 4000.0f;
+    } else {
+        return 2000.0f;
+    }
+}
+
 static int daObj_Brg_Draw(obj_brg_class* i_this) {
     fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
     g_env_light.settingTevStruct(0x10, &a_this->current.pos, &a_this->tevStr);
@@ -106,10 +153,26 @@ static int daObj_Brg_Draw(obj_brg_class* i_this) {
         return 1;
     }
 
+#if defined(DUSK_TARGET_3DS)
+    unsigned opacity = 255;
+    if (dNativeLod::actorTransitionEnabled(a_this)) {
+        const auto& look = dComIfGp_getCamera(0)->view.lookat;
+        const cXyz offset = a_this->current.pos - look.eye;
+        const s16 yaw = cM_atan2s(look.center.x - look.eye.x, look.center.z - look.eye.z);
+        const float forward = offset.x * cM_ssin(yaw) + offset.z * cM_scos(yaw);
+        opacity = dNativeLod::rearDistanceOpacity(offset.abs(), forward, bridgeCullDistance(i_this),
+                                                  dNativeLod::config().actorFade);
+    }
+    dNativeLod::ScopedActorOpacity scope(opacity);
+    const bool nativeInstances = dNativeLod::drawOwnerFade == 255 && daObj_Brg_nativeInstances(i_this);
+#endif
     br_s* br_p = i_this->mBr;
 
     f32 var_f32, var_f31, var_f30, var_f29, var_f28;
     for (int i = 0; i < i_this->field_0xb1ea; i++, br_p++) {
+#if defined(DUSK_TARGET_3DS)
+        if (!nativeInstances) {
+#endif
         g_env_light.setLightTevColorType_MAJI(br_p->mpBridgeModel, &a_this->tevStr);
         dComIfGd_setListBG();
         mDoExt_modelUpdateDL(br_p->mpBridgeModel);
@@ -121,6 +184,9 @@ static int daObj_Brg_Draw(obj_brg_class* i_this) {
                 mDoExt_modelUpdateDL(br_p->mpKnotModels[j]);
             }
         }
+#if defined(DUSK_TARGET_3DS)
+        }
+#endif
 
         if (!(i_this->mType & 4) && (br_p->field_0x708 & 4)) {
             cXyz sp74;
@@ -930,14 +996,7 @@ static int daObj_Brg_Execute(obj_brg_class* i_this) {
         i_this->field_0xb1ef--;
     }
 
-    f32 sp1BC;
-    if (i_this->field_0xb1ed == 2) {
-        sp1BC = 5500.0f;
-    } else if (i_this->field_0xb1ed == 1) {
-        sp1BC = 4000.0f;
-    } else {
-        sp1BC = 2000.0f;
-    }
+    const f32 sp1BC = bridgeCullDistance(i_this);
 
     if (spC4.abs() > sp1BC) {
         spD0 = camera->view.lookat.center - camera->view.lookat.eye;

@@ -114,6 +114,9 @@ public:
     void createHeap(daAlinkHEAP_TYPE i_heapType);
 #endif
     void* loadData(u16 i_resId);
+#if defined(DUSK_TARGET_3DS)
+    static void primeNativeCache(u16 resId, u32 bufferSize);
+#endif
     void* loadDataIdx(u16 i_resId);
     void* loadDataPriIdx(u16 i_resId);
     void* loadDataDemoRID(u16 i_resID, u16 i_arcNo);

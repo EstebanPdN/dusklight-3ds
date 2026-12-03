@@ -14,6 +14,11 @@
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+const J2DPane::NativeScreenHooks* J2DPane::sNativeHooks = NULL;
+unsigned J2DPane::sNativeDrawSelfCalls = 0;
+#endif
+
 J2DPane::J2DPane() : mBounds(), mGlobalBounds(), mClipRect(), mPaneTree(this) {
     mTransform = NULL;
     mKind = 'PAN1';
@@ -250,6 +255,11 @@ bool J2DPane::insertChild(J2DPane* p_prev, J2DPane* p_child) {
 }
 
 void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGraf, bool param_4) {
+#if defined(DUSK_TARGET_3DS)
+    // Hidden by an ancestor: nothing of this pane can be drawn, and nothing
+    // of it is measured (the ancestor's own bytes say so).
+    const bool nativeReachable = param_4;
+#endif
     param_4 = param_4 && mVisible;
     if (p_grafCtx->getGrafType() != 1) {
         isOrthoGraf = false;
@@ -274,9 +284,22 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
         if (parent != NULL) {
             mGlobalBounds.addPos(JGeometry::TVec2<f32>(parent->mGlobalBounds.i.x - parent->mBounds.i.x, parent->mGlobalBounds.i.y - parent->mBounds.i.y));
 #if !PLATFORM_GCN
+#if defined(DUSK_TARGET_3DS)
+            // The widescreen scale below multiplies the first row; it is
+            // undone after the concatenation. The desktop code kept the first
+            // column ([1][0] and [2][0], never scaled) and left [0][1] and
+            // [0][2] scaled, so a rotated or sheared n_43 pane took the scale
+            // again in every draw: its matrix drifted from picture to picture
+            // (the screen-tape verify mode caught its recordings differing
+            // under an equal fingerprint). The first row is kept here.
+            f32 f28 = mPositionMtx[0][0];
+            f32 f27 = mPositionMtx[0][1];
+            f32 f26 = mPositionMtx[0][2];
+#else
             f32 f28 = mPositionMtx[0][0];
             f32 f27 = mPositionMtx[1][0];
             f32 f26 = mPositionMtx[2][0];
+#endif
             if (getUserInfo() == 'n_43' && p_grafCtx->getGrafType() == 1) {
                 JGeometry::TBox2<f32>* bounds = ((J2DOrthoGraph*)p_grafCtx)->getBounds();
                 const JGeometry::TBox2<f32>* ortho = ((J2DOrthoGraph*)p_grafCtx)->getOrtho();
@@ -288,9 +311,15 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
 #endif
             MTXConcat(parent->mGlobalMtx, mPositionMtx, mGlobalMtx);
 #if !PLATFORM_GCN
+#if defined(DUSK_TARGET_3DS)
+            mPositionMtx[0][0] = f28;
+            mPositionMtx[0][1] = f27;
+            mPositionMtx[0][2] = f26;
+#else
             mPositionMtx[0][0] = f28;
             mPositionMtx[1][0] = f27;
             mPositionMtx[2][0] = f26;
+#endif
 #endif
 
             if (param_4) {
@@ -328,14 +357,19 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
 #endif
         }
 
-        JGeometry::TBox2<f32> scissorBounds(0, 0, 0, 0);
-        if (param_4 && isOrthoGraf) {
-            ((J2DOrthoGraph*)p_grafCtx)->scissorBounds(&scissorBounds, &mClipRect);
-        }
-
+#if defined(DUSK_TARGET_3DS)
+        const NativeScreenHooks* const nativeHooks = sNativeHooks;
+        if (nativeHooks != NULL && nativeHooks->measure != NULL) {
+            if (nativeReachable) {
+                nativeHooks->measure(this, param_4 && (mClipRect.isValid() || !isOrthoGraf), nativeHooks->context);
+            }
+        } else
+#endif
         if (param_4 && (mClipRect.isValid() || !isOrthoGraf)) {
             J2DGrafContext tmpGraf(*p_grafCtx);
             if (isOrthoGraf) {
+                JGeometry::TBox2<f32> scissorBounds;
+                ((J2DOrthoGraph*)p_grafCtx)->scissorBounds(&scissorBounds, &mClipRect);
                 tmpGraf.scissor(scissorBounds);
                 tmpGraf.setScissor();
             }
@@ -343,14 +377,34 @@ void J2DPane::draw(f32 x, f32 y, J2DGrafContext const* p_grafCtx, bool isOrthoGr
 #if defined(DUSK_TARGET_3DS)
             static const auto selfIndex = dusk::native::registerGxNamedProfile("j2d.drawSelf");
             dusk::native::GxNamedProfileScope selfScope(selfIndex);
+            ++sNativeDrawSelfCalls;
 #endif
             drawSelf(x, y, &tmpGraf.mPosMtx);
         }
 
+#if defined(DUSK_TARGET_3DS)
+        if (nativeHooks != NULL && nativeHooks->split(this, nativeHooks->context)) {
+            for (JSUTreeIterator<J2DPane> iter = mPaneTree.getFirstChild(); iter != mPaneTree.getEndChild(); ++iter) {
+                J2DPane* const child = iter.getObject();
+                const int begun = nativeHooks->childBegin(child, nativeHooks->context);
+                if (begun != 2) {
+                    child->draw(0, 0, p_grafCtx, isOrthoGraf, param_4);
+                }
+                nativeHooks->childEnd(child, begun, nativeHooks->context);
+            }
+        } else
+#endif
         for (JSUTreeIterator<J2DPane> iter = mPaneTree.getFirstChild(); iter != mPaneTree.getEndChild(); ++iter) {
             iter->draw(0, 0, p_grafCtx, isOrthoGraf, param_4);
         }
     }
+#if defined(DUSK_TARGET_3DS)
+    else if (nativeReachable && sNativeHooks != NULL && sNativeHooks->measure != NULL) {
+        // Not drawn, and its children are not visited: its own bytes still
+        // decide that (the bounds becoming valid changes the fingerprint).
+        sNativeHooks->measure(this, false, sNativeHooks->context);
+    }
+#endif
 }
 
 void J2DPane::place(JGeometry::TBox2<f32> const& box) {
@@ -516,6 +570,20 @@ bool J2DPane::isUsed(const ResFONT* p_font) {
 void J2DPane::makeMatrix(f32 param_0, f32 param_1, f32 param_2, f32 param_3) {
     f32 tmpX = mRotateOffsetX - param_2;
     f32 tmpY = mRotateOffsetY - param_3;
+#if defined(DUSK_TARGET_3DS)
+    if (mRotateX == 0.0f && mRotateY == 0.0f && mRotateZ == 0.0f) {
+        const f32 pivotX = -tmpX * mScaleX;
+        const f32 pivotY = -tmpY * mScaleY;
+        if (std::isfinite(pivotX) && std::isfinite(pivotY)) {
+            // Concatenating identity produces positive zero for a zero scale or
+            // pivot. Keep both rounding steps in the translation about the pivot.
+            MTXScale(mPositionMtx, 0.0f + mScaleX, 0.0f + mScaleY, 1.0f);
+            mPositionMtx[0][3] = (0.0f + pivotX) + (param_0 + tmpX);
+            mPositionMtx[1][3] = (0.0f + pivotY) + (param_1 + tmpY);
+            return;
+        }
+    }
+#endif
     Mtx rotX, rotY, rotZ, rotMtx, mtx, tmp;
     MTXTrans(mtx, -tmpX, -tmpY, 0);
     MTXRotRad(rotX, 'x', DEG_TO_RAD(mRotateX));

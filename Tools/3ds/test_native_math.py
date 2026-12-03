@@ -31,15 +31,16 @@ def main():
         for command in commands:
             subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
     with (OUT / 'math-test.log').open('w') as log:
-        subprocess.run([str(BUILD / 'math-test')], cwd=ROOT, check=True,
-                       env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1:print_stacktrace=1',
-                            'ASAN_OPTIONS': 'halt_on_error=1:abort_on_error=1'},
-                       stdout=log, stderr=subprocess.STDOUT)
+        for args in ([], ['--zero-normalize'], ['--underflow-normalize']):
+            subprocess.run([str(BUILD / 'math-test'), *args], cwd=ROOT, check=True,
+                           env={**os.environ, 'UBSAN_OPTIONS': 'halt_on_error=1:print_stacktrace=1',
+                                'ASAN_OPTIONS': 'halt_on_error=1:abort_on_error=1'},
+                           stdout=log, stderr=subprocess.STDOUT)
     report = {'status': 'pass', 'origin': 'host synthetic; not hardware acceptance',
               'c_implementation_units': len(objects), 'cpp_api_link': True,
               'sanitizers': ['address', 'undefined'], 'halt_on_error': True,
               'checks': ['affine composition', 'aliasing', 'inverse and singular rejection',
-                         'matrix stack', 'vector normalization', 'quaternion rotation',
+                         'matrix stack', 'vector normalization', 'zero and underflow caller reporting', 'quaternion rotation',
                          'GX projection depth endpoints', 'PPC estimate non-finite/subnormal cases'],
               'not_covered': ['unused MTX44 extension declarations', 'PICA projection conversion',
                               'ARM numerical execution', 'performance']}

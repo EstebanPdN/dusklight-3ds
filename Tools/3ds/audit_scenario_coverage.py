@@ -75,19 +75,19 @@ def audit(matrix_path, evidence_root, output):
                              'No physical-console validation.'], 'results': rows}
     output.mkdir(parents=True, exist_ok=False)
     (output / 'coverage.json').write_text(json.dumps(report, indent=2) + '\n')
-    content = ['<!doctype html><html lang="es"><meta charset="utf-8"><title>Cobertura de escenarios</title>',
+    content = ['<!doctype html><html lang="en"><meta charset="utf-8"><title>Scenario coverage</title>',
                '<style>body{font:16px system-ui;background:#14171d;color:#eee;max-width:1100px;margin:32px auto}section{padding:20px;border:1px solid #454955;margin:16px 0;border-radius:12px}img{width:400px;max-width:100%;image-rendering:auto}code{color:#c4d7ff}p{line-height:1.5}</style>',
-               '<h1>Pruebas en escenarios distintos</h1>',
-               f'<p>{len(unique)} escenarios intentados · requisito: mínimo 10 · ningún punto de historia validado todavía.</p>',
-               '<p>Se conservan los fallos. Una salida limpia, una pantalla negra o una imagen con contenido no bastan para declarar el juego jugable.</p>']
+               '<h1>Tests in different scenarios</h1>',
+               f'<p>{len(unique)} scenarios attempted · requirement: at least 10 · no story point validated yet.</p>',
+               '<p>Failures are kept. A clean exit, a black screen or an image with content is not enough to call the game playable.</p>']
     for row in rows:
         content += [f'<section><h2>{html.escape(row["name"])}</h2>',
                     f'<p><code>{html.escape(row["boot_stage"] or "normal boot")}</code><br>',
-                    f'Ejecución: {html.escape(row["status"])} · imagen: {html.escape(row["visual_status"])}</p>']
+                    f'Run: {html.escape(row["status"])} · image: {html.escape(row["visual_status"])}</p>']
         if row['problems']:
             content += ['<pre>' + html.escape('\n'.join(row['problems'])) + '</pre>']
         for capture in row['capture_evidence']:
-            content += [f'<img src="{html.escape(Path(capture["png"]).as_uri())}" alt="Captura {html.escape(row["name"])}">']
+            content += [f'<img src="{html.escape(Path(capture["png"]).as_uri())}" alt="Capture {html.escape(row["name"])}">']
         content += ['</section>']
     content += ['</html>']
     (output / 'index.html').write_text('\n'.join(content))

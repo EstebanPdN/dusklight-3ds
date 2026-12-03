@@ -8,6 +8,13 @@
 #include <gx.h>
 
 #include "JSystem/JKernel/JKRHeap.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/gx_stream.hpp"
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+bool j2dNativeColoursApart = false;
+#endif
 
 void J2DColorBlock::initialize() {
     for (int i = 0; i < 2; i++) {
@@ -21,6 +28,9 @@ void J2DColorBlock::initialize() {
 }
 
 void J2DColorBlock::setGX() {
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 2; i++) {
         GXSetChanMatColor(GXChannelID(GX_COLOR0A0 + i), mMatColor[i]);
     }
@@ -43,6 +53,27 @@ void J2DTexGenBlock::initialize() {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+namespace {
+// Native PICA engine: the J2D material memo (J2DMaterial.cpp) keys a
+// material on its own bytes, but a texture matrix lives in its own J2DTexMtx
+// object. While a recording runs, each load first names that object and the
+// matrix it sends (the matrix follows the info, as the size check proves),
+// so a replay can require the same object bytes instead of refusing the
+// material.
+void nativeTexMtxSource(const J2DTexMtx& texMtx) {
+    static_assert(sizeof(J2DTexMtx) == sizeof(J2DTexMtxInfo) + sizeof(Mtx), "J2DTexMtx: info, then the matrix");
+    if (!dusk::native::gx::materialMemoRecording()) {
+        return;
+    }
+    if (dusk::native::gx::CommandStream* stream = dusk::native::gx::commandStream()) {
+        dusk::native::gx::materialMemoSource(stream->registers(), &texMtx, sizeof(texMtx),
+                                             reinterpret_cast<const u8*>(&texMtx) + sizeof(J2DTexMtxInfo));
+    }
+}
+}  // namespace
+#endif
+
 void J2DTexGenBlock::setGX() {
     GXSetNumTexGens(mTexGenNum);
     for (int i = 0; i < mTexGenNum; i++) {
@@ -51,6 +82,9 @@ void J2DTexGenBlock::setGX() {
     
     for (u8 i = 0; i < 8; i++) {
         if (mTexMtx[i]) {
+#if defined(DUSK_TARGET_3DS)
+            nativeTexMtxSource(*mTexMtx[i]);
+#endif
             mTexMtx[i]->load(i);
         }
     }
@@ -356,6 +390,9 @@ void J2DTevBlock1::setGX() {
     (void)bool(mFont);
     GXSetTevOrder(GX_TEVSTAGE0, (GXTexCoordID)mTevOrder[0].getTexCoord(), (GXTexMapID)mTevOrder[0].getTexMap(), (GXChannelID)mTevOrder[0].getColor());
 
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, mTevColor[i]);
     }
@@ -377,6 +414,9 @@ void J2DTevBlock1::setGX() {
                     GXBool(mTevStage[0].getAClamp()), GXTevRegID(mTevStage[0].getAReg()));
     GXSetTevKColorSel(GX_TEVSTAGE0, mTevKColorSel[0] != 0xff ? GXTevKColorSel(mTevKColorSel[0]) : GX_TEV_KCSEL_1);
     GXSetTevKAlphaSel(GX_TEVSTAGE0, mTevKAlphaSel[0] != 0xff ? GXTevKAlphaSel(mTevKAlphaSel[0]) : GX_TEV_KASEL_1);
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevKColor(GXTevKColorID(i), mTevKColor[i]);
     }
@@ -781,6 +821,9 @@ void J2DTevBlock2::setGX() {
         GXSetTevOrder(GXTevStageID(i), (GXTexCoordID)mTevOrder[i].getTexCoord(), (GXTexMapID)mTevOrder[i].getTexMap(), (GXChannelID)mTevOrder[i].getColor());
     }
 
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, mTevColor[i]);
     }
@@ -805,6 +848,9 @@ void J2DTevBlock2::setGX() {
         GXSetTevKAlphaSel(GXTevStageID(i), mTevKAlphaSel[i] != 0xff ? GXTevKAlphaSel(mTevKAlphaSel[i]) : GX_TEV_KASEL_1);
     }
 
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevKColor(GXTevKColorID(i), mTevKColor[i]);
     }
@@ -1230,6 +1276,9 @@ void J2DTevBlock4::setGX() {
     for (int i = 0; i < mTevStageNum; i++) {
         GXSetTevOrder(GXTevStageID(i), (GXTexCoordID)mTevOrder[i].getTexCoord(), (GXTexMapID)mTevOrder[i].getTexMap(), (GXChannelID)mTevOrder[i].getColor());
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, mTevColor[i]);
     }
@@ -1252,6 +1301,9 @@ void J2DTevBlock4::setGX() {
         GXSetTevKColorSel(GXTevStageID(i), mTevKColorSel[i] != 0xff ? GXTevKColorSel(mTevKColorSel[i]) : GX_TEV_KCSEL_1);
         GXSetTevKAlphaSel(GXTevStageID(i), mTevKAlphaSel[i] != 0xff ? GXTevKAlphaSel(mTevKAlphaSel[i]) : GX_TEV_KASEL_1);
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevKColor(GXTevKColorID(i), mTevKColor[i]);
     }
@@ -1670,6 +1722,9 @@ void J2DTevBlock8::setGX() {
     for (int i = 0; i < mTevStageNum; i++) {
         GXSetTevOrder(GXTevStageID(i), (GXTexCoordID)mTevOrder[i].getTexCoord(), (GXTexMapID)mTevOrder[i].getTexMap(), (GXChannelID)mTevOrder[i].getColor());
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, mTevColor[i]);
     }
@@ -1692,6 +1747,9 @@ void J2DTevBlock8::setGX() {
         GXSetTevKColorSel(GXTevStageID(i), mTevKColorSel[i] != 0xff ? GXTevKColorSel(mTevKColorSel[i]) : GX_TEV_KCSEL_1);
         GXSetTevKAlphaSel(GXTevStageID(i), mTevKAlphaSel[i] != 0xff ? GXTevKAlphaSel(mTevKAlphaSel[i]) : GX_TEV_KASEL_1);
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevKColor(GXTevKColorID(i), mTevKColor[i]);
     }
@@ -2110,6 +2168,9 @@ void J2DTevBlock16::setGX() {
     for (int i = 0; i < mTevStageNum; i++) {
         GXSetTevOrder(GXTevStageID(i), (GXTexCoordID)mTevOrder[i].getTexCoord(), (GXTexMapID)mTevOrder[i].getTexMap(), (GXChannelID)mTevOrder[i].getColor());
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevColorS10(i != 3 ? GXTevRegID(i + 1) : GX_TEVPREV, mTevColor[i]);
     }
@@ -2132,6 +2193,9 @@ void J2DTevBlock16::setGX() {
         GXSetTevKColorSel(GXTevStageID(i), mTevKColorSel[i] != 0xff ? GXTevKColorSel(mTevKColorSel[i]) : GX_TEV_KCSEL_1);
         GXSetTevKAlphaSel(GXTevStageID(i), mTevKAlphaSel[i] != 0xff ? GXTevKAlphaSel(mTevKAlphaSel[i]) : GX_TEV_KASEL_1);
     }
+#if defined(DUSK_TARGET_3DS)
+    if (!j2dNativeColoursApart)
+#endif
     for (int i = 0; i < 4; i++) {
         GXSetTevKColor(GXTevKColorID(i), mTevKColor[i]);
     }

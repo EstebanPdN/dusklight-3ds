@@ -703,14 +703,16 @@ static GXColor blade_amb_color(const dGrass_data_c* blade, const dKy_tevstr_c* t
     return amb;
 }
 
+// The second painter (platforms/3ds/runtime/gx_front_wrap.cpp): raw
+// command bytes, written for its front thread or into the stream at once.
+extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
 static void blade_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos,
                              const GXColor* colors, GXColor amb) {
 #if defined(DUSK_TARGET_3DS)
     // Write one original leaf packet instead of six scalar calls per vertex.
     // GX_AUTO still splits through its bounded, synchronous primitive stream.
     std::array<u8,18*batch::LeafTemplate::kMaxVtx> bytes;
-    auto* stream=dusk::native::gx::commandStream();
-    if(!stream||!stream->recordingAuto()||tpl.vtxCount>batch::LeafTemplate::kMaxVtx)
+    if(tpl.vtxCount>batch::LeafTemplate::kMaxVtx)
         OSPanic(__FILE__,__LINE__,"Native grass leaf stream unavailable");
     for(u32 i=0;i<tpl.vtxCount;++i){
         const auto& v=tpl.vtx[i];const auto& p=xformedPos[v.pos];
@@ -718,8 +720,8 @@ static void blade_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos,
             {amb.r,amb.g,amb.b,colors[v.clr].a},v.tex);
         std::memcpy(bytes.data()+18*i,packed.data(),packed.size());
     }
-    if(!stream->write({bytes.data(),18u*tpl.vtxCount}))
-        OSPanic(__FILE__,__LINE__,"Native grass leaf stream failed");
+    // Inside the leaves' GX_AUTO draw (the stream checks that it is open).
+    duskNativeStreamWrite(bytes.data(),18u*tpl.vtxCount);
 #else
     for (u32 i = 0; i < tpl.vtxCount; i++) {
         const batch::LeafTemplate::Vtx& v = tpl.vtx[i];
@@ -735,6 +737,10 @@ static void blade_emit(const batch::LeafTemplate& tpl, const Vec* xformedPos,
 void dGrass_packet_c::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
+#else
+    DUSK_PAINT_LABEL(duskPaintLabelGrass);
+    // l_pos, l_normal, l_color and l_texCoord are converted once at start and only read here.
+    const dusk::native_effects::StableArrays stableArrays;
 #endif
     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
 
@@ -882,8 +888,24 @@ void dGrass_packet_c::draw() {
                 cut ? mTplKusa9qCut : (kusaTex ? mTplKusa9q : mTplTengusa);
 
             bool open = false;
+#if defined(DUSK_TARGET_3DS)
+            unsigned runOpacity = 255;
+#endif
             u32 emitted = 0;
+#if defined(DUSK_TARGET_3DS)
+            // One pass per fade step present (d_native_lod.h kFoliageRunLevels).
+            unsigned levels = 0;
             for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
+                levels |= dNativeLod::foliageRunLevelMask(blade->mDrawOpacity);
+            }
+            for (unsigned pass = 0; pass < dNativeLod::kFoliageRunLevelCount; pass++) {
+            if (!(levels & (1u << pass))) continue;
+            const unsigned level = dNativeLod::kFoliageRunLevels[pass];
+#endif
+            for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
+#if defined(DUSK_TARGET_3DS)
+                if (blade->mDrawOpacity == 0) continue;
+#endif
                 if (cLib_checkBit<u8>(blade->field_0x01, 2)) {
                     continue;  // clipped
                 }
@@ -895,6 +917,11 @@ void dGrass_packet_c::draw() {
                 if (bladeKusaTex != kusaTex || (blade->field_0x02 < 0) != cut) {
                     continue;
                 }
+#if defined(DUSK_TARGET_3DS)
+                if (dNativeLod::foliageRunLevelIndex(blade->mDrawOpacity) != pass) {
+                    continue;
+                }
+#endif
 
                 if (!open) {
                     if (kusaTex) {
@@ -918,8 +945,21 @@ void dGrass_packet_c::draw() {
                                   GX_DF_CLAMP, GX_AF_SPOT);
                     reg1.a = cut ? 0 : shine;
                     GFSetTevColorS10(GX_TEVREG1, reg1);
+#if defined(DUSK_TARGET_3DS)
+                    runOpacity = level;
+                    if (runOpacity != 255) duskNativeDrawFade(runOpacity);
+#endif
                     GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
                     open = true;
+#if defined(DUSK_TARGET_3DS)
+                } else if (runOpacity != level) {
+                    // The worker captures opacity when GXEnd submits the run.
+                    GXEnd();
+                    runOpacity = level;
+                    duskNativeDrawFade(runOpacity);
+                    GXBegin(GX_TRIANGLES, GX_VTXFMT1, GX_AUTO);
+                    emitted = 0;
+#endif
                 }
 
                 split_batch(emitted, tpl.vtxCount);
@@ -929,8 +969,14 @@ void dGrass_packet_c::draw() {
                 transform_positions(tpl, mp_pos, mtx, xfPos);
                 blade_emit(tpl, xfPos, mp_colors, blade_amb_color(blade, tevstr));
             }
+#if defined(DUSK_TARGET_3DS)
+            }
+#endif
             if (open) {
                 GXEnd();
+#if defined(DUSK_TARGET_3DS)
+                if (runOpacity != 255) duskNativeDrawFade(255);
+#endif
             }
         }
 
@@ -939,6 +985,9 @@ void dGrass_packet_c::draw() {
         if (hasRegrowing) {
             GXSetVtxDescv(l_vtxDescList);
             for (dGrass_data_c* blade = first; blade != NULL; blade = blade->mp_next) {
+#if defined(DUSK_TARGET_3DS)
+                if (blade->mDrawOpacity == 0) continue;
+#endif
                 if (blade->field_0x02 >= -1 || cLib_checkBit<u8>(blade->field_0x01, 2)) {
                     continue;
                 }
@@ -967,6 +1016,9 @@ void dGrass_packet_c::draw() {
                 GFSetTevColorS10(GX_TEVREG2,
                     {0, 0, 0, static_cast<s16>(-0x100 - (blade->field_0x02 << 8) / 40)});
 
+#if defined(DUSK_TARGET_3DS)
+                if (blade->mDrawOpacity != 255) duskNativeDrawFade(blade->mDrawOpacity);
+#endif
                 if (blade->field_0x02 != -2) {
                     if (kusaTex) {
                         GXCallDisplayList(mp_Mkusa_9q_DL, m_Mkusa_9q_DL_size);
@@ -977,6 +1029,9 @@ void dGrass_packet_c::draw() {
                     GXCallDisplayList(mp_Mkusa_9q_cDL, m_Mkusa_9q_cDL_size);
                 }
 
+#if defined(DUSK_TARGET_3DS)
+                if (blade->mDrawOpacity != 255) duskNativeDrawFade(255);
+#endif
                 GFSetTevColorS10(GX_TEVREG2, {0, 0, 0, 0});
             }
         }
@@ -988,6 +1043,10 @@ void dGrass_packet_c::draw() {
 void dGrass_packet_c::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
+#else
+    DUSK_PAINT_LABEL(duskPaintLabelGrass);
+    // l_pos, l_normal, l_color and l_texCoord are converted once at start and only read here.
+    const dusk::native_effects::StableArrays stableArrays;
 #endif
     dScnKy_env_light_c* kankyo = dKy_getEnvlight();
     cXyz spB4;
@@ -1401,6 +1460,11 @@ void dGrass_packet_c::update() {
     f32 far = mDoLib_clipper::getFar();
     mDoLib_clipper::changeFar(far * 1.6363636f);
 
+#if defined(DUSK_TARGET_3DS)
+    const float clipEnd = dusk::native::features::on(dusk::native::features::Id::farFade) &&
+        dNativeLod::config().actorFade > 0.f ? far * 1.6363636f + 260.f : 1.e9f;
+#endif
+
     for (int i = 0; i < 1500; i++) {
         if (data_p->m_state != 0) {
             if (data_p->m_state == 1 && var_r26 < 30) {
@@ -1412,7 +1476,8 @@ void dGrass_packet_c::update() {
             sp1C.set(data_p->m_pos.x, data_p->m_pos.y + 260.0f, data_p->m_pos.z);
             if (mDoLib_clipper::clip(j3dSys.getViewMtx(), sp1C, 260.0f)
 #if defined(DUSK_TARGET_3DS)
-                || dNativeLod::hideFoliage(j3dSys.getViewMtx(), sp1C, i)
+                || dNativeLod::foliageDrawOpacity(j3dSys.getViewMtx(), sp1C, i, true,
+                                                   &data_p->mDrawOpacity, clipEnd) == 0
 #endif
             ) {
                 cLib_onBit<u8>(data_p->field_0x01, 2);
@@ -1522,6 +1587,9 @@ void dGrass_packet_c::setData(dGrass_data_c* i_data, int i_dataNo, cXyz& i_pos, 
     }
 
     i_data->field_0x01 = 2;
+#if defined(DUSK_TARGET_3DS)
+    i_data->mDrawOpacity = 255;
+#endif
     i_data->field_0x02 = cM_rndF(15.0f);
     i_data->m_pos.set(i_pos.x, y_pos, i_pos.z);
     i_data->m_tableNo = i_tableNo;

@@ -7,6 +7,12 @@
 #include "helpers/platform_features.h"
 
 #include "d/actor/d_a_npc_zra.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_hylia_tunnel.h"
+#include <algorithm>
+#include <cmath>
+#include "f_op/f_op_camera_mng.h"
+#endif
 #include "SSystem/SComponent/c_math.h"
 #include "JSystem/JKernel/JKRHeap.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
@@ -688,6 +694,20 @@ int daNpc_zrA_c::Execute() {
 }
 
 int daNpc_zrA_c::Draw() {
+#if defined(DUSK_TARGET_3DS)
+    auto* window = dComIfGp_getWindow(0);
+    const auto* camera = window ? dComIfGp_getCamera(window->getCameraID()) : NULL;
+    if (camera && dHyliaTunnel::enclosed(camera->view, fopAcM_GetRoomNo(this), dComIfGp_getStartStageName())) {
+        // The native cull box is 300 units to either side and 450 high.
+        // Allow rotation, equipment and modulation about the evaluated skeleton.
+        const auto mtx = mAnm_p->getModel()->getBaseTRMtx();
+        const float radius = 650.f * std::max({1.f, std::fabs(scale.x), std::fabs(scale.y), std::fabs(scale.z)});
+        if (mtx[2][3] - radius > dHyliaTunnel::backZ || mtx[2][3] + radius < dHyliaTunnel::frontZ ||
+            mtx[0][3] - radius > dHyliaTunnel::right || mtx[0][3] + radius < dHyliaTunnel::left ||
+            mtx[1][3] - radius > dHyliaTunnel::top || mtx[1][3] + radius < dHyliaTunnel::bottom)
+            return 1;
+    }
+#endif
     BOOL bvar2 = false;
     J3DModel* model = mAnm_p->getModel();
     J3DModelData* model_data = model->getModelData();

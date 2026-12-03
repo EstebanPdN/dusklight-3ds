@@ -48,11 +48,12 @@ through the new renderer.
 
 ## Current integration limits
 
-`DUSK_PICA_GAME_DRAW` defaults **ON** when original game startup is enabled.
+`DUSK_PICA_GAME_DRAW` defaults **OFF** since Public Beta 02; turn it ON (with
+original game startup enabled) to try this path.
 Model packets use native dispatch and reject missing bindings/inputs. They have
 no automatic fallback to the old model renderer. Full native asset coverage and
-camera/material/environment producers are unfinished, so the default game
-profile can compile while stopping at an unsupported model draw.
+camera/material/environment producers are unfinished, so a game build
+with the switch ON can compile while stopping at an unsupported model draw.
 
 The live source producer currently supplies prepared pose palettes and ordering,
 plus an explicitly published main-target camera. Texture generation, animated

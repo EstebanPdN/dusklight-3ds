@@ -32,6 +32,9 @@ public:
     cPhs_Step create();
     int execute();
     int draw();
+#if defined(DUSK_TARGET_3DS)
+    unsigned nativeExitOpacity();
+#endif
     void setAction(daNpcPasser_c::Mode_e);
     void callInit();
     void callExecute();

@@ -15,6 +15,7 @@
 #include <cstring>
 #include "m_Do/m_Do_audio.h"
 #include "helpers/native_immediate_merge.h"
+#include "helpers/native_paint_label.h"
 
 static void dKyw_pntlight_set(WIND_INFLUENCE* pntwind);
 
@@ -59,11 +60,13 @@ static J3DPacket* dKyw_setDrawPacketListXluBg(J3DPacket* i_packet, int i_type) {
 }
 
 void dKankyo_sun_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelSkyEffects);
     NativeImmediateMerge merge;
     dKyr_drawSun(j3dSys.getViewMtx(), mPos, mColor, &mpResMoon);
 }
 
 void dKankyo_sunlenz_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelSkyEffects);
     NativeImmediateMerge merge;
     dKyr_drawLenzflare(j3dSys.getViewMtx(), mPositions, mColor, &mpResBall);
 }
@@ -73,6 +76,7 @@ RAIN_EFF::~RAIN_EFF() {}
 RAIN_EFF::RAIN_EFF() {}
 
 void dKankyo_rain_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     dKyr_drawSibuki(j3dSys.getViewMtx(), &mpTex);
     dKyr_drawRain(j3dSys.getViewMtx(), &mpTex);
@@ -83,6 +87,7 @@ SNOW_EFF::~SNOW_EFF() {}
 SNOW_EFF::SNOW_EFF() {}
 
 void dKankyo_snow_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     GX_DEBUG_GROUP(dKyr_drawSnow, j3dSys.getViewMtx(), &mpTex);
 }
@@ -92,6 +97,7 @@ STAR_EFF::~STAR_EFF() {}
 STAR_EFF::STAR_EFF() {}
 
 void dKankyo_star_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelSkyEffects);
     NativeImmediateMerge merge;
     dKyr_drawStar(j3dSys.getViewMtx(), &mpTex);
 }
@@ -101,6 +107,7 @@ CLOUD_EFF::~CLOUD_EFF() {}
 CLOUD_EFF::CLOUD_EFF() {}
 
 void dKankyo_cloud_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelSkyEffects);
     NativeImmediateMerge merge;
     drawCloudShadow(j3dSys.getViewMtx(), &mpResTex);
 }
@@ -110,6 +117,7 @@ HOUSI_EFF::~HOUSI_EFF() {}
 HOUSI_EFF::HOUSI_EFF() {}
 
 void dKankyo_housi_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     GX_DEBUG_GROUP(dKyr_drawHousi, j3dSys.getViewMtx(), &mpResTex);
 }
@@ -119,6 +127,7 @@ VRKUMO_EFF::~VRKUMO_EFF() {}
 VRKUMO_EFF::VRKUMO_EFF() {}
 
 void dKankyo_vrkumo_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelClouds);
     NativeImmediateMerge merge;
     drawVrkumo(j3dSys.getViewMtx(), mColor, &mpResCloudtx_01);
 }
@@ -128,6 +137,7 @@ EF_ODOUR_EFF::~EF_ODOUR_EFF() {}
 EF_ODOUR_EFF::EF_ODOUR_EFF() {}
 
 void dKankyo_odour_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     GX_DEBUG_GROUP(dKyr_odour_draw, j3dSys.getViewMtx(), &mpResTex);
 }
@@ -137,6 +147,7 @@ EF_MUD_EFF::~EF_MUD_EFF() {}
 EF_MUD_EFF::EF_MUD_EFF() {}
 
 void dKankyo_mud_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     dKyr_mud_draw(j3dSys.getViewMtx(), &mpMoyaRes);
 }
@@ -146,6 +157,7 @@ EF_EVIL_EFF::~EF_EVIL_EFF() {}
 EF_EVIL_EFF::EF_EVIL_EFF() {}
 
 void dKankyo_evil_Packet::draw() {
+    DUSK_PAINT_LABEL(duskPaintLabelWeather);
     NativeImmediateMerge merge;
     dKyr_evil_draw(j3dSys.getViewMtx(), &mpMoyaRes);
 }
@@ -1475,6 +1487,84 @@ static void pntwind_get_info(cXyz* param_0, cXyz* i_dir, f32* i_power, u8 param_
         }
     }
 }
+
+#if defined(DUSK_TARGET_3DS)
+// Native New 3DS (logic.txt kytag12): pntwind_get_info(..., 1) over a list of
+// the point lights made once per tick. The body per influence is the body of
+// pntwind_get_info above, copied unchanged; pntwind_get_info itself is
+// untouched.
+int dKyw_pntlight_collision_list(WIND_INFLUENCE** o_list) {
+    int count = 0;
+    for (int i = 0; i < (int)ARRAY_SIZEU(g_env_light.pntwind); i++) {
+        WIND_INFLUENCE* influence = g_env_light.pntwind[i];
+        if (influence != NULL && influence->field_0x29 == 1) {
+            o_list[count++] = influence;
+        }
+    }
+    return count;
+}
+
+void dKyw_pntlight_collision_get_info_list(cXyz* param_0, cXyz* i_dir, f32* i_power,
+                                           WIND_INFLUENCE* const* i_list, int i_count) {
+    i_dir->x = 0.0f;
+    i_dir->y = 0.0f;
+    i_dir->z = 0.0f;
+    *i_power = 0.0f;
+
+    WIND_INFLUENCE* influence;
+    for (int i = 0; i < i_count; i++) {
+        influence = i_list[i];
+        {
+            f32 dist = param_0->abs(influence->position);
+
+            if (influence->mConstant == 0) {
+                if (dist < influence->mRadius && influence->mStrength > 0.0f && dist != 0.0f) {
+                    f32 temp_f0;
+                    if (influence->mRadius > 0.0f) {
+                        f32 temp_f0_4 = (dist / influence->mRadius);
+                        temp_f0 = 1.0f - (temp_f0_4 * temp_f0_4);
+                    } else {
+                        temp_f0 = 1.0f;
+                    }
+
+                    *i_power = influence->mStrength * temp_f0;
+
+                    cXyz sp10;
+                    sp10.x =
+                        influence->position.x + -(influence->mDirection.x) * influence->mRadius;
+                    sp10.y =
+                        influence->position.y + -(influence->mDirection.y) * influence->mRadius;
+                    sp10.z =
+                        influence->position.z + -(influence->mDirection.z) * influence->mRadius;
+                    dKyr_get_vectle_calc(&sp10, param_0, i_dir);
+
+                    if (param_0->abs(sp10) < influence->mRadius) {
+                        i_dir->x = 0.0f;
+                        i_dir->y = 0.0f;
+                        i_dir->z = 0.0f;
+                    }
+                    return;
+                }
+            } else {
+                if (dist < influence->mRadius && influence->mStrength > 0.0f && dist != 0.0f) {
+                    f32 temp_f0;
+                    if (influence->mRadius > 0.0f) {
+                        temp_f0 = 1.0f - (dist / influence->mRadius);
+                    } else {
+                        temp_f0 = 1.0f;
+                    }
+
+                    i_dir->x = influence->mDirection.x;
+                    i_dir->y = influence->mDirection.y;
+                    i_dir->z = influence->mDirection.z;
+                    *i_power = influence->mStrength * temp_f0;
+                    return;
+                }
+            }
+        }
+    }
+}
+#endif
 
 static void dKyw_pntwind_get_info(cXyz* param_0, cXyz* param_1, f32* param_2) {
     pntwind_get_info(param_0, param_1, param_2, 0);

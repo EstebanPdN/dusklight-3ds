@@ -75,6 +75,15 @@ void dInsect_c::Insect_GetDemoMain() {
 }
 
 void dInsect_c::CalcZBuffer(f32 param_0) {
+#if defined(DUSK_TARGET_3DS)
+    // The grasshopper, walking stick and mayfly suppress their emitters
+    // specifically in this room. Other placements still use the result.
+    if (!needsParticleDepth(fopAcM_GetParam(this) & 0xF) &&
+        dComIfGp_getStartStageRoomNo() == 3 && std::strcmp(dComIfGp_getStartStageName(), "R_SP160") == 0) {
+        return;
+    }
+#endif
+
     f32 camera_trim_height;
     cXyz pos_projected;
     cXyz pos;

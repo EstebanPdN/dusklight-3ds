@@ -1,0 +1,37 @@
+# Roots and barriers of the second painter's shared-state audit (audit_shared_state.py, Alpha 25/26).
+# The front thread (runtime/gx_front.hpp) owns the front end from the painter's first GX call until the
+# game thread takes it back (a call with no written form, the picture's close, an overlap sync): while
+# it owns it, the game thread runs any game code (the rest of the painter, then the logic tick). So the
+# game side is the whole game's, as in the worker's audit (platform functions the game code reaches),
+# cut at the barriers. `consumer` is what the front thread runs: every written call (the thunks reach
+# the unchanged entry points through __real_NAME, which the audit resolves as the linker's --wrap does:
+# --wrapped runtime/gx_front_wrap.cpp), the byte sink, its thread entry.
+consumer	^dusk::native::front::Front::run\(\)$
+consumer	^void dusk::native::front::callThunk<
+consumer	\(anonymous namespace\)::(beginIndexed|loadXf)\(unsigned (int|long) const\*, unsigned (int|long)\)$
+consumer	\(anonymous namespace\)::writeFrontBytes\(
+consumer	\(anonymous namespace\)::runFrontThread\(void\*\)$
+# The worker audit's barriers and stops hold here too: each of those entry points syncs the worker
+# first (syncGxWorker -> syncAt, or the GPU owner check -> wanted -> syncAt), and syncAt takes the
+# front end back before anything else (front::claimFrontEnd, gx_worker_ctru.cpp).
+include	shared_state_roots.tsv	barrier,stop
+game	^dusk::native::gxOverlapSync\(int\)$	game code calls it through gxOverlapSyncHook (JKRHeap.cpp, f_pc_manager.cpp, J3DModel.cpp)
+game	^dusk::native::nativeSection\(unsigned int\)$	game code calls it through gxWorkerSectionHook (JPAResource.cpp beginGxSection): the audit does not follow the pointer
+game	^dusk::native::\(anonymous namespace\)::queueNativeJob\(|^dusk::native::queueNativeJob\(	game code calls it through gxWorkerJobHook (queueGxJob: copies, bloom, shadow casters, tapes)
+barrier	^__wrap_	gx_front_wrap.cpp: while the front thread owns the front end (from the painter's first call until a take) the call is written and its body is not run here; otherwise the body runs with the game thread owning it
+barrier	^dusk::native::gx::commandStream\(\)$	front::claimFrontEnd first: the front end comes back (every written call made) before the stream is returned
+barrier	^dusk::native::gx::setCommandStream\(	front::claimFrontEnd first
+barrier	\(anonymous namespace\)::syncAt\(void\*\)$	front::claimFrontEnd first (gx_worker_ctru.cpp), then the worker's sync
+barrier	^dusk::native::gxOverlapSync\(int\)$	front::claimFrontEnd first
+barrier	^dusk::native::nativeSection\(unsigned int\)$	front::claimFrontEnd first (gx_command_draw.cpp)
+barrier	^dusk::native::\(anonymous namespace\)::queueNativeJob\(|^dusk::native::queueNativeJob\(	front::claimFrontEnd first (gx_command_draw.cpp)
+barrier	^dusk::native::platformGpuOwner\(\)$	front::claimFrontEnd first (gpu_sync_ctru.cpp): every GPU function asks the owner before it works
+barrier	^duskNativeDrawShape$	gx_command_draw.cpp: written (front::wantRecording) while the front thread owns the front end, or after taking it back; otherwise run with the game thread owning it
+barrier	^duskNativePaintOwner$	gx_front_wrap.cpp: the caller's own thread-local label, and the same label written for the front thread
+barrier	^duskFrontPainterBegin$	gx_front_ctru.cpp: the game thread's painting flag only
+barrier	^duskNativePacket(Begin|End|sConfigure)$|^duskNativeDirect[A-Za-z]*$	native packets: the front thread owns the front end only with them off (nativeFrontAllowed), so these never run beside it
+barrier	^duskNativeTape(Begin|End|Verified|Differential)$	packet tapes (runtime/packet_tape.hpp): the front thread starts no run while the tapes are chosen (nativeFrontAllowed, gx_command_draw.cpp), and tape::begin takes no packet while the front thread owns the front end (its canQueue hook, the first thing it asks after the switch), so a packet's calls are noted and ended only with the game thread owning the front end
+barrier	^duskNativePainterDone$	game_startup.cpp: while the front thread owns the front end the painter's end (painterDoneBody) is written for it (front::defer) and the game thread only pauses; otherwise the front end is taken back first (front::endRun)
+barrier	^dusk::native::gx::CommandStream::	the game thread holds a stream only from commandStream() (which takes the front end back first) or, in the frame loop, after the picture's close took it back
+barrier	^dusk::native::(drawGxBloom|armGxShadowCasters|drawGxShadowCasters|activeFramebuffer|mainFramebuffer|refreshCopyImagePalette|registerCopyImage|queuedCopyTextures|platformCommitVideoMode)\(	front::claimFrontEnd first
+barrier	^dusk::native::gx::destroyTlutObject\(	front::claimFrontEnd first (gx_state.cpp)
