@@ -6,6 +6,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02">Download beta-02</a> ·
   <a href="#project-status">Status</a> ·
   <a href="#features">Features</a> ·
   <a href="#documentation">Documentation</a> ·
@@ -15,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/STATUS.md"><img src="docs/badges/status.svg" alt="Status: source only" height="22"></a>
+  <a href="docs/STATUS.md"><img src="docs/badges/status.svg" alt="Status: public beta" height="22"></a>
   <a href="docs/COMPATIBILITY.md"><img src="docs/badges/platform.svg" alt="Target: New Nintendo 3DS" height="22"></a>
   <a href="docs/STATUS.md"><img src="docs/badges/development.svg" alt="Experimental development" height="22"></a>
   <a href="docs/legal/THIRD_PARTY_NOTICES.md"><img src="docs/badges/license.svg" alt="Component-specific licenses" height="22"></a>
@@ -27,7 +28,7 @@
 
 <p align="center">
   <a href="https://estebanpdn.github.io/dusklight.html"><img src="docs/images/website.svg" alt="Visit Esteban’s Forge" width="142" height="46"></a>
-  <a href="https://discord.gg/BjbzfRYpV"><img src="docs/images/discord-official.svg" alt="Join our Discord community" width="166" height="46"></a>
+  <a href="https://discord.com/servers/esteban-s-forge-1533248895663210506"><img src="docs/images/discord-official.svg" alt="Join our Discord community" width="166" height="46"></a>
   <!-- <a href="https://ko-fi.com/estebanpdn"><img src="docs/images/kofi.svg" alt="Support EstebanPdN on Ko-fi" width="190" height="46"></a> -->
   <a href="https://www.patreon.com/c/EstebanPdN"><img src="docs/images/patreon.svg" alt="Support EstebanPdN on Patreon" width="216" height="46"></a>
 </p>
@@ -38,12 +39,31 @@ based on [Dusklight](https://github.com/TwilitRealm/dusklight) and the
 
 This project was developed with the help of [OpenAI Codex](https://openai.com/codex/). Learn more about the development process [here](AI_DEVELOPMENT.md).
 
-**Experimental source publication in active development. No release or playable
-binary is published.** The goal is a complete native port; full-game progression,
-reliable save/reload and physical New3DS performance remain under development.
-The new renderer and its game integration are work in progress; the current
-native model route is not a playable build. See the
-[native renderer roadmap](docs/NATIVE_RENDERER.md).
+[Public Beta 02](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02) is available for New Nintendo 3DS. On a real New 3DS it averages 25.4 FPS per room across 295 measured rooms (cap 30); large overworld areas still drop to 16-20 FPS, and occasional graphical glitches remain. I'm still working on performance, graphics, and reliable save/reload.
+
+## Requirements
+
+- **New Nintendo 3DS, New Nintendo 3DS XL, or New Nintendo 2DS XL**.
+- Your own *Twilight Princess* GameCube disc, USA (`GZ2E01`) or European/PAL (`GZ2P01`), revision 0.
+- For audio, a local DSP component at `sdmc:/3ds/dspfirm.cdc`. The beta also runs muted without it.
+
+## Installation
+
+1. Open [Forge 3DS Converter](https://github.com/EstebanPdN/forge-3ds-converter/releases/latest), select **DuskLight**, and choose the ISO or RVZ from your own disc.
+2. Copy the generated `zelda.twilight` to `sdmc:/3ds/DuskLight/zelda.twilight`.
+3. For a HOME Menu install, use FBI to install the CIA from the SD card, or go to **Remote Install → Scan QR Code** in FBI and scan the release QR.
+
+[FBI installation QR](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-02/QR-beta-02-github.png)
+
+## Verify the download
+
+Compare the SHA-256 of your download with [`SHA256SUMS.txt`](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-02/SHA256SUMS.txt).
+
+## Beta feedback
+
+If the problem is visible, tap **DUMP** on the lower screen and wait for **DONE**.
+Keep the completed folder from `sdmc:/3ds/DuskLight/dumps/` for private follow-up. Include your console model, region, beta version and reproduction steps in a GitHub issue. Keep game files, saves and dumps out of public issues.
+
 
 ## Features
 
@@ -64,22 +84,9 @@ sustained 30 FPS on physical hardware has not been established.
 
 ## Project status
 
-This repository publishes the current source. **There is no GitHub release,
-prerelease, installation QR or supported end-user download.** Build instructions
-are available for developers in [Building](docs/BUILDING.md). Development builds
-are tested privately on a New 3DS; dated results are in
-[Verification status](docs/STATUS.md). The newest source state is Alpha 21
-(2026-11-20); its figures so far come from the emulator, not a console.
+The [public beta](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02) uses the retained GX compatibility renderer. The native model renderer is still in development. See the [native renderer roadmap](docs/NATIVE_RENDERER.md).
 
-The port targets **New Nintendo 3DS, New Nintendo 3DS XL and New Nintendo 2DS XL**.
-Old Nintendo 3DS and Old Nintendo 2DS are outside the current target.
-
-A user-supplied **GameCube USA or European/PAL revision 0** game image
-(`GZ2E01` or `GZ2P01`) is required for runtime data preparation. No disc image,
-extracted game data, save or private memory capture is included.
-See [Game data](docs/GAME_DATA.md); the source of a desktop converter that
-prepares `zelda.twilight` from your own disc image is in
-[Tools/converter](Tools/converter/README.md).
+[Building](docs/BUILDING.md) covers the development builds. [Verification status](docs/STATUS.md) has dated results, and [Game data](docs/GAME_DATA.md) covers compatible discs, SD paths, saves and controls.
 
 ## Documentation
 
@@ -129,7 +136,7 @@ configuration, prerequisites and current limitations.
 
 ## Community and bug reports
 
-[Join the project Discord](https://discord.gg/BjbzfRYpV) for discussion and
+[Join the project Discord](https://discord.com/servers/esteban-s-forge-1533248895663210506) for discussion and
 [open a GitHub issue](https://github.com/EstebanPdN/dusklight-3ds/issues) for a
 reproducible source problem. Include the commit, build profile, toolchain,
 console or emulator version and concise reproduction steps.
@@ -162,7 +169,7 @@ See [Third-party notices](docs/legal/THIRD_PARTY_NOTICES.md) and
 
 <p align="center">
   <a href="https://estebanpdn.github.io/">Esteban’s Forge</a> ·
-  <a href="https://discord.gg/BjbzfRYpV">Discord</a> ·
+  <a href="https://discord.com/servers/esteban-s-forge-1533248895663210506">Discord</a> ·
   <a href="docs/README.md">Documentation</a> ·
   <a href="docs/legal/THIRD_PARTY_NOTICES.md">Credits and notices</a><br>
   <sub>Twilight Princess belongs to Nintendo. This is an independent fan project.</sub>
