@@ -11,10 +11,20 @@ is ignored when it comes late and can stop the GPU when it comes early.
 Azahar runs such shaders as written, so only this check catches them before
 a console does.
 
+It also runs pica_shader_paths.py over every path as the flow-control unit
+runs it: stack depths, two MOVA instructions back to back across a call, a
+return or a loop's way back, blocks ending on one instruction (Alpha 21 was
+the first binary with `call`; the walk below cannot see those).
+
 usage: check_pica_shader.py file.shbin [more.shbin ...]   (exit 1 on a finding)
 """
+import os
 import struct
 import sys
+
+# Run with -I by the build: the sibling module is not on the path otherwise.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pica_shader_paths  # noqa: E402
 
 FLOW_IF = (0x27, 0x28)          # ifu, ifc
 FLOW_CALL = (0x24, 0x25, 0x26)  # call, callc, callu
@@ -130,6 +140,9 @@ def check(path):
             if twice:
                 findings.append('program %d: output register o%d is written more than once in .%s on some path'
                                 % (index, register, components(twice)))
+    # The output rule is reported above; the path walk adds what the structure hides.
+    flow, _summaries = pica_shader_paths.check(path)
+    findings.extend(finding for finding in flow if ': output o' not in finding)
     return findings
 
 

@@ -102,6 +102,12 @@ def _ncch(data, smdh, version=VERSION):
     _require(_number(exhdr, 0x200, 8) == TITLE_ID, 'ExHeader: program TitleID mismatch')
     _require(exhdr[0x20C] & 3 == 3, 'ExHeader: CPU 804MHz and L2 cache must be enabled')
     _require(exhdr[0x20D] & 15 == 1, 'ExHeader: SystemModeExt must be 124MB')
+    # ARM11 local services and kernel capability words, as defined by makerom.
+    # Other capabilities start with 0xff and leave bit 23 clear. Static
+    # memory mappings and unused words also start with 0xff but set bit 23.
+    ptm_sysm = any(exhdr[at:at + 8] == b'ptm:sysm' for at in range(0x250, 0x360, 8))
+    kernel_caps = (_number(exhdr, at, 4) for at in range(0x370, 0x3e0, 4))
+    core2_access = any((word & 0xff800000) == 0xff000000 and word & (1 << 13) for word in kernel_caps)
     text_address = _number(exhdr, 0x10, 4)
     text_pages = _number(exhdr, 0x14, 4)
     text_size = _number(exhdr, 0x18, 4)
@@ -149,7 +155,8 @@ def _ncch(data, smdh, version=VERSION):
         _hash(_part(data, logo_offset, logo_size, 'NCCH logo'), data[0x130:0x150], 'NCCH logo')
     return {'bytes': len(data), 'sha256': _sha(data).hex(), 'romfs_present': False,
             'exheader_sha256': _sha(exhdr).hex(), 'system_mode_ext': '124MB',
-            'cpu_mhz': 804, 'l2_cache': True, 'text_bytes': text_size,
+            'cpu_mhz': 804, 'l2_cache': True, 'core2_access': core2_access,
+            'ptm_sysm_access': ptm_sysm, 'text_bytes': text_size,
             'code_compressed': bool(exhdr[0x0D] & 1), 'exefs': entries}
 
 

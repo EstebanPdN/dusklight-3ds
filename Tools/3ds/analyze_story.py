@@ -41,7 +41,9 @@ def destination_matches(plan, actual, prefix):
 def chapter_witness(plan, result):
     goal = plan.get('chapter_goal', 'legacy')
     if goal == 'ability':
-        return integer(result, 'ability_ticks') >= 3
+        return integer(result, 'ability_ticks') >= 3 and (
+            not plan.get('full_ability') or integer(result, 'playable_ticks') >= integer(plan, 'ticks')
+        )
     if (goal in ('event', 'boss-intro') and plan.get('full_cutscene') == '1'
             and not plan['to_stage'] and integer(result, 'demo_ended') != 1):
         return False
@@ -134,7 +136,7 @@ def evaluate_step(plan, result):
 
 def evaluate(tour):
     fields = dict(line.split('=', 1) for line in (tour / 'tour.txt').read_text().splitlines() if '=' in line)
-    if fields.get('mode') not in ('story', 'everything') or fields.get('story_version') not in ('1', '2', '3', '4', '5', '6'):
+    if fields.get('mode') not in ('story', 'everything') or fields.get('story_version') not in ('1', '2', '3', '4', '5', '6', '7', '8', '9'):
         raise ValueError('unsupported story benchmark version')
     expected = list(range(integer(fields, 'first_step'), integer(fields, 'last_step') + 1))
     plan = list(rows(tour / 'story-plan.csv'))
@@ -146,6 +148,7 @@ def evaluate(tour):
     if int(fields['story_version']) >= 3:
         for item in plan:
             item['full_cutscene'] = '1'
+            item['full_ability'] = int(fields['story_version']) >= 9
     for row in rows(tour / 'story.csv'):
         zone = integer(row, 'zone')
         if zone not in expected or (results and zone <= next(reversed(results))):

@@ -23,6 +23,13 @@ builds the reference graph from their relocations: function -> function
                  syncs with the worker before anything else (--barrier).
   Neither side follows the functions that end the program (--stop).
 
+  With window roots (--window, or 'window' lines in --roots) the other thread
+  works only while the game thread is inside them (the second painter's
+  front thread: J3D material packets, runtime/gx_front.hpp). The game side is
+  then what the window roots reach, game code and platform code alike, up to
+  the barriers (an entry point that defers its call to the other thread or
+  ends its work first), and not every platform entry point of the game.
+
 Printed: the writable variables both sides reach, each with one call chain
 per side. A variable on the list is not a bug by itself (a counter, a value
 only read, a call that syncs first inside the function): each one is judged
@@ -94,7 +101,18 @@ def kind_of(flags):
     return "const"
 
 
-def load(build):
+def wrapped_names(path):
+    """The names a file wraps at link time (-Wl,--wrap=NAME): its FRONT_
+    lines (runtime/gx_front_wrap.cpp; CMakeLists.txt reads the same lines)."""
+    found = set()
+    for line in pathlib.Path(path).read_text().splitlines():
+        match = re.match(r"FRONT_[A-Z0-9]+\(([A-Za-z_][A-Za-z0-9_]*)", line)
+        if match:
+            found.add(match.group(1))
+    return found
+
+
+def load(build, wrapped=frozenset()):
     objs = [Obj(p) for p in sorted(pathlib.Path(build, "CMakeFiles").rglob("*.obj"))]
     if not objs:
         sys.exit(f"no object files under {build}/CMakeFiles")
@@ -128,6 +146,13 @@ def load(build):
             source = (oi, section)
             for index, call in symbols:
                 name, shndx, bind, _type = obj.symbols[index]
+                # What the linker does with -Wl,--wrap=NAME: an undefined
+                # reference to NAME is __wrap_NAME, one to __real_NAME is NAME.
+                if bind and shndx == 0 and wrapped:
+                    if name in wrapped and "__wrap_" + name in where:
+                        name = "__wrap_" + name
+                    elif name.startswith("__real_") and name[7:] in wrapped:
+                        name = name[7:]
                 if bind and name in where:
                     target = where[name][:2]
                 elif bind:
@@ -160,7 +185,9 @@ def main():
     parser.add_argument("--barrier", action="append", default=[], help="regex (demangled) of a function that syncs first")
     parser.add_argument("--game", action="append", default=[], help="regex (demangled) of a platform function the game thread reaches through a pointer")
     parser.add_argument("--stop", action="append", default=[], help="regex (demangled) of a function followed on neither side (the fatal error path)")
-    parser.add_argument("--roots", help="file with lines 'consumer<TAB>regex', 'game<TAB>regex', 'barrier<TAB>regex<TAB>why', 'stop<TAB>regex<TAB>why'")
+    parser.add_argument("--wrapped", help="a file whose FRONT_ lines name the entry points wrapped at link time (runtime/gx_front_wrap.cpp)")
+    parser.add_argument("--window", action="append", default=[], help="regex (demangled) of a game function the game thread runs while the other thread works (see above)")
+    parser.add_argument("--roots", help="file with lines 'consumer<TAB>regex', 'game<TAB>regex', 'window<TAB>regex', 'barrier<TAB>regex<TAB>why', 'stop<TAB>regex<TAB>why'")
     parser.add_argument("--judged", help="file with lines 'symbol-regex<TAB>reason'")
     parser.add_argument("--game-path", default="/Source/", help="object path part that marks game code (default /Source/)")
     parser.add_argument("--platform-path", default="/platforms/3ds/", help="... and what is platform code among those")
@@ -172,16 +199,26 @@ def main():
     parser.add_argument("--game-data", action="store_true", help="list the game's own variables the worker side reaches (any game code may write them)")
     args = parser.parse_args()
 
-    patterns = {"consumer": list(args.consumer), "barrier": list(args.barrier), "game": list(args.game), "stop": list(args.stop)}
-    if args.roots:
-        for number, line in enumerate(pathlib.Path(args.roots).read_text().splitlines(), 1):
+    patterns = {"consumer": list(args.consumer), "barrier": list(args.barrier), "game": list(args.game), "stop": list(args.stop),
+                "window": list(args.window)}
+    def read_roots(path, kinds=None):
+        # include<TAB>file<TAB>kinds: the lines of those kinds of another
+        # roots file (the second painter's audit takes the worker's barriers).
+        for number, line in enumerate(pathlib.Path(path).read_text().splitlines(), 1):
             parts = line.split("\t")
             if line.startswith("#") or not line.strip():
                 continue
+            if parts[0] == "include" and len(parts) >= 3 and kinds is None:
+                read_roots(pathlib.Path(path).parent / parts[1], set(parts[2].split(",")))
+                continue
             if len(parts) < 2 or parts[0] not in patterns:
-                sys.exit(f"{args.roots}:{number}: expected consumer|game|barrier|stop<TAB>regex")
-            patterns[parts[0]].append(parts[1])
-    objs, where, label, edges, taken, external = load(args.build)
+                sys.exit(f"{path}:{number}: expected consumer|game|window|barrier|stop|include<TAB>regex")
+            if kinds is None or parts[0] in kinds:
+                patterns[parts[0]].append(parts[1])
+
+    if args.roots:
+        read_roots(args.roots)
+    objs, where, label, edges, taken, external = load(args.build, wrapped_names(args.wrapped) if args.wrapped else frozenset())
 
     def node_name(node):
         oi, section = node
@@ -247,6 +284,7 @@ def main():
     consumer_roots = matching(patterns["consumer"])
     barriers = matching(patterns["barrier"]) | stops
     game_roots = matching(patterns["game"])
+    window_roots = matching(patterns["window"])
     if stale:
         # A root or a barrier that names nothing was renamed or removed: the
         # audit would silently look at less (or more) than it was told to.
@@ -257,12 +295,16 @@ def main():
     # particles asked a platform counter whether the frame copy was made).
     entries = set()
     referrer = {}
-    for source, targets in edges.items():
-        if is_game(source[0]):
-            for target in targets:
-                if not is_game(target[0]) and node_kind(target) in ("code", "data"):
-                    entries.add(target)
-                    referrer.setdefault(target, source)
+    if window_roots:
+        # The other thread works only while the game thread is inside these.
+        entries = set(window_roots)
+    else:
+        for source, targets in edges.items():
+            if is_game(source[0]):
+                for target in targets:
+                    if not is_game(target[0]) and node_kind(target) in ("code", "data"):
+                        entries.add(target)
+                        referrer.setdefault(target, source)
     entries |= game_roots
     entries -= barriers
     game = reach(entries, barriers)

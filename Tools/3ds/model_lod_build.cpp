@@ -17,11 +17,21 @@
 //     whole.
 // A shape gets up to three levels (1/2, 1/4, 1/8 of its triangles); a level
 // is kept only when it has at most 3/4 of the indices of the one before.
+// Models of a "bmwr"/"bmwe" archive folder are keyed, cut and reduced as the
+// game holds them: with the matrix index byte its warp material adds to
+// their lists (model_lod_warp.hpp).
+// Format 2 (Alpha 26) also stores each model's join classes
+// (model_lod_join.hpp): materials that draw the same, whose consecutive
+// packets the runtime may paint as one. A model with classes and no levels
+// gets a record too.
 // Deterministic: models in disc order, keys sorted, no clocks, no hashing of
 // pointers.
 #include "model_prep_walk.hpp"
 #include "model_lod_batches.hpp"
 #include "model_lod_simplify.hpp"
+#include "model_lod_join.hpp"
+#include "model_lod_foliage.hpp"
+#include "model_lod_warp.hpp"
 #include "../../Source/platforms/3ds/runtime/model_lod_store.hpp"
 #include <cmath>
 #include <cstdio>
@@ -175,6 +185,7 @@ struct Unit {
     std::vector<modellod::Level> levels;
 };
 struct ShapeOut {
+    bool protectedRim = false, foliage = false;
     unsigned levels = 0;
     std::array<double, modelLodLevels> error{};
     std::vector<unsigned> units;   // indices into the model's units, in group/batch order
@@ -184,6 +195,8 @@ struct Totals {
     std::uint64_t models = 0, shapes = 0, shapesWithLevels = 0, full = 0;
     std::array<std::uint64_t, modelLodLevels> level{};
     std::uint64_t lockedPoints = 0, points = 0, cards = 0;
+    std::uint64_t joinModels = 0, joinClasses = 0, joinMaterials = 0;
+    std::uint64_t warpModels = 0, warpRecords = 0, noRecord = 0;
 };
 
 std::string stageOf(const std::string& path) {
@@ -218,6 +231,12 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
     out.key = key; out.lists = lists; out.listBytes = listBytes;
     ++totals.models;
     totals.shapes += m.shapes.size();
+    const std::vector<std::uint16_t> classes = modellod::joinClasses(f, m);
+    std::uint16_t classCount = 0;
+    std::uint32_t classMembers = 0;
+    for (const auto c : classes)
+        if (c != modellod::joinNone) { ++classMembers; classCount = std::max<std::uint16_t>(classCount, std::uint16_t(c + 1)); }
+    const bool joins = classMembers != 0 && m.materials.size() <= 0xFFFF;
 
     const auto& fmtPos = m.formats[9];
     const auto& fmtNrm = m.formats[10];
@@ -381,6 +400,37 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
             complete = complete && !broken[si] && groupsSeen.size() == m.shapes[si].groups.size();
         }
         if (!complete || shapeFull / 3 < 64) { for (unsigned l = 0; l < modelLodLevels; ++l) totals.level[l] += shapeFull / 3; continue; }
+        const auto& materialName=m.materials[m.shapes[si].material].name;
+        const bool foliage =
+            (name=="/res/Stage/F_SP104/R01_00.arc:model.bmd" &&
+             (materialName=="bb_MA04_LeafKoyojyu_v" || materialName=="bb_MA04_PlantSet_v")) ||
+            (name=="/res/Stage/F_SP103/R00_00.arc:model.bmd" &&
+             (materialName=="bb_MA00_KusanukiSet2_v" || materialName=="bb_MA00_KusaNukiSet_v"));
+        if (foliage) {
+            std::set<modellod::Vec3> seen, seams;
+            for (auto ui : so.units) {
+                const auto& pos=units[ui].mesh.position;
+                const std::set<modellod::Vec3> batch(pos.begin(),pos.end());
+                for (const auto& p : batch) if (!seen.insert(p).second) seams.insert(p);
+            }
+            so.levelIndices.resize(so.units.size());
+            unsigned spanCount=0, removed=0;
+            for (unsigned i=0; i<so.units.size(); ++i) {
+                auto& unit=units[so.units[i]];
+                auto& spans=so.levelIndices[i][0];
+                spans=modellod::foliageRuns(unit.mesh,unit.draw.indices,seams);
+                for (unsigned f=0; f<spans.size(); f+=3) removed+=spans[f+1];
+                spanCount+=spans.size()/3;
+            }
+            if (spanCount) {
+                so.levels=1; so.foliage=true; any=true;
+                ++totals.shapesWithLevels;
+                if (log) std::fprintf(log,"%s shape %u %s: %u card spans, %u/%llu triangles removed at far endpoint\n",
+                    name.c_str(),si,materialName.c_str(),spanCount,removed,(unsigned long long)(shapeFull/3));
+            }
+            for (auto& t : totals.level) t+=shapeFull/3-removed;
+            continue;
+        }
         const double radius = std::max<double>(m.shapes[si].radius, 1e-3);
         modellod::Options options;
         // Coarse levels are chosen only where their error projects under a
@@ -402,6 +452,30 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
             joint.color.insert(joint.color.end(), mesh.color.begin(), mesh.color.end());
             unitOf.insert(unitOf.end(), mesh.position.size(), ui);
             for (const auto& t : mesh.triangles) joint.triangles.push_back({t[0] + base.back(), t[1] + base.back(), t[2] + base.back()});
+        }
+        const int material = m.shapes[si].material;
+        const bool backdrop = name == "/res/Stage/F_SP104/R01_00.arc:model.bmd" && material >= 0 &&
+                              m.materials[material].name == "aa_Zeppeki_v_x";
+        if (backdrop) {
+            // Retain every face above the foothill and the complete open outline.
+            // Count edges by position so split UV/normal records share their boundary.
+            using Edge = std::pair<modellod::Vec3, modellod::Vec3>;
+            std::map<Edge, unsigned> uses;
+            for (const auto& tri : joint.triangles) {
+                for (int k = 0; k < 3; ++k) {
+                    auto edge = std::minmax(joint.position[tri[k]], joint.position[tri[(k + 1) % 3]]);
+                    ++uses[edge];
+                }
+                if (std::any_of(tri.begin(), tri.end(), [&](unsigned v) { return joint.position[v][1] > 500.; }))
+                    for (unsigned v : tri) joint.locked[v] = 1;
+            }
+            for (const auto& tri : joint.triangles)
+                for (int k = 0; k < 3; ++k) {
+                    const auto a = tri[k], b = tri[(k + 1) % 3];
+                    if (uses.at(std::minmax(joint.position[a], joint.position[b])) != 2)
+                        joint.locked[a] = joint.locked[b] = 1;
+                }
+            options.targets = {.95, .90, .80};
         }
         const auto jointLevels = modellod::simplify(joint, options);
         for (unsigned n = 0; n < so.units.size(); ++n) {
@@ -429,9 +503,10 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
         std::vector<unsigned> kept;
         std::uint64_t previous = shapeFull;
         for (unsigned l = 0; l < modelLodLevels; ++l)
-            if (count[l] * 4 <= previous * 3) { kept.push_back(l); previous = count[l]; }
+            if (backdrop ? count[l] * 100 <= previous * 97 : count[l] * 4 <= previous * 3) { kept.push_back(l); previous = count[l]; }
         if (kept.empty()) { for (unsigned l = 0; l < modelLodLevels; ++l) totals.level[l] += shapeFull / 3; continue; }
         so.levels = unsigned(kept.size());
+        so.protectedRim = backdrop;
         so.levelIndices.resize(so.units.size());
         for (unsigned k = 0; k < kept.size(); ++k) {
             so.error[k] = error[kept[k]];
@@ -454,9 +529,20 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
                               (unsigned long long)refusals[3], (unsigned long long)refusals[4], (unsigned long long)refusals[5],
                               (unsigned long long)refusals[6]);
     }
-    if (!any) return false;
+    if (!any && !joins) return false;
+    if (joins) {
+        ++totals.joinModels;
+        totals.joinClasses += classCount;
+        totals.joinMaterials += classMembers;
+        if (log) {
+            std::fprintf(log, "%s join classes %u:", name.c_str(), unsigned(classCount));
+            for (unsigned i = 0; i < classes.size(); ++i)
+                if (classes[i] != modellod::joinNone) std::fprintf(log, " %u=%u", i, unsigned(classes[i]));
+            std::fprintf(log, "\n");
+        }
+    }
     // Record: every shape and group (the runtime checks each list), batches
-    // only for shapes with levels.
+    // only for shapes with levels, then the join class of every material.
     auto& r = out.record;
     unsigned groupTotal = 0, batchTotal = 0;
     std::uint32_t words = 0;
@@ -468,16 +554,19 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
         }
     }
     if (groupTotal > 0xFFFF || m.shapes.size() > 0xFFFF) return false;
-    putLe(r, dusk::native::modelLodRecordMagic, 4);
+    if (m.materials.empty() || m.materials.size() > 0xFFFF) return false;
+    putLe(r, dusk::native::modelLodRecordMagic2, 4);
     putLe(r, m.shapes.size(), 2);
     putLe(r, groupTotal, 2);
     putLe(r, batchTotal, 4);
     putLe(r, words, 4);
+    putLe(r, m.materials.size(), 2);
+    putLe(r, 0, 2);
     unsigned g0 = 0;
     for (unsigned si = 0; si < m.shapes.size(); ++si) {
         putLe(r, g0, 2);
         putLe(r, m.shapes[si].groups.size(), 1);
-        putLe(r, shapesOut[si].levels, 1);
+        putLe(r, shapesOut[si].levels | (shapesOut[si].foliage ? dusk::native::modelLodFoliage : 0) | (shapesOut[si].protectedRim ? dusk::native::modelLodProtectedRim : 0), 1);
         for (unsigned l = 0; l < modelLodLevels; ++l) putF(r, l < shapesOut[si].levels ? float(shapesOut[si].error[l]) : 0.0f);
         g0 += unsigned(m.shapes[si].groups.size());
     }
@@ -514,6 +603,7 @@ bool buildModel(const Bytes& f, const Model& m, Built& out, Totals& totals, cons
             for (unsigned l = 0; l < so.levels; ++l)
                 for (const auto v : so.levelIndices[n][l]) putLe(r, v, 2);
     }
+    for (unsigned i = 0; i < m.materials.size(); ++i) putLe(r, joins ? classes[i] : modellod::joinNone, 2);
     return true;
 }
 }  // namespace
@@ -541,15 +631,24 @@ int main(int argc, char** argv) {
     unsigned files = 0, unreadable = 0, duplicates = 0;
     dusk::native::DiscDirectory root;
     if (disc.findDirectory("/", root) != dusk::native::DiscFileStatus::ready) { std::fprintf(stderr, "disc root?\n"); return 1; }
-    const bool walked = walkAllModels(disc, root, "", [&](const std::string& path, const Bytes& bytes) {
+    const bool walked = walkAllModelsInFolders(disc, root, "", [&](const std::string& path, const Bytes& original, std::uint32_t folder) {
         ++files;
         if (!only.empty() && path.find(only) == std::string::npos) return;
-        const auto m = parseModel(bytes);
+        auto m = parseModel(original);
         if (!m.error.empty()) { ++unreadable; return; }
         auto& totals = perStage[stageOf(path)];
+        const bool warp = modellod::isWarpFolder(folder);
+        Bytes rewritten;
+        if (warp) {
+            rewritten = original;
+            if (!modellod::applyWarpLists(rewritten, m)) { ++unreadable; return; }
+            ++totals.warpModels;
+        }
+        const Bytes& bytes = warp ? rewritten : original;
         Built b;
         const bool has = buildModel(bytes, m, b, totals, path, log);
-        if (!has) return;
+        if (!has) { ++totals.noRecord; return; }
+        totals.warpRecords += warp;
         auto [it, fresh] = records.emplace(b.key, std::move(b));
         if (!fresh) {
             ++duplicates;
@@ -614,16 +713,20 @@ int main(int argc, char** argv) {
         all.models += t.models; all.shapes += t.shapes; all.shapesWithLevels += t.shapesWithLevels; all.full += t.full;
         for (unsigned l = 0; l < modelLodLevels; ++l) all.level[l] += t.level[l];
         all.lockedPoints += t.lockedPoints; all.points += t.points; all.cards += t.cards;
+        all.joinModels += t.joinModels; all.joinClasses += t.joinClasses; all.joinMaterials += t.joinMaterials;
+        all.warpModels += t.warpModels; all.warpRecords += t.warpRecords; all.noRecord += t.noRecord;
     }
     if (std::FILE* r = std::fopen(reportPath.c_str(), "wbx")) {
-        std::fprintf(r, "{\n \"files\": %u, \"unreadable\": %u, \"records\": %zu, \"duplicates\": %u, \"store_bytes\": %zu,\n",
-                     files, unreadable, records.size(), duplicates, out.size());
+        std::fprintf(r, "{\n \"format\": %u, \"files\": %u, \"unreadable\": %u, \"records\": %zu, \"duplicates\": %u, \"store_bytes\": %zu,\n",
+                     unsigned(dusk::native::modelLodFormatVersion), files, unreadable, records.size(), duplicates, out.size());
         auto line = [&](const Totals& t) {
-            std::fprintf(r, "{\"models\": %llu, \"shapes\": %llu, \"shapes_with_levels\": %llu, \"triangles\": %llu, \"level1\": %llu, \"level2\": %llu, \"level3\": %llu, \"points\": %llu, \"locked\": %llu, \"cards\": %llu}",
+            std::fprintf(r, "{\"models\": %llu, \"shapes\": %llu, \"shapes_with_levels\": %llu, \"triangles\": %llu, \"level1\": %llu, \"level2\": %llu, \"level3\": %llu, \"points\": %llu, \"locked\": %llu, \"cards\": %llu, \"join_models\": %llu, \"join_classes\": %llu, \"join_materials\": %llu, \"warp_models\": %llu, \"warp_records\": %llu, \"without_record\": %llu}",
                          (unsigned long long)t.models, (unsigned long long)t.shapes, (unsigned long long)t.shapesWithLevels,
                          (unsigned long long)t.full, (unsigned long long)t.level[0], (unsigned long long)t.level[1],
                          (unsigned long long)t.level[2], (unsigned long long)t.points, (unsigned long long)t.lockedPoints,
-                         (unsigned long long)t.cards);
+                         (unsigned long long)t.cards, (unsigned long long)t.joinModels, (unsigned long long)t.joinClasses,
+                         (unsigned long long)t.joinMaterials, (unsigned long long)t.warpModels, (unsigned long long)t.warpRecords,
+                         (unsigned long long)t.noRecord);
         };
         std::fprintf(r, " \"all\": ");
         line(all);
@@ -639,6 +742,10 @@ int main(int argc, char** argv) {
     } else { std::fprintf(stderr, "report exists: %s\n", reportPath.c_str()); return 1; }
     std::printf("models %llu (files %u, unreadable %u), records %zu (+%u duplicates), store %zu bytes\n",
                 (unsigned long long)all.models, files, unreadable, records.size(), duplicates, out.size());
+    std::printf("join classes: %llu models, %llu classes, %llu materials\n", (unsigned long long)all.joinModels,
+                (unsigned long long)all.joinClasses, (unsigned long long)all.joinMaterials);
+    std::printf("warp models (bmwr/bmwe lists as the game rewrites them): %llu, with a record %llu; models without a record %llu\n",
+                (unsigned long long)all.warpModels, (unsigned long long)all.warpRecords, (unsigned long long)all.noRecord);
     std::printf("triangles %llu -> level1 %llu, level2 %llu, level3 %llu; shapes with levels %llu of %llu; locked points %llu of %llu; cards %llu\n",
                 (unsigned long long)all.full, (unsigned long long)all.level[0], (unsigned long long)all.level[1],
                 (unsigned long long)all.level[2], (unsigned long long)all.shapesWithLevels, (unsigned long long)all.shapes,

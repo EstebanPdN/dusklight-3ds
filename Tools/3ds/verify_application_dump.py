@@ -265,6 +265,7 @@ def inspect_packed(path, extract=None):
             raise ValueError('Unknown index line: ' + line[:40])
     if fields.get('format') != 'DUSKLIGHT_APPLICATION_DUMP_2' or fields.get('coherence') != 'chunked-live-non-atomic':
         raise ValueError('Unsupported dump format/coherence')
+    performance_only = fields.get('mode') == 'performance-screens-and-telemetry'
     if cursor != index_offset: raise ValueError('Unindexed bytes before the index')
     if sum(kinds.values()) != block_count: raise ValueError('Block count mismatch')
     sizes = {'lcd-top-left': 400 * 240 * 3, 'lcd-top-right': 400 * 240 * 3, 'lcd-bottom': 320 * 240 * 2, 'vram': 0x600000}
@@ -278,13 +279,18 @@ def inspect_packed(path, extract=None):
         if name in sizes or name in extras: return True
         return (len(name) == 13 and name.startswith('page-')
                 and all(c in '0123456789abcdef' for c in name[5:]) and len(blobs[name]) <= 0x10000)
-    if not {'lcd-top-left', 'lcd-bottom', 'vram'} <= set(blobs) or not all(known(name) for name in blobs):
+    required = {'lcd-top-left', 'lcd-bottom'}
+    if not performance_only:
+        required.add('vram')
+    if not required <= set(blobs) or not all(known(name) for name in blobs):
         raise ValueError('Invalid LCD/VRAM inventory')
+    if performance_only and (regions or blocks or exclusions or any(name == 'vram' or name.startswith('page-') for name in blobs)):
+        raise ValueError('Performance capture contains memory payloads')
     cursor = 0
     for base, count, _ in regions:
         if base != cursor: raise ValueError('Map gap/overlap')
         cursor = base + count
-    if cursor != 0x40000000 or len(regions) > 1024: raise ValueError('Map scope or count invalid')
+    if not performance_only and (cursor != 0x40000000 or len(regions) > 1024): raise ValueError('Map scope or count invalid')
     coverage = sorted([(b, n) for b, n, _ in blocks] + exclusions)
     position = 0
     for base, count, eligible in regions:
@@ -325,7 +331,8 @@ def inspect_packed(path, extract=None):
             files += 1
         extracted = {'directory': str(extract), 'ram_files': files}
     timing = {key: float(fields[key]) for key in fields if key.startswith('seconds_')}
-    return {'status': 'verified_inventory', 'format': 2, 'frame': int(fields['frame']), 'scene': fields['scene'],
+    return {'status': 'verified_inventory', 'format': 2, 'capture_mode': 'performance' if performance_only else 'full',
+            'frame': int(fields['frame']), 'scene': fields['scene'],
             'build': fields['build'], 'file_bytes': size, 'ram_bytes': total, 'zero_bytes': zero,
             'stored_bytes': stored_total, 'blocks': kinds, 'regions': len(regions),
             'workspace_excluded_bytes': sum(n for _, n in exclusions), 'compression': fields.get('compression'),

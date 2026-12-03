@@ -33,9 +33,12 @@ NATIVE = ROOT / 'Source/platforms/3ds'
 AURORA = ROOT / 'Source/extern/aurora'
 RUNTIME = NATIVE / 'runtime'
 HEADERS = [HERE / 'model_prep_bmd.hpp', HERE / 'model_prep_walk.hpp', HERE / 'model_lod_batches.hpp',
-           HERE / 'model_lod_simplify.hpp', RUNTIME / 'disc.hpp', RUNTIME / 'resource_archive.hpp',
-           RUNTIME / 'model_lod_store.hpp']
+           HERE / 'model_lod_simplify.hpp', HERE / 'model_lod_foliage.hpp', HERE / 'model_lod_join.hpp', HERE / 'model_lod_warp.hpp', RUNTIME / 'disc.hpp', RUNTIME / 'resource_archive.hpp',
+           RUNTIME / 'model_lod_store.hpp', RUNTIME / 'gx_resident_cull.hpp']
 READERS = [RUNTIME / 'disc.cpp', RUNTIME / 'resource_archive.cpp', RUNTIME / 'model_lod_store.cpp']
+# The runtime's display list reader (model_lod_warp.hpp rewrites lists with it, as the game does).
+DL_READER = [AURORA / 'lib/gx/dl.cpp', AURORA / 'lib/gx/attr_fmt.cpp']
+DL_FLAGS = ['-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I' + str(AURORA / 'include'), '-Wno-switch']
 PROCESSOR = [RUNTIME / 'gx_commands.cpp', RUNTIME / 'gx_vertex_decode.cpp', RUNTIME / 'gd_native.cpp',
              AURORA / 'lib/dolphin/gd/GDGeometry.cpp', AURORA / 'lib/gx/dl.cpp', AURORA / 'lib/gx/attr_fmt.cpp']
 PROCESSOR_HEADERS = [RUNTIME / 'gx_commands.hpp', RUNTIME / 'gx_batch_cache.hpp', RUNTIME / 'gx_compact_cache.hpp',
@@ -54,12 +57,14 @@ def build(tools):
     """Builds the converter and the proof; reuses binaries whose inputs are unchanged."""
     tools.mkdir(parents=True, exist_ok=True)
     targets = {
-        'model_lod_build': (['clang++', '-std=c++20', '-O2', '-Wall', '-Wextra', str(HERE / 'model_lod_build.cpp'),
-                             *map(str, READERS)],
-                            [HERE / 'model_lod_build.cpp', *HEADERS, *READERS]),
+        'model_lod_build': (['clang++', '-std=c++20', '-O2', '-Wall', '-Wextra', *DL_FLAGS, str(HERE / 'model_lod_build.cpp'),
+                             *map(str, READERS), *map(str, DL_READER)],
+                            [HERE / 'model_lod_build.cpp', *HEADERS, *READERS, *DL_READER, AURORA / 'include/aurora/dl.hpp']),
         'model_lod_unit_test': (['clang++', '-std=c++20', '-Wall', '-Wextra', '-O1', '-g', '-fsanitize=address,undefined',
-                                 '-fno-omit-frame-pointer', str(HERE / 'model_lod_unit_test.cpp'), str(RUNTIME / 'model_lod_store.cpp')],
-                                [HERE / 'model_lod_unit_test.cpp', *HEADERS, RUNTIME / 'model_lod_store.cpp']),
+                                 '-fno-omit-frame-pointer', *DL_FLAGS, str(HERE / 'model_lod_unit_test.cpp'),
+                                 str(RUNTIME / 'model_lod_store.cpp'), *map(str, DL_READER)],
+                                [HERE / 'model_lod_unit_test.cpp', *HEADERS, RUNTIME / 'model_lod_store.cpp', *DL_READER,
+                                 AURORA / 'include/aurora/dl.hpp']),
         'model_lod_batch_test': (['clang++', '-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I' + str(AURORA / 'include'),
                                   '-Wall', '-Wextra', '-Wno-switch', '-O1', '-g', '-fsanitize=address,undefined',
                                   '-fno-omit-frame-pointer', str(HERE / 'model_lod_batch_test.cpp'), *map(str, PROCESSOR),

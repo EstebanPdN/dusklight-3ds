@@ -121,46 +121,78 @@ inline bool walkRoomModels(dusk::native::Disc& disc, const std::function<void(Ro
     return true;
 }
 
+// The four-character type of the archive folder (RARC node) each file entry
+// of an archive belongs to ('BMDR' for "bmdr", 'ROOT' at the top): what
+// dRes_info_c::loadResource loads a model as. 0 where unknown.
+inline std::vector<std::uint32_t> rarcFolderTypes(const Bytes& arc) {
+    std::vector<std::uint32_t> out;
+    if (arc.size() < 0x40 || std::memcmp(arc.data(), "RARC", 4)) return out;
+    const std::uint32_t header = be32(arc.data() + 8);
+    if (std::uint64_t(header) + 32 > arc.size()) return out;
+    const auto* info = arc.data() + header;
+    const std::uint32_t nodes = be32(info), files = be32(info + 8);
+    const std::uint64_t nodeAt = std::uint64_t(header) + be32(info + 4);
+    if (nodeAt + std::uint64_t(nodes) * 16 > arc.size() || files > (1u << 20)) return out;
+    out.assign(files, 0);
+    for (std::uint32_t n = 0; n < nodes; ++n) {
+        const auto* node = arc.data() + nodeAt + std::size_t(n) * 16;
+        const std::uint32_t type = be32(node), count = be16(node + 10), first = be32(node + 12);
+        for (std::uint32_t f = first; f < first + count && f < files; ++f) out[f] = type;
+    }
+    return out;
+}
 // Every J3D model file of the disc (any FST file or archive member, Yaz0
-// peeled at any depth), with its path ("/res/Object/Cow.arc:cow.bmd").
-inline void classifyModels(const std::string& path, Bytes& data, int depth,
-                           const std::function<void(const std::string&, const Bytes&)>& visit) {
+// peeled at any depth), with its path ("/res/Object/Cow.arc:cow.bmd") and
+// the type of the archive folder it lies in (0 outside an archive).
+using ModelInFolderVisit = std::function<void(const std::string&, const Bytes&, std::uint32_t folder)>;
+inline void classifyModelsInFolders(const std::string& path, Bytes& data, int depth, const ModelInFolderVisit& visit,
+                                    std::uint32_t folder = 0) {
     using namespace dusk::native;
     if (depth > 6 || data.size() < 16) return;
     if (!std::memcmp(data.data(), "Yaz0", 4)) {
         if (!peelYaz0(data)) return;
-        classifyModels(path, data, depth + 1, visit);
+        classifyModelsInFolders(path, data, depth + 1, visit, folder);
         return;
     }
     if (!std::memcmp(data.data(), "RARC", 4)) {
         RarcArchive archive;
         if (archive.open(data.data(), data.size(), {256u << 20, 4096, 65536, 255}) != ResourceStatus::ready) return;
+        const auto folders = rarcFolderTypes(data);
         for (std::uint32_t i = 0; i < archive.entryCount(); ++i) {
             RarcEntry e;
             if (archive.entry(i, e) != ResourceStatus::ready || e.directory || !e.contents.data) continue;
             if (!std::strcmp(e.name, ".") || !std::strcmp(e.name, "..")) continue;
             Bytes member(e.contents.data, e.contents.data + e.contents.size);
-            classifyModels(path + ":" + e.name, member, depth + 1, visit);
+            classifyModelsInFolders(path + ":" + e.name, member, depth + 1, visit, i < folders.size() ? folders[i] : 0);
         }
         return;
     }
-    if (!std::memcmp(data.data(), "J3D2bmd3", 8) || !std::memcmp(data.data(), "J3D2bdl4", 8)) visit(path, data);
+    if (!std::memcmp(data.data(), "J3D2bmd3", 8) || !std::memcmp(data.data(), "J3D2bdl4", 8)) visit(path, data, folder);
 }
-inline bool walkAllModels(dusk::native::Disc& disc, dusk::native::DiscDirectory& dir, const std::string& prefix,
-                          const std::function<void(const std::string&, const Bytes&)>& visit) {
+inline void classifyModels(const std::string& path, Bytes& data, int depth,
+                           const std::function<void(const std::string&, const Bytes&)>& visit) {
+    classifyModelsInFolders(path, data, depth, [&](const std::string& p, const Bytes& b, std::uint32_t) { visit(p, b); });
+}
+inline bool walkAllModelsInFolders(dusk::native::Disc& disc, dusk::native::DiscDirectory& dir, const std::string& prefix,
+                                   const ModelInFolderVisit& visit) {
     using namespace dusk::native;
     DiscDirectoryEntry e;
     while (disc.readDirectory(dir, e) == DiscFileStatus::ready) {
         const std::string path = prefix + "/" + e.name.data();
         if (e.directory) {
             DiscDirectory child;
-            if (disc.openDirectory(e.index, child) != DiscFileStatus::ready || !walkAllModels(disc, child, path, visit)) return false;
+            if (disc.openDirectory(e.index, child) != DiscFileStatus::ready || !walkAllModelsInFolders(disc, child, path, visit))
+                return false;
             continue;
         }
         Bytes bytes;
         if (!readDiscFile(disc, e.index, bytes)) return false;
-        classifyModels(path, bytes, 0, visit);
+        classifyModelsInFolders(path, bytes, 0, visit);
     }
     return true;
+}
+inline bool walkAllModels(dusk::native::Disc& disc, dusk::native::DiscDirectory& dir, const std::string& prefix,
+                          const std::function<void(const std::string&, const Bytes&)>& visit) {
+    return walkAllModelsInFolders(disc, dir, prefix, [&](const std::string& p, const Bytes& b, std::uint32_t) { visit(p, b); });
 }
 }

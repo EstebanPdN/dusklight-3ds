@@ -7,6 +7,7 @@
 # Regexes are matched against demangled names.
 consumer	\(anonymous namespace\)::drawQueuedShape\(
 consumer	\(anonymous namespace\)::nativeApply\(
+consumer	\(anonymous namespace\)::tapeApply\(
 consumer	^dusk::native::drawGxCommand\(dusk::native::gx::CommandDraw const&, void\*\)$
 consumer	\(anonymous namespace\)::materializePendingCapture\(\)
 consumer	\(anonymous namespace\)::liveGameArray\(

@@ -13,6 +13,7 @@
 // Built and run by Tools/3ds/model_lod.py --test (ASan/UBSan).
 #include "model_prep_walk.hpp"
 #include "model_lod_batches.hpp"
+#include "model_lod_warp.hpp"
 #include "../../Source/platforms/3ds/runtime/gx_commands.hpp"
 #include "../../Source/platforms/3ds/runtime/gx_compact_cache.hpp"
 #include "../../Source/platforms/3ds/runtime/model_lod_store.hpp"
@@ -70,9 +71,20 @@ int main(int argc, char** argv) {
     alignas(32) static u8 setup[4096];
     dusk::native::DiscDirectory root;
     if (disc.findDirectory("/", root) != dusk::native::DiscFileStatus::ready) return 1;
-    const bool walked = modelprep::walkAllModels(disc, root, "", [&](const std::string& path, const modelprep::Bytes& bytes) {
-        const auto m = modelprep::parseModel(bytes);
+    unsigned warped = 0;
+    const bool walked = modelprep::walkAllModelsInFolders(disc, root, "", [&](const std::string& path, const modelprep::Bytes& original,
+                                                                            std::uint32_t folder) {
+        auto m = modelprep::parseModel(original);
         if (!m.error.empty()) return;
+        // A warp model's lists as the game holds them (model_lod_warp.hpp):
+        // the converter cuts those, so they are the ones proven here.
+        modelprep::Bytes rewritten;
+        if (modellod::isWarpFolder(folder)) {
+            rewritten = original;
+            if (!modellod::applyWarpLists(rewritten, m)) { ++failures; return; }
+            ++warped;
+        }
+        const modelprep::Bytes& bytes = rewritten.empty() ? original : rewritten;
         ++models;
         CommandMemory memory;
         MemoryHandle handle;
@@ -134,6 +146,7 @@ int main(int argc, char** argv) {
             }
         }
     });
+    std::printf("warp models with rewritten lists %u\n", warped);
     std::printf("models %u, lists %u (not cut %u), draws %llu, triangles %llu: records and indices %s\n", models, lists, skipped,
                 (unsigned long long)draws, (unsigned long long)triangles, failures ? "DIFFER" : "identical to the runtime's");
     // The store, through the runtime's reader.
@@ -157,7 +170,7 @@ int main(int argc, char** argv) {
             if (!store.find(key, entry)) { ++bad; continue; }
             record.resize(entry.bytes);
             dusk::native::ModelLodRecord parsed;
-            if (!store.read(entry, record.data(), record.size()) || !parsed.parse(record)) { ++bad; continue; }
+            if (!store.read(entry, record.data(), record.size()) || !parsed.parse(record, store.formatVersion())) { ++bad; continue; }
             ++records;
         }
     }

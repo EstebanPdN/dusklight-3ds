@@ -53,7 +53,9 @@ PRIMARY = {'F_SP103': 1, 'R_SP01': 4}
 # point 4: Link spawns 1,500 units straight above the exit to Arbiter's
 # Grounds and falls into it during the load (Alpha 6 zone 92: 59 s load,
 # ended in D_MN10).
-SPECIAL_STARTS = {('F_SP118', 3, 0), ('F_SP115', 0, 2), ('F_SP118', 3, 4)}  # boar, canoe, falls into an exit
+# D_MN08 room 10 point 0 repeatedly falls through the boss doorway on the
+# survey save. Point 1 is the other authored foot start on that platform.
+SPECIAL_STARTS = {('F_SP118', 3, 0), ('F_SP115', 0, 2), ('F_SP118', 3, 4), ('D_MN08', 10, 0)}
 
 # Event byte of a start point (top byte of the PLYR parameters) meaning "no
 # room event on arrival". Older spawn lists without the field count as none.

@@ -12,6 +12,8 @@ DRAW = {0x22E: "arrays", 0x22F: "indexed"}
 TEX = ([0x82, 0x83, 0x84, 0x85, 0x8E], [0x92, 0x93, 0x94, 0x95, 0x96],
        [0x9A, 0x9B, 0x9C, 0x9D, 0x9E])
 TEV = (0xC0, 0xC8, 0xD0, 0xD8, 0xF0, 0xF8)
+# Number of inputs read by each GPU_COMBINEFUNC, in register order.
+TEV_ARITY = (1, 2, 2, 2, 3, 2, 2, 2, 3, 3)
 P3D = 5
 
 def require(condition, message):
@@ -39,6 +41,22 @@ def u64(lo, hi):
 MASKS = tuple(sum(255 << (i * 8) for i in range(4) if mask & (1 << i))
               for mask in range(16))
 
+def tev_texture_units(stages):
+    """Texture operands read by configured TEV stages, before algebraic folding."""
+    units = set()
+    for sources, _, functions, _, _ in stages:
+        rgb, alpha = functions & 15, functions >> 16 & 15
+        # Count both configured channels, including inputs that a later stage
+        # may overwrite or that a combined RGB/alpha operation may ignore.
+        for start, function in ((0, rgb), (16, alpha)):
+            if function >= len(TEV_ARITY):
+                return None
+            for i in range(TEV_ARITY[function]):
+                source = sources >> (start + 4 * i) & 15
+                if 3 <= source <= 6:
+                    units.add(source - 3)
+    return sorted(units)
+
 class Pica:
     def __init__(self, registers, uniform_words):
         self.registers = list(registers)
@@ -54,6 +72,7 @@ class Pica:
             if (r[0x80] >> unit) & 1:
                 dim, param, lod, addr, fmt = [r[k] for k in regs]
                 textures.append([unit, dim >> 16 & 2047, dim & 2047, fmt & 15, addr << 3, lod, param])
+        texenv = [r[base:base+5] for base in TEV]
         return {
             "offset_bytes": offset, "draw": DRAW[trigger], "count": r[0x228], "cull": r[0x40],
             "primitive": r[0x25E] >> 8 & 3, "vertex_stride": stride,
@@ -64,7 +83,7 @@ class Pica:
             "depth_color_mask": r[0x107], "alpha_test": r[0x104],
             "early_depth": [r[0x62], r[0x118]], "stencil": r[0x105],
             "scissor": r[0x65:0x68], "color_op": r[0x100:0x104],
-            "texenv": [r[base:base+5] for base in TEV],
+            "texenv": texenv, "tev_texture_units": tev_texture_units(texenv),
             "attributes": r[0x201:0x206] + r[0x2BB:0x2BD],
             "program_entry": r[0x2BA] & 0xffff, "b0": r[0x2B0] & 1,
             "raw_uniform_bank_sha256": hashlib.sha256(struct.pack("<384I", *self.uniforms)).hexdigest(),
@@ -150,6 +169,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--texture-units", action="store_true",
+                        help="Report draws with enabled texture units unused by their TEV stages")
     args = parser.parse_args()
     capture = decode(args.capture.read_bytes())
     if args.json:
@@ -162,6 +183,11 @@ def main():
             draws = job["draws"]
             count = sum(draw["count"] for draw in draws)
             line += f'  {job["bytes"]:6} bytes {len(draws):4} draws {count:7} vertices/indices'
+            if args.texture_units:
+                unused = sum(any(tex[0] not in draw["tev_texture_units"] for tex in draw["tex"])
+                             for draw in draws if draw["tev_texture_units"] is not None)
+                unknown = sum(draw["tev_texture_units"] is None for draw in draws)
+                line += f"  {unused:4} with unused units, {unknown} unknown"
         print(line)
 
 if __name__ == "__main__":
