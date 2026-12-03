@@ -18,10 +18,13 @@ public:
     bool remove(MemoryHandle handle);
     bool find(std::uint64_t address,u32 size,MemoryHandle& handle,u32& offset) const;
     bool resolve(MemoryHandle handle,u32 offset,u32 size,std::span<const u8>& bytes) const;
+    // Moves with every add and remove: what find() answers stands while it does.
+    std::uint32_t generation()const{return changes;}
 private:
     struct Region { MemoryHandle handle=0;std::span<const u8> bytes; };
     std::array<Region,capacity> regions{};
     MemoryHandle next=1;
+    std::uint32_t changes=0;
     // Address span of all live regions: most array bindings are live game
     // arrays outside it and skip the table scan.
     std::uintptr_t lowest=std::numeric_limits<std::uintptr_t>::max(),highest=0;
@@ -87,7 +90,11 @@ struct CommandRegisters {
 struct BankLog {
     std::uint32_t* words{};std::uint32_t capacity{},used{};
     bool lost{true},grewValid{true};
-    void restart(){used=0;lost=words==nullptr;grewValid=false;}
+    // compactRecords (gx_worker.cpp): a palette load changed the TLUT words
+    // of the tail, and the array binding slots that changed, since the last
+    // restart (all of them until the first).
+    bool tlutsChanged{true};std::uint16_t dirtySlots{0xffff};
+    void restart(){used=0;lost=words==nullptr;grewValid=false;tlutsChanged=false;dirtySlots=0;}
     void store(std::uint32_t index,std::uint32_t value){
         if(lost)return;
         if(used+2>capacity){lost=true;return;}
@@ -124,6 +131,29 @@ void compiledListStatistics(std::uint64_t& hits,std::uint64_t& compiles,std::uin
 // left out because the bank held them, and (verify mode) held lists whose
 // run would have changed the bank or the bindings (must stay zero).
 void paintListStatistics(std::uint64_t& fast,std::uint64_t& held,std::uint64_t& heldMismatches);
+// paintCalls: lists run by runListDirect, those whose tail went to the
+// interpreter, and (verify mode of compiled-lists.txt) runs whose bank,
+// bindings or counts differed from execute()'s (must stay zero).
+void paintCallStatistics(std::uint64_t& direct,std::uint64_t& tails,std::uint64_t& mismatches);
+// paintMemo: vertex setup lists taken from their memo (held, ran), memos
+// built, lists not taken (the old path ran them), and (verify mode) memo
+// results that differed from running the list (must stay zero).
+struct SetupMemoStatistics {std::uint64_t held{},ran{},built{},refused{},mismatches{};};
+SetupMemoStatistics setupMemoStatistics();
+// The verify mode of compiled-lists.txt (`v`): the paintMemo shortcuts of
+// the J3D side check themselves against the work they leave out too.
+bool compiledListsVerifying();
+// The parts of paintMemo a session uses (SD switch paint-memo.txt, letters:
+// s setup lists, l lights, p the game thread's large array-proof table; all
+// without the file). For measuring each part; written once at boot before
+// the worker starts.
+enum PaintMemoPart : unsigned {paintMemoSetup=1,paintMemoLights=2,paintMemoProofs=4};
+extern unsigned paintMemoParts;
+// paintMemo, J3D side (J3DTevs.cpp J3DLightObj::load): light loads copied
+// from the last encoding of their index, encoded, and (verify mode) copies
+// that differed from the encoding (must stay zero). Game thread.
+struct LightMemoStatistics {std::uint64_t copied{},encoded{},mismatches{},verified{},skinReused{},skinMismatches{},skinVerified{};};
+extern LightMemoStatistics lightMemoCounts;
 // enabled: A/B switch. verify: run both and compare the complete register bank.
 void setCompiledLists(bool enabled,bool verify);
 // J2D material memo (J2DMaterial::setGX; only the thread that owns the
@@ -178,7 +208,12 @@ struct MaterialMemoTicket {
 // block's texture loads, segment 1. record: run the original setters with
 // materialMemoSplit() before the TEV block, then materialMemoFinish().
 // The caller has finished the stream and uses its registers.
-MaterialMemoTicket materialMemoLookup(const CommandRegisters& registers,const void* material,MaterialMemoSum sum,unsigned tevStages,unsigned texGens);
+// coloursApart (J2DMaterial.cpp, features::Id::liveColours): the recording
+// holds no material colour write (the caller issues the colours itself after
+// the replay), so the material colours the bank holds before it (XF 0x100c,
+// 0x100d) are not part of the key.
+MaterialMemoTicket materialMemoLookup(const CommandRegisters& registers,const void* material,MaterialMemoSum sum,unsigned tevStages,unsigned texGens,
+                                      bool coloursApart=false);
 void materialMemoBypass(); // a call the caller kept on the original path
 void materialMemoReplay(const MaterialMemoTicket& ticket,unsigned segment); // 0 colour/texgen, 1 TEV/indirect/PE
 void materialMemoSplit();
@@ -236,6 +271,10 @@ public:
     // Diagnostics retain explicit generation-checked registrations by default.
     using LiveArrayResolver=bool(*)(std::uint64_t,u32);
     void setLiveArrayResolver(LiveArrayResolver value){if(!active)liveArrayResolver=value;}
+    // The counter that moves whenever a live array can end (the game's heap
+    // epoch): a resolver's yes stands while it does. Null: none (no memo
+    // keeps a live binding).
+    void setLiveArrayEpoch(const std::uint32_t* value){if(!active)liveArrayEpoch=value;}
     // Optional caller-owned temporary storage. Only consecutive triangle-like
     // packets sharing the same VAT are grouped; state writes are hard barriers.
     // Optional exact deduplication and packet snapshots preserve triangle order.
@@ -281,6 +320,11 @@ public:
     // hit replays through runTemplateFast. Same bank, epochs, hashes, log and
     // command counts.
     bool executeList(std::span<const u8> bytes,bool fast);
+    // paintCalls (perf_features.hpp; the caller asks the switch): the list is
+    // run in one pass over its own bytes, without a template lookup or check
+    // (runListDirect); `fast` is then not used. Same bank, epochs, hashes,
+    // log, bindings, command counts and errors as execute().
+    bool executeList(std::span<const u8> bytes,bool fast,bool direct);
     // packetPaint: a list of CP loads, XF loads and array bases only (a J3D
     // vertex setup list) whose every value the bank and the array bindings
     // already hold. Running it would store no word, move no epoch and log
@@ -288,6 +332,16 @@ public:
     // alias reset of CP 0x50 and XF 0x1008, the material recorder's note)
     // is done and the caller does not run it. False: run it.
     bool listHeld(std::span<const u8> bytes);
+    // paintMemo (perf_features.hpp): a vertex setup list (CP loads, array
+    // bases, NOP padding: J3DShape::makeVcdVatCmd) kept parsed by its
+    // address with a copy of its bytes and its array bindings resolved. Used
+    // while the bytes equal the copy, the memory registry and the live-array
+    // epoch stand: the same values in the same order through the same
+    // assignments as runTemplateFast, without the template lookup, the parse
+    // check and the array resolution. 0: every value was in place (listHeld's
+    // effects), 1: it ran, -1: not taken (run the list as before; nothing of
+    // it was done).
+    int runSetupList(std::span<const u8> bytes);
     // Native typed setters use host words directly, sharing list semantics
     // without a serialize/parse round trip. Each successful call counts once.
     bool writeCp(u8 reg,u32 value);
@@ -312,8 +366,8 @@ public:
     bool frame(std::span<const u8> prefix,size_t& required);
     CommandError error()const{return failure;}
     size_t errorOffset()const{return failureOffset;}
-    const CommandRegisters& registers()const{return regs;}
-    CommandStatistics statistics()const{return stats;}
+    const CommandRegisters& registers()const{observeTape();return regs;}
+    CommandStatistics statistics()const{observeTape();return stats;}
     bool executing()const{return active;}
     void reset(); // Clears state/errors/bindings, preserves registry and sink.
     // Retained 2D screens (screen_tape.hpp). collectChanges lists every word,
@@ -329,7 +383,7 @@ public:
     // The stores into the bank's arrays since the last restart (BankLog).
     // `buffer` stays with the processor; an empty one turns the log off.
     void attachBankLog(std::span<std::uint32_t> buffer){bankLog={buffer.data(),std::uint32_t(buffer.size()),0,true,true};bankLog.restart();}
-    const BankLog& bankStores()const{return bankLog;}
+    const BankLog& bankStores()const{observeTape();return bankLog;}
     void restartBankLog(){bankLog.restart();}
     // Second-core worker (gx_worker.hpp): this processor takes a whole bank
     // and the array bindings another processor had when a shape was issued,
@@ -339,8 +393,29 @@ public:
     struct ArrayBindings {alignas(8) std::array<std::uint8_t,16*32> bytes{};};
     ArrayBindings arrayBindings()const;
     // The same bytes in place (they change with the next array binding).
-    const ArrayBindings& currentArrayBindings()const{return *reinterpret_cast<const ArrayBindings*>(bindings.data());}
+    const ArrayBindings& currentArrayBindings()const{observeTape();return *reinterpret_cast<const ArrayBindings*>(bindings.data());}
     bool adopt(const CommandRegisters& bank,const ArrayBindings& arrays);
+    void onTapeRead(void (*callback)()){tapeRead=callback;}
+    struct MaterialInputs {
+        struct Light {
+            std::array<u8,72> source{};
+            std::array<u32,13> values{};
+        };
+        struct Colors {
+            std::array<u8,100> source{};
+            std::array<u32,14> values{};
+        };
+        std::array<Light,8> lights{};
+        std::array<Colors,16> colors{};
+        std::uint64_t lightRuns{},lightHits{},colorRuns{},colorHits{};
+    };
+    void useMaterialInputs(MaterialInputs* inputs){materialInputs=inputs;}
+    bool adoptCompletedTape(const CommandRegisters& bank,const ArrayBindings& arrays,std::uint64_t commands){
+        if(!adopt(bank,arrays))return false;
+        stats.commands+=commands;
+        bankLog.restart();
+        return true;
+    }
     // Execute a worker list under its issued state. A single primitive can read
     // the queue's bank for the synchronous sink call. Mixed lists still need an
     // independent, writable bank. The processor is scratch for this operation.
@@ -353,7 +428,11 @@ public:
     // its own (gx_worker.hpp): the queue writes bank records into it, the
     // native packet records run on it. No other user.
     CommandRegisters& mirrorRegisters(){return regs;}
-    void adoptArrays(const ArrayBindings& arrays){if(!active)std::memcpy(bindings.data(),arrays.bytes.data(),sizeof(bindings));}
+    void adoptArrays(const ArrayBindings& arrays){if(!active){std::memcpy(bindings.data(),arrays.bytes.data(),sizeof(bindings));bankLog.dirtySlots=0xffff;}}
+    // One slot of them (32 bytes, the slot's part of ArrayBindings).
+    void adoptArraySlot(unsigned slot,const std::uint8_t* bytes){
+        if(!active&&slot<bindings.size()){std::memcpy(&bindings[slot],bytes,sizeof(bindings[slot]));bankLog.dirtySlots|=std::uint16_t(1u<<slot);}
+    }
     // One array binding as the Aurora array-base command of a display list
     // makes it (no stride write; bindArray adds CP 0xB0+slot).
     bool rebind(unsigned slot,std::uint64_t address,u32 size,bool little);
@@ -372,12 +451,76 @@ public:
     // failed there (counted by the caller).
     void clearFailure(){if(!active){failure=CommandError::none;failureOffset=0;}}
     std::uint32_t pendingBpMask()const{return regs.bpMask;}
+    // ---- Packet tapes (runtime/packet_tape.hpp) ----
+    // A kept J3D material packet is applied to a bank from what was kept:
+    // its typed register writes through writeBp/writeCp/writeXf, its
+    // register lists through a template over a private copy of their bytes
+    // (or over this picture's bytes of a differential list), its array
+    // bindings as they were resolved when the tape was made. Each is the
+    // function the original path ends in (tapeRun is runTemplateFast, the
+    // equal of runListDirect), so the bank, valid bits, epochs and hashes
+    // come out as the original path leaves them.
+    // An array binding as applyBinding resolves it (32 bytes, padding zero).
+    struct TapeBinding {alignas(8) std::uint8_t bytes[32];};
+    // The template of a register list (register loads, array bases, padding)
+    // into `entries`, two words each; every array base is resolved now and
+    // its entry names its place in `bindings`. Returns the entries, or -1:
+    // the list holds anything else, an array is not registered or live, or
+    // one of the two stores is too small. `commands`: what a run counts.
+    int tapeTemplate(std::span<const u8> bytes,std::span<u32> entries,std::span<TapeBinding> bindings,unsigned& bindingCount,unsigned& commands)const;
+    // The bytes still parse as the template says (their values are free).
+    static bool tapeTemplateMatches(const u32* entries,unsigned count,const u8* bytes);
+    // Runs a template over bytes it matches. False: a command was refused
+    // (as the list's own run would refuse it).
+    bool tapeRun(const u32* entries,unsigned count,unsigned commands,const u8* bytes,const TapeBinding* bindings);
+    // A material or vertex-setup list with immutable bytes can encounter the
+    // same incoming register values in successive pictures. These are the
+    // words the list can read or change, including aliases and validity bits.
+    // A different incoming state always goes through the regular processor.
+    struct TapeTransition {
+        struct Range { u16 first, count; };
+        static constexpr unsigned maxRanges=64, maxWords=192;
+        std::array<Range,maxRanges> ranges;
+        std::array<u32,maxWords> before,after;
+        std::uint64_t writeRanges{},vertexCacheDelta{};
+        u32 stateDelta{},setupDelta{};
+        CommandRegisters::StateHash hashDelta{};
+        unsigned rangeCount{};
+        bool ready{},forgetFormat{},forgetNormal{};
+        bool prepare(const u32* entries,unsigned count);
+    };
+    bool tapeRunCached(TapeTransition& transition,const u32* entries,unsigned count,unsigned commands,
+                       const u8* bytes,const TapeBinding* bindings,bool& reused);
+    static int tapeLastBp(const u32* entries,unsigned count);
+    // The binding bindArray would make for these arguments now.
+    bool tapeResolve(std::uint64_t address,u32 size,bool little,TapeBinding& out)const;
+    // bindArray with the binding resolved before.
+    bool tapeBind(unsigned slot,const TapeBinding& binding,u8 stride);
+    // The live address of a resolved binding (0: registered memory or none).
+    static std::uint64_t tapeLiveAddress(const TapeBinding& binding,u32& size);
+    // Between the two calls the bank log takes nothing, flags included: the
+    // second-core worker gets these writes as the tape's own record and
+    // makes them on its copy itself.
+    BankLog tapeLogOff(){const BankLog saved=bankLog;bankLog.lost=true;return saved;}
+    void tapeLogOn(const BankLog& saved){bankLog=saved;}
+    // What moves when an array binding this processor resolved can stop
+    // being right: the registry's generation and the live-array epoch.
+    std::uint32_t liveEpoch()const{return liveArrayEpoch?*liveArrayEpoch:0;}
+    bool liveArray(std::uint64_t address,u32 size)const{return liveArrayResolver&&liveArrayResolver(address,size);}
 private:
     // Replays recorded material writes. Any new state-changing entry point
     // must feed the material recorder (recordMaterial* or noteForeignCommand
     // in gx_commands.cpp), or recordings would miss its writes.
     friend struct MaterialMemoAccess;
-    struct Binding {MemoryHandle handle=0;u32 offset=0,size=0;bool little=false;std::uint64_t liveAddress=0;};
+    void (*tapeRead)(){};
+    MaterialInputs* materialInputs{};
+    bool loadMaterialLight(const u8* source);
+    bool loadMaterialColors(const u8* source);
+    void observeTape()const{if(tapeRead)[[unlikely]]tapeRead();}
+    // `unused` zeroed: the bytes behind `little` would otherwise be whatever a
+    // temporary held, and compactRecords' verify (gx_worker.cpp writeArrays)
+    // and the record sums read the bindings as bytes.
+    struct Binding {MemoryHandle handle=0;u32 offset=0,size=0;bool little=false;std::uint8_t unused[7]{};std::uint64_t liveAddress=0;};
     struct Cached {VertexDecodePlan plan;aurora::gx::dl::VtxLayout layout;
         std::array<u32,5> signature{};bool ready=false,created=false;
         bool indexed=false;}; // an attribute reads an array
@@ -391,6 +534,7 @@ private:
     RunDeferral runDeferral=nullptr;void* runDeferralContext=nullptr;
     std::uintptr_t immutableBegin=0,immutableEnd=0;
     LiveArrayResolver liveArrayResolver=nullptr;
+    const std::uint32_t* liveArrayEpoch=nullptr;
     PrimitiveBatchScratch batchScratch{};
     PrimitiveBatchCache* batchCache{};
     CommandError failure=CommandError::none;size_t failureOffset=0;
@@ -406,6 +550,7 @@ private:
     void updateMatrixIndices(u32 address,u32 count);
     bool submitDescriptors(u32 low,u32 high,bool normal,bool nbt,u8 type);
     bool applyBinding(unsigned slot,std::uint64_t address,u32 size,bool little,size_t offset);
+    void assignBinding(unsigned slot,const Binding& value);
     bool applyIndexed(u8 code,u16 index,u16 packed,size_t offset);
     void applyIndexedWords(u32 address,u32 count,const u8* source,bool little);
     bool resolveBinding(const Binding& binding,std::span<const u8>& bytes) const;
@@ -415,10 +560,19 @@ private:
     // the list. False: a command was refused (as execute would refuse it).
     bool runTemplate(const u32* entries,unsigned count,const u8* bytes);
     // runTemplate with the no-op answers inline (gx_commands.cpp).
-    bool runTemplateFast(const u32* entries,unsigned count,const u8* bytes);
+    // `resolved` (packet tapes): an array base takes the binding at its
+    // entry's place there instead of resolving the address in the bytes.
+    bool runTemplateFast(const u32* entries,unsigned count,const u8* bytes,const TapeBinding* resolved=nullptr);
     void applyPlainBpChange(u32 reg,u32 value);
+    // paintCalls: register commands applied as runTemplateFast applies them,
+    // read straight from the list; the first other command (a draw, an
+    // indexed load, a copy, anything malformed) and everything after it go
+    // to execute(), which takes it as it would have in the whole list.
+    bool runListDirect(std::span<const u8> bytes);
     bool bindingHeld(unsigned slot,std::uint64_t address,u32 size,bool little)const;
     bool listHeldCheck(std::span<const u8> bytes,unsigned& commands,bool& normals)const;
+    friend struct SetupMemoAccess;
+    int runSetupMemo(std::span<const u8> bytes);
     bool prepare(unsigned vat,const CommandRegisters& bank);
     bool prepare(unsigned vat){return prepare(vat,regs);}
     bool arraysImmutable(unsigned vat)const;

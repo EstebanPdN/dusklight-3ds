@@ -25,7 +25,12 @@
 #include <span>
 
 namespace dusk::native {
-inline constexpr std::uint32_t modelLodFormatVersion = 1;
+// Format 2 (Alpha 26) adds the join classes of a model's materials (records
+// "DLL2", below); the converter writes it. Format 1 (the owner's SD since
+// Alpha 21: levels only) is read exactly as before: with such a store no
+// record carries classes and no packet is joined.
+inline constexpr std::uint32_t modelLodFormatVersion = 2;
+inline constexpr std::uint32_t modelLodFormatOldest = 1;
 // The batching the levels were cut for: CommandProcessor::drawBatch with the
 // scratch game_startup.cpp gives it (4096 vertices, 64 KiB packed vertices,
 // 16 Ki indices, deduplication), lone primitives expanded by
@@ -93,10 +98,26 @@ inline std::uint32_t modelLodIndexHash(const std::uint16_t* indices, std::uint32
 //             u32 full index hash, u32 indices of level 1..3 (0: the batch
 //             keeps its full list at that level)
 // indices:    u16, batch after batch, level after level (levels of its shape)
+//
+// Format 2 record "DLL2": header 20 = the format 1 header (magic "DLL2"),
+// u16 materials, u16 0; then shapes, groups, batches and indices as above
+// (a model may have no batches at all: no shape with levels, only classes),
+// then u16 per material: its join class (0xFFFF: none). Materials of one
+// class have the same J3D init data values and their shapes the same vertex
+// description (Tools/3ds/model_lod_join.hpp): consecutive packets of one
+// model whose materials share a class may be painted as one packet
+// (J3DDrawBuffer.cpp), after the painter has compared what each would load.
 inline constexpr std::uint32_t modelLodRecordMagic = 0x524c4c44; // "DLLR"
-inline constexpr std::size_t modelLodRecordHeader = 16, modelLodShapeBytes = 16, modelLodGroupBytes = 16,
-                             modelLodBatchBytes = 24;
-struct ModelLodShapeView { std::uint16_t firstGroup{}; std::uint8_t groups{}, levels{}; std::array<float, modelLodLevels> error{}; };
+inline constexpr std::uint32_t modelLodRecordMagic2 = 0x324c4c44; // "DLL2"
+inline constexpr std::size_t modelLodRecordHeader = 16, modelLodRecordHeader2 = 20, modelLodShapeBytes = 16,
+                             modelLodGroupBytes = 16, modelLodBatchBytes = 24;
+inline constexpr std::uint16_t modelLodJoinNone = 0xFFFF;
+// Format 2 shape levels can mark a proxy whose upper faces and open boundaries were locked.
+inline constexpr std::uint8_t modelLodProtectedRim = 0x80;
+// Format 2, flagged one-level shape: triples (first triangle, triangle count, pivot vertex)
+// are a morph recipe over the verified resident batch, never a draw index list.
+inline constexpr std::uint8_t modelLodFoliage = 0x40;
+struct ModelLodShapeView { std::uint16_t firstGroup{}; std::uint8_t groups{}, levels{}; std::array<float, modelLodLevels> error{}; bool protectedRim{}, foliage{}; };
 struct ModelLodGroupView { std::uint64_t listHash{}; std::uint32_t listBytes{}; std::uint16_t firstBatch{}, batches{}; };
 struct ModelLodBatchView {
     std::uint16_t vertexCount{};
@@ -108,8 +129,15 @@ struct ModelLodBatchView {
 // batch's vertex count, whole triangles) and gives typed views into it.
 class ModelLodRecord {
 public:
-    bool parse(std::span<const std::uint8_t> bytes);
+    // `format`: the store's format version; a record of the other format is
+    // refused.
+    bool parse(std::span<const std::uint8_t> bytes, std::uint32_t format = 1);
     unsigned shapes() const { return shapeCount; }
+    // Format 2: the materials and their join classes (0 materials: none).
+    unsigned materials() const { return materialCount; }
+    std::uint16_t joinClass(unsigned material) const;
+    // Into the record bytes (little endian u16, 2-aligned when the record is).
+    const std::uint8_t* joinClassBytes() const { return materialCount ? data.data() + classesAt : nullptr; }
     unsigned groups() const { return groupCount; }
     unsigned batches() const { return batchCount; }
     ModelLodShapeView shape(unsigned i) const;
@@ -117,14 +145,14 @@ public:
     ModelLodBatchView batch(unsigned i) const;
 private:
     std::span<const std::uint8_t> data;
-    unsigned shapeCount = 0, groupCount = 0, batchCount = 0;
-    std::size_t groupsAt = 0, batchesAt = 0, indicesAt = 0;
+    unsigned shapeCount = 0, groupCount = 0, batchCount = 0, materialCount = 0;
+    std::size_t shapesAt = 0, groupsAt = 0, batchesAt = 0, indicesAt = 0, classesAt = 0;
     std::unique_ptr<std::uint32_t[]> firstIndex; // per batch: first u16 of its levels
 };
 
 // ---- Store file ----
 // [header 64][index 24 * models][records, each 4-aligned][trailer 64]
-// header: magic "DLMLOD01", u32 format version, u32 batch rule, u32 models,
+// header: magic "DLMLOD01", u32 format version (1 or 2), u32 batch rule, u32 models,
 //         u32 largest record, u64 index offset (64), u64 data offset,
 //         u64 file bytes, u64 0, u32 index CRC-32, u32 header CRC-32 (this
 //         field 0)
@@ -155,6 +183,8 @@ public:
     Status open(const char* path);
     void close();
     bool ready() const { return file != nullptr; }
+    // 1 or 2 once ready: what its records are parsed as.
+    std::uint32_t formatVersion() const { return format; }
     std::uint32_t models() const { return count; }
     std::size_t indexBytes() const { return std::size_t(count) * modelLodIndexBytes; }
     std::uint32_t largestRecord() const { return largest; }
@@ -168,7 +198,7 @@ public:
 private:
     std::FILE* file = nullptr;
     std::unique_ptr<std::uint8_t[]> index;
-    std::uint32_t count = 0, largest = 0;
+    std::uint32_t count = 0, largest = 0, format = 0;
     std::uint64_t dataOffset = 0, fileBytes = 0, readCount = 0, readBytes = 0;
     Status load();
 };

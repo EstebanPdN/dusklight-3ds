@@ -40,7 +40,7 @@ inline bool drawingQueuedShape(){const auto hook=gxWorkerConsumingHook;return ho
 // (hud_tape.hpp runHudTapeJob) while the 2D passes go to the queue.
 // gxJobScreenTape: a retained screen's queued replay (screen_tape.hpp).
 enum : unsigned {gxJobShadowCasters=1,gxJobCopyTex,gxJobInvalidateTextures,gxJobBloom,gxJobShadowArm,gxJobSectionBegin,gxJobSectionEnd,gxJobHudTape,
-                 gxJobScreenTape};
+                 gxJobScreenTape,gxJobMistBatch};
 inline bool (*gxWorkerJobHook)(unsigned job,const void* arguments,std::size_t bytes)=nullptr;
 inline bool queueGxJob(unsigned job,const void* arguments,std::size_t bytes){const auto hook=gxWorkerJobHook;return hook&&hook(job,arguments,bytes);}
 // A conditional section: the game thread issues the draws between

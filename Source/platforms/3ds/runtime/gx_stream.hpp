@@ -20,7 +20,10 @@ class CommandStream;
 //   bind     slot | stride << 8 | little << 16, pointer (2 words), bytes   bindArray
 //   indexed  code | packed << 16, index, little, the array bytes (padded)   loadIndexed
 //   shape    generation, list (2 words), bytes, caster slot   (gx_command_draw.cpp)
-enum class PacketOp : std::uint32_t {bp=1,bpMasked,cp,xf,list,bytes,bind,indexed,shape};
+// Packet tapes (runtime/packet_tape.hpp) capture the same way and add:
+//   diff     pointer (2 words), bytes      a list J3D rewrites every picture (a shape's differential list)
+//   tapeShape the queued shape as the original path would queue it (gxworker::QueuedShape)
+enum class PacketOp : std::uint32_t {bp=1,bpMasked,cp,xf,list,bytes,bind,indexed,shape,diff,tapeShape};
 struct PacketCapture {
     std::uint32_t* words{};std::uint32_t capacity{},used{};
     // Ops in the record (an upper bound of the epoch changes they make) and
@@ -32,6 +35,11 @@ struct PacketCapture {
     std::array<Matrix,4> matrices{};
     std::uint32_t staleReads{}; // registers() read while capturing (stale by design: see native_packets.hpp)
     const char* ended{};        // why the stream ended the capture early (static string)
+    // A packet tape's capture (runtime/packet_tape.hpp): the bank is not
+    // touched at all while it is open (a native packet moves the vertex
+    // setup epoch for the setup memo; a tape capture takes every setup list,
+    // gx_command_api.cpp). `differential`: the next list is a `diff`.
+    bool tape{},differential{};
 };
 // The native packet module's answer to an entry point that cannot be
 // captured, or to any entry point while captured packets are pending: end
@@ -53,6 +61,11 @@ public:
     void setNativePending(bool pending){nativePending=pending;hooked=nativeCapture||nativePending;}
     PacketCapture* capturing()const{return nativeCapture;}
     bool nativePendingRun()const{return nativePending;}
+    // A new tape records both matrix indices as values even if the previous
+    // tape still owns the bank. Neither of the three writes reads that bank.
+    bool acceptsTypedMatrixIndex(bool enabled)const{
+        return idle()&&(nativeCapture?nativeCapture->tape:enabled&&!nativePending);
+    }
     // The processor and stream state a capture may begin in: nothing
     // collected, held or failed, no pending BP mask, automatic SU off.
     bool nativeCaptureReady()const{
@@ -101,6 +114,9 @@ public:
     // True: the list was held and needs no call. False: call it as usual
     // (also while a native packet is captured or pending).
     bool callHeld(std::span<const u8> list);
+    // paintMemo: callHeld's conditions, then CommandProcessor::runSetupList
+    // (0 held, 1 ran). -1: not taken; call the list as usual.
+    int callSetup(std::span<const u8> list);
     // GX_AUTO uses bounded scratch. Independent primitives may submit complete
     // groups before GXEnd; incomplete vertices/primitives remain buffered.
     bool beginAuto(u8 opcode);

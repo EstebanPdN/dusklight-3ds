@@ -1,4 +1,5 @@
 #include "copy_lifecycle_probe.hpp"
+#include "gx_front.hpp"
 #include "gx_state_serial.hpp"
 #include "gx_copy_pixels.hpp"
 #include "gx_copy_images.hpp"
@@ -75,11 +76,14 @@ bool copyAreaMapBase(unsigned side, gx::TextureHandle previous, std::span<std::u
     ColorCopyPlan plan;
     std::span<const std::byte> pixels;
     if (!planColorCopy(gx::currentTargetExtent, 0, 0, side, side, side, side, GX_CTF_R8, plan) ||
-        plan.bytes != destination.size() || !platformReadFramebufferColor(activeFramebuffer(), pixels))
+        plan.bytes != destination.size())
         return false;
+    const auto framebuffer=activeFramebuffer();
+    const bool tiled=platformReadFramebufferColorView(framebuffer,pixels);
+    if(!tiled&&!platformReadFramebufferColor(framebuffer,pixels))return false;
     if (previous && !invalidateGxTexture(previous))
         return false;
-    return encodeColorCopy(plan, pixels, destination);
+    return (tiled?encodeTiledRedCopy:encodeColorCopy)(plan,pixels,destination);
 }
 
 bool bindAreaMapBase(const gx::Texture& texture) {
@@ -128,6 +132,11 @@ void setCopyPaletteFastPath(bool on){paletteFastPath=on;}
 // the game thread in 300 pictures). Identity and palette of an image change
 // only in the registration calls, which own the GPU (nothing is queued then).
 bool refreshCopyImagePalette(const void* identity){
+    // The second painter (gx_front.hpp): the image table changes only on the
+    // game thread (registerCopyImage takes the front end back, GXDestroyCopyTex
+    // is a take), so this comparison reads it in program order; a changed
+    // palette goes to refreshCopyImagePaletteOwned, whose GPU owner check takes
+    // the front end back before the palette bytes the draws read change.
     if(paletteFastPath){
         // Alpha 15: the image's palette bytes are written only by
         // refreshCopyImagePaletteOwned on this thread, so comparing them needs
@@ -141,7 +150,40 @@ bool refreshCopyImagePalette(const void* identity){
     }
     return refreshCopyImagePaletteOwned(identity);
 }
+namespace {
+// The second painter (gx_front.hpp): a refresh written for the front thread
+// with the palette the game had then (its source may change before the call
+// is made); the front thread compares and writes in its place among the draws.
+void refreshCopyImagePaletteWritten(const std::uint32_t* words,std::uint32_t){
+    const void* identity;std::memcpy(&identity,words,sizeof(identity));
+    const std::uint32_t bytes=words[2];const auto* palette=reinterpret_cast<const std::uint8_t*>(words+3);
+    if(!platformGpuOwner()||platformGpuOwner()!=OSGetCurrentThread())OSPanic(__FILE__,__LINE__,"Native copy palette refresh without the GPU");
+    for(auto& image:images)if(image.identity==identity&&image.palette.size()==bytes){
+        auto* target=image.bti+32+image.pixelBytes;
+        if(std::memcmp(target,palette,bytes)){
+            if(copyprobe::enabled)copyprobe::palette(image.handle);
+            if(!invalidateGxTexture(image.handle))OSPanic(__FILE__,__LINE__,"Native copy palette refresh failed");
+            std::memcpy(target,palette,bytes);
+        }
+    }
+}
+}
 bool refreshCopyImagePaletteOwned(const void* identity){
+    if(dusk::native::front::gameSide&&dusk::native::front::front().owns()){
+        // The image table changes only on this thread (registerCopyImage takes
+        // the front end back, GXDestroyCopyTex is a take): its palette source
+        // is read here, written with the call.
+        for(const auto& image:images)if(image.identity==identity&&!image.palette.empty()){
+            const std::uint32_t bytes=std::uint32_t(image.palette.size());
+            auto& f=dusk::native::front::front();
+            if(auto* at=f.reserve(3+(bytes+3)/4)){
+                at[0]=at[1]=0;std::memcpy(at,&identity,sizeof(identity));at[2]=bytes;
+                std::memcpy(at+3,image.palette.data(),bytes);
+                f.publish(&refreshCopyImagePaletteWritten,3+(bytes+3)/4);
+            }else dusk::native::front::endRun(dusk::native::front::EndCause::full);
+        }
+        if(dusk::native::front::front().owns())return true;
+    }
     if(!platformGpuOwner()||platformGpuOwner()!=OSGetCurrentThread())return false;
     for(auto& image:images)if(image.identity==identity&&!image.palette.empty()){
         auto* target=image.bti+32+image.pixelBytes;
@@ -154,6 +196,7 @@ bool refreshCopyImagePaletteOwned(const void* identity){
     return true;
 }
 bool registerCopyImage(std::span<const std::uint8_t> bti,const void* identity){
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);
     if(!identity||reinterpret_cast<std::uintptr_t>(identity)%32||
        !platformGpuOwner()||platformGpuOwner()!=OSGetCurrentThread())return false;
     NativeTexturePlan plan;BtiInfo info;
@@ -210,6 +253,9 @@ bool gpuCaptureResident(const void* identity,gx::TextureHandle handle){
     float su,sv;const bool bound=bindGxTexture(texture,su,sv,0);invalidateGxTextureBindings();
     return bound&&gpuCaptureTexture(handle,w,h);
 }
+}
+void configureGpuCaptureFromSd(){
+    gpuCaptureEnabled();
 }
 // Native render-to-texture: the copy image whose resident RGBA8 texture a
 // renderer may draw into (see drawGxShadowCasters).
@@ -275,8 +321,9 @@ void executeTextureCopy(void* identity,GXBool doClear,const gx::CopySurface& s,c
         }
     }
     std::span<const std::byte> pixels;
+    const bool tiledRed=plan.redChannel&&!s.depth&&!copyprobe::enabled&&platformReadFramebufferColorView(framebuffer,pixels);
     const auto readback=s.depth?platformReadFramebufferDepthImage:platformReadFramebufferColor;
-    if(!readback(framebuffer,pixels))fail("GPU readback");
+    if(!tiledRed&&!readback(framebuffer,pixels))fail("GPU readback");
     CopyImage* image=nullptr;
     for(auto& value:images)if(value.identity==identity){image=&value;break;}
     const bool indexed=image&&!image->palette.empty();
@@ -294,7 +341,7 @@ void executeTextureCopy(void* identity,GXBool doClear,const gx::CopySurface& s,c
     }
     if(!image)for(auto& value:images)if(!value.handle){image=&value;break;}
     if(!image)fail("copy slots exhausted");
-    const auto encoder=s.depth?encodeDepthCopy:encodeColorCopy;
+    const auto encoder=s.depth?encodeDepthCopy:tiledRed?encodeTiledRedCopy:encodeColorCopy;
     if(!image->handle){
         if(plan.bytes+32>budget-used)fail("copy budget exhausted");
         image->bti=static_cast<std::uint8_t*>(std::calloc(1,plan.bytes+32));if(!image->bti)fail("copy allocation");
@@ -306,7 +353,7 @@ void executeTextureCopy(void* identity,GXBool doClear,const gx::CopySurface& s,c
     }else{
         auto fused=FusedColorCopyResult::skipped;
         // Depth normalizes to IA8 too: exclude its provenance before dispatch.
-        if(fusedColorCopyEnabled&&!s.depth&&!indexed)
+        if(fusedColorCopyEnabled&&!s.depth&&!indexed&&!tiledRed)
             fused=refreshResidentColorCopy(image->handle,plan,pixels,{image->bti,image->bytes});
         if(fused==FusedColorCopyResult::failed||
            (fused==FusedColorCopyResult::skipped&&
@@ -319,8 +366,8 @@ void executeTextureCopy(void* identity,GXBool doClear,const gx::CopySurface& s,c
         observeCopyLifecycleResidency(image->handle,plan,s.depth,indexed,pixels.size());
     }
     image->lastRawFormat=unsigned(s.format);image->lastDepth=s.depth;
-    if(!image->copies++)OSReport("Native actual EFB %s copy: size=%ux%u bytes=%lu\n",
-        s.depth?"depth":"color",unsigned(plan.width),unsigned(plan.height),static_cast<unsigned long>(plan.bytes));
+    if(!image->copies++)OSReport("Native actual EFB %s copy: size=%ux%u bytes=%lu tiled_red=%u\n",
+        s.depth?"depth":"color",unsigned(plan.width),unsigned(plan.height),static_cast<unsigned long>(plan.bytes),unsigned(tiledRed));
     if(doClear&&r)clear(*r);
 }
 struct PendingCapture {bool active{};void* identity{};gx::CopySurface setup{};FramebufferHandle framebuffer{};};
@@ -421,12 +468,15 @@ void runGxCopyTexJob(const void* arguments,std::size_t bytes,const gx::CommandRe
     std::memcpy(&job,arguments,sizeof(job));
     copyTexture(job.identity,job.doClear!=0,job.optional!=0,bank,job.caller);
 }
-std::uint64_t queuedCopyTextures(){return copiesQueued;}
+std::uint64_t queuedCopyTextures(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return copiesQueued;}
 }
-extern "C" void GXCopyTex(void* identity,GXBool doClear){
-    using namespace dusk::native;
+namespace dusk::native {
+// GXCopyTex for `caller`, the game code that asked for the copy (named in the
+// reports of a failed copy, and carried by a queued copy): the second
+// painter's front thread makes the call for the game thread's caller
+// (runtime/gx_front_wrap.cpp), so the queued job is the same either way.
+void copyTexFor(void* identity,GXBool doClear,const void* caller){
     const bool optional=optionalNextCopy;optionalNextCopy=false;
-    const void* const caller=__builtin_extract_return_addr(__builtin_return_address(0));
     const auto& r=registers();
     // The copy belongs behind every shape issued so far: in the queue behind
     // them, or here once they are drawn. They are drawn under the capture
@@ -439,6 +489,10 @@ extern "C" void GXCopyTex(void* identity,GXBool doClear){
     }
     syncGxWorker();
     copyTexture(identity,doClear!=0,optional,r,caller);
+}
+}
+extern "C" void GXCopyTex(void* identity,GXBool doClear){
+    dusk::native::copyTexFor(identity,doClear,__builtin_extract_return_addr(__builtin_return_address(0)));
 }
 extern "C" void GXDestroyCopyTex(void* identity){
     dusk::native::syncGxWorker();

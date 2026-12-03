@@ -37,6 +37,9 @@ void finishDraw() {
 }
 }
 namespace dusk::native {
+// JUT's draw-done callback (GXSetDrawDoneCallback): the second painter's
+// GXDrawDone runs it on the game thread (runtime/gx_front_wrap.cpp).
+GXDrawDoneCallback gxDrawDoneCallback() { return doneCallback.load(std::memory_order_acquire); }
 namespace { int syncWaitOverride = -1; }
 void setGxSyncWaitsForTest(int value) { syncWaitOverride = value; }
 bool nativeGxSyncWaits() {

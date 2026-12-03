@@ -2,7 +2,7 @@
 #include <cstdint>
 #include "runtime/gx_gpu_geometry.hpp"
 #include "runtime/gx_alpha_interval.hpp"
-namespace dusk::native::gx { class StaticCompactCache; struct RigidVertexPlan; }
+namespace dusk::native::gx { class StaticCompactCache; struct RigidVertexPlan; namespace resident_cull { struct Runs; } }
 namespace dusk::native {
 // Immutable GPU meshes: upload once, retain until destroyGxGeometry after GPU drain.
 // Handles are process-lifetime slots, never recycled; total storage is bounded.
@@ -30,6 +30,8 @@ bool reserveGxGeometry(std::size_t vertices,std::size_t indices,gx::GpuGeometryB
 // the pass used the frame arena), a flush failed or a draw left a reservation.
 bool beginGxTapeGeometry();
 bool endGxTapeGeometry();
+// Alpha 26: the HUD tape's vertex memory (null before its first recording).
+const void* gxTapeGeometryMemory(std::size_t& bytes);
 // Retained 2D screens (runtime/screen_tape.hpp). A third buffer that frame
 // begins do not reset, shared by every kept recording. A recording either
 // takes the bytes after the last one (at = gxScreenGeometryAppend) or writes
@@ -44,6 +46,10 @@ inline constexpr std::size_t gxScreenGeometryAppend=~std::size_t(0);
 bool beginGxScreenGeometry(std::size_t at=gxScreenGeometryAppend,std::size_t capacity=0);
 bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes);
 void recycleGxScreenGeometry();
+// Alpha 25: the retained screens' geometry buffer (null before its first
+// use). A recording whose draws read buffers only there does not depend on
+// the resident pools (runtime/screen_tape_scan.hpp).
+const void* gxScreenGeometryMemory(std::size_t& bytes);
 std::size_t gxScreenGeometryUsed();
 std::size_t gxScreenGeometryCapacity();
 // The frame arena starts again from its beginning at each frame and when it
@@ -94,12 +100,20 @@ bool submitGxAlphaUnionMesh(const gx::GpuGeometryBatch&,bool (*beforePass)(bool 
 // Four passes per immutable triangle, committed before the first callback.
 // All address/geometry checks precede commit. Failure after commit is fatal.
 bool submitGxTriangleAlphaInterval(const gx::GpuGeometryBatch&,bool (*beforePass)(gx::AlphaIntervalPass,void*),void*);
-bool submitGxCompactRigidGeometry(const gx::GpuGeometryBatch&,const void* resident=nullptr,bool multiTexture=false,bool wide=false);
+// An optional persistent index subset changes the draw, leaving the original arena reservation intact.
+bool submitGxCompactRigidGeometry(const gx::GpuGeometryBatch&,const void* resident=nullptr,bool multiTexture=false,bool wide=false,
+                                  std::span<const std::uint16_t> selected={});
 bool submitGxCompactFogGeometry(const gx::GpuGeometryBatch&,const gx::RigidVertexPlan&,unsigned& indexCount);
-void redrawGxGeometry(const gx::GpuGeometryBatch&);
+void redrawGxGeometry(std::span<const std::uint16_t>);
 // Native engine resident draws: persistent vertices/indices, no frame arena.
-bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture);
-std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count);
+bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained=false);
+// Optional index-only copy into the current frame arena. Capacity failure
+// leaves the ordinary resident draw available and never waits for the GPU.
+const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs);
+bool stageFoliageGeometry(const void*& sceneVertices,const std::uint16_t*& sceneIndices,unsigned& sceneCount,
+                          unsigned vertices,const std::uint16_t* full,const gx::resident_cull::Runs& visible,
+                          std::span<const std::uint16_t> recipe,const std::array<float,4>* rows);
+const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count);
 std::uint32_t residentIndexEpoch();
 // Attach a GPU-readable linear pool to the native static geometry cache.
 bool attachResidentStaticGeometry(gx::StaticCompactCache&,std::size_t bytes);

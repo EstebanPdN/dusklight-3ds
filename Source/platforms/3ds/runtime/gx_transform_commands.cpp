@@ -31,10 +31,16 @@ void bp(CommandStream& stream,u8 reg,u32 mask,u32 value,const char* call){
 }
 void finishCommandBoundary(const char* call){if(auto* stream=commandStream();stream&&!stream->finish())fail(call);}
 void commandTextureBinding(unsigned unit){
+    if(!commandStream())return;
+    Texture texture;
+    const bool bound=textureBinding(unit,texture);
+    commandTextureBinding(unit,texture,bound);
+}
+void commandTextureBinding(unsigned unit,const Texture& texture,bool bound){
     auto* stream=commandStream();if(!stream)return;
-    Texture texture;u32 token;
+    u32 token;
     const unsigned offset=(unit/4)*32+unit%4;
-    if(!textureBinding(unit,texture)||!textureCommandToken(texture.image.data(),token)){
+    if(!bound||!textureCommandToken(texture.image.data(),token)){
         if(!commandSkipUnavailableTextures)fail("GXLoadTexObj/resource");
         // No image identity for this unit: its draws fail texture resolution.
         if(!stream->writeBp(0xfe,0xffffff)||!stream->writeBp(0x94+offset,0))fail("GXLoadTexObj/resource");

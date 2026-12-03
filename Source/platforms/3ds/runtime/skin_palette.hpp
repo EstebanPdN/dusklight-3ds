@@ -81,9 +81,10 @@ constexpr bool mergedGeneration(std::uint32_t generation){return (generation&0xc
 // vertex.hpp): rows 0-5 (the first matrix of a group draw) hold entries 0 and
 // 1, then three rows each from paletteRow up to the lowest texture unit's
 // rows (RigidVertexPlan::paletteLimit). paletteRow is the first row after
-// four lights (from row 19, four rows each), fixed so that the rows baked into
-// the resident vertices do not move when lights come and go; a draw with more
-// lights is refused (drawn group by group). Rows 6-18 (projection, colours,
+// four lights (from row 19, four rows each). A list with unused texture
+// selectors reserves space for eight lights. Each list fixes its start row
+// so resident vertices keep the same row when lights change.
+// Rows 6-18 (projection, colours,
 // fog) and the lights are never palette rows; the shadow caster pass uploads
 // its tile projection to rows 6-9.
 // The angle between a bounded entry's lighting normal and J3D's: with
@@ -111,21 +112,25 @@ inline float normalSineSquared(const float (*m)[4]){
 constexpr float normalSineLimit=0.06976f;
 constexpr unsigned maxLights=4;
 constexpr unsigned paletteRow=19+4*maxLights;
-constexpr unsigned row(unsigned k){return k<2?3*k:paletteRow+3*(k-2);}
+constexpr unsigned eightLightRow=19+4*8;
+constexpr unsigned row(unsigned k,unsigned base=paletteRow){return k<2?3*k:base+3*(k-2);}
+constexpr bool unusedTextureSelectors(unsigned mask,unsigned texgens){
+    return texgens<=8&&(mask&((1u<<texgens)-1u))==0;
+}
 // Entries that fit below `limit` (paletteLimit: 89, 85 or 81 for one, two or
 // three texture units with rows).
-constexpr unsigned capacity(unsigned limit){
-    const unsigned n=limit>=paletteRow?2+(limit-paletteRow)/3:2;
+constexpr unsigned capacity(unsigned limit,unsigned base=paletteRow){
+    const unsigned n=limit>=base?2+(limit-base)/3:2;
     return n<maxMatrices?n:maxMatrices;
 }
-constexpr unsigned capacityForUnits(unsigned units){
+constexpr unsigned capacityForUnits(unsigned units,unsigned base=paletteRow){
     units=units<1?1:units>3?3:units;
-    return capacity(81+4*(3-units));
+    return capacity(81+4*(3-units),base);
 }
 static_assert(capacityForUnits(1)==20&&capacityForUnits(2)==18&&capacityForUnits(3)==17);
 // Uniform rows a draw of n entries reaches (the budget check: never past the
 // unit rows, never past the 94 rows the programs declare).
-constexpr unsigned rowsReached(unsigned n){return n?row(n-1)+3:0;}
+constexpr unsigned rowsReached(unsigned n,unsigned base=paletteRow){return n?row(n-1,base)+3:0;}
 static_assert(rowsReached(capacityForUnits(1))<=89&&rowsReached(capacityForUnits(3))<=81);
 
 // One matrix group of a shape: its display list and what its load puts in
@@ -293,7 +298,7 @@ inline bool writeMerged(std::span<const GroupInput> groups,const VertexLayout& l
 // capacity that drawing side found, which the game thread plans with next.
 struct MergedHeader {
     std::uint32_t magic{},generation{};
-    std::uint8_t groups{},entries{},pad[2]{};
+    std::uint8_t groups{},entries{},textureSelectors{},paletteBase{paletteRow};
     std::uint32_t listBytes{};
     // Drawing side: refusals of this list, and the most entries a draw of
     // its material held (0: none known yet). Relaxed: a refusal seen one

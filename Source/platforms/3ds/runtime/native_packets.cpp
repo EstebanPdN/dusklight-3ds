@@ -357,6 +357,7 @@ bool soundOp(PacketOp kind,std::uint32_t words,const std::uint32_t* op){
     case PacketOp::bind:return words==5;
     case PacketOp::indexed:return words>=4&&words==4+((op[1]>>16)>>12)+1;
     case PacketOp::shape:return words==6;
+    case PacketOp::diff:case PacketOp::tapeShape:return false;
     }
     return false;
 }
@@ -795,17 +796,31 @@ bool seal(CommandStream& s){
     if(!ok)s.nativeReject();
     return ok;
 }
+// A record's shape word 5: the caster slot (8 bits), 255 minus the opacity
+// of rule "fade" (8 bits: 0 for the original draw, so a record without a
+// fade is the record of Alpha 23), and the owner for the measured dump
+// (16 bits, gx_profile.hpp; direct records only).
+constexpr std::uint32_t shapeFadeBits=0xff00u;
+std::uint32_t shapeFadeWord(){
+    const auto& h=game.hooks;
+    const unsigned fade=h.drawFade?h.drawFade():255;
+    return std::uint32_t(255-(fade<255?fade:255))<<8;
+}
+unsigned shapeFade(std::uint32_t word){return 255-((word&shapeFadeBits)>>8);}
 // A shape as duskNativeDrawShape and, when it declines, J3DShape::drawFast
-// draw it, under the caster slot it was issued with.
-void drawShapeNow(CommandStream& s,std::uint32_t generation,const void* list,std::uint32_t size,unsigned caster){
+// draw it, under the caster slot and the opacity it was issued with.
+void drawShapeNow(CommandStream& s,std::uint32_t generation,const void* list,std::uint32_t size,unsigned caster,unsigned fade=255){
     const auto& h=game.hooks;
     const unsigned saved=h.casterSlot?h.casterSlot():0;
     if(h.setCasterSlot)h.setCasterSlot(caster);
+    const unsigned savedFade=fade<255&&h.drawFade?h.drawFade():255;
+    if(fade<255&&h.setDrawFade)h.setDrawFade(fade);
     if(!h.drawShape||!h.drawShape(generation,list,size)){
         if(h.staticGeometry)h.staticGeometry(generation,list);
         (void)(s.flushAutomaticSu()&&s.call({static_cast<const u8*>(list),size}));
         if(h.staticGeometry)h.staticGeometry(0,nullptr);
     }
+    if(fade<255&&h.setDrawFade)h.setDrawFade(savedFade);
     if(h.setCasterSlot)h.setCasterSlot(saved);
 }
 // The record's operations on the game thread's processor, in their order,
@@ -849,7 +864,7 @@ bool flush(CommandStream& s,const std::uint32_t* body,std::size_t words,bool che
                     }
                 }
             }
-            drawShapeNow(s,a[1],pointerAt(a+2),a[4],a[5]);break;
+            drawShapeNow(s,a[1],pointerAt(a+2),a[4],a[5]&~shapeFadeBits,shapeFade(a[5]));break;
         default:ok=false;break;
         }
         if(!ok){s.nativeReject();return false;}
@@ -950,6 +965,7 @@ Mode mode(){return game.mode;}
 bool verifying(){return game.verify;}
 bool capturing(){return game.open&&game.stream&&game.stream->capturing();}
 void endCapture(){if(capturing())settle(*game.stream);}
+bool settleStream(CommandStream& stream){return settle(stream);}
 
 bool begin(int kind){
     if(game.mode==Mode::off||!game.installed)return false;
@@ -988,7 +1004,7 @@ bool captureShape(std::uint32_t generation,const void* list,std::uint32_t size,u
     std::uint32_t* at=c.words+c.used;c.used+=6;++c.ops;++c.shapes;
     at[0]=std::uint32_t(PacketOp::shape)|(6u<<8);at[1]=generation;
     const auto value=std::uint64_t(reinterpret_cast<std::uintptr_t>(list));at[2]=std::uint32_t(value);at[3]=std::uint32_t(value>>32);
-    at[4]=size;at[5]=caster;
+    at[4]=size;at[5]=(caster&~shapeFadeBits)|shapeFadeWord();
     return true;
 }
 void compareDirect(const gx::PacketCapture& c){
@@ -1082,8 +1098,8 @@ bool directShape(std::uint32_t generation,const void* list,std::uint32_t size){
     if(!at)return false;
     ++game.capture.shapes;
     at[1]=generation;putPointer(at+2,list);at[4]=size;
-    // Caster slot (8 bits) and, above it, the owner for the measured dump (gx_profile.hpp).
-    at[5]=((game.hooks.casterSlot?game.hooks.casterSlot():0)&0xffffu)|(std::uint32_t(gxPaintOwner)<<16);
+    // Caster slot, fade and owner (shapeFadeWord).
+    at[5]=((game.hooks.casterSlot?game.hooks.casterSlot():0)&0xffu)|shapeFadeWord()|(std::uint32_t(gxPaintOwner)<<16);
     return true;
 }
 bool directOpen(){return capturing();}
@@ -1182,7 +1198,8 @@ void replayUntil(const std::uint32_t* body,std::size_t words,CommandProcessor& p
         case PacketOp::shape:{
             if(shapes++==stopBeforeShape)return;
             gxworker::QueuedShape shape;
-            shape.generation=a[1];shape.list=pointerAt(a+2);shape.listBytes=a[4];shape.casterSlot=a[5]&0xffffu;shape.owner=a[5]>>16;
+            shape.generation=a[1];shape.list=pointerAt(a+2);shape.listBytes=a[4];shape.casterSlot=a[5]&0xffu;shape.owner=a[5]>>16;
+            shape.fade=shapeFade(a[5]);
             draw(shape,p.registers(),p.currentArrayBindings(),extent);break;}
         default:ok=false;break;
         }

@@ -8,7 +8,7 @@
 // in between run those words again, so the PICA draws the same HUD over the
 // new 3D picture with the same blending, and the game's 2D lists are not
 // walked at all. The HUD then shows the state of the last recorded picture
-// (one picture old with the default of two pictures per recording).
+// (up to three pictures old with the default of four pictures per recording since 2026-12-02).
 //
 // A recording is self-contained: every Citro3D state group is marked changed
 // before the first draw (the list Citro3D itself uses after the GPU was lost),
@@ -26,7 +26,7 @@
 // to, when the resident geometry pools were cleared or when the target changed.
 namespace dusk::native {
 // Pictures per recording: 1 turns the tape off (every picture translates the
-// pass), 2 is the default. SD switch hud-tape.txt (developer_script.cpp).
+// pass), 4 is the default. SD switch hud-tape.txt (developer_script.cpp).
 void setHudTapePictures(unsigned pictures);
 unsigned hudTapePictures();
 // Retained screens (screen_tape.hpp) inside a pass being recorded are
@@ -35,6 +35,14 @@ unsigned hudTapePictures();
 // vertices in the retained screens' buffer, so they call this when that
 // buffer is recycled: the kept tape is not run again.
 void dropHudTape();
+// Alpha 26 image pins, called by the retained screens (screen_tape_ctru.cpp)
+// with the worker idle or on the thread that draws: at a frame begin the
+// tape is dropped when a pool it may read restarted, and (pin: keep on) the
+// storages it reads are pinned (dropped when one is gone); and the tape is
+// dropped when the game releases a storage at physical address `at` that it
+// may read. True: dropped.
+void pinHudTapeImages(bool pin);
+bool dropHudTapeReading(std::uint32_t at);
 struct HudTapeStatistics {
     std::uint64_t recorded{},replayed{},refusedSpan{},refusedState{},refusedGeometry{},refusedSize{},dropped{};
     std::uint32_t words{},largestWords{};

@@ -105,7 +105,7 @@ volatile u32 duskGxQueueOwner;
 // (measured_dump.hpp): an entry added while duskGxOwnerTiming is set carries
 // bit 15, and the time of its command list is summed when it completes,
 // whenever that is. Under queueLock; taken with duskGxOwnerTimesTake.
-#define DUSK_GX_OWNERS 800
+#define DUSK_GX_OWNERS 832 /* gxProcessProfileCapacity (gx_profile.hpp) */
 #define DUSK_GX_OWNER_TIMED 0x8000u
 volatile u32 duskGxOwnerTiming;
 static u32 duskOwnerTicks[DUSK_GX_OWNERS];

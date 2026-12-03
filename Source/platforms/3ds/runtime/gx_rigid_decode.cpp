@@ -1,3 +1,4 @@
+#include "gx_front.hpp"
 #include "gx_vertex_decode.hpp"
 #include "gx_raster_color.hpp"
 #include "gx_gpu_geometry.hpp"
@@ -44,6 +45,10 @@ void setStaticCompactCache(StaticCompactCache* cache){activeStaticCache=cache;}
 // command processor in submission order.
 extern "C" void duskNativeStaticGeometry(std::uint32_t generation,const void* list){
     using namespace dusk::native::gx;
+    // A run of the second painter defers J3D's shapes with their fallback
+    // (gx_command_draw.cpp): a call here on the game thread during a run is
+    // drawing-side work, which waits for the run's end.
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::hook);
     auto& hint=staticGeometryHint;
     if(!generation&&hint.list&&staticListEnded)staticListEnded(hint.list,hint.batch);
     hint={generation,generation?list:nullptr,0};
@@ -438,7 +443,7 @@ bool decodeRigidBatch(const VertexDecodePlan& plan,std::span<const u8> packed,co
 // uniforms derived from the decoded record scales and the color plan.
 bool finishCompactRigidUniforms(RigidVertexPlan& rigid,const std::array<float,2>& scale){
     auto material=rigid.color.material;
-    if(rigid.color.lit&2)material[3]*=std::clamp(rigid.color.ambient[3],0.f,1.f);
+    material[3]*=foldedAmbientAlpha(rigid);
     for(float value:material)if(!std::isfinite(value)||value<0||value>1)return false;
     if(rigid.multiTexture){
         for(unsigned unit=0;unit<3;++unit)if(multiRole(rigid,unit)==1){
@@ -471,7 +476,7 @@ bool finishCompactRigidUniforms(RigidVertexPlan& rigid,const std::array<float,2>
                 for(unsigned k=0;k<m;++k)earlier|=rigid.matrixOffsets[k]==offset;
                 if(offset>=0&&!earlier)for(unsigned row=0;row<3;++row)fold(unsigned(offset)+row);
             }
-            for(unsigned k=0;k<rigid.skinEntries;++k)for(unsigned row=0;row<3;++row)fold(skin::row(k)+row);
+            for(unsigned k=0;k<rigid.skinEntries;++k)for(unsigned row=0;row<3;++row)fold(skin::row(k,rigid.skinPaletteBase)+row);
             if(rigid.multiTexture){if(rigid.multiProjected)for(unsigned row=0;row<3;++row)fold(multiUnitRow(0)+row);}
             else if(rigid.projectedTexture)for(unsigned row=0;row<3;++row)fold(rigid.projectionBase()+row);
             if(!finite)return false;
@@ -484,7 +489,7 @@ bool finishCompactRigidUniforms(RigidVertexPlan& rigid,const std::array<float,2>
     // of the paired normal texgens (gx_rigid_vertex.hpp).
     rigid.uniforms[12][3]=rigid.multiTexture?(rigid.pairedUnits?1.f:0.f):1.f;
     rigid.uniforms[14][3]=float(rigid.color.vertex&1);
-    rigid.uniforms[15][3]=rigid.color.vertex&2?(rigid.color.lit&2?std::clamp(rigid.color.ambient[3],0.f,1.f):1.f):-1.f;
+    rigid.uniforms[15][3]=rigid.color.vertex&2?foldedAmbientAlpha(rigid):-1.f;
     rigid.uniforms[16][3]=1.f/255.f;
     rigid.uniforms[93]=material;rigid.compact=true;
     return true;
@@ -517,7 +522,7 @@ bool decodeCompactRigidBatch(const VertexDecodePlan& plan,std::span<const u8> pa
     if(!fields[0]||!fields[1]||!fields[3]||(rigid.color.ambientVertex&2)||bool(matrix)!=rigid.indexedMatrices)return false;
     if((rigid.color.vertex|rigid.color.ambientVertex)&&!fields[2])++gxMissingColorDecodes;
     auto material=rigid.color.material;
-    if(rigid.color.lit&2)material[3]*=std::clamp(rigid.color.ambient[3],0.f,1.f);
+    material[3]*=foldedAmbientAlpha(rigid);
     for(float value:material)if(!std::isfinite(value)||value<0||value>1)return false;
     const unsigned paletteBase=rigid.paletteBase();
     if(rigid.compactPalette){
@@ -788,8 +793,26 @@ template<class Attribute>
     return 0;
 }
 }
+// A GX draw contains at most 65535 vertices. The upper 16 bits of the cache
+// count distinguish completed warp records from the unwarped source records.
+// IDs remain bound to the complete plan until the pool invalidates its entries.
+static unsigned residentWarpId(const StaticCompactCache& cache,const VertexWarpPlan& plan){
+    static const StaticCompactCache* owner{};
+    static std::uint32_t epoch{};
+    static std::array<VertexWarpPlan,8> plans{};
+    static unsigned firstId=1,used{};
+    if(owner!=&cache || epoch!=cache.epoch){
+        // A previously used pool can be attached again with its records intact.
+        firstId+=used;
+        owner=&cache;epoch=cache.epoch;used=0;
+    }
+    for(unsigned i=0;i<used;++i)if(plans[i]==plan)return firstId+i;
+    if(used==plans.size() || firstId+used>UINT16_MAX)return 0;
+    plans[used]=plan;
+    return firstId+used++;
+}
 bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> packed,const VertexArrays& arrays,
-    std::span<GpuVertex> output,RigidVertexPlan& rigid){
+    std::span<GpuVertex> output,RigidVertexPlan& rigid,CompactMTStorage storage){
     rigid.staticVertices=nullptr;rigid.compact=false;
     auto reject=[](unsigned code){++gxCompactDecodeRejects[code&63];return false;};
     // Profiled pictures: this decode, by vertex format (gxDecodeCensus).
@@ -890,7 +913,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
     if(pairedCount!=unsigned(__builtin_popcount(rigid.pairedSelectors))||(pairedCount&&!matrix))return reject(48);
     if((rigid.color.vertex|rigid.color.ambientVertex)&&!fields[2])++gxMissingColorDecodes;
     auto material=rigid.color.material;
-    if(rigid.color.lit&2)material[3]*=std::clamp(rigid.color.ambient[3],0.f,1.f);
+    material[3]*=foldedAmbientAlpha(rigid);
     for(float value:material)if(!std::isfinite(value)||value<0||value>1)return reject(7);
     const unsigned paletteBase=rigid.paletteBase();
     for(unsigned m=0;m<10;++m){
@@ -941,8 +964,17 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
                 layout=(layout^v)*16777619u;
         }
         staticKey.layout=layout^(matrix?matrix->offset+1:0)^(rigid.pairedSelectors*0x01000193u);
+        if(rigid.viewPositionTexgen)staticKey.layout^=0x51ed270bu;
         std::memcpy(staticKey.offsets.data(),rigid.matrixOffsets.data(),staticKey.offsets.size());
         staticKey.sharedNormals=sharedNormals;
+    }
+    unsigned bakedWarp=0;
+    if(storage==CompactMTStorage::residentWarp && staticCache && staticCache->resident() && vertexWarpRepeats &&
+       rigid.indexedMatrices && !wide && !fields[4] && rigid.vertexWarp.enabled &&
+       rigid.vertexWarp.constantMap && !rigid.vertexWarp.projected &&
+       rigid.vertexWarp.sourceAttribute==GX_VA_TEX0 && output.size()<=UINT16_MAX){
+        bakedWarp=residentWarpId(*staticCache,rigid.vertexWarp);
+        staticKey.count|=bakedWarp<<16;
     }
     // Texture coordinates are stored as 16-bit fixed point. Float ones take
     // ten fraction bits, which hold 32 repeats either way; U16 ones are kept
@@ -969,7 +1001,10 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
             // vertices assumes the narrow record.
             // So are the records of a per-vertex warp, whose second
             // coordinate is written again every picture.
-            if(staticCache->resident()&&exposesResident(rigid)&&!wide&&!rigid.vertexWarp.enabled)rigid.staticVertices=saved;
+            if(bakedWarp){
+                rigid.staticVertices=saved;
+                vertexWarpResidentVertices+=output.size();
+            }else if(storage!=CompactMTStorage::arena&&staticCache->resident()&&exposesResident(rigid)&&!wide&&!rigid.vertexWarp.enabled)rigid.staticVertices=saved;
             else std::memcpy(target.data(),saved,target.size());
             reused=true;level=tried;
             if(rigid.compactPalette){++staticCache->paletteHits;if(staticCache->resident()&&!rigid.staticVertices)++staticCache->paletteArena;}
@@ -1091,7 +1126,8 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
             for(std::size_t n=0;n<vertices;++n,vertex+=packedStride,record+=recordBytes){
                 const unsigned index=vertex[matrix->offset];
                 if(index>27||index%3||rigid.matrixOffsets[index/3]<0)return reject(54);
-                for(unsigned k=0;k<pairedCount;++k)if(vertex[paired[k]->offset]!=index+30)return reject(49);
+                const unsigned textureIndex=rigid.viewPositionTexgen?index:index+30;
+                for(unsigned k=0;k<pairedCount;++k)if(vertex[paired[k]->offset]!=textureIndex)return reject(49);
                 record[matrixAt]=std::byte(rigid.matrixOffsets[index/3]);record[matrixAt+1]=std::byte(rigid.normalOffsets[index/3]);
             }
         }else for(std::size_t n=0;n<vertices;++n){
@@ -1133,13 +1169,13 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
         }
         if(level)++gxCoarseTexcoordDecodes;
         staticKey.layout=keyedLayout(level);
-        if(staticCache&&staticCache->store(staticKey,target)&&rigid.compactPalette)++staticCache->paletteStores;
+        if(!bakedWarp&&staticCache&&staticCache->store(staticKey,target)&&rigid.compactPalette)++staticCache->paletteStores;
     }
     // The warp of every vertex, in the place of the second coordinate. It
     // may change with the map's scroll, so it is written every picture
     // (placeVertexWarps), after the stored records, which keep zero there,
     // were copied or decoded.
-    if(rigid.vertexWarp.enabled){
+    if(rigid.vertexWarp.enabled && !rigid.staticVertices){
         const auto& warp=rigid.vertexWarp;
         if(wide||fields[4])return reject(46);
         const unsigned slot=warp.sourceAttribute==GX_VA_POS?0u:warp.sourceAttribute==rigid.texcoordAttribute[0]?3u:
@@ -1151,6 +1187,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
         const int result=placeVertexWarps(warp,*a,direct,direct||swappedArray[slot],gather[slot],packed.data(),plan.stride,output.size(),
             target.data()+offsetof(CompactRigidVertexMT,texcoord1),recordBytes,staticCache,staticKey);
         if(result)return reject(result==1?63:46);
+        if(bakedWarp)staticCache->store(staticKey,target);
     }
     rigid.decodedNormalScale=fields[1]?normalScale(*fields[1]):0.f;
     rigid.decodedTex0Scale=fields[3]?texcoordScale(*fields[3],fractionBits(level),level!=0):1.f;

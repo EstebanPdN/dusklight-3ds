@@ -50,8 +50,14 @@ bool opaqueCmpr(std::span<const u8> b,std::size_t offset,unsigned w,unsigned h,u
             for(unsigned sub=0;sub<4;++sub){
                 const auto* block=tile+sub*8;
                 if(half(block)>half(block+2))continue;
-                for(unsigned y=0;y<4&&by+(sub/2)*4+y<h;++y)
-                    for(unsigned x=0;x<4&&bx+(sub%2)*4+x<w;++x)
+                const unsigned left=bx+(sub%2)*4,top=by+(sub/2)*4;
+                if(left+4<=w&&top+4<=h){
+                    const auto selectors=word(block+4);
+                    if(selectors&(selectors>>1)&0x55555555u)return false;
+                    continue;
+                }
+                for(unsigned y=0;y<4&&top+y<h;++y)
+                    for(unsigned x=0;x<4&&left+x<w;++x)
                         if(((block[4+y]>>(6-2*x))&3)==3)return false;
             }
         }
@@ -97,37 +103,30 @@ bool inspectNativeTexture(std::span<const u8> b,NativeTexturePlan& out,bool rgb5
     case 10:bw=bh=4;break;
     default:return false;
     }
-    if(compact){
-        // Source size first (the scans read every level): formats 5, 8, 9, 14.
-        std::size_t source=0;
-        for(unsigned level=0;level<b[24];++level){
-            const auto lw=std::max(1u,w>>level),lh=std::max(1u,h>>level);
-            source+=((lw+bw-1)/bw)*((lh+bh-1)/bh)*blockBytes;
-        }
-        if(source<=b.size()-offset){
-            if(b[0]==5&&opaqueRgb5a3(b,offset,source)){format=NativeTextureFormat::rgba5551;bpp=2;}
-            else if(b[0]==14){format=opaqueCmpr(b,offset,w,h,b[24])?NativeTextureFormat::rgb565:NativeTextureFormat::rgba5551;bpp=2;}
-            else if((b[0]==8&&colors>=16)||(b[0]==9&&colors>=256)){
-                if(b[9]==0){format=NativeTextureFormat::la8;bpp=2;}
-                else if(b[9]==1){format=NativeTextureFormat::rgb565;bpp=2;}
-                else if(opaquePalette(b,palette,colors)){format=NativeTextureFormat::rgba5551;bpp=2;}
-            }
-        }
-    }
-    std::size_t bytes=0,output=0;
+    std::size_t bytes=0,texels=0;
     if(b[24]>1&&(w!=padded(w)||h!=padded(h)||(w>>(b[24]-1))<8||(h>>(b[24]-1))<8))return false;
     for(unsigned level=0;level<b[24];++level){
         const auto lw=std::max(1u,w>>level),lh=std::max(1u,h>>level);
         bytes+=((lw+bw-1)/bw)*((lh+bh-1)/bh)*blockBytes;
-        output+=std::size_t(padded(lw))*padded(lh)*bpp;
+        texels+=std::size_t(padded(lw))*padded(lh);
     }
     if(bytes>b.size()-offset)return false;
     if(indexed&&offset<palette+std::size_t(colors)*2&&palette<offset+bytes)return false;
-    out={w,h,padded(w),padded(h),offset,bytes,output,b[0],format,b[24],
+    if(halfResolution&&((b[0]!=4&&b[0]!=14)||(b[0]==4&&b[1]!=0)||w<16||h<16||b[24]<2))return false;
+    const bool cmprOpaque=b[0]==14&&(compact||halfResolution)&&opaqueCmpr(b,offset,w,h,b[24]);
+    if(halfResolution&&b[0]==14&&!cmprOpaque)return false;
+    if(compact){
+        if(b[0]==5&&opaqueRgb5a3(b,offset,bytes)){format=NativeTextureFormat::rgba5551;bpp=2;}
+        else if(b[0]==14){format=cmprOpaque?NativeTextureFormat::rgb565:NativeTextureFormat::rgba5551;bpp=2;}
+        else if((b[0]==8&&colors>=16)||(b[0]==9&&colors>=256)){
+            if(b[9]==0){format=NativeTextureFormat::la8;bpp=2;}
+            else if(b[9]==1){format=NativeTextureFormat::rgb565;bpp=2;}
+            else if(opaquePalette(b,palette,colors)){format=NativeTextureFormat::rgba5551;bpp=2;}
+        }
+    }
+    out={w,h,padded(w),padded(h),offset,bytes,texels*bpp,b[0],format,b[24],
         indexed?palette:0,static_cast<std::uint16_t>(indexed?colors:0),static_cast<u8>(indexed?b[9]:0),w,h,b[24],0};
     if(halfResolution){
-        if((b[0]!=4&&b[0]!=14)||(b[0]==4&&b[1]!=0)||w<16||h<16||b[24]<2||
-           (b[0]==14&&!opaqueCmpr(b,offset,w,h,b[24]))){out={};return false;}
         const std::size_t skipped=((w+bw-1)/bw)*((h+bh-1)/bh)*blockBytes;
         out.width=w/2;out.height=h/2;out.paddedWidth=padded(out.width);out.paddedHeight=padded(out.height);
         out.dataOffset+=skipped;out.sourceBytes-=skipped;out.outputBytes-=std::size_t(w)*h*bpp;
@@ -191,9 +190,11 @@ static void decodeInteriorTile(const u8* data,u8* output,const std::array<unsign
                 output[m*4]=c.a;output[m*4+1]=c.b;output[m*4+2]=c.g;output[m*4+3]=c.r;
             }else{output[m*2]=data[at+1];output[m*2+1]=data[at];}
         }else if constexpr(Format==5){
-            const Color c=rgb5a3(half(data+at));
-            if constexpr(Rgba565)storeRgba5551(output+m*2,c); // compact: all texels opaque
-            else{output[m*4]=c.a;output[m*4+1]=c.b;output[m*4+2]=c.g;output[m*4+3]=c.r;}
+            const unsigned value=half(data+at);
+            // Compact RGB5A3 was proved opaque during inspection. Move
+            // the R5G5B5 bits up one place and set the PICA alpha bit.
+            if constexpr(Rgba565)store16(output+m*2,(value<<1)|1u);
+            else{const Color c=rgb5a3(value);output[m*4]=c.a;output[m*4+1]=c.b;output[m*4+2]=c.g;output[m*4+3]=c.r;}
         }else if constexpr(Format==8||Format==9){
             const unsigned index=Format==8?(data[at]>>((m&1)?0:4))&15:data[at];
             if constexpr(Rgba565)std::memcpy(output+m*2,(*palette)[index].data(),2); // compact: 2-byte entries
@@ -432,11 +433,15 @@ template<NativeTextureFormat F> std::array<unsigned,4> storedTexel(const u8* t){
         return {(r<<3)|(r>>2),(g<<3)|(g>>2),(b<<3)|(b>>2),(v&1)?255u:0u};
     }
 }
-// floor(numerator / denominator) for the integers here (both under 2^53): a
-// double division is exact for them, and the ARM11 has no integer divider.
-inline unsigned quotient(double numerator,double denominator){return unsigned(std::floor(numerator/denominator));}
+// The weighted sums are nonnegative and fit in 32 bits. Truncation of the
+// VFP quotient rounds down without an ARM11 integer division or a libm call.
+inline unsigned quotient(unsigned numerator,unsigned denominator){return unsigned(double(numerator)/denominator);}
 // A channel with 6 fraction bits rounded to n bits.
-unsigned toBits(unsigned v,unsigned bits){const unsigned top=(1u<<bits)-1;return (v*top+full/2)/full;}
+unsigned toBits(unsigned v,unsigned bits){
+    if(bits==8)return (v+unit/2)/unit;
+    const unsigned top=(1u<<bits)-1;
+    return (v*top+full/2)/full;
+}
 template<NativeTextureFormat F> void storeTexel(u8* t,const std::array<unsigned,4>& c,bool opaque){
     if constexpr(F==NativeTextureFormat::rgba8){t[0]=u8(toBits(c[3],8));t[1]=u8(toBits(c[2],8));t[2]=u8(toBits(c[1],8));t[3]=u8(toBits(c[0],8));}
     else if constexpr(F==NativeTextureFormat::la8){t[0]=u8(toBits(c[3],8));t[1]=u8(toBits(c[0],8));}
@@ -450,9 +455,10 @@ template<NativeTextureFormat F> void storeTexel(u8* t,const std::array<unsigned,
 // would keep all of it or none).
 struct PassSet {
     unsigned value=256,needed=0,ties=1;
-    bool passes(unsigned alpha,unsigned x,unsigned y)const{
-        static constexpr std::uint8_t bayer[4][4]{{0,8,2,10},{12,4,14,6},{3,11,1,9},{15,7,13,5}};
-        return alpha>value||(alpha==value&&(2u*bayer[y&3][x&3]+1)*ties<32u*needed);
+    bool passes(unsigned alpha,unsigned mortonIndex)const{
+        // Original 4x4 Bayer thresholds in the order of a PICA quadrant.
+        static constexpr std::uint8_t bayer[16]{0,8,12,4,2,10,14,6,3,11,15,7,1,9,13,5};
+        return alpha>value||(alpha==value&&(2u*bayer[mortonIndex&15]+1)*ties<32u*needed);
     }
 };
 PassSet passSet(const std::array<unsigned,257>& atLeast,unsigned target){
@@ -462,58 +468,89 @@ PassSet passSet(const std::array<unsigned,257>& atLeast,unsigned target){
     set.value=v;set.needed=target-atLeast[v+1];set.ties=std::max(1u,atLeast[v]-atLeast[v+1]);
     return set;
 }
+// An 8x8 source tile produces one consecutive 4x4 quadrant in a PICA
+// destination tile. Processing source tiles in row order also permits in-place
+// reduction: each quadrant starts at or before its 64 source texels.
+unsigned reducedTileStart(unsigned tx,unsigned ty,unsigned destinationWidth){
+    return ((ty/2)*(destinationWidth/8)+tx/2)*64+((ty&1)*2+(tx&1))*16;
+}
 template<NativeTextureFormat F> bool generateLevelsOf(const NativeTexturePlan& p,std::span<u8> output){
     constexpr unsigned bpp=nativeTextureBytesPerPixel(F);
     constexpr bool alpha=F!=NativeTextureFormat::rgb565,oneBit=F==NativeTextureFormat::rgba5551;
+    constexpr unsigned colorChannels=F==NativeTextureFormat::la4||F==NativeTextureFormat::la8?1:3;
+    constexpr unsigned stride=colorChannels+1;
+    constexpr unsigned alphaAt=colorChannels;
     const unsigned reference=p.mipAlphaReference;
-    unsigned w=p.width/2,h=p.height/2;
-    // The level being made, row-major RGBA with 6 fraction bits; each next
-    // level is made in place (it reads only entries after the ones it writes).
-    auto* level=static_cast<std::uint16_t*>(std::malloc(std::size_t(w)*h*4*sizeof(std::uint16_t)));
+    // The levels are made from the last authored one kept (the base level of
+    // an image authored with one level): `first` is the first generated level.
+    const unsigned first=nativeTextureLevelsFrom(p)+1;
+    std::size_t sourceAt=0;
+    for(unsigned n=0;n+1<first;++n)sourceAt+=std::size_t(p.width>>n)*(p.height>>n)*bpp;
+    const unsigned sourceWidth=p.width>>(first-1),sourceHeight=p.height>>(first-1);
+    unsigned w=sourceWidth/2,h=sourceHeight/2;
+    // Keep fractional channels in PICA order down to the last generated level.
+    auto* level=static_cast<std::uint16_t*>(std::malloc(std::size_t(w)*h*stride*sizeof(std::uint16_t)));
     if(!level)return false;
-    // The base level's coverage: opaque texels (1-bit) or texels passing the
+    // The source level's coverage: opaque texels (1-bit) or texels passing the
     // reference (multi-bit), out of all of them.
-    std::uint64_t passing=0;const std::uint64_t baseTexels=std::uint64_t(p.width)*p.height;
-    // The base level in its stored order: in a PICA tile (Morton order) every
+    unsigned passing=0;
+    const unsigned baseTexels=sourceWidth*sourceHeight;
+    // The source level in its stored order: in a PICA tile (Morton order) every
     // four consecutive texels are one 2x2 block, and the sixteen blocks of a
     // tile are a 4x4 square of the next level.
-    const unsigned tilesWide=p.paddedWidth/8;
-    for(unsigned tile=0;tile<tilesWide*(p.paddedHeight/8);++tile){
-        const u8* stored=output.data()+std::size_t(tile)*64*bpp;
-        const unsigned tx=tile%tilesWide,ty=tile/tilesWide;
+    const unsigned tilesWide=sourceWidth/8;
+    for(unsigned ty=0;ty<sourceHeight/8;++ty)for(unsigned tx=0;tx<tilesWide;++tx){
+        const u8* stored=output.data()+sourceAt+(std::size_t(ty)*tilesWide+tx)*64*bpp;
+        auto* quadrant=level+reducedTileStart(tx,ty,w)*stride;
         for(unsigned g=0;g<16;++g){
-            const unsigned x=tx*4+(g&1)+((g>>1)&2),y=ty*4+((g>>1)&1)+((g>>2)&2);
             std::array<std::array<unsigned,4>,4> t;
             for(unsigned n=0;n<4;++n){
                 t[n]=storedTexel<F>(stored+(4*g+n)*bpp);
                 passing+=oneBit?t[n][3]>=128:reference&&t[n][3]>=reference;
             }
-            unsigned weight=0;for(const auto& c:t)weight+=alpha?c[3]:255;
-            auto* out=level+(std::size_t(y)*w+x)*4;
-            for(unsigned c=0;c<3;++c){
-                unsigned sum=0;
-                for(const auto& texel:t)sum+=texel[c]*(alpha&&weight?texel[3]:1);
-                out[c]=std::uint16_t(alpha&&weight?quotient(double(sum)*unit+weight/2,weight):(sum*unit+2)/4);
+            const unsigned weight=t[0][3]+t[1][3]+t[2][3]+t[3][3];
+            const bool weighted=alpha&&(t[0][3]!=t[1][3]||t[0][3]!=t[2][3]||t[0][3]!=t[3][3]);
+            auto* out=quadrant+g*stride;
+            for(unsigned c=0;c<colorChannels;++c){
+                if(weighted){
+                    unsigned sum=0;
+                    for(const auto& texel:t)sum+=texel[c]*texel[3];
+                    out[c]=std::uint16_t(quotient(sum*unit+weight/2,weight));
+                }else{
+                    out[c]=std::uint16_t((t[0][c]+t[1][c]+t[2][c]+t[3][c])*unit/4);
+                }
             }
-            out[3]=std::uint16_t(((t[0][3]+t[1][3]+t[2][3]+t[3][3])*unit+2)/4);
+            out[alphaAt]=std::uint16_t(weight*unit/4);
         }
     }
-    std::size_t at=std::size_t(p.paddedWidth)*p.paddedHeight*bpp;
-    for(unsigned n=1;n<p.mipCount;++n){
-        if(n>1){
+    std::size_t at=sourceAt+std::size_t(sourceWidth)*sourceHeight*bpp;
+    for(unsigned n=first;n<p.mipCount;++n){
+        if(n>first){
             // From the previous level in the scratch: the same averages.
-            const unsigned pw=w;w/=2;h/=2;
-            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
-                const std::uint16_t* q[4]={level+(std::size_t(2*y)*pw+2*x)*4,level+(std::size_t(2*y)*pw+2*x+1)*4,
-                                           level+(std::size_t(2*y+1)*pw+2*x)*4,level+(std::size_t(2*y+1)*pw+2*x+1)*4};
-                const std::uint64_t weight=alpha?std::uint64_t(q[0][3])+q[1][3]+q[2][3]+q[3][3]:0;
-                std::array<std::uint16_t,4> made;
-                for(unsigned c=0;c<3;++c){
-                    if(alpha&&weight){std::uint64_t sum=0;for(auto* v:q)sum+=std::uint64_t(v[c])*v[3];made[c]=std::uint16_t(quotient(double(sum+weight/2),double(weight)));}
-                    else made[c]=std::uint16_t((unsigned(q[0][c])+q[1][c]+q[2][c]+q[3][c]+2)/4);
+            const unsigned sourceTilesWide=w/8,sourceTilesHigh=h/8;
+            w/=2;h/=2;
+            for(unsigned ty=0;ty<sourceTilesHigh;++ty)for(unsigned tx=0;tx<sourceTilesWide;++tx){
+                const auto* source=level+((ty*sourceTilesWide+tx)*64)*stride;
+                auto* quadrant=level+reducedTileStart(tx,ty,w)*stride;
+                for(unsigned g=0;g<16;++g){
+                    const auto* group=source+g*4*stride;
+                    const std::uint16_t* q[4]={group,group+stride,group+2*stride,group+3*stride};
+                    const unsigned weight=unsigned(q[0][alphaAt])+q[1][alphaAt]+q[2][alphaAt]+q[3][alphaAt];
+                    const bool weighted=alpha&&(q[0][alphaAt]!=q[1][alphaAt]||q[0][alphaAt]!=q[2][alphaAt]||q[0][alphaAt]!=q[3][alphaAt]);
+                    std::array<std::uint16_t,stride> made;
+                    for(unsigned c=0;c<colorChannels;++c){
+                        if(weighted){
+                            // At most four products of (255 * 64) squared.
+                            unsigned sum=0;
+                            for(auto* v:q)sum+=unsigned(v[c])*v[alphaAt];
+                            made[c]=std::uint16_t(quotient(sum+weight/2,weight));
+                        }else{
+                            made[c]=std::uint16_t((unsigned(q[0][c])+q[1][c]+q[2][c]+q[3][c]+2)/4);
+                        }
+                    }
+                    made[alphaAt]=std::uint16_t((weight+2)/4);
+                    std::memcpy(quadrant+g*stride,made.data(),sizeof made);
                 }
-                made[3]=std::uint16_t((unsigned(q[0][3])+q[1][3]+q[2][3]+q[3][3]+2)/4);
-                std::memcpy(level+(std::size_t(y)*w+x)*4,made.data(),sizeof made);
             }
         }
         const std::size_t texels=std::size_t(w)*h;
@@ -522,24 +559,26 @@ template<NativeTextureFormat F> bool generateLevelsOf(const NativeTexturePlan& p
         // scaled so that the boundary value lands on the reference (the
         // gradients bilinear filtering reads stay as they were).
         const bool coverage=alpha&&(oneBit||reference);
-        PassSet pass;std::uint64_t scale=unit; // alpha x scale / unit
+        PassSet pass;
+        unsigned scale=unit; // At most 255 * unit, as is each fractional channel.
         if(coverage){
             std::array<unsigned,257> atLeast{};
-            for(std::size_t i=0;i<texels;++i)++atLeast[toBits(level[i*4+3],8)];
+            for(std::size_t i=0;i<texels;++i)++atLeast[toBits(level[i*stride+alphaAt],8)];
             for(int v=255;v>=0;--v)atLeast[v]+=atLeast[v+1];
-            pass=passSet(atLeast,unsigned((passing*texels+baseTexels/2)/baseTexels));
-            if(!oneBit&&pass.value<=255)scale=pass.value?(std::uint64_t(reference)*unit+pass.value/2)/pass.value:255*unit;
+            pass=passSet(atLeast,unsigned((std::uint64_t(passing)*texels+baseTexels/2)/baseTexels));
+            if(!oneBit&&pass.value<=255)scale=pass.value?(reference*unit+pass.value/2)/pass.value:255*unit;
         }
         if(output.size()<at+texels*bpp){std::free(level);return false;}
-        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
-            std::array<unsigned,4> c;const auto* v=level+(std::size_t(y)*w+x)*4;
-            for(unsigned k=0;k<4;++k)c[k]=v[k];
-            const bool passes=coverage&&pass.passes(toBits(c[3],8),x,y);
+        for(unsigned i=0;i<texels;++i){
+            std::array<unsigned,4> c;const auto* v=level+i*stride;
+            for(unsigned k=0;k<colorChannels;++k)c[k]=v[k];
+            c[3]=v[alphaAt];
+            const bool passes=coverage&&pass.passes(toBits(c[3],8),i);
             if(coverage&&!oneBit){
-                const unsigned scaled=unsigned(std::min<std::uint64_t>(full,(std::uint64_t(c[3])*scale+unit/2)/unit));
+                const unsigned scaled=std::min(full,(c[3]*scale+unit/2)/unit);
                 c[3]=passes?std::max(scaled,reference*unit):std::min(scaled,(reference-1)*unit);
             }
-            storeTexel<F>(output.data()+at+picaTexel(x,y,w)*bpp,c,passes);
+            storeTexel<F>(output.data()+at+i*bpp,c,passes);
         }
         at+=texels*bpp;
     }
@@ -558,31 +597,35 @@ bool generateLevels(const NativeTexturePlan& p,std::span<u8> output){
 }
 }
 unsigned nativeTextureChainLevels(const NativeTexturePlan& p){
-    if(p.sourceMip||p.originalMipCount!=1||p.mipCount!=1||p.width!=p.paddedWidth||p.height!=p.paddedHeight)return 1;
-    unsigned levels=1;
-    for(unsigned w=p.width,h=p.height;w>=16&&h>=16&&levels<8;w/=2,h/=2)++levels;
+    if(p.sourceMip||!p.mipCount||p.mipCount!=p.originalMipCount||p.width!=p.paddedWidth||p.height!=p.paddedHeight)return p.mipCount;
+    unsigned levels=p.mipCount;
+    for(unsigned w=p.width>>(levels-1),h=p.height>>(levels-1);w>=16&&h>=16&&levels<8;w/=2,h/=2)++levels;
     return levels;
 }
 std::size_t nativeTextureGeneratedBytes(const NativeTexturePlan& p){
     if(!nativeTextureGeneratedMips(p))return 0;
-    return p.outputBytes-std::size_t(p.paddedWidth)*p.paddedHeight*nativeTextureBytesPerPixel(p.format);
+    std::size_t authored=0;
+    for(unsigned n=0;n<p.originalMipCount;++n)authored+=std::size_t(p.width>>n)*(p.height>>n)*nativeTextureBytesPerPixel(p.format);
+    return p.outputBytes-authored;
 }
-bool planGeneratedMips(NativeTexturePlan& p,std::uint8_t alphaReference){
+bool planGeneratedMips(NativeTexturePlan& p,std::uint8_t alphaReference,unsigned keep){
     const unsigned levels=nativeTextureChainLevels(p);
-    if(levels<2)return false;
+    if(levels<=p.mipCount)return false;
     std::size_t extra=0;
-    for(unsigned n=1;n<levels;++n)extra+=std::size_t(p.width>>n)*(p.height>>n)*nativeTextureBytesPerPixel(p.format);
+    for(unsigned n=p.mipCount;n<levels;++n)extra+=std::size_t(p.width>>n)*(p.height>>n)*nativeTextureBytesPerPixel(p.format);
+    p.mipKept=std::uint8_t(keep&&keep<p.originalMipCount?keep:0);
     p.mipCount=std::uint8_t(levels);p.outputBytes+=extra;p.mipAlphaReference=hasAlpha(p.format)?alphaReference:0;
     return true;
 }
 bool decodeNativeTexture(std::span<const u8> b,const NativeTexturePlan& p,std::span<u8> output,bool leanPadding){
     if(p.sourceMip==2)return decodeBoxHalf(b,p,output);
     if(nativeTextureGeneratedMips(p)){
-        // The base level exactly as without levels, then the levels after it.
-        auto base=p;base.mipCount=p.originalMipCount;base.mipAlphaReference=0;
-        base.outputBytes=std::size_t(p.paddedWidth)*p.paddedHeight*nativeTextureBytesPerPixel(p.format);
+        // The authored levels exactly as without generated ones, then the
+        // levels after the last one kept (over the authored ones after it).
+        auto base=p;base.mipCount=p.originalMipCount;base.mipAlphaReference=base.mipKept=0;
+        base.outputBytes=p.outputBytes-nativeTextureGeneratedBytes(p);
         auto check=base;
-        if(!planGeneratedMips(check,p.mipAlphaReference)||check!=p||output.size()<p.outputBytes)return false;
+        if(!planGeneratedMips(check,p.mipAlphaReference,p.mipKept)||check!=p||output.size()<p.outputBytes)return false;
         return decodeNativeTexture(b,base,output.first(base.outputBytes),leanPadding)&&generateLevels(p,output.first(p.outputBytes));
     }
     NativeTexturePlan checked;

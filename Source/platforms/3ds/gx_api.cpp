@@ -2,6 +2,7 @@
 #include "runtime/gx_tev_commands.hpp"
 #include "runtime/gx_stream.hpp"
 #include "runtime/gx_profile.hpp"
+#include "runtime/perf_features.hpp"
 #include <bit>
 #include <dolphin/os.h>
 #include "runtime/gx_lighting_commands.hpp"
@@ -231,6 +232,21 @@ void GXLoadTexObj(GXTexObj* object,GXTexMapID unit) {
     bridge::finishCommandBoundary("GXLoadTexObj");bridge::loadTextureObject(object,unit);
 #if defined(__3DS__)
     bridge::Texture texture;
+    // paintCalls: the binding is looked up once for the check below and the
+    // registers (commandTextureBinding asked for it again: two table lookups
+    // and a copy, about three of every material packet).
+    if(dusk::native::features::on(dusk::native::features::Id::paintCalls)&&bridge::commandStream()){
+        const bool bound=bridge::textureBinding(unit,texture);
+        if(!bound){
+            bridge::Texture queried;bridge::queryTextureObject(object,queried);
+            static unsigned reported;
+            if(reported<8&&++reported)OSReport("Native unavailable texture: %ux%u format %u handle %llu unit %u caller %p\n",
+                queried.width,queried.height,queried.format,static_cast<unsigned long long>(queried.handle),
+                static_cast<unsigned>(unit),__builtin_return_address(0));
+        }
+        bridge::commandTextureBinding(unit,texture,bound);
+        return;
+    }
     if(bridge::commandStream()&&!bridge::textureBinding(unit,texture)){
         bridge::queryTextureObject(object,texture);
         static unsigned reported;

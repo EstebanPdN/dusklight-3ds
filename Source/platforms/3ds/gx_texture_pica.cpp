@@ -1,15 +1,20 @@
+#include "runtime/retained_draw.hpp"
 #include "runtime/gx_state_serial.hpp"
 #include "runtime/screen_tape.hpp"
 #include "runtime/copy_lifecycle_probe.hpp"
 #include "runtime/gx_copy_pixels.hpp"
 #include "runtime/fused_color.hpp"
 #include "gx_texture_pica.hpp"
+#include "../../include/helpers/native_mist_batch.h"
 #include "runtime/texture_gx.hpp"
 #include "runtime/gpu_sync.hpp"
 #include "runtime/gx_profile.hpp"
 #include "runtime/gx_texture_commands.hpp"
 #include "runtime/clock.hpp"
 #include "runtime/perf_features.hpp"
+#if defined(__3DS__)
+#include "runtime/tape_context.hpp"
+#endif
 #include <3ds/types.h>
 #include <3ds/result.h>
 extern "C" {
@@ -32,12 +37,27 @@ extern "C" {
 namespace dusk::native {
 bool fusedColorCopyEnabled{};
 namespace {
+// An immutable, resident image can use the sampler compiled for its last
+// request even when a different unit/shape used it in between pictures.
+// This is owned and cleared with its cache slot. The storage serial also
+// covers a move to VRAM and changes of capture attachment.
+struct KeptSampler {
+    C3D_Tex desc{};
+    std::uint32_t storage{},sampling{};
+    float bias{},scaleU{},scaleV{};
+};
 struct CachedTexture { gx::TextureHandle handle; C3D_Tex texture; NativeTexturePlan extent; bool dirty{},immutable{},gpuResident{};
     // In VRAM and rendered by the PICA itself (see gpuCaptureVramTexture):
     // never decoded from CPU bytes and never evicted for linear memory.
     bool vram{};
+    KeptSampler sampler{};
+    // Alpha 26 image pins (gxTexturePinStorage): bit 0 the storage in
+    // service, bit 1 the spare storage (they swap with swapToSpare).
+    std::uint8_t pins{};
+    void* captureAttachment{}; // borrowed VRAM pixels, same native layout
     std::uint64_t used{};std::uint32_t frame{}; // frame of the last bind
     bool worldUse{}; // bound by a world-model use (worldMips) at least once
+    std::uint8_t otherWhy{}; // diagnostics: why its latest use was not a world use (GxWorldMipUse::why, 7: none given)
     // Checksum of the source bytes of the last decode (mutable images only).
     // The per-frame global invalidation marks every game-written image dirty;
     // an unchanged source keeps its decoded pixels instead of a new decode
@@ -81,6 +101,7 @@ std::array<C3D_Tex,3> samplers{};
 // into texture memory (decode, refresh) bumps contentSerial and forces a bind.
 struct UnitBind {C3D_Tex desc;unsigned serial;bool valid;};
 std::array<UnitBind,3> unitBinds{};
+C3D_Tex mistPaletteTexture{};
 unsigned contentSerial=1;
 std::uint64_t bindSkips,bindApplies;
 // How a changed re-decode kept its CPU write away from pixels queued draws
@@ -133,8 +154,19 @@ std::uint64_t linearEvictions; // images released because the linear heap refuse
 // MB, with 6.1 MB of cached images. Levels are made only while the heap keeps
 // mipLinearFloor free after the allocation and the levels of all resident
 // images stay under mipByteCap, so that they never make an image or a frame
-// copy evict another; an image refused keeps its one level.
-constexpr std::size_t mipByteCap=768*1024,mipLinearFloor=3*1024*1024;
+// copy evict another; an image refused keeps the levels it has.
+// The cap was 768 KiB while the improvement was an experiment. The owner's
+// Alpha 22 dumps of the spring path (4.5 MB free, 4.0 MB of cached images)
+// showed what a world image without levels costs the PICA when it is read
+// far away: 2 to 6 ms per screen of area against 0.2 to 0.9 when magnified,
+// 14 to 25 ms of a picture. A zone's world images must all get their levels
+// where the heap has the room, so the cap is now what the floor leaves. The
+// levels of that zone's 54 world images take 0.46 MB (measured in the
+// emulator, whose heap matches the console's there). The floor was 3 MB,
+// which the village never has (2.2 MB): 1.5 MB keeps more than the largest
+// allocation the game makes later (a full-screen copy, 1.1 MB) and lets the
+// village's world images have their levels too.
+constexpr std::size_t mipByteCap=2*1024*1024,mipLinearFloor=3*512*1024;
 // Sampled as the game samples its own chains (1,082 of the disc's 1,112
 // authored chains use GX_LIN_MIP_LIN): trilinear, which has no visible line
 // where one level gives way to the next. Half a level sharper than the
@@ -142,8 +174,18 @@ constexpr std::size_t mipByteCap=768*1024,mipLinearFloor=3*1024*1024;
 // mix up to 2.8x, so near surfaces stay as they were; past that (far terrain
 // and foliage, where neighbouring pixels fetch texels far apart) only reduced
 // levels are read.
-constexpr float worldMipLodBias=-0.5f;
+// (setGxWorldMipBias: the SD file texture-levels-bias.txt holds another value
+// for a session, written once at startup before the first bind.)
+float worldMipLodBias=-0.5f;
+// With `mipsharp` (perf_features.hpp) half a level more: fine detail of the
+// size of a texel or two (the carved lettering of a sign) stays readable at
+// the distances where -0.5 averaged it into the background.
+// 2026-12-02: 0 (was -0.5). On the New 3DS the extra half level cost GPU
+// fill in the heaviest views (Forest Temple: 44 -> 39.5, 45 -> 40, 46 -> 40.8 ms
+// with it off) and the console screenshots look the same.
+constexpr float worldMipSharpBias=0.0f;
 GxWorldMipStatistics mipStats{};
+unsigned springTerrainMinified{};
 // Header, palette and texels: exactly the bytes the decoder reads. Two sums,
 // each over every other word: any one changed word changes its sum for
 // certain (xor, then a multiplication by an odd number), and a word costs
@@ -172,6 +214,20 @@ std::uint64_t sourceChecksum(const gx::Texture& input,const NativeTexturePlan& p
     return (std::uint64_t(a)<<32)|b;
 }
 C3D_Tex idleTexture{};
+// Alpha 25: the storages each step of gxTextureStorageSerial gave up, for the
+// retained screens (gxTextureStorageRetiredSince). An entry written over
+// takes its serial to retiredLost: steps up to it may be missing.
+struct RetiredStorage {std::uint32_t serial;const void* data;};
+std::array<RetiredStorage,256> retiredStorage{};
+unsigned retiredNext{};
+std::uint32_t retiredLost{};
+void noteRetired(const void* data){
+    if(!data)return;
+    auto& entry=retiredStorage[retiredNext++%retiredStorage.size()];
+    if(entry.data&&std::int32_t(entry.serial-retiredLost)>0)retiredLost=entry.serial;
+    entry={gxTextureStorageSerial,data};
+}
+GxTexturePinStatistics pinStats{}; // Alpha 26 image pins (gxTexturePinStorage)
 std::array<gx::TextureHandle,4> protectedHandles{};
 bool drawScope{};
 std::uint64_t clock{};
@@ -255,17 +311,20 @@ bool protectedImage(gx::TextureHandle handle){
 // most recently used one: plain LRU evicts exactly the image the next frame
 // needs first and re-decodes the whole set every frame (title shots decoded
 // ~9 MB a frame); this way only the part that does not fit is decoded again.
+// Alpha 26: an image a 2D recording to be replayed reads (pinned) goes
+// only when nothing else can, oldest first (retire counts it).
 CachedTexture* evictionCandidate(std::span<CachedTexture* const> taken={}){
-    CachedTexture* stale=nullptr;CachedTexture* recent=nullptr;
+    CachedTexture* stale=nullptr;CachedTexture* recent=nullptr;CachedTexture* pinned=nullptr;
     for(auto& item:activeCache()){
         // A VRAM image frees no linear memory and is redrawn every frame.
-        if(!item.handle||item.vram||protectedImage(item.handle))continue;
+        if(!item.handle||item.vram||item.captureAttachment||protectedImage(item.handle))continue;
         bool skip=false;for(auto* value:taken)skip|=value==&item;
         if(skip)continue;
+        if(item.pins){if(!pinned||item.used<pinned->used)pinned=&item;continue;}
         if(item.frame!=gx::textureFrameCounter){if(!stale||item.used<stale->used)stale=&item;}
         else if(!recent||item.used>recent->used)recent=&item;
     }
-    return stale?stale:recent;
+    return stale?stale:recent?recent:pinned;
 }
 bool prepareIdleTexture(){
     if(idleTexture.data)return true;
@@ -299,24 +358,27 @@ bool unbindStorage(const void* data){
 bool spareIdle(const CachedTexture& e){
     return e.spare.data&&(e.spareFrame!=gx::textureFrameCounter||e.spareEpoch!=fenceEpoch);
 }
+// Alpha 26: a pinned spare stays until the pin goes (gxTexturePinStorage).
+bool spareFree(const CachedTexture& e){return spareIdle(e)&&!(e.pins&2);}
 bool releaseSpare(CachedTexture& e){
     if(!e.spare.data)return true;
     if(!unbindStorage(e.spare.data))return false;
     const auto bytes=e.extent.outputBytes;
     allocated-=bytes;redecodes.spareBytes-=bytes;--redecodes.spares;++redecodes.spareReleases;
-    C3D_TexDelete(&e.spare);e.spare={};++gxPicaStateSerial;++gxTextureStorageSerial;return true;
+    const void* const freed=e.spare.data;
+    C3D_TexDelete(&e.spare);e.spare={};++gxPicaStateSerial;++gxTextureStorageSerial;noteRetired(freed);return true;
 }
 // Memory pressure: the idle spare needed longest ago goes first, with no wait.
 bool releaseIdleSpare(){
     CachedTexture* oldest=nullptr;
     for(auto& item:activeCache())
-        if(spareIdle(item)&&(!oldest||gx::textureFrameCounter-item.spareNeeded>gx::textureFrameCounter-oldest->spareNeeded))oldest=&item;
+        if(spareFree(item)&&(!oldest||gx::textureFrameCounter-item.spareNeeded>gx::textureFrameCounter-oldest->spareNeeded))oldest=&item;
     return oldest&&releaseSpare(*oldest);
 }
 std::size_t storageBytes(const CachedTexture& e){return e.extent.outputBytes*(e.spare.data?2:1);}
 // A spare in service left it in this frame and after this file's last
 // completion: queued draws may still read it, so only a wait frees it.
-std::size_t busySpareBytes(const CachedTexture& e){return e.spare.data&&!spareIdle(e)?e.extent.outputBytes:0;}
+std::size_t busySpareBytes(const CachedTexture& e){return e.spare.data&&!spareIdle(e)&&!(e.pins&2)?e.extent.outputBytes:0;}
 std::size_t busySpareBytes(){std::size_t total{};for(const auto& item:activeCache())total+=busySpareBytes(item);return total;}
 // An eviction wait. spareHeld: spares in service held the memory that was
 // missing, and Alpha 6, which had no spares, might not have waited. Such waits
@@ -382,6 +444,7 @@ bool redecodeTarget(CachedTexture& e,std::size_t bytes,C3D_Tex*& target,Redecode
 void swapToSpare(CachedTexture& e){
     const auto lastBind=e.frame;
     std::swap(e.texture,e.spare);
+    e.pins=std::uint8_t((e.pins&1)<<1|(e.pins>>1&1));
     e.spareFrame=lastBind;e.spareEpoch=fenceEpoch;e.spareNeeded=gx::textureFrameCounter;
 }
 void countRedecode(RedecodePath path){
@@ -394,7 +457,10 @@ void countRedecode(RedecodePath path){
     }
 }
 bool retire(CachedTexture& entry,copyprobe::Reason reason=copyprobe::Reason::evict){
+    if(entry.pins)++(reason==copyprobe::Reason::release?pinStats.released:pinStats.forced);
+    if(entry::active())entry::add(entry::evictions,1);
     ++gxProfileTotals.evictions;++gxPicaStateSerial;++gxTextureStorageSerial;
+    noteRetired(entry.texture.data);noteRetired(entry.spare.data);
     if(!unbindStorage(entry.texture.data)||!unbindStorage(entry.spare.data))return false;
     if(copyprobe::enabled)copyprobe::retire(entry.handle,reason);
     if(entry.spare.data){
@@ -408,12 +474,15 @@ bool retire(CachedTexture& entry,copyprobe::Reason reason=copyprobe::Reason::evi
 // plain world-model use, when the session chose the improvement, inside the
 // budget above. Multi-bit alpha needs the draw's alpha test as one threshold
 // to keep its coverage (texture_gx.hpp).
-bool planWorldMips(const gx::Texture& input,const NativeTexturePlan& plain,GxWorldMipUse use,bool projective,NativeTexturePlan& levels){
-    if(!use.world||projective||!input.immutablePixels||!features::chosen[unsigned(features::Id::worldMips)])return false;
+bool planWorldMips(const gx::Texture& input,const NativeTexturePlan& plain,GxWorldMipUse use,NativeTexturePlan& levels){
+    if(!use.world||!input.immutablePixels||!features::applies(features::Id::worldMips))return false;
     const bool multiBitAlpha=plain.format!=NativeTextureFormat::rgb565&&plain.format!=NativeTextureFormat::rgba5551;
     if(multiBitAlpha&&!use.thresholdKnown){++mipStats.refusedAlpha;return false;}
     levels=plain;
-    if(!planGeneratedMips(levels,use.thresholdKnown?use.reference:0)){++mipStats.refusedShape;return false;}
+    // refusedShape counts images left with one level; a chain the game
+    // authored down to 8x8 has nothing to add and is not a refusal.
+    // The levels after the last one this bind reads are made from it.
+    if(!planGeneratedMips(levels,use.thresholdKnown?use.reference:0,gxLastLevelRead(input.minFilter,input.maxLod)+1u)){if(plain.mipCount==1)++mipStats.refusedShape;return false;}
     if(mipStats.bytes+nativeTextureGeneratedBytes(levels)>mipByteCap||levels.outputBytes>budget-allocated){++mipStats.refusedCap;return false;}
     if(linearSpaceFree()<levels.outputBytes+mipLinearFloor){++mipStats.refusedLinear;return false;}
     return true;
@@ -451,6 +520,7 @@ bool makeRoom(std::size_t bytes){
 }
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
+void setGxWorldMipBias(float levels){worldMipLodBias=std::clamp(levels,-2.0f,2.0f);}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist,bool enableFusedColorCopy){
     if(!bytes||bytes>12*1024*1024||!images||images>cache.size()||allocated||drawScope||idleTexture.data||halfResolutionAllowlist.size()>halfAllowlist.size())
@@ -463,6 +533,36 @@ bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8R
 }
 // The checksum bindGxTexture keeps of an image the game can rewrite (header,
 // palette and texels), taken now.
+bool gxTextureStorageRetiredSince(std::uint32_t serial,void (*visit)(const void* data,void* context),void* context){
+    if(std::int32_t(retiredLost-serial)>0)return false;
+    for(const auto& entry:retiredStorage)if(entry.data&&std::int32_t(entry.serial-serial)>0)visit(entry.data,context);
+    return true;
+}
+unsigned gxTextureSlotCount(){return cacheSlots;}
+const void* gxTextureSlotData(unsigned slot){
+    return slot<cacheSlots&&cache[slot].handle?cache[slot].texture.data:nullptr;
+}
+void gxTextureTouchSlot(int slot,const void* data){
+    if(slot<0||unsigned(slot)>=cacheSlots||!data)return;
+    auto& item=cache[unsigned(slot)];
+    if(!item.handle||item.texture.data!=data)return;
+    item.used=++clock;item.frame=gx::textureFrameCounter;
+}
+bool gxTexturePinStorage(int slot,const void* data){
+    if(!data)return false;
+    auto pin=[&](CachedTexture& item){
+        if(!item.handle)return false;
+        if(item.texture.data==data)item.pins|=1;
+        else if(item.spare.data==data)item.pins|=2;
+        else return false;
+        ++pinStats.pinned;return true;
+    };
+    if(slot>=0&&unsigned(slot)<cacheSlots&&pin(cache[unsigned(slot)]))return true;
+    for(auto& item:activeCache())if(pin(item))return true;
+    ++pinStats.missing;return false;
+}
+void gxTextureUnpinAll(){for(auto& item:cache)item.pins=0;}
+GxTexturePinStatistics gxTexturePinStatistics(){return pinStats;}
 bool gxTextureSourceSum(const gx::Texture& input,std::uint64_t& sum){
     NativeTexturePlan plan;
     if(!input.handle||!inspectForCache(input,plan))return false;
@@ -487,6 +587,33 @@ GxTextureDrawScope::GxTextureDrawScope(std::span<const gx::Texture> textures){
     protectedHandles=handles;drawScope=true;active=true;
 }
 GxTextureDrawScope::~GxTextureDrawScope(){if(active){protectedHandles={};drawScope=false;}}
+bool GxMistPaletteBinding::bind() {
+    if (!unitBinds[1].valid || active) return false;
+    if (!mistPaletteTexture.data) {
+        // Keep this immutable 4 KiB outside cache eviction. The sampler it
+        // borrows can still be live in an earlier GPU command.
+        NativeTexturePlan plan;
+        if (!inspectNativeTexture(mist::palette, plan) || plan.format != NativeTextureFormat::rgba8 ||
+            plan.width != mist::side || plan.height != mist::side || plan.mipCount != 1 ||
+            !C3D_TexInitWithParams(&mistPaletteTexture, nullptr,
+                {mist::side, mist::side, 0, GPU_RGBA8, GPU_TEX_2D, false})) return false;
+        if (!decodeNativeTexture(mist::palette, plan,
+                {static_cast<std::uint8_t*>(mistPaletteTexture.data), plan.outputBytes}, true)) {
+            C3D_TexDelete(&mistPaletteTexture);
+            mistPaletteTexture = {};
+            return false;
+        }
+        C3D_TexFlush(&mistPaletteTexture);
+        C3D_TexSetFilter(&mistPaletteTexture, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&mistPaletteTexture, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+    }
+    C3D_TexBind(1, &mistPaletteTexture);
+    active = true;
+    return true;
+}
+GxMistPaletteBinding::~GxMistPaletteBinding() {
+    if (active) C3D_TexBind(1, &samplers[1]);
+}
 bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsigned unit,bool projective,GxWorldMipUse mipUse) {
     GxProfileScope profile(GxProfilePart::texture);
     ++gxPicaStateSerial;
@@ -498,6 +625,10 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     if (!input.handle || input.wrapS>2 || input.wrapT>2 || input.minFilter > 5 || input.magFilter > 1)
         return reject("GX texture sampler unsupported");
     if(!input.mipCount||input.minLod>input.maxLod||input.maxLod>=input.mipCount||!std::isfinite(input.lodBias)||input.lodBias < -4||input.lodBias>=4)return reject("GX texture LOD range invalid");
+    // Whole repeating pictures only. Clamp can mean an atlas edge, and
+    // authored chains keep the game's sampler limits on this route.
+    if(projective)mipUse.world=mipUse.affinePosition&&input.immutablePixels&&
+        input.wrapS&&input.wrapT&&input.mipCount==1&&input.minFilter==1&&input.magFilter==1;
     CachedTexture* entry = nullptr;
     if(drawScope&&!protectedImage(input.handle))return reject("GX binding is outside protected draw textures");
     entry=findCached(input.handle);
@@ -519,7 +650,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         // Levels only where they fit as they are: a refused allocation keeps
         // the image's one level, never an eviction for its levels.
         const NativeTexturePlan plain=e;NativeTexturePlan levels;
-        const bool tryLevels=planWorldMips(input,e,mipUse,projective,levels);
+        const bool tryLevels=planWorldMips(input,e,mipUse,levels);
         bool created=tryLevels&&C3D_TexInitWithParams(&entry->texture,nullptr,
             {u16(levels.paddedWidth),u16(levels.paddedHeight),u8(levels.mipCount-1),gpuFormat(levels.format),GPU_TEX_2D,false});
         if(tryLevels&&!created)++mipStats.refusedAllocation;
@@ -552,7 +683,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         std::uint64_t decodeTicks;
         auto decode=[&]{
         auto bytes = std::span(static_cast<std::uint8_t*>(gpu.data), std::size_t(C3D_TexCalcTotalSize(gpu.size,gpu.maxLevel)));
-        {GxProfileScope decoding(GxProfilePart::decode);gxProfileTotals.decodedBytes+=e.outputBytes;const auto t0=gxProfileTick();
+        {GxProfileScope decoding(GxProfilePart::decode);if(entry::active())entry::add(entry::decodedBytes,e.outputBytes);gxProfileTotals.decodedBytes+=e.outputBytes;const auto t0=gxProfileTick();
         decoded = C3D_TexCalcTotalSize(gpu.size,gpu.maxLevel) == e.outputBytes && decodeNativeTexture(input.bti, e, bytes, true);decodeTicks=gxProfileTick()-t0;}
         };
         decode();
@@ -576,7 +707,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         entry->summed=!input.immutablePixels;
         if(entry->summed)entry->sourceSum=sourceChecksum(input,e);
         allocated += e.outputBytes;
-        if(nativeTextureGeneratedMips(e)){++mipStats.images;++mipStats.made;mipStats.bytes+=nativeTextureGeneratedBytes(e);}
+        if(nativeTextureGeneratedMips(e)){++mipStats.images;++mipStats.made;mipStats.bytes+=nativeTextureGeneratedBytes(e);mipStats.madeFromRead+=e.mipKept!=0;}
     }
     if(!descriptorMatches(input,entry->extent)||entry->immutable!=input.immutablePixels)
         return reject("GX cached texture descriptor mismatch");
@@ -589,7 +720,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         NativeTexturePlan current;
         // An explicitly invalidated image keeps the levels it was stored with.
         if (!inspectForCache(input,current) ||
-            (nativeTextureGeneratedMips(entry->extent)&&!planGeneratedMips(current,entry->extent.mipAlphaReference)) ||
+            (nativeTextureGeneratedMips(entry->extent)&&!planGeneratedMips(current,entry->extent.mipAlphaReference,entry->extent.mipKept)) ||
             current.outputBytes != entry->extent.outputBytes||
             current.sourceMip!=entry->extent.sourceMip||current.format!=entry->extent.format)
             return reject("GX invalidated texture descriptor mismatch");
@@ -602,7 +733,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         if(!redecodeTarget(*entry,bytes,target,path))return false;
         bool decoded;
         std::uint64_t decodeTicks;
-        {GxProfileScope decoding(GxProfilePart::decode);gxProfileTotals.decodedBytes+=current.outputBytes;const auto t0=gxProfileTick();
+        {GxProfileScope decoding(GxProfilePart::decode);if(entry::active())entry::add(entry::decodedBytes,current.outputBytes);gxProfileTotals.decodedBytes+=current.outputBytes;const auto t0=gxProfileTick();
         decoded=decodeNativeTexture(input.bti,current,{static_cast<std::uint8_t*>(target->data),bytes},true);decodeTicks=gxProfileTick()-t0;}
         // A failed decode into the spare leaves the serving storage untouched.
         if (!decoded)
@@ -617,36 +748,82 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         }
         entry->dirty = false;
     }
-    C3D_Tex sampler=entry->texture;
-    // Bound in plain 2D mode: the rigid shaders divide a projected coordinate
-    // per vertex. The CPU vertex route asks for the PICA projection mode
-    // afterwards (setGxTextureProjection) when a draw needs the per-pixel
-    // divide.
-    (void)projective;
-    sampler.param=(sampler.param&~GPU_TEXTURE_MODE(7))|GPU_TEXTURE_MODE(GPU_TEX_2D);
-    const bool minLinear=input.minFilter==1||input.minFilter==3||input.minFilter==5;
-    C3D_TexSetFilter(&sampler,input.magFilter?GPU_LINEAR:GPU_NEAREST,minLinear?GPU_LINEAR:GPU_NEAREST);
-    // worldMips is asked here, at every bind: off (or a reference picture),
-    // the same storage is sampled at its base level exactly as before.
+    // A picture may hold the shade switch off while keeping its allocation.
+    if(projective&&!features::on(features::Id::affineShadeMips))mipUse.world=false;
     const bool generated=nativeTextureGeneratedMips(entry->extent);
-    if(mipUse.world){++mipStats.worldBinds;entry->worldUse=true;if(!generated)++mipStats.residentWithout;}
-    if(generated&&!mipUse.world&&features::on(features::Id::worldMips))++mipStats.levelBaseBinds;
-    if(generated&&mipUse.world&&features::on(features::Id::worldMips)){
-        ++mipStats.sampledBinds;
-        C3D_TexSetFilterMipmap(&sampler,GPU_LINEAR);
-        sampler.minLevel=0;sampler.maxLevel=entry->extent.mipCount-1;
-        C3D_TexSetLodBias(&sampler,input.lodBias+worldMipLodBias);
-    }else{
-    C3D_TexSetFilterMipmap(&sampler,input.minFilter>=4?GPU_LINEAR:GPU_NEAREST);
-    const auto base=entry->extent.sourceMip;
-    sampler.minLevel=input.minLod>base?input.minLod-base:0;
-    sampler.maxLevel=input.minFilter<2?0:input.maxLod>base?input.maxLod-base:0;
-    // Halving the GPU dimensions already changes derivative-based lambda by
-    // -1. Keep bias unchanged; rebase only explicit min/max LOD by sourceMip.
-    C3D_TexSetLodBias(&sampler,input.lodBias);
+    // Generated levels stand in for the last level this bind reads only if
+    // they were made from it or from a level before it.
+    const bool continues=nativeTextureLevelsFrom(entry->extent)<=gxLastLevelRead(input.minFilter,input.maxLod);
+    if(mipUse.world){
+        ++mipStats.worldBinds;entry->worldUse=true;
+        if(!generated)++mipStats.residentWithout;else if(!continues)++mipStats.gameLimited;
     }
-    const GPU_TEXTURE_WRAP_PARAM wraps[]{GPU_CLAMP_TO_EDGE,GPU_REPEAT,GPU_MIRRORED_REPEAT};
-    C3D_TexSetWrap(&sampler,wraps[input.wrapS],wraps[input.wrapT]);
+    if(generated&&!mipUse.world&&features::on(features::Id::worldMips))++mipStats.levelBaseBinds;
+    const bool sampleLevels=generated&&mipUse.world&&continues&&features::on(features::Id::worldMips);
+    const bool sharp=sampleLevels&&features::on(features::Id::mipSharp);
+    // The BG actor owns the room. Keep level zero and trilinear filtering;
+    // select coarser levels sooner on large, repeating opaque terrain only.
+    constexpr unsigned roomModelOwner=0x2dc+1;
+    const bool springMinify=features::ordonStage==features::OrdonStage::spring&&features::on(features::Id::ordon)&&
+        gxDrawOwnerNow()==roomModelOwner&&mipUse.opaqueDepth&&input.immutablePixels&&input.wrapS&&input.wrapT&&
+        unsigned(input.width)*input.height>=128u*128u&&(sampleLevels||
+            (mipUse.world&&input.minFilter>=2&&input.maxLod>entry->extent.sourceMip));
+    // The opaque wood and walls in Diababa's arena sample two diffuse
+    // images and a separate I8 transition mask. Keep the mask and authored
+    // mip chains intact. The promoted diffuse images need bilinear samples
+    // within the selected mip, but can skip sampling a second level.
+    const bool diababaDiffuseMip=features::diababaStage&&sampleLevels&&mipUse.opaqueDepth&&
+        gxDrawOwnerNow()==roomModelOwner&&input.immutablePixels&&input.format==14&&
+        entry->extent.format==NativeTextureFormat::rgb565&&entry->extent.originalMipCount==1;
+    if(sampleLevels)++mipStats.sampledBinds;
+    springTerrainMinified+=springMinify;
+    const bool keep=retainedDraw::compiled&&input.immutablePixels&&!entry->captureAttachment&&features::on(features::Id::retainedShapes);
+    const u32 sampling=input.wrapS|(input.wrapT<<2)|(input.minFilter<<4)|(input.magFilter<<7)|
+        (u32(input.minLod)<<8)|(u32(input.maxLod)<<16)|(u32(sampleLevels)<<24)|(u32(sharp)<<25)|
+        (u32(springMinify)<<26)|(u32(diababaDiffuseMip)<<27);
+    auto& kept=entry->sampler;
+    C3D_Tex sampler;
+    if(keep&&kept.desc.data==entry->texture.data&&kept.storage==gxTextureStorageSerial&&kept.sampling==sampling&&kept.bias==input.lodBias){
+        sampler=kept.desc;scaleU=kept.scaleU;scaleV=kept.scaleV;
+    }else{
+        sampler=entry->texture;
+        if(entry->captureAttachment)sampler.data=entry->captureAttachment;
+        // Bound in plain 2D mode: the rigid shaders divide a projected coordinate
+        // per vertex. The CPU vertex route asks for the PICA projection mode
+        // afterwards (setGxTextureProjection) when a draw needs the per-pixel
+        // divide.
+        (void)projective;
+        sampler.param=(sampler.param&~GPU_TEXTURE_MODE(7))|GPU_TEXTURE_MODE(GPU_TEX_2D);
+        const bool minLinear=input.minFilter==1||input.minFilter==3||input.minFilter==5;
+        C3D_TexSetFilter(&sampler,input.magFilter?GPU_LINEAR:GPU_NEAREST,minLinear?GPU_LINEAR:GPU_NEAREST);
+        // worldMips is asked here, at every bind: off (or a reference picture),
+        // the same storage is sampled at its base level exactly as before.
+        float lodBias=input.lodBias;
+        if(sampleLevels){
+            // A chain the game authored and samples through its levels keeps the
+            // game's own filter, bias and first level: the levels it reads are
+            // read exactly as before and only the end of the chain moves down.
+            const bool authoredChain=entry->extent.originalMipCount>1&&input.minFilter>=2;
+            const unsigned last=entry->extent.mipCount-1u;
+            C3D_TexSetFilterMipmap(&sampler,diababaDiffuseMip||(authoredChain&&input.minFilter<4)?GPU_NEAREST:GPU_LINEAR);
+            sampler.minLevel=authoredChain?std::uint8_t(std::min<unsigned>(input.minLod,last)):std::uint8_t(0);
+            sampler.maxLevel=std::uint8_t(last);
+            if(!authoredChain)lodBias+=worldMipLodBias+(sharp?worldMipSharpBias:0.0f);
+        }else{
+            C3D_TexSetFilterMipmap(&sampler,input.minFilter>=4?GPU_LINEAR:GPU_NEAREST);
+            const auto base=entry->extent.sourceMip;
+            sampler.minLevel=input.minLod>base?input.minLod-base:0;
+            sampler.maxLevel=input.minFilter<2?0:input.maxLod>base?input.maxLod-base:0;
+            // Halving the GPU dimensions already changes derivative-based lambda by
+            // -1. Keep bias unchanged; rebase only explicit min/max LOD by sourceMip.
+        }
+        C3D_TexSetLodBias(&sampler,lodBias+(springMinify?0.5f:0.0f));
+        const GPU_TEXTURE_WRAP_PARAM wraps[]{GPU_CLAMP_TO_EDGE,GPU_REPEAT,GPU_MIRRORED_REPEAT};
+        C3D_TexSetWrap(&sampler,wraps[input.wrapS],wraps[input.wrapT]);
+        scaleU=float(entry->extent.width)/entry->extent.paddedWidth;
+        scaleV=float(entry->extent.height)/entry->extent.paddedHeight;
+        if(keep)kept={sampler,gxTextureStorageSerial,sampling,input.lodBias,scaleU,scaleV};
+    }
     auto& last=unitBinds[unit];
     if(last.valid&&last.serial==contentSerial&&!std::memcmp(&last.desc,&sampler,sizeof(sampler))){
         ++bindSkips; // identical descriptor already bound to this unit
@@ -656,8 +833,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     }
     if(copyprobe::enabled)copyprobe::bindSuccess(input.handle,probeReason);
     entry->used=++clock;entry->frame=gx::textureFrameCounter;
-    scaleU = float(entry->extent.width) / entry->extent.paddedWidth;
-    scaleV = float(entry->extent.height) / entry->extent.paddedHeight;
+    if(!mipUse.world)entry->otherWhy=mipUse.why?mipUse.why:7;
     return true;
 }
 // Sampling mode of the texture bound to unit 0. In projection mode the PICA
@@ -781,8 +957,10 @@ void* gpuCaptureTexture(gx::TextureHandle handle,unsigned& width,unsigned& heigh
 // has no copy at all.
 void* gpuCaptureVramTexture(gx::TextureHandle handle,unsigned& width,unsigned& height){
     auto* entry=findCached(handle);
-    if(!entry||entry->immutable||drawScope||protectedImage(handle)||entry->extent.format!=NativeTextureFormat::rgba8||
+    if(!entry||entry->immutable||entry->captureAttachment||drawScope||protectedImage(handle)||entry->extent.format!=NativeTextureFormat::rgba8||
        entry->extent.sourceMip||entry->extent.mipCount!=1||!entry->texture.data||entry->texture.maxLevel)return nullptr;
+    // Alpha 26: a pinned storage is not moved (gxTexturePinStorage).
+    if(!entry->vram&&entry->pins){++pinStats.movesHeld;return nullptr;}
     if(!entry->vram){
         // The linear copy may still be read by queued draws. A VRAM image is
         // never decoded again, so its spare storage goes too.
@@ -795,23 +973,68 @@ void* gpuCaptureVramTexture(gx::TextureHandle handle,unsigned& width,unsigned& h
             samplers[unit]=idleTexture;C3D_TexBind(unit,&samplers[unit]);unitBinds[unit].valid=false;
         }
         C3D_TexSetWrap(&moved,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
+        const void* const linearCopy=entry->texture.data;
         C3D_TexDelete(&entry->texture);entry->texture=moved;
-        entry->vram=true;entry->dirty=false;entry->summed=false;++gxPicaStateSerial;++gxTextureStorageSerial;
+        entry->vram=true;entry->dirty=false;entry->summed=false;++gxPicaStateSerial;++gxTextureStorageSerial;noteRetired(linearCopy);
     }
     width=entry->extent.width;height=entry->extent.height;return &entry->texture;
 }
 bool gpuCaptureRead(gx::TextureHandle handle,std::span<std::uint8_t> out,unsigned paddedWidth,unsigned paddedHeight){
     auto* entry=findCached(handle);
     if(!entry||entry->texture.width!=paddedWidth||entry->texture.height!=paddedHeight||out.size()>entry->extent.outputBytes)return false;
-    GSPGPU_InvalidateDataCache(entry->texture.data,out.size());
-    std::memcpy(out.data(),entry->texture.data,out.size());return true;
+    auto* pixels=entry->captureAttachment?entry->captureAttachment:entry->texture.data;
+    GSPGPU_InvalidateDataCache(pixels,out.size());
+    std::memcpy(out.data(),pixels,out.size());return true;
 }
-void gpuCaptureCommit(gx::TextureHandle handle){
-    if(auto* entry=findCached(handle)){entry->dirty=false;entry->gpuResident=true;entry->summed=false;entry->used=++clock;entry->frame=gx::textureFrameCounter;}
+const void* gpuCaptureAttachment(gx::TextureHandle handle){
+    const auto* entry=handle?findCached(handle):nullptr;
+    return entry?entry->captureAttachment:nullptr;
+}
+void gpuCaptureCommit(gx::TextureHandle handle,void* attachment){
+    if(auto* entry=findCached(handle)){
+        // Kept PICA blocks and 2D tapes can name a physical texture address.
+        if(entry->captureAttachment!=attachment)++gxTextureStorageSerial;
+        entry->captureAttachment=attachment;
+        entry->dirty=false;entry->gpuResident=true;entry->summed=false;entry->used=++clock;entry->frame=gx::textureFrameCounter;
+    }
     ++contentSerial;invalidateGxTextureBindings();
 }
 void invalidateGxTextureBindings(){for(auto& b:unitBinds)b.valid=false;++gxPicaStateSerial;}
+namespace {
+void detachIdleSamplers(unsigned used,C3D_Tex** units,u32& flags){
+    bool changed=false;
+    for(unsigned unit=used;unit<samplers.size();++unit){
+        if(units[unit]!=&samplers[unit])continue;
+        units[unit]=nullptr;
+        flags|=BIT(23+unit);
+        unitBinds[unit].valid=false;
+        changed=true;
+    }
+    if(changed)++gxPicaStateSerial;
+}
+}
+void pruneUnusedGxTextureUnits(unsigned used){
+#if defined(__3DS__)
+    if(used>=samplers.size()||!tapeContextUsable())return;
+    // Citro3D 1.7.1 C3D_TexBind stores tex[unit] at 0x118 + unit * 4 and
+    // sets C3DiF_Tex(unit). Its public call dereferences null for units 1/2.
+    // Only detach a slot that can be identified as one of our own samplers.
+    auto* units=reinterpret_cast<C3D_Tex**>(reinterpret_cast<std::uintptr_t>(&__C3D_Context)+0x118);
+    detachIdleSamplers(used,units,__C3D_Context.flags);
+#else
+    (void)used;
+#endif
+}
+#if !defined(__3DS__)
+void testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags){
+    detachIdleSamplers(used,units.data(),flags);
+}
+#endif
 void gxTextureDecodeReport(){
+    if(springTerrainMinified){
+        OSReport("Native SP104 terrain: %u texture binds with reduced distant sampling\n",springTerrainMinified);
+        springTerrainMinified=0;
+    }
     for(unsigned n=0;n<recentDecodes.size();++n){const auto& d=recentDecodes[n];
         if(d.handle)OSReport("Native recent decode handle=%llu %ux%u gxfmt=%u picabytes=%u %s %.3f ms%s%s\n",(unsigned long long)d.handle,d.w,d.h,d.fmt,d.bytes,d.dirty?"dirty":"new",
             d.ticks*1000.0/dusk::native::nativeTickFrequency,d.dirty?" via=":"",d.dirty?redecodePathName(d.path):"");}
@@ -838,8 +1061,8 @@ void gxTextureDecodeReport(){
         ull(now.spareReleases-was.spareReleases),ull(now.spareRefusals-was.spareRefusals));
     reportedRedecodes=now;reportedFrame=gx::textureFrameCounter;
     const auto& m=mipStats;
-    OSReport("Native world mips images=%u bytes=%lu made=%llu binds=%llu sampled=%llu base=%llu without=%llu refused shape=%llu alpha=%llu cap=%llu linear=%llu alloc=%llu; linear free=%lu evictions=%llu\n",
-        m.images,static_cast<unsigned long>(m.bytes),ull(m.made),ull(m.worldBinds),ull(m.sampledBinds),ull(m.levelBaseBinds),ull(m.residentWithout),
+    OSReport("Native world mips images=%u bytes=%lu made=%llu binds=%llu sampled=%llu base=%llu without=%llu kept=%llu limited=%llu refused shape=%llu alpha=%llu cap=%llu linear=%llu alloc=%llu; linear free=%lu evictions=%llu\n",
+        m.images,static_cast<unsigned long>(m.bytes),ull(m.made),ull(m.worldBinds),ull(m.sampledBinds),ull(m.levelBaseBinds),ull(m.residentWithout),ull(m.madeFromRead),ull(m.gameLimited),
         ull(m.refusedShape),ull(m.refusedAlpha),ull(m.refusedCap),ull(m.refusedLinear),ull(m.refusedAllocation),
         static_cast<unsigned long>(linearSpaceFree()),ull(linearEvictions));
     // The world images of the last two pictures: with levels, and without
@@ -857,6 +1080,25 @@ void gxTextureDecodeReport(){
     OSReport("Native world mips last pictures: with levels %u (base %lu B, levels %lu B); without %u (base %lu B, a chain adds %lu B); no chain possible %u\n",
         with,static_cast<unsigned long>(withBase),static_cast<unsigned long>(withLevels),without,static_cast<unsigned long>(withoutBase),
         static_cast<unsigned long>(wouldAdd),impossible);
+    // The images of the last two pictures never sampled as world images,
+    // with one level and 64x64 or more (the ones a far read can make slow on
+    // the PICA): how many by why their draws were not world draws
+    // (GxWorldMipUse::why), and the three largest.
+    unsigned others[8]{};const CachedTexture* largest[3]{};
+    for(const auto& item:activeCache()){
+        if(!item.handle||item.worldUse||gx::textureFrameCounter-item.frame>1)continue;
+        const auto& e=item.extent;
+        if(e.mipCount!=1||e.width*e.height<64u*64u)continue;
+        ++others[item.otherWhy&7];
+        const CachedTexture* candidate=&item;
+        for(auto& slot:largest)if(!slot||slot->extent.width*slot->extent.height<candidate->extent.width*candidate->extent.height)std::swap(slot,candidate);
+    }
+    char top[96]{};int at=0;
+    for(const auto* item:largest)if(item&&at<int(sizeof(top))-24)
+        at+=std::snprintf(top+at,sizeof(top)-std::size_t(at)," %ux%u f%u w%u%s",item->extent.width,item->extent.height,
+            unsigned(item->extent.format),unsigned(item->otherWhy),item->immutable?"":" mutable");
+    OSReport("Native world mips other images last pictures (one level, 64x64 or more) by why: 2D/effects %u projector %u indirect %u cpu %u registers %u texgen %u added %u none %u; largest%s\n",
+        others[7],others[1],others[2],others[3],others[4],others[5],others[6],others[0],at?top:" -");
 }
 GxTextureRedecodeStatistics gxTextureRedecodeStatistics(){auto value=redecodes;value.unchanged=dirtyUnchanged;return value;}
 void gxTextureBindStatistics(std::uint64_t& skips,std::uint64_t& applies){skips=bindSkips;applies=bindApplies;}
@@ -903,7 +1145,7 @@ void invalidateGxTextures() {
         if (item.handle&&!item.immutable&&!item.gpuResident) item.dirty = true;
         // Each GXInvalidateTexAll (every frame, JFWDisplay::preGX): a spare no
         // longer needed goes back to the budget when no queued draw reads it.
-        if(item.spare.data&&gx::textureFrameCounter-item.spareNeeded>spareKeepFrames&&spareIdle(item))releaseSpare(item);
+        if(item.spare.data&&gx::textureFrameCounter-item.spareNeeded>spareKeepFrames&&spareFree(item))releaseSpare(item);
     }
     decodeFence = true;alpha6Fence=true;
 }
@@ -912,6 +1154,7 @@ bool invalidateGxTexture(gx::TextureHandle handle){
     if(copyprobe::enabled)copyprobe::imageInvalidate(handle);
     for(auto& item:cache)if(item.handle==handle){
         if(item.vram)return true; // rendered by the PICA, never from CPU bytes
+        if(item.captureAttachment){item.captureAttachment=nullptr;++gxTextureStorageSerial;}
         item.dirty=true;item.gpuResident=false;item.summed=false;decodeFence=alpha6Fence=true;return true;
     }
     return true; // A registered image may not have reached a GPU binding yet.
@@ -919,6 +1162,11 @@ bool invalidateGxTexture(gx::TextureHandle handle){
 bool releaseGxTexture(gx::TextureHandle handle){
     for(auto& item:cache)if(item.handle==handle){
         if(protectedImage(handle))return reject("GX texture release during protected draw");
+        // Alpha 26: recordings that read a pinned storage are dropped first.
+        if(item.pins)if(const auto hook=gxTexturePinnedReleaseHook){
+            if(item.pins&1)hook(item.texture.data);
+            if(item.pins&2)hook(item.spare.data);
+        }
         // The caller already drained old uses. Repair every retired sampler
         // with a real stable service allocation before deleting this image.
         return retire(item,copyprobe::Reason::release);
@@ -935,6 +1183,8 @@ void destroyGxTextures() {
     }
     if(idleTexture.data)C3D_TexDelete(&idleTexture);
     idleTexture={};
+    if (mistPaletteTexture.data) C3D_TexDelete(&mistPaletteTexture);
+    mistPaletteTexture = {};
     protectedHandles={};drawScope=false;clock=0;
     allocated = 0;mipStats.images=0;mipStats.bytes=0;redecodes={};alpha6Fence=false;reportedRedecodes={};reportedFrame=gx::textureFrameCounter;dirtyUnchanged=0;
     fusedColorCopyEnabled=false;

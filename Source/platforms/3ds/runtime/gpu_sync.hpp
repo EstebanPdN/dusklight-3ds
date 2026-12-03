@@ -16,6 +16,8 @@ GpuCompletion platformCompleteGpuFor(GpuCompleteReason reason,std::uint64_t time
 // Queue waits are bounded; FrameSync retains the SDK's VBlank synchronization.
 bool platformBeginGpuFrame(std::uint8_t flags);
 bool platformEndGpuFrame(std::uint8_t flags);
+// Raw replay bypasses the SDK's framebuffer dirty bit. Render owner only.
+void platformMarkGpuRawDraws();
 // Capture the public GPU command span immediately after C3D_FrameBegin.
 bool platformBeginGpuCommands();
 // Keep a conservative complete-draw reserve. Reclaim only after real completion.

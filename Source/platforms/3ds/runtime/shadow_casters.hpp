@@ -34,6 +34,11 @@ unsigned gxShadowCasterSlot();
 // The thread that draws a queued shape: the caster the shape was issued for
 // (decided then; the pass may be armed or over by now).
 void setGxShadowCasterSlot(unsigned slot);
+// The second painter (gx_front.hpp): duskNativeShadowCaster written for the
+// front thread sets the game thread's own copy with this, from the game
+// thread's copy of the armed state, so the slot the game thread writes with
+// each shape is the one the front thread holds at that place.
+void selectGameShadowCaster(unsigned slot);
 // The caster pass as a queued job (gx_worker_sync.hpp, gxJobShadowCasters):
 // run by the thread that draws, with the arguments drawGxShadowCasters queued.
 void runGxShadowCasterJob(const void* arguments,std::size_t bytes);

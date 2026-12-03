@@ -29,8 +29,10 @@ struct NativeTexturePlan {
     unsigned originalWidth{},originalHeight{};
     std::uint8_t originalMipCount{},sourceMip{};
     // Generated levels only (planGeneratedMips): the alpha test the levels
-    // keep the coverage of, 0 for a plain average.
-    std::uint8_t mipAlphaReference{};
+    // keep the coverage of, 0 for a plain average; and how many authored
+    // levels are stored as authored (0: all of them), the levels after them
+    // made from the last one kept.
+    std::uint8_t mipAlphaReference{},mipKept{};
     bool operator==(const NativeTexturePlan&) const = default;
 };
 // CI4/CI8/CI14 use bounded embedded IA8/RGB565/RGB5A3 palettes and RGBA8 output.
@@ -83,11 +85,15 @@ bool nativeTextureFingerprint(std::span<const std::uint8_t>,NativeTextureFingerp
 // A plan with generated levels decodes its base level as before and then
 // makes the levels after it (planGeneratedMips).
 bool inspectNativeTextureBoxHalf(std::span<const std::uint8_t>,NativeTexturePlan&,bool rgb565Rgba8Reference);
-// Generated mip levels (worldMips, runtime/perf_features.hpp) for an image the
-// game authored without them, sampled by world models far smaller than it is.
-// Only where they can be exact in layout: one authored level, no authored base
-// skipped, power-of-two extents with no clamped padding, and every level 8x8
-// or larger (the PICA's smallest); otherwise the image keeps its one level.
+// Generated mip levels (worldMips, runtime/perf_features.hpp) for an image
+// sampled by world models far smaller than it is: the whole chain of an image
+// the game authored with one level, and the levels below the last one of a
+// chain the game authored short (most of the disc's chains stop at the third
+// level, a 64x64 or 32x64 image that a far tree still reads many texels
+// apart). Only where they can be exact in layout: every authored level stored
+// (no authored base skipped), power-of-two extents with no clamped padding,
+// and every level 8x8 or larger (the PICA's smallest); otherwise the image
+// keeps the levels it has.
 // Each level is the 2x2 box average of the one above it in the stored format's
 // own channels (as the game's authored chains were made, in gamma space), the
 // colour weighted by alpha so that transparent texels do not darken the edges
@@ -96,10 +102,18 @@ bool inspectNativeTextureBoxHalf(std::span<const std::uint8_t>,NativeTexturePlan
 // opaque texels of the base level in every level; multi-bit alpha with a
 // reference (passes when alpha >= reference) is scaled per level so that the
 // fraction passing stays that of the base level (alpha-to-coverage scaling);
-// reference 0 is a plain average (blended or untested images).
+// reference 0 is a plain average (blended or untested images). The coverage
+// kept is that of the level the generated ones are made from.
+// A chain the game reads only down to an earlier level (`keep` levels: no
+// mipmap filter, or a max LOD before its last level; gx_world_mip_use.hpp)
+// keeps those levels and has the ones after them made from its last kept
+// level, in place of the authored ones (which need not be the same picture:
+// Midna's eyeball) and down to the same end as any other chain.
 constexpr bool nativeTextureGeneratedMips(const NativeTexturePlan& p){return !p.sourceMip&&p.mipCount>p.originalMipCount;}
-unsigned nativeTextureChainLevels(const NativeTexturePlan&); // 1 when no chain can be made
-bool planGeneratedMips(NativeTexturePlan&,std::uint8_t alphaReference); // false: plan unchanged
+// The level the generated levels of a plan are made from.
+constexpr unsigned nativeTextureLevelsFrom(const NativeTexturePlan& p){return (p.mipKept?p.mipKept:p.originalMipCount)-1u;}
+unsigned nativeTextureChainLevels(const NativeTexturePlan&); // the plan's own count when no level can be added
+bool planGeneratedMips(NativeTexturePlan&,std::uint8_t alphaReference,unsigned keep=0); // false: plan unchanged
 std::size_t nativeTextureGeneratedBytes(const NativeTexturePlan&); // bytes of the generated levels
 bool decodeNativeTexture(std::span<const std::uint8_t>,const NativeTexturePlan&,
                          std::span<std::uint8_t>,bool leanPadding=false);

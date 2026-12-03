@@ -13,6 +13,11 @@ inline constexpr unsigned fineIndices = 16 * 3;
 inline constexpr unsigned minFineIndices = 4 * coarseIndices;
 inline constexpr unsigned minMultiIndices = coarseIndices;
 inline constexpr unsigned maxRuns = 64;
+inline constexpr unsigned orderedIndices = 8 * 3;
+inline constexpr unsigned minOrderedIndices = 4 * coarseIndices;
+inline constexpr unsigned maxOrderedRuns = 8;
+inline constexpr unsigned minOrderedGap = 96;
+inline constexpr unsigned orderedBoxCapacity = 24 * 1024;
 
 using Uniform = std::array<float, 4>;
 
@@ -58,6 +63,31 @@ struct Bounds {
         return result;
     }
 };
+
+inline constexpr unsigned orderedBoxCount(unsigned count) {
+    return count / orderedIndices + unsigned(count % orderedIndices != 0);
+}
+
+template<class Position>
+bool buildOrderedBounds(std::span<const std::uint16_t> indices, Position position,
+                        std::span<Bounds> detail, Box& whole) {
+    if (indices.size() < minOrderedIndices || indices.size() % 3 ||
+        detail.size() != orderedBoxCount(indices.size()) || detail.size() > orderedBoxCapacity) return false;
+    Bounds list;
+    for (unsigned b = 0; b < detail.size(); ++b) {
+        Bounds bounds;
+        for (const auto index : indices.subspan(b * orderedIndices, std::min<std::size_t>(
+                 orderedIndices, indices.size() - b * orderedIndices))) {
+            float xyz[3];
+            position(index, xyz);
+            if (!bounds.add(xyz)) return false;
+        }
+        detail[b] = bounds;
+        list.include(bounds);
+    }
+    whole = list.box();
+    return true;
+}
 
 struct Plane {
     Uniform coeff, magnitude;
@@ -166,6 +196,152 @@ struct Runs {
         return true;
     }
 };
+
+// A constant error bound from the whole list makes each child test a
+// single support-point dot product. It bounds the original float24 margin
+// of every sub-box, including transforms with cancelling terms.
+struct SupportPlane {
+    Uniform coeff;
+    float threshold;
+    unsigned corner[3];
+
+    bool outside(const Bounds& bounds) const {
+        const float* endpoints[]{bounds.low, bounds.high};
+        return coeff[0] * endpoints[corner[0]][0] + coeff[1] * endpoints[corner[1]][1] +
+               coeff[2] * endpoints[corner[2]][2] + coeff[3] > threshold;
+    }
+};
+
+inline SupportPlane supportPlane(const Plane& plane, const Box& list) {
+    const auto& [c, m] = plane;
+    const float margin = (m[0] * (std::fabs(list.center[0]) + list.extent[0]) +
+                          m[1] * (std::fabs(list.center[1]) + list.extent[1]) +
+                          m[2] * (std::fabs(list.center[2]) + list.extent[2]) + m[3]) * (1.f / 1024.f) + 1.e-4f;
+    return {c, margin, {unsigned(c[0] < 0), unsigned(c[1] < 0), unsigned(c[2] < 0)}};
+}
+
+// Keep the longest gaps in the original sequence; any overflow is drawn
+// between adjacent runs. A hard run limit can never drop visible geometry.
+class OrderedRuns {
+public:
+    void keep(unsigned first, unsigned end) {
+        if (!end_) {
+            first_ = first;
+        } else if (first - end_ >= minOrderedGap) {
+            // Ties keep the earlier gap. The last slot also admits a new
+            // candidate so comparisons never have to read an empty range.
+            const Run gap{end_, first - end_};
+            const auto last = gaps_.begin() + used_;
+            const auto at = std::find_if(gaps_.begin(), last, [&](const Run& existing) {
+                return existing.count < gap.count;
+            });
+            if (at != gaps_.end()) {
+                if (last != gaps_.end()) ++used_;
+                std::move_backward(at, gaps_.begin() + used_ - 1, gaps_.begin() + used_);
+                *at = gap;
+            }
+        }
+        end_ = end;
+    }
+
+    void finish(Runs& output) {
+        if (!end_) return;
+        const auto last = gaps_.begin() + used_;
+        std::sort(gaps_.begin(), last, [](const Run& a, const Run& b) { return a.first < b.first; });
+        for (auto at = gaps_.begin(); at != last; ++at) {
+            output.add(first_, at->first);
+            first_ = at->first + at->count;
+        }
+        output.add(first_, end_);
+    }
+
+private:
+    std::array<Run, maxOrderedRuns - 1> gaps_;
+    unsigned used_{}, first_{}, end_{};
+};
+
+// Some animated models pack multiple rigid joints into one index list.
+// Preserve stream order and leave triangles that span joints untouched.
+inline constexpr unsigned mixedRows = ~0u;
+struct PaletteRun {
+    MatrixBox bound;
+    unsigned end;
+};
+
+template<class Vertex>
+unsigned buildPaletteRuns(std::span<const std::uint16_t> indices, Vertex vertex,
+                          std::span<PaletteRun> output) {
+    if (indices.empty() || indices.size() % 3) return 0;
+    Bounds bounds;
+    unsigned used = 0, row = mixedRows, first = 0;
+    for (unsigned i = 0; i < indices.size(); i += 3) {
+        float positions[3][3];
+        const unsigned a = vertex(indices[i], positions[0]);
+        const unsigned b = vertex(indices[i + 1], positions[1]);
+        const unsigned c = vertex(indices[i + 2], positions[2]);
+        const unsigned next = a == b && b == c ? a : mixedRows;
+        if (i && (next != row || i - first == coarseIndices)) {
+            if (used == output.size()) return 0;
+            output[used++] = {{bounds.box(), row}, i};
+            bounds = {};
+            first = i;
+        }
+        row = next;
+        if (row != mixedRows)
+            for (const auto& position : positions)
+                if (!bounds.add(position)) return 0;
+    }
+    if (used == output.size()) return 0;
+    output[used++] = {{bounds.box(), row}, unsigned(indices.size())};
+    return used;
+}
+
+inline bool orderedRuns(const Planes& planes, unsigned mask, const Box& list, std::span<const Box> coarse,
+                        std::span<const Bounds> detail, unsigned count, Runs& output, Runs* exact = nullptr) {
+    if (count < minOrderedIndices || count % 3 ||
+        coarse.size() != (count + coarseIndices - 1) / coarseIndices ||
+        detail.size() != orderedBoxCount(count)) return false;
+    const auto whole = classify<true>(planes, list, mask);
+    if (whole.outside) return true;
+    mask = whole.crossing;
+    if (!mask) {
+        if (exact) exact->add(0, count);
+        return output.add(0, count);
+    }
+    std::array<SupportPlane, std::tuple_size_v<Planes>> support;
+    for (unsigned q = 0; q < planes.size(); ++q)
+        if (mask & (1u << q)) support[q] = supportPlane(planes[q], list);
+    OrderedRuns selected;
+    const auto keep = [&](unsigned first, unsigned end) {
+        selected.keep(first, end);
+        if (exact && !exact->add(first, end)) {
+            exact->size = exact->indices = 0;
+            exact = nullptr;
+        }
+    };
+    for (unsigned b = 0; b < coarse.size(); ++b) {
+        const unsigned first = b * coarseIndices;
+        const unsigned end = std::min(first + coarseIndices, count);
+        const auto block = classify<true>(planes, coarse[b], mask);
+        if (block.outside) continue;
+        if (!block.crossing) {
+            keep(first, end);
+            continue;
+        }
+        for (unsigned k = first; k < end; k += orderedIndices) {
+            const auto& bounds = detail[k / orderedIndices];
+            unsigned remaining = block.crossing;
+            while (remaining) {
+                const unsigned q = __builtin_ctz(remaining);
+                if (support[q].outside(bounds)) break;
+                remaining &= remaining - 1;
+            }
+            if (!remaining) keep(k, std::min(k + orderedIndices, end));
+        }
+    }
+    selected.finish(output);
+    return true;
+}
 
 // Fine boxes have the same triangle order and boundaries as the coarse
 // boxes. Leave small gaps in a run and only pay for an extra draw if it

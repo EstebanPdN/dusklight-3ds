@@ -1,4 +1,5 @@
 #include "gx_stream.hpp"
+#include "gx_front.hpp"
 #include "gx_profile.hpp"
 #include "perf_features.hpp"
 #include <algorithm>
@@ -30,6 +31,9 @@ std::uint32_t* CommandStream::captureWords(PacketOp op,std::uint32_t words){
     return at;
 }
 bool CommandStream::write(std::span<const u8> bytes) {
+    // Verify mode of the second painter (gx_front.hpp): counted when the
+    // game thread reaches the stream while the front thread owns it.
+    front::noteViolation("CommandStream::write");
     if(hooked)[[unlikely]]{
         if(nativeCapture){
             // A command begins with this call (GXCmd writes the opcode alone):
@@ -109,7 +113,7 @@ bool CommandStream::executeScratch() {
         if(auto* at=captureWords(PacketOp::bytes,2+(count+3)/4)){
             at[1]=count;at[1+(count+3)/4]=0;std::memcpy(at+2,scratch.data(),count);
             if(!capturableOpcode(scratch[0])&&!nativeCapture->ended)nativeCapture->ended="command behind a register load";
-            if(scratch[0]==GX_LOAD_CP_REG||scratch[0]==GX_LOAD_XF_REG)processor.touchVertexSetup();
+            if((scratch[0]==GX_LOAD_CP_REG||scratch[0]==GX_LOAD_XF_REG)&&!nativeCapture->tape)processor.touchVertexSetup();
             used=0;needed=1;return true;
         }
         // Not reached: write() keeps room for a scratch-sized command.
@@ -295,20 +299,26 @@ bool CommandStream::call(std::span<const u8> list) {
             // By reference: display lists stay as they are while the picture
             // is painted (their bytes are checked when the packet is folded).
             if(!finish())return false;
-            if(auto* at=captureWords(PacketOp::list,4)){
-                putPointer(at+1,list.data());at[3]=std::uint32_t(list.size());processor.touchVertexSetup();return true;
+            if(auto* at=captureWords(nativeCapture->differential?PacketOp::diff:PacketOp::list,4)){
+                putPointer(at+1,list.data());at[3]=std::uint32_t(list.size());
+                if(!nativeCapture->tape)processor.touchVertexSetup();
+                return true;
             }
             captureEnd("record full");
         }else if(!settleNative())return false;
     }
     if(!finish())return false;
     active=true;struct Guard{bool& flag;~Guard(){flag=false;}}guard{active};
-    if(!processor.executeList(list,features::on(features::Id::packetPaint)))return reject(StreamError::processor);
+    if(!processor.executeList(list,features::on(features::Id::packetPaint),features::on(features::Id::paintCalls)))return reject(StreamError::processor);
     return failure==StreamError::none;
 }
 bool CommandStream::callHeld(std::span<const u8> list) {
     if(hooked||su.enabled||!finish())return false;
     return processor.listHeld(list);
+}
+int CommandStream::callSetup(std::span<const u8> list) {
+    if(hooked||su.enabled||!finish())return -1;
+    return processor.runSetupList(list);
 }
 bool CommandStream::writeCp(u8 reg,u32 value) {
     if(hooked)[[unlikely]]{
@@ -318,7 +328,7 @@ bool CommandStream::writeCp(u8 reg,u32 value) {
                 // A matrix array stride (CP 0xBC-0xBF) is what an indexed
                 // load of this packet reads with.
                 if(reg>=0xbc)nativeCapture->matrices[reg-0xbc].stride=std::uint8_t(value);
-                processor.touchVertexSetup();
+                if(!nativeCapture->tape)processor.touchVertexSetup();
                 return true;
             }
             captureEnd("cp register");
@@ -374,7 +384,7 @@ bool CommandStream::writeXf(u16 address,std::span<const u32> values) {
             if(!values.empty()&&address<0x1058&&values.size()<=0x1058u-address)
                 if(auto* at=captureWords(PacketOp::xf,3+std::uint32_t(values.size()))){
                     at[1]=address;at[2]=std::uint32_t(values.size());std::memcpy(at+3,values.data(),values.size()*4);
-                    if(address<=0x1008&&address+values.size()>0x1008)processor.touchVertexSetup();
+                    if(address<=0x1008&&address+values.size()>0x1008&&!nativeCapture->tape)processor.touchVertexSetup();
                     return true;
                 }
             captureEnd("xf write");
@@ -422,7 +432,7 @@ bool CommandStream::bindArray(unsigned slot,const void* data,u32 size,u8 stride,
             if(slot<16&&(data||!size))if(auto* at=captureWords(PacketOp::bind,5)){
                 at[1]=slot|(std::uint32_t(stride)<<8)|(std::uint32_t(little)<<16);putPointer(at+2,data);at[4]=size;
                 if(slot>=12)nativeCapture->matrices[slot-12]={address,size,stride,little,true};
-                processor.touchVertexSetup();
+                if(!nativeCapture->tape)processor.touchVertexSetup();
                 return true;
             }
             captureEnd("array binding");

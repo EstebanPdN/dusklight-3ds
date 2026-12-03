@@ -46,6 +46,36 @@
 // drawn in every picture (J2DScreen.cpp). A pane with no children that keeps
 // changing rests: it is drawn without recording for a while.
 //
+// Alpha 25, with the painter's draws queued for the second-core worker
+// (gx-overlap.txt 2): a recording no longer syncs with the worker first (the
+// game thread then drew every shape still queued, 5.9 ms a picture in the
+// owner's dialogue zone). The screen is drawn as queued runs between two jobs
+// and the thread that draws keeps the words; the game thread keeps the bank
+// words and learns at the next frame begin whether the recording was kept
+// (features::Id::screenJobs, screen_tape_ctru.cpp jobBegin). A kept recording
+// notes what its words read (screen_tape_scan.hpp) and is dropped only when a
+// storage it may read was given up or a buffer it reads is outside its own
+// geometry buffer, not on every texture or pool event (features::Id::
+// screenKeep). Screens whose fingerprint holds a rewritable image keep the
+// synced recording.
+//
+// Alpha 26: no screen is left out of a picture for a storage event that does
+// not touch it. A queued replay refused on the drawing side left its screen
+// out of that picture (the game thread had skipped the panes): story step 018
+// in the emulator, 10 refusals in one cutscene, and the HUD tape refused 4.
+// The causes: a recording's images were known only as a 64-bit mask (a
+// storage freed anywhere refused it in one event of four to six); recordings
+// made while the keep switch was off (a measurement without it) were never
+// noted and so could never be vouched for; the HUD tape required that no
+// storage at all had changed; and a replay never counted as a use of its
+// images, so under memory pressure the cache evicted exactly those first.
+// Recordings now list their image addresses (screen_tape_scan.hpp), are
+// always noted, the HUD tape follows the same rule (hud_tape_ctru.cpp), and a
+// replay counts as a use (gx_texture_pica.hpp gxTextureTouchSlot). The report
+// line "queued replays refused N (images unknown/log short/image given
+// up/pools/room/words ...)" and "Native HUD tape replays refused by ..." say
+// why, if one still happens.
+//
 // SD switch screen-tape.txt (developer_script.cpp): 0 off (Alpha 7), 1 on
 // (default), v verify: a screen that could be replayed is drawn as well, and
 // the two command runs are compared word for word (counts in the report).
@@ -63,6 +93,18 @@ enum class ScreenTapeMode : std::uint8_t {off, on, verify};
 // be read or too many were asked for in one picture.
 bool screenTapeTextureSum(const gx::Texture& texture,std::uint64_t& sum);
 void setScreenTapeMode(ScreenTapeMode mode);
+// Thread that draws: the texture cache slot of each image a recording lists
+// (screen_tape_scan.hpp), for its replays to count as uses (the HUD tape too).
+struct TapeImageList;
+void findImageSlots(TapeImageList& images);
+// Alpha 26 image pins (gx_texture_pica.hpp gxTexturePinStorage): every listed
+// storage of the texture cache pinned; false when one of them is gone.
+bool pinTapeImages(const TapeImageList& images);
+// Report only (SD switch screen-walk.txt): in profiled pictures each screen's
+// pane tree is walked once more without a fingerprint, timed apart (the
+// report's "walk"); the 2D sections of those pictures then include it.
+void setScreenTapeWalkTiming(bool on);
+bool screenTapeWalkTiming();
 // Alpha 15 (gx-overlap.txt 1 and 2): a screen met while the painter's draws
 // go to the second-core worker's queue is drawn as plain runs without a sync
 // first (off: the Alpha 14 sync, then the same plain draw).
@@ -89,7 +131,10 @@ void beginScreenTapeFrame();
 }
 extern "C" {
 // The fingerprint of the screen about to be drawn (two 32-bit halves) and
-// whether it may be recorded at all. Returns 0: draw the screen (no tape);
+// whether it may be recorded at all (bit 0), and whether its fingerprint holds
+// an image the game rewrites (bit 1: such a recording is made after a sync,
+// the other ones by the thread that draws, screen_tape_ctru.cpp jobBegin).
+// Returns 0: draw the screen (no tape);
 // 1: draw it and call duskScreenTapeEnd afterwards; 2: the recording was
 // replayed, skip the pane tree (the caller still restores its closing state).
 int duskScreenTapeBegin(const void* screen,unsigned long fingerprintA,unsigned long fingerprintB,int recordable);
@@ -118,4 +163,27 @@ enum DuskScreenTapeNote {
     duskScreenNoteUnrecordable, duskScreenNoteBaseChanged, duskScreenNoteOverflow, duskScreenNoteCount
 };
 void duskScreenTapeNote(unsigned which);
+// Alpha 25 diagnostics: one screen draw as J2DScreen::draw saw it, for the
+// report's per-screen line (the screens of the period by time). `tag` names
+// the screen by its first tagged pane; `whole` is what the whole-screen begin
+// returned (-1: not asked, 3: split). Ticks are system ticks, taken in
+// profiled pictures only (`timed`).
+struct DuskScreenTapeDraw {
+    const void* screen;
+    unsigned long long tag, measureTicks, totalTicks;
+    unsigned panes, drawn, words, childrenPlain, runs, runsReplayed, runsRecorded;
+    int whole;
+    unsigned wordsBy[5], imageLookups, pixelSums;
+    int timed;
+    // Panes drawn through drawSelf in this draw, and the walk without a
+    // fingerprint (screenTapeWalkTiming) in ticks.
+    unsigned plainPanes;
+    unsigned long long walkTicks;
+};
+void duskScreenTapeNoteDraw(const struct DuskScreenTapeDraw* draw);
+// The tag of an owner that was just recorded (the report's recording line).
+void duskScreenTapeNoteOwnerTag(const void* owner, unsigned long long tag);
+// A child of a split pane drawn plainly in this picture (changed lately, or
+// not recordable), for the report's line of the children drawn most.
+void duskScreenTapeNotePlainChild(const void* child, unsigned long long tag, unsigned panes, unsigned drawn, int recordable);
 }

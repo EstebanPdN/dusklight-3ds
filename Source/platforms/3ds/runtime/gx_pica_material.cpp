@@ -972,6 +972,44 @@ bool dropDeadWrites(MaterialState& s){
     }
     return changed;
 }
+
+// R8_GT against 255 cannot select the true branch of a direct UNORM8
+// texture read. Propagate the zero RGB result until the next write to
+// that register. A live alpha equation can still use the same texture.
+bool foldSaturatedTextureMask(MaterialState& s) {
+    if (s.indirectCount) return false;
+    bool changed = false;
+    for (unsigned i = 0; i < s.stageCount; ++i) {
+        auto& stage = s.stages[i];
+        const auto& op = stage.colorOp;
+        if (stage.color != std::array<u8, 4>{8, 14, 12, 15} ||
+            op.operation != 8 || !op.clamp || op.output >= 4 ||
+            stage.indirect || !stage.textureEnabled || stage.texture >= 8 ||
+            stage.coordinate >= s.texgenCount || stage.textureSwap >= 4 ||
+            !(s.swapValid & (1u << stage.textureSwap)) ||
+            s.swaps[stage.textureSwap][0] >= 4) continue;
+
+        const unsigned selector = stage.konstColor;
+        if (selector != 0) {
+            if (selector < 12 || selector > 31) continue;
+            const unsigned reg = (selector - 12) % 4;
+            const unsigned component = selector < 16 ? 0 : (selector - 16) / 4;
+            if (!(s.konstValid & (1u << reg)) || s.konst[reg][component] != 255) continue;
+        }
+
+        const u8 output = op.output;
+        stage.color = {15, 15, 15, 15};
+        stage.colorOp = {0, 0, 0, 1, output};
+        for (unsigned j = i + 1; j < s.stageCount; ++j) {
+            auto& later = s.stages[j];
+            std::replace(later.color.begin(), later.color.end(), u8(2 * output), u8(15));
+            if (later.colorOp.output == output) break;
+        }
+        changed = true;
+    }
+    return changed;
+}
+
 // Renaming: a value one stage writes to REGn (one channel) and later stages
 // read moves to PREV when PREV's own value is not read after that stage and
 // no stage before the value's last read writes that PREV channel. Reads of
@@ -1138,6 +1176,7 @@ void lowerMaterialProgram(const MaterialState& state,MaterialState& lowered,std:
     lowered=state;std::uint16_t used=0;
     if(state.stageCount&&state.stageCount<=16)for(unsigned round=0;round<8;++round){
         bool changed=false;
+        if(program::foldSaturatedTextureMask(lowered)){used|=MaterialLowering::registerLiveness;changed=true;}
         if(program::dropDeadWrites(lowered)){used|=MaterialLowering::registerLiveness;changed=true;}
         if(program::renameToPrevious(lowered,variant==1)){used|=MaterialLowering::registerLiveness;changed=true;}
         if(program::saturateIntermediate(lowered)){used|=MaterialLowering::saturateIntermediate;changed=true;}
@@ -1194,9 +1233,61 @@ bool materialOperationRules(){return operationRulesEnabled.load(std::memory_orde
 // refused, with the sum rules too, and keeps only plans that used an
 // operation rule. Refusals keep the first pass's error and reason, so the
 // stand-in and its counters see what they saw before.
+// The Zora water highlight adds 3/4 after multiplying two texture alphas
+// and raster alpha. GX exposes the low eight result bits to alpha testing
+// and blending. Saturating that final sum makes the surface almost opaque.
+static bool planWrappedWaterAlpha(const MaterialState& state, PicaMaterialPlan& out, MaterialPolicy policy) {
+    if (state.stageCount != 2) return false;
+    const auto& first = state.stages[0];
+    const auto& last = state.stages[1];
+    auto plainAdd = [](const MaterialOperation& op) {
+        return !op.operation && !op.bias && !op.scale && !op.output;
+    };
+    if (first.alpha != std::array<u8,4>{7,5,4,7} || last.alpha != std::array<u8,4>{7,0,4,6} ||
+        last.konstAlpha != 2 || last.alphaOp.clamp || !plainAdd(first.alphaOp) || !plainAdd(last.alphaOp))
+        return false;
+
+    // Build the original RGB and the bounded alpha product x. A spare,
+    // unoccupied combiner buffer must hold both after the second stage.
+    MaterialState product = state;
+    product.stages[1].alpha[3] = 7;
+    product.stages[1].alphaOp.clamp = 1;
+    if (!planPass(product, out, nullptr, policy, false) || out.stageCount != 2 ||
+        out.bufferUpdateRgb || out.bufferUpdateAlpha || out.rasterCarrier != RasterCarrier::none)
+        return false;
+    const MaterialInput x{MaterialSource::previous, MaterialOperand::alpha};
+    const MaterialInput rgb{MaterialSource::previous, MaterialOperand::color};
+    const MaterialInput constant{MaterialSource::constant, MaterialOperand::alpha};
+    const MaterialInput saved{MaterialSource::buffer, MaterialOperand::alpha};
+    const MaterialInput savedRgb{MaterialSource::buffer, MaterialOperand::color};
+
+    // x <= 64 uses x+191. For x >= 65, the wrapped byte is x-65.
+    // Amplify a one-byte difference by 4*8*8 before selecting the branch.
+    auto& split = out.stages[2];
+    split.constant = {64,64,64,191};
+    split.rgb = {MaterialFunction::subtract, {x,{MaterialSource::constant,MaterialOperand::color},{}}, 2};
+    split.alpha = {MaterialFunction::add, {x,constant,{}}};
+    auto& lower = out.stages[3];
+    lower.constant[3] = 65;
+    lower.rgb = {MaterialFunction::add, {rgb,rgb,{}}, 2};
+    lower.alpha = {MaterialFunction::subtract, {saved,constant,{}}};
+    auto& mask = out.stages[4];
+    mask.rgb = {MaterialFunction::add, {rgb,rgb,{}}, 2};
+    mask.alpha = {MaterialFunction::replace, {x,{},{}}};
+    auto& result = out.stages[5];
+    result.rgb = {MaterialFunction::replace, {savedRgb,{},{}}};
+    result.alpha = {MaterialFunction::multiplyAdd, {saved,{MaterialSource::previous,MaterialOperand::red,true},x}};
+    // Buffer writes become visible two stages later. Stage 3 still reads x
+    // when stage 2 has just queued its high-branch value for stages 4 and 5.
+    out.bufferUpdateRgb = 1u << 1;
+    out.bufferUpdateAlpha = (1u << 1) | (1u << 2);
+    out.stageCount = 6;
+    return true;
+}
 bool planPicaMaterial(const MaterialState& state,PicaMaterialPlan& out,MaterialPlanError* error,MaterialPolicy policy,MaterialOperationReason* reason){
     MaterialPlanError first;MaterialOperationReason firstReason;
     if(reason)*reason=MaterialOperationReason::none;
+    if(planWrappedWaterAlpha(state,out,policy)){if(error)*error=MaterialPlanError::none;return true;}
     if(planPass(state,out,&first,policy,false,false,&firstReason)){if(error)*error=MaterialPlanError::none;return true;}
     const bool sums=sumRulesEnabled.load(std::memory_order_relaxed);
     if(sums&&planPass(state,out,nullptr,policy,true)&&(out.lowering&MaterialLowering::sumRules)){

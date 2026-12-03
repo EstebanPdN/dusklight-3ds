@@ -29,11 +29,13 @@ void setAlphaUnionPasses(bool mesh,bool gpu);
 // Profiled-frame lines: attribute/buffer re-sends saved, alpha-union draws by
 // form, frame copies with filled padding. Cumulative counts.
 void reportPicaSubmission();
+void setPicaTextureUnitPruning(bool enabled);
 void picaStateFilterStatistics(std::uint64_t& skips,std::uint64_t& applies);
 void picaUniformStatistics(std::uint64_t& skipped,std::uint64_t& written);
 // Command adapter supplies pretransformed PICA clip positions and fully planned
 // draw state. RGB8 destination-alpha blend factors are resolved as constants.
 bool submitGxCommandGeometry(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::GpuGeometryBatch&);
+bool springFoliageCandidate(const gx::RasterPlan&,const void* vertices,unsigned indexCount);
 // Renders both I4 projectors to a transient texture, then binds it to unit 0.
 bool prepareGxScreenProjectors(const gx::ScreenProjectors&,const std::array<gx::Texture,2>&,std::array<float,2>&);
 bool submitGxTriangleFogGeometry(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::GpuGeometryBatch&);
@@ -56,6 +58,7 @@ bool submitGxRigidFogGeometry(const gx::RasterPlan&,const gx::PicaMaterialPlan&,
 struct NativeRigidLevels {
     const std::uint16_t* scene{};unsigned sceneCount{};
     const std::uint16_t* caster{};unsigned casterCount{};
+    const std::uint16_t* foliage{};unsigned foliageWords{}, vertexCount{};
 };
 bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RigidVertexPlan&,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained=false,
                        const NativeRigidLevels* levels=nullptr);
@@ -69,8 +72,16 @@ bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const g
 // (set once at start). gpu-cull-refine.txt enables smaller bounds for large
 // lists and whole-list tests across several matrices. reportGxCulling:
 // one line per 300 pictures.
-void setGxCulling(bool on,bool refine);
+void setGxCulling(bool on,bool refine,bool spring);
 void reportGxCulling();
+// Rule "fade" (runtime/gx_fade.hpp): the opacity of the draws this thread
+// issues or draws now (255: the original draw). The game thread sets it
+// around a faded shape (duskNativeDrawFade); the thread that draws a queued
+// shape sets the opacity it was issued with. reportGxFade: one line per 300
+// pictures when faded draws happened.
+unsigned gxDrawFade();
+void setGxDrawFade(unsigned fade);
+void reportGxFade();
 // Multi-texture draws and indices per vertex plan kind and the program
 // changes (gx_pica.cpp): one report per 300 pictures; SD file
 // vertex-plans.txt records real plans for Tools/3ds/test_vertex_variants.py.

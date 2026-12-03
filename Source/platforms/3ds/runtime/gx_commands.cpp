@@ -3,10 +3,12 @@
 #include "gx_profile.hpp"
 #include "gx_compact_cache.hpp"
 #include "skin_palette.hpp"
+#include "perf_features.hpp"
 #include <dolphin/gx/GXCommandList.h>
 #include <dolphin/gx/GXAurora.h>
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -173,7 +175,7 @@ bool CommandMemory::add(std::span<const u8> bytes,MemoryHandle& handle) {
     if(!free)return false;
     // The low bits identify the slot; the generation rejects recycled slots.
     handle=next++*capacity+static_cast<MemoryHandle>(free-regions.data());
-    *free={handle,bytes};rebound();return true;
+    *free={handle,bytes};rebound();++changes;return true;
 }
 void CommandMemory::rebound(){
     lowest=std::numeric_limits<std::uintptr_t>::max();highest=0;
@@ -185,7 +187,7 @@ void CommandMemory::rebound(){
 bool CommandMemory::remove(MemoryHandle handle){
     auto& region=regions[handle%capacity];
     if(!handle||region.handle!=handle)return false;
-    region={};rebound();return true;
+    region={};rebound();++changes;return true;
 }
 bool CommandMemory::find(std::uint64_t address,u32 size,MemoryHandle& handle,u32& offset)const {
     handle=0;offset=0;if(!address||!size)return false;
@@ -219,12 +221,12 @@ void CommandProcessor::reset(){
     if(active){reject(CommandError::reentrant,0);return;}
     // The topology cache is cleared below: nobody else may be reading it.
     if(drawBarrier)drawBarrier();
-    auto* mem=&memory;auto callback=sink;auto* context=sinkContext;auto resolver=liveArrayResolver;
+    auto* mem=&memory;auto callback=sink;auto* context=sinkContext;auto resolver=liveArrayResolver;auto* liveEpoch=liveArrayEpoch;
     // In-place reset avoids materializing the register bank on a 3DS stack.
     const auto scratch=batchScratch;auto* topology=batchCache;const auto log=bankLog;const auto barrier=drawBarrier;
     const auto deferral=runDeferral;auto* deferralContext=runDeferralContext;const auto fixedBegin=immutableBegin,fixedEnd=immutableEnd;
     const auto epoch=regs.stateEpoch,setupEpoch=regs.vertexSetupEpoch; // never reuse an epoch for a different bank
-    this->~CommandProcessor();new(this)CommandProcessor(*mem);setSink(callback,context);setLiveArrayResolver(resolver);setPrimitiveBatchScratch(scratch);setPrimitiveBatchCache(topology);
+    this->~CommandProcessor();new(this)CommandProcessor(*mem);setSink(callback,context);setLiveArrayResolver(resolver);setLiveArrayEpoch(liveEpoch);setPrimitiveBatchScratch(scratch);setPrimitiveBatchCache(topology);
     regs.stateEpoch=epoch+1;regs.vertexSetupEpoch=setupEpoch+1;
     // The constructor above took the log's buffer away with everything else.
     bankLog={log.words,log.capacity,0,true,true};drawBarrier=barrier;
@@ -403,6 +405,12 @@ namespace {
 // XF words outside the per-shape geometry matrices and matrix index registers.
 inline bool epochWord(u32 at){return !(at<0x78||(at>=0x400&&at<0x45a)||at==0x1018||at==0x1019||dusk::native::skin::inPaletteXf(at,1));}
 }
+// Every word in these ranges contributes to the state epoch and none to the
+// register hash, vertex setup epoch, matrix selector mirror or skin palette.
+inline bool isTextureOrLightRun(u32 address,std::size_t count){
+    return (address>=0x78 && address+count<=skin::xfHeader) ||
+           (address>=0x45a && address+count<=0x1000);
+}
 // Marks XF words [address,address+count) valid, a word of bits at a time
 // (the bit layout is the one gx_bank_delta.hpp asserts). True when one of
 // them was not valid before: the worker's copy then needs the valid bits.
@@ -473,6 +481,7 @@ void CommandProcessor::applyBp(u8 reg,u32 value) {
         regs.bp[reg]=merged;
     }
     if(palette){
+        bankLog.tlutsChanged=true;
         const u32 offset=merged&1023,entries=((merged>>10)&2047)*16;
         const u32 begin=offset*512,end=begin+entries*2;
         unsigned available=unsigned(regs.tluts.size());
@@ -664,6 +673,19 @@ bool CommandProcessor::writeXf(u16 address,std::span<const u32> values) {
         if(markXfValid(regs,address,values.size()))bankLog.grewValid=true;
         ++stats.commands;return true;
     }
+    if(isTextureOrLightRun(address,values.size())){
+        const bool grew=markXfValid(regs,address,values.size());
+        if(grew)bankLog.grewValid=true;
+        auto* dst=regs.xf.data()+address;
+        const bool moved=std::memcmp(dst,values.data(),values.size_bytes())!=0;
+        if(moved){
+            std::memmove(dst,values.data(),values.size_bytes());
+            bankLog.store(bank_layout::xfAt+address,dst,std::uint32_t(values.size()));
+        }
+        if(grew||moved)++regs.stateEpoch;
+        ++stats.commands;
+        return true;
+    }
     bool changed=false,moved=false;
     for(size_t i=0;i<values.size();++i){
         const u32 at=address+u32(i);
@@ -749,7 +771,7 @@ bool CommandProcessor::applyChanges(std::span<const BankWord> words){
         case BankWord::tlutToken:{
             if(index>=regs.tluts.size()||i+2>=words.size()||words[i+1].kind!=BankWord::tlutOffset||words[i+2].kind!=BankWord::tlutEntries||
                words[i+1].index!=index||words[i+2].index!=index)return false;
-            ++regs.stateEpoch;setTlut(regs,index,{w.value,words[i+1].value,words[i+2].value});i+=2;
+            ++regs.stateEpoch;setTlut(regs,index,{w.value,words[i+1].value,words[i+2].value});bankLog.tlutsChanged=true;i+=2;
             break;}
         case BankWord::xf:{
             if(index>=regs.xf.size())return false;
@@ -772,7 +794,9 @@ bool CommandProcessor::applyChanges(std::span<const BankWord> words){
     return true;
 }
 CommandProcessor::ArrayBindings CommandProcessor::arrayBindings()const{
+    observeTape();
     static_assert(sizeof(bindings)==sizeof(ArrayBindings::bytes)&&alignof(Binding)>=alignof(ArrayBindings));
+    static_assert(sizeof(Binding)==offsetof(Binding,liveAddress)+sizeof(Binding::liveAddress)&&offsetof(Binding,liveAddress)==offsetof(Binding,unused)+sizeof(Binding::unused),"a binding has no implicit padding");
     ArrayBindings out;std::memcpy(out.bytes.data(),bindings.data(),sizeof(bindings));return out;
 }
 bool CommandProcessor::adopt(const CommandRegisters& bank,const ArrayBindings& arrays){
@@ -885,22 +909,23 @@ bool CommandProcessor::setDescriptor(unsigned attribute,unsigned type) {
     }
     return submitDescriptors(low,high,normal,nbt,normalFormat);
 }
+void CommandProcessor::assignBinding(unsigned slot,const Binding& value){
+    auto& current=bindings[slot];
+    if(current.handle!=value.handle||current.offset!=value.offset||current.size!=value.size||
+       current.little!=value.little||current.liveAddress!=value.liveAddress){++regs.vertexSetupEpoch;bankLog.dirtySlots|=std::uint16_t(1u<<slot);}
+    current=value;
+}
 bool CommandProcessor::applyBinding(unsigned slot,std::uint64_t address,u32 size,bool little,size_t offset) {
     if(slot>=bindings.size())return reject(CommandError::format,offset);
-    const auto assign=[&](const Binding& value){
-        auto& current=bindings[slot];
-        if(current.handle!=value.handle||current.offset!=value.offset||current.size!=value.size||
-           current.little!=value.little||current.liveAddress!=value.liveAddress)++regs.vertexSetupEpoch;
-        current=value;return true;
-    };
+    const auto assign=[&](const Binding& value){assignBinding(slot,value);return true;};
     if(!address&&!size)return assign({});
     MemoryHandle handle;u32 at;
     if(!memory.find(address,size,handle,at)){
         if(!address||!size||address>UINTPTR_MAX||size>UINTPTR_MAX-address||
            !liveArrayResolver||!liveArrayResolver(address,size))return reject(CommandError::unregisteredMemory,offset);
-        return assign({0,0,size,little,address});
+        return assign({.handle=0,.offset=0,.size=size,.little=little,.liveAddress=address});
     }
-    return assign({handle,at,size,little});
+    return assign({.handle=handle,.offset=at,.size=size,.little=little});
 }
 bool CommandProcessor::resolveBinding(const Binding& binding,std::span<const u8>& bytes) const {
     if(!binding.liveAddress)return memory.resolve(binding.handle,binding.offset,binding.size,bytes);
@@ -1048,18 +1073,22 @@ unsigned compiledUsed{};
 bool compiledEnabled=true,compiledVerify=false;
 std::uint64_t compiledHits{},compiledCompiles{},compiledInterpreted{},compiledMismatches{};
 std::uint64_t paintFastRuns{},paintHeldLists{},paintHeldMismatches{};
+std::uint64_t paintDirectRuns{},paintDirectTails{},paintDirectMismatches{};
 bool cpLoadable(u32 reg){ // CommandProcessor::applyCp
     return (reg==0x30||reg==0x40||reg==0x50||reg==0x60||(reg>=0x70&&reg<0x98)||(reg>=0xb0&&reg<0xc0))&&
            !(reg>=0x78&&reg<0x80)&&!(reg>=0x88&&reg<0x90);
 }
-// The template of `bytes` at the end of the pool. False: interpreter-only
-// (or no room: the caller resets the pool).
-bool buildTemplate(std::span<const u8> bytes,ListTemplate& out,bool& full){
-    full=false;
+// The entries of a list's template into `base` (room for `capacity`
+// entries, two words each: a list of `size` bytes never needs more than
+// `size`). False: the list holds anything but register loads, array bases
+// and padding, or the room ran out.
+bool buildTemplateInto(std::span<const u8> bytes,u32* base,unsigned capacity,u32& entries,u32& commandCount){
     const std::size_t size=bytes.size();
-    if(2*size>compiledPoolWords-compiledUsed){full=true;return false;}
-    u32* const base=compiledPool.data()+compiledUsed;u32 n=0,commands=0;
-    auto entry=[&](u32 kind,u32 reg,std::size_t offset,u32 extra){base[2*n]=kind|(reg<<8)|(u32(offset)<<16);base[2*n+1]=extra;++n;};
+    if(size>65536)return false; // an entry keeps its offset in 16 bits
+    u32 n=0,commands=0;bool room=true;
+    auto entry=[&](u32 kind,u32 reg,std::size_t offset,u32 extra){
+        if(n>=capacity){room=false;return;}
+        base[2*n]=kind|(reg<<8)|(u32(offset)<<16);base[2*n+1]=extra;++n;};
     long nops=-1;
     for(std::size_t cursor=0;cursor<size;){
         const u8* at=bytes.data()+cursor;const u8 code=*at;const std::size_t rest=size-cursor;std::size_t step=1;
@@ -1087,32 +1116,49 @@ bool buildTemplate(std::span<const u8> bytes,ListTemplate& out,bool& full){
         cursor+=step;++commands;
     }
     if(nops>=0)entry(tNops,0,std::size_t(nops),u32(size-std::size_t(nops)));
+    entries=n;commandCount=commands;
+    return room;
+}
+// The template of `bytes` at the end of the pool. False: interpreter-only
+// (or no room: the caller resets the pool).
+bool buildTemplate(std::span<const u8> bytes,ListTemplate& out,bool& full){
+    full=false;
+    const std::size_t size=bytes.size();
+    if(2*size>compiledPoolWords-compiledUsed){full=true;return false;}
+    u32 n=0,commands=0;
+    if(!buildTemplateInto(bytes,compiledPool.data()+compiledUsed,unsigned(size),n,commands))return false;
     out.data=bytes.data();out.size=u32(size);out.first=compiledUsed;out.count=n;out.commands=commands;
     compiledUsed+=2*n;
     return true;
 }
-// The bytes still parse as the template says.
-bool templateMatches(const ListTemplate& t,const u8* bytes){
-    const u32* e=compiledPool.data()+t.first;
-    for(u32 i=0;i<t.count;++i,e+=2){
+// The bytes still parse as the entries say. `resolvedBases` (a packet
+// tape's template): an array base entry's second word is the place of its
+// resolved binding, so such a list is only ever taken with unchanged bytes
+// and an array base never matches here.
+bool templateEntriesMatch(const u32* e,u32 count,const u8* bytes,bool resolvedBases){
+    for(u32 i=0;i<count;++i,e+=2){
         const u32 head=e[0],reg=(head>>8)&0xff;const u8* at=bytes+(head>>16);
         switch(head&0xff){
         case tBp:if(at[0]!=GX_LOAD_BP_REG||at[1]!=reg)return false;break;
         case tCp:if(at[0]!=GX_LOAD_CP_REG||at[1]!=reg)return false;break;
         case tXf:if(at[0]!=GX_LOAD_XF_REG||word(at+1)!=e[1])return false;break;
         case tInvalidate:if(at[0]!=GX_CMD_INVL_VC)return false;break;
-        case tBase:if(at[0]!=GX_AURORA||half(at+1)!=GX_AURORA_LOAD_ARRAYBASE+reg||at[15]!=e[1])return false;break;
+        case tBase:if(resolvedBases||at[0]!=GX_AURORA||half(at+1)!=GX_AURORA_LOAD_ARRAYBASE+reg||at[15]!=e[1])return false;break;
         default:for(u32 k=0;k<e[1];++k)if(at[k]!=GX_NOP)return false;break;
         }
     }
     return true;
 }
+bool templateMatches(const ListTemplate& t,const u8* bytes){return templateEntriesMatch(compiledPool.data()+t.first,t.count,bytes,false);}
 }
 void compiledListStatistics(std::uint64_t& hits,std::uint64_t& compiles,std::uint64_t& interpreted,std::uint64_t& mismatches){
     hits=compiledHits;compiles=compiledCompiles;interpreted=compiledInterpreted;mismatches=compiledMismatches;
 }
 void paintListStatistics(std::uint64_t& fast,std::uint64_t& held,std::uint64_t& heldMismatches){
     fast=paintFastRuns;held=paintHeldLists;heldMismatches=paintHeldMismatches;
+}
+void paintCallStatistics(std::uint64_t& direct,std::uint64_t& tails,std::uint64_t& mismatches){
+    direct=paintDirectRuns;tails=paintDirectTails;mismatches=paintDirectMismatches;
 }
 void setCompiledLists(bool enabled,bool verify){
     compiledEnabled=enabled;compiledVerify=verify;compiledUsed=0;for(auto& entry:compiledLists)entry={};
@@ -1217,7 +1263,7 @@ inline void CommandProcessor::applyPlainBpChange(u32 reg,u32 value){
         regs.bp[reg]=value;
     }
 }
-bool CommandProcessor::runTemplateFast(const u32* e,unsigned count,const u8* bytes){
+bool CommandProcessor::runTemplateFast(const u32* e,unsigned count,const u8* bytes,const TapeBinding* resolved){
     for(const u32* const end=e+2*count;e!=end;e+=2){
         const u32 head=e[0],reg=(head>>8)&0xff,offset=head>>16;const u8* at=bytes+offset;
         switch(head&0xff){
@@ -1237,6 +1283,25 @@ bool CommandProcessor::runTemplateFast(const u32* e,unsigned count,const u8* byt
             break;}
         case tXf:{
             const u32 count=(e[1]>>16)+1,address=e[1]&0xffff;const u8* values=at+5;
+            if(isTextureOrLightRun(address,count)){
+                // Texture matrices, post matrices and lights (a differential
+                // list is mostly these, rewritten every picture): every word
+                // of such a run counts for the state epoch and none for the
+                // state hash, the matrix index mirror, the vertex setup or
+                // the skin palette. The stores, the log and the epoch of the
+                // loop below, without asking each word what it is.
+                bool changed=markXfValid(regs,address,count);
+                if(changed)bankLog.grewValid=true;
+                bool moved=false;
+                u32* const to=regs.xf.data()+address;
+                for(u32 n=0;n<count;++n){
+                    const u32 value=word(values+n*4);
+                    if(to[n]!=value){to[n]=value;moved=true;}
+                }
+                if(moved)bankLog.store(bank_layout::xfAt+address,to,count);
+                if(changed||moved)++regs.stateEpoch;
+                break;
+            }
             u32 i=0;
             while(i<count&&regs.xfValid[address+i]&&regs.xf[address+i]==word(values+i*4))++i;
             if(i==count){updateMatrixIndices(address,count);break;} // every word held: no store, no log, no epoch
@@ -1256,12 +1321,211 @@ bool CommandProcessor::runTemplateFast(const u32* e,unsigned count,const u8* byt
             break;}
         case tInvalidate:++regs.vertexCacheEpoch;break;
         case tBase:
-            if(!applyBinding(reg,(std::uint64_t(word(at+3))<<32)|word(at+7),word(at+11),at[15]!=0,offset))return false;
+            if(resolved){
+                // A packet tape: the binding as it was resolved when the
+                // tape was made (its entry's second word is its place).
+                if(reg>=bindings.size())return reject(CommandError::format,offset);
+                Binding value;std::memcpy(static_cast<void*>(&value),resolved[e[1]].bytes,sizeof(value));
+                assignBinding(reg,value);
+            }else if(!applyBinding(reg,(std::uint64_t(word(at+3))<<32)|word(at+7),word(at+11),at[15]!=0,offset))return false;
             break;
         default:break; // padding
         }
     }
     return true;
+}
+// ---- Packet tapes (gx_commands.hpp) ----
+static_assert(sizeof(CommandProcessor::TapeBinding)==32);
+int CommandProcessor::tapeTemplate(std::span<const u8> bytes,std::span<u32> entries,std::span<TapeBinding> resolved,unsigned& bindingCount,
+                                   unsigned& commands)const{
+    static_assert(sizeof(Binding)==sizeof(TapeBinding));
+    bindingCount=0;commands=0;
+    u32 n=0,count=0;
+    if(!buildTemplateInto(bytes,entries.data(),unsigned(entries.size()/2),n,count))return -1;
+    for(u32 i=0;i<n;++i){
+        u32* e=entries.data()+2*i;
+        if((e[0]&0xff)!=tBase)continue;
+        const u8* at=bytes.data()+(e[0]>>16);
+        if(bindingCount>=resolved.size()||((e[0]>>8)&0xff)>=bindings.size())return -1;
+        if(!tapeResolve((std::uint64_t(word(at+3))<<32)|word(at+7),word(at+11),at[15]!=0,resolved[bindingCount]))return -1;
+        e[1]=bindingCount++;
+    }
+    commands=count;
+    return int(n);
+}
+bool CommandProcessor::tapeTemplateMatches(const u32* entries,unsigned count,const u8* bytes){
+    return templateEntriesMatch(entries,count,bytes,true);
+}
+int CommandProcessor::tapeLastBp(const u32* entries,unsigned count){
+    while(count){
+        const u32 header=entries[2*--count];
+        if((header&255)==tBp)return int(header>>16);
+    }
+    return -1;
+}
+bool CommandProcessor::tapeRun(const u32* entries,unsigned count,unsigned commands,const u8* bytes,const TapeBinding* resolved){
+    if(active)return reject(CommandError::reentrant,0);
+    if(failure!=CommandError::none)return false;
+    if(!runTemplateFast(entries,count,bytes,resolved))return false;
+    stats.commands+=commands;
+    return true;
+}
+bool CommandProcessor::TapeTransition::prepare(const u32* entries,unsigned count){
+    using namespace bank_layout;
+    constexpr unsigned firstBinding=words;
+    constexpr unsigned bindingWords=sizeof(Binding)/sizeof(u32);
+    std::bitset<firstBinding+16*bindingWords> footprint;
+    auto mark=[&](unsigned first,unsigned length){
+        for(unsigned i=0;i<length;++i)footprint.set(first+i);
+    };
+    auto registers=[&](unsigned data,unsigned valid,unsigned first,unsigned length){
+        mark(data+first,length);
+        const unsigned last=(first+length-1)/32;
+        mark(valid+first/32,last-first/32+1);
+    };
+    auto matrix=[&](unsigned slot){
+        footprint.set(offsetof(CommandRegisters,matrixIndex)/4+slot);
+        footprint.set(offsetof(CommandRegisters,matrixIndexValid)/4);
+    };
+    rangeCount=0;ready=forgetFormat=forgetNormal=false;
+    for(unsigned i=0;i<count;++i){
+        const u32 head=entries[2*i], reg=(head>>8)&255;
+        switch(head&255){
+        case tBp:
+            // Palette loads inspect the whole TLUT table and its overlap
+            // ordering. Keep those lists on the regular processor.
+            if(reg==0x65)return false;
+            footprint.set(offsetof(CommandRegisters,bpMask)/4);
+            if(reg==0xfe)break;
+            registers(bpAt,bpValidAt,reg,1);
+            if(reg>=0xe0&&reg<=0xe7){
+                const unsigned color=offsetof(CommandRegisters,tevColor)/4+reg-0xe0;
+                footprint.set(color);footprint.set(color+8);
+                footprint.set(offsetof(CommandRegisters,tevColorValid)/4);
+            }
+            break;
+        case tCp:
+            registers(cpAt,cpValidAt,reg,1);
+            if(reg==0x30||reg==0x40)matrix((reg-0x30)/16);
+            if(reg==0x50)forgetNormal=true;
+            if(reg==0x50||reg==0x60||(reg>=0x70&&reg<0x98))forgetFormat=true;
+            break;
+        case tXf:{
+            const u32 field=entries[2*i+1], address=field&0xffff, length=(field>>16)+1;
+            if(length>maxWords)return false;
+            registers(xfAt,xfValidAt,address,length);
+            if(address<=0x1008&&address+length>0x1008)forgetNormal=true;
+            for(unsigned slot=0;slot<2;++slot)
+                if(address<=0x1018+slot&&address+length>0x1018+slot)matrix(slot);
+            break;
+        }
+        case tBase:mark(firstBinding+reg*bindingWords,bindingWords);break;
+        case tInvalidate:case tNops:break;
+        default:return false;
+        }
+    }
+    unsigned used=0;
+    for(unsigned at=0;at<footprint.size();){
+        if(!footprint[at]){++at;continue;}
+        const unsigned first=at;
+        do{++at;}while(at<footprint.size()&&at!=firstBinding&&footprint[at]);
+        const unsigned length=at-first;
+        if(rangeCount==maxRanges||length>maxWords-used)return false;
+        ranges[rangeCount++]={static_cast<u16>(first),static_cast<u16>(length)};
+        used+=length;
+    }
+    return rangeCount!=0;
+}
+bool CommandProcessor::tapeRunCached(TapeTransition& t,const u32* entries,unsigned count,unsigned commands,
+                                     const u8* bytes,const TapeBinding* resolved,bool& reused){
+    reused=false;
+    // This path belongs to the game side of a published tape. A caller
+    // collecting individual stores must see them in their original order.
+    if(active||failure!=CommandError::none||!bankLog.lost||materialRecording)
+        return tapeRun(entries,count,commands,bytes,resolved);
+    auto address=[&](TapeTransition::Range range)->u32*{
+        if(range.first<bank_layout::words)return bankWordsOf(regs)+range.first;
+        auto* bindingBytes=reinterpret_cast<u8*>(bindings.data());
+        return reinterpret_cast<u32*>(bindingBytes+(range.first-bank_layout::words)*sizeof(u32));
+    };
+    bool matches=t.ready;
+    unsigned offset=0;
+    for(unsigned i=0;matches&&i<t.rangeCount;++i){
+        const auto r=t.ranges[i];
+        matches=std::memcmp(address(r),t.before.data()+offset,r.count*sizeof(u32))==0;
+        offset+=r.count;
+    }
+    if(matches){
+        offset=0;
+        for(unsigned i=0;i<t.rangeCount;++i){
+            const auto r=t.ranges[i];
+            if((t.writeRanges>>i)&1)std::memcpy(address(r),t.after.data()+offset,r.count*sizeof(u32));
+            offset+=r.count;
+        }
+        regs.stateEpoch+=t.stateDelta;
+        regs.vertexSetupEpoch+=t.setupDelta;
+        regs.vertexCacheEpoch+=t.vertexCacheDelta;
+        regs.stateHash.bp^=t.hashDelta.bp;regs.stateHash.texture^=t.hashDelta.texture;
+        regs.stateHash.cp^=t.hashDelta.cp;regs.stateHash.xf^=t.hashDelta.xf;
+        if(t.forgetFormat)for(auto& entry:cache)entry.ready=false;
+        if(t.forgetNormal)normalAliasesValid=false;
+        stats.commands+=commands;
+        reused=true;
+        return true;
+    }
+    offset=0;
+    for(unsigned i=0;i<t.rangeCount;++i){
+        const auto r=t.ranges[i];
+        std::memcpy(t.before.data()+offset,address(r),r.count*sizeof(u32));
+        offset+=r.count;
+    }
+    const auto state=regs.stateEpoch, setup=regs.vertexSetupEpoch;
+    const auto cacheEpoch=regs.vertexCacheEpoch;
+    const auto hash=regs.stateHash;
+    t.ready=false;
+    if(!tapeRun(entries,count,commands,bytes,resolved))return false;
+    t.stateDelta=regs.stateEpoch-state;t.setupDelta=regs.vertexSetupEpoch-setup;
+    t.vertexCacheDelta=regs.vertexCacheEpoch-cacheEpoch;
+    t.hashDelta={hash.bp^regs.stateHash.bp,hash.texture^regs.stateHash.texture,
+                 hash.cp^regs.stateHash.cp,hash.xf^regs.stateHash.xf,0};
+    offset=0;t.writeRanges=0;
+    for(unsigned i=0;i<t.rangeCount;++i){
+        const auto r=t.ranges[i];
+        const auto size=r.count*sizeof(u32);
+        if(std::memcmp(t.before.data()+offset,address(r),size)){
+            t.writeRanges|=std::uint64_t{1}<<i;
+            std::memcpy(t.after.data()+offset,address(r),size);
+        }
+        offset+=r.count;
+    }
+    t.ready=true;
+    return true;
+}
+bool CommandProcessor::tapeResolve(std::uint64_t address,u32 size,bool little,TapeBinding& out)const{
+    Binding value{};
+    if(address||size){
+        MemoryHandle handle;u32 at;
+        if(!memory.find(address,size,handle,at)){
+            if(!address||!size||address>UINTPTR_MAX||size>UINTPTR_MAX-address||
+               !liveArrayResolver||!liveArrayResolver(address,size))return false;
+            value={.handle=0,.offset=0,.size=size,.little=little,.liveAddress=address};
+        }else value={.handle=handle,.offset=at,.size=size,.little=little};
+    }
+    std::memcpy(out.bytes,static_cast<const void*>(&value),sizeof(value));
+    return true;
+}
+bool CommandProcessor::tapeBind(unsigned slot,const TapeBinding& binding,u8 stride){
+    noteForeignCommand(*this);
+    if(active)return reject(CommandError::reentrant,0);
+    if(failure!=CommandError::none)return false;
+    if(slot>=bindings.size())return reject(CommandError::format,0);
+    Binding value;std::memcpy(static_cast<void*>(&value),binding.bytes,sizeof(value));
+    assignBinding(slot,value);
+    ++stats.commands;return writeCp(u8(0xb0+slot),stride);
+}
+std::uint64_t CommandProcessor::tapeLiveAddress(const TapeBinding& binding,u32& size){
+    Binding value;std::memcpy(static_cast<void*>(&value),binding.bytes,sizeof(value));
+    size=value.size;return value.liveAddress;
 }
 // The binding applyBinding would make for these arguments, compared with the
 // slot's own (the liveness proof included: a dead array is not held).
@@ -1270,11 +1534,11 @@ bool CommandProcessor::bindingHeld(unsigned slot,std::uint64_t address,u32 size,
     Binding value{};
     if(address||size){
         MemoryHandle handle;u32 at;
-        if(memory.find(address,size,handle,at))value={handle,at,size,little};
+        if(memory.find(address,size,handle,at))value={.handle=handle,.offset=at,.size=size,.little=little};
         else{
             if(!address||!size||address>UINTPTR_MAX||size>UINTPTR_MAX-address||
                !liveArrayResolver||!liveArrayResolver(address,size))return false;
-            value={0,0,size,little,address};
+            value={.handle=0,.offset=0,.size=size,.little=little,.liveAddress=address};
         }
     }
     const auto& current=bindings[slot];
@@ -1335,6 +1599,400 @@ bool CommandProcessor::listHeld(std::span<const u8> bytes){
     if(normals)normalAliasesValid=false;
     stats.commands+=commands;++paintHeldLists;
     return true;
+}
+// paintMemo: vertex setup memos (runSetupList). A J3D shape's vertex setup
+// list is 0x180 bytes: the descriptor (CP 0x50, 0x60 and XF 0x1008), twelve
+// array bases each with its stride (CP 0xB0+n), the vertex format (CP 0x70,
+// 0x80, 0x90) and NOP padding. The old path paid, for each of the ~126 a picture in the
+// village, a comparison with the previous list and the held check (both
+// walking every command, resolving every array again), or the template
+// lookup, its parse check and the run (resolving every array again). A memo
+// keeps the commands as values: the CP words, and each array base as the
+// binding applyBinding makes of it. Its proofs: the list's bytes equal the
+// copy taken when it was built (so the parse and every value are the same),
+// the memory registry has not changed (what find() answers) and the live
+// array epoch stands (a resolver's yes stays yes until an allocation can
+// end). Game thread only (the processor that owns the J3D stream).
+namespace {
+constexpr unsigned setupMemoSlots=128,setupMemoBytes=0x180,setupMemoOps=32,setupMemoArrays=12,setupMemoXfWords=8;
+// kind 1: CP load (value: the word), 2: array base (value: its binding's
+// index), 3: XF load (reg: word count, value: address | first word << 16).
+struct SetupOp {u8 kind{},reg{};u32 value{};};
+struct SetupMemo {
+    const u8* data{};u32 size{};
+    const void* registry{};const void* resolver{};
+    std::uint32_t registryGeneration{},liveEpoch{};
+    u16 ops{},commands{};bool normals{},live{};
+    std::array<SetupOp,setupMemoOps> op{};
+    std::array<u32,setupMemoXfWords> xf{};
+    std::array<u8,setupMemoBytes> copy{};
+};
+std::array<SetupMemo,setupMemoSlots> setupMemos{};
+SetupMemoStatistics setupMemoCounts{};
+}
+SetupMemoStatistics setupMemoStatistics(){return setupMemoCounts;}
+bool compiledListsVerifying(){return compiledVerify;}
+unsigned paintMemoParts=paintMemoSetup|paintMemoLights|paintMemoProofs;
+LightMemoStatistics lightMemoCounts{};
+struct SetupMemoAccess {
+    // The array bindings of a memo, beside it (Binding is private).
+    static std::array<std::array<CommandProcessor::Binding,setupMemoArrays>,setupMemoSlots>& bindings(){
+        static std::array<std::array<CommandProcessor::Binding,setupMemoArrays>,setupMemoSlots> table{};return table;
+    }
+};
+int CommandProcessor::runSetupList(std::span<const u8> bytes){
+    if(!compiledVerify)return runSetupMemo(bytes);
+    // Verify: the memo's result next to the list run as before, from the
+    // same bank and bindings; the reference result is kept.
+    static CommandRegisters before,memoBank;
+    before=regs;const auto savedBindings=bindings;const auto savedStats=stats;const bool savedAliases=normalAliasesValid;
+    const auto savedLog=bankLog;
+    const int taken=runSetupMemo(bytes);
+    if(taken<0)return taken;
+    memoBank=regs;const auto memoBindings=bindings;const auto memoCommands=stats.commands;
+    regs=before;bindings=savedBindings;stats=savedStats;normalAliasesValid=savedAliases;bankLog=savedLog;
+    const bool ran=executeList(bytes,true);
+    bool sameBindings=true; // field by field: a Binding has padding bytes
+    for(unsigned slot=0;slot<bindings.size();++slot){
+        const auto& a=memoBindings[slot];const auto& b=bindings[slot];
+        sameBindings&=a.handle==b.handle&&a.offset==b.offset&&a.size==b.size&&a.little==b.little&&a.liveAddress==b.liveAddress;
+    }
+    if(!ran||std::memcmp(&memoBank,&regs,sizeof(regs))||!sameBindings||memoCommands!=stats.commands)
+        ++setupMemoCounts.mismatches;
+    return ran?1:-1;
+}
+int CommandProcessor::runSetupMemo(std::span<const u8> bytes){
+    // executeList's conditions for a template run.
+    if(!compiledEnabled||bytes.size()<16||bytes.size()>setupMemoBytes||active||failure!=CommandError::none||regs.bpMask!=0xffffff){
+        ++setupMemoCounts.refused;return -1;
+    }
+    const auto address=std::uint32_t(reinterpret_cast<std::uintptr_t>(bytes.data()));
+    const unsigned slot=((address>>5)*2654435761u>>25)%setupMemoSlots;
+    auto& memo=setupMemos[slot];auto& memoBindings=SetupMemoAccess::bindings()[slot];
+    const std::uint32_t liveNow=liveArrayEpoch?__atomic_load_n(liveArrayEpoch,__ATOMIC_RELAXED):0;
+    const bool valid=memo.data==bytes.data()&&memo.size==bytes.size()&&memo.registry==&memory&&
+        memo.resolver==reinterpret_cast<const void*>(liveArrayResolver)&&memo.registryGeneration==memory.generation()&&
+        (!memo.live||(liveArrayEpoch&&memo.liveEpoch==liveNow))&&!std::memcmp(memo.copy.data(),bytes.data(),bytes.size());
+    if(!valid){
+        // Build: parse as buildTemplate would, resolve as applyBinding would.
+        memo.data=nullptr;
+        SetupMemo built{};built.registry=&memory;built.resolver=reinterpret_cast<const void*>(liveArrayResolver);
+        built.registryGeneration=memory.generation();built.liveEpoch=liveNow;
+        unsigned ops=0,commands=0,bound=0,xfWords=0;
+        for(std::size_t cursor=0;cursor<bytes.size();){
+            const u8* at=bytes.data()+cursor;const std::size_t rest=bytes.size()-cursor;
+            if(at[0]==GX_NOP){++cursor;++commands;continue;}
+            if(ops==setupMemoOps){++setupMemoCounts.refused;return -1;}
+            if(at[0]==GX_LOAD_CP_REG){
+                if(rest<6||!cpLoadable(at[1])||at[1]==0x30||at[1]==0x40){++setupMemoCounts.refused;return -1;}
+                built.op[ops++]={1,at[1],word(at+2)};built.normals|=at[1]==0x50;cursor+=6;
+            }else if(at[0]==GX_LOAD_XF_REG){
+                // The descriptor's XF 0x1008 (GDSetVtxDescv). Matrix index
+                // words (0x1018, 0x1019) stay with the old path.
+                if(rest<5){++setupMemoCounts.refused;return -1;}
+                const u32 count=u32(half(at+1))+1,xfAddress=half(at+3);
+                if(xfAddress>=0x1058||count>0x1058-xfAddress||rest<5+std::size_t(count)*4||count>setupMemoXfWords-xfWords||
+                   (xfAddress<=0x1019&&xfAddress+count>0x1018)){++setupMemoCounts.refused;return -1;}
+                built.op[ops++]={3,u8(count),xfAddress|(xfWords<<16)};
+                for(u32 i=0;i<count;++i)built.xf[xfWords++]=word(at+5+i*4);
+                built.normals|=xfAddress<=0x1008&&xfAddress+count>0x1008;cursor+=5+std::size_t(count)*4;
+            }else if(at[0]==GX_AURORA){
+                if(rest<16){++setupMemoCounts.refused;return -1;}
+                const u16 sub=half(at+1);
+                if(sub<GX_AURORA_LOAD_ARRAYBASE||sub>=GX_AURORA_LOAD_ARRAYBASE+16||at[15]>1||bound==setupMemoArrays){++setupMemoCounts.refused;return -1;}
+                const unsigned arraySlot=sub-GX_AURORA_LOAD_ARRAYBASE;
+                const std::uint64_t arrayAddress=(std::uint64_t(word(at+3))<<32)|word(at+7);const u32 size=word(at+11);const bool little=at[15]!=0;
+                Binding value{};
+                if(arrayAddress||size){
+                    MemoryHandle handle;u32 offset;
+                    if(memory.find(arrayAddress,size,handle,offset))value={.handle=handle,.offset=offset,.size=size,.little=little};
+                    else{
+                        // A refused binding stays with the old path (its failure).
+                        if(!arrayAddress||!size||arrayAddress>UINTPTR_MAX||size>UINTPTR_MAX-arrayAddress||!liveArrayEpoch||
+                           !liveArrayResolver||!liveArrayResolver(arrayAddress,size)){++setupMemoCounts.refused;return -1;}
+                        value={.handle=0,.offset=0,.size=size,.little=little,.liveAddress=arrayAddress};built.live=true;
+                    }
+                }
+                memoBindings[bound]=value;built.op[ops++]={2,u8(arraySlot),bound++};cursor+=16;
+            }else{++setupMemoCounts.refused;return -1;}
+            ++commands;
+        }
+        built.ops=u16(ops);built.commands=u16(commands);
+        built.data=bytes.data();built.size=u32(bytes.size());
+        std::memcpy(built.copy.data(),bytes.data(),bytes.size());
+        memo=built;++setupMemoCounts.built;
+    }
+    const auto same=[](const Binding& a,const Binding& b){
+        return a.handle==b.handle&&a.offset==b.offset&&a.size==b.size&&a.little==b.little&&a.liveAddress==b.liveAddress;
+    };
+    // Held: every value already in place (listHeldCheck's test).
+    bool held=true;
+    for(unsigned i=0;i<memo.ops&&held;++i){
+        const auto& o=memo.op[i];
+        if(o.kind==1)held=regs.cpValid[o.reg]&&regs.cp[o.reg]==o.value;
+        else if(o.kind==2)held=same(bindings[o.reg],memoBindings[o.value]);
+        else{
+            const u32 address=o.value&0xffff,first=o.value>>16;
+            for(u32 k=0;k<o.reg&&held;++k)held=regs.xfValid[address+k]&&regs.xf[address+k]==memo.xf[first+k];
+        }
+    }
+    noteForeignCommand(*this,MaterialMemoRefusal::list);
+    if(held){
+        if(memo.normals)normalAliasesValid=false;
+        stats.commands+=memo.commands;++setupMemoCounts.held;
+        return 0;
+    }
+    // runTemplateFast's steps for these commands, in their order.
+    for(unsigned i=0;i<memo.ops;++i){
+        const auto& o=memo.op[i];
+        if(o.kind==1){
+            if(regs.cp[o.reg]==o.value&&regs.cpValid[o.reg]&&o.reg!=0x50)continue;
+            (void)applyCp(o.reg,o.value,0); // a loadable register: never refused
+        }else if(o.kind==3){
+            const u32 count=o.reg,address=o.value&0xffff;const u32* values=memo.xf.data()+(o.value>>16);
+            u32 k=0;
+            while(k<count&&regs.xfValid[address+k]&&regs.xf[address+k]==values[k])++k;
+            if(k==count){updateMatrixIndices(address,count);continue;} // every word held: no store, no log, no epoch
+            bool changed=false,moved=false;
+            for(k=0;k<count;++k){
+                const u32 a=address+k,value=values[k];
+                if(!regs.xfValid[a]||regs.xf[a]!=value){
+                    if(epochWord(a))changed=true;
+                    if(!regs.xfValid[a])bankLog.grewValid=true;
+                    if(regs.xf[a]!=value)moved=true;
+                }
+                hashXf(regs,a,regs.xf[a],value);regs.xf[a]=value;regs.xfValid.set(a);
+            }
+            if(moved)bankLog.store(bank_layout::xfAt+address,regs.xf.data()+address,count);
+            if(changed){++regs.stateEpoch;if(address<=0x1008&&address+count>0x1008)++regs.vertexSetupEpoch;}
+            updateMatrixIndices(address,count);
+        }else{
+            auto& current=bindings[o.reg];const auto& value=memoBindings[o.value];
+            if(!same(current,value)){++regs.vertexSetupEpoch;bankLog.dirtySlots|=std::uint16_t(1u<<o.reg);}
+            current=value;
+        }
+    }
+    stats.commands+=memo.commands;++setupMemoCounts.ran;
+    return 1;
+}
+bool CommandProcessor::loadMaterialLight(const u8* src){
+    const unsigned address=half(src+3);
+    if(address<0x60a||address>0x67a||((address-0x60a)&15))return false;
+    const unsigned base=address-10,slot=(base-0x600)/16;
+    auto& light=materialInputs->lights[slot];
+    if(!std::memcmp(src,light.source.data(),light.source.size())){
+        ++materialInputs->lightHits;
+    }else{
+        // J3DGDLoadLight emits position, attenuation, colour and direction.
+        auto header=[&](unsigned off,unsigned size,unsigned start){
+            return src[off]==GX_LOAD_XF_REG&&word(src+off+1)==((size-1)<<16|start);
+        };
+        if(!header(0,3,base+10)||!header(17,6,base+4)||!header(46,1,base+3)||!header(55,3,base+13))return false;
+        auto read=[&](unsigned dest,unsigned off,unsigned n){
+            for(unsigned i=0;i<n;++i)light.values[dest+i]=word(src+off+4*i);
+        };
+        read(7,5,3);read(1,22,6);read(0,51,1);read(10,60,3);
+        std::memcpy(light.source.data(),src,light.source.size());
+    }
+    ++materialInputs->lightRuns;
+    u32* dest=regs.xf.data()+base+3;
+    u32& valid=bankWordsOf(regs)[bank_layout::xfValidAt+base/32];
+    const unsigned shift=(base%32)+3;
+    const u32 prior=valid>>shift;
+    if((prior&0x1fff)==0x1fff&&!std::memcmp(dest,light.values.data(),sizeof(light.values)))return true;
+    if((prior&0x1fff)!=0x1fff){valid|=u32(0x1fff)<<shift;bankLog.grewValid=true;}
+    // Only these thirteen light words change. The state epoch and log still
+    // account for each of the original XF commands in order.
+    auto apply=[&](unsigned first,unsigned n){
+        const u32 mask=((1u<<n)-1)<<first;
+        const bool moved=std::memcmp(dest+first,light.values.data()+first,n*sizeof(u32))!=0;
+        if(moved){
+            std::memcpy(dest+first,light.values.data()+first,n*sizeof(u32));
+            bankLog.store(bank_layout::xfAt+base+3+first,dest+first,n);
+        }
+        if(moved||(prior&mask)!=mask)++regs.stateEpoch;
+    };
+    apply(7,3);apply(1,6);apply(0,1);apply(10,3);
+    return true;
+}
+bool CommandProcessor::loadMaterialColors(const u8* src){
+    if(regs.bpMask!=0xffffff)return false;
+    constexpr u8 addresses[]{0xe2,0xe3,0xe3,0xe3,0xe4,0xe5,0xe5,0xe5,0xe6,0xe7,0xe7,0xe7,
+                             0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7};
+    const u32 signedKey=word(src+1)^std::rotl(word(src+41),7);
+    const u32 konstKey=std::rotl(word(src+76),13)^word(src+96);
+    const bool split=features::ordonStage==features::OrdonStage::village&&features::on(features::Id::ordon);
+    const auto slot=[](u32 signature){return (signature*2654435761u)>>28;};
+    // Include values from the middle of each group. The endpoints alone
+    // collide for the repeated material colors in Ordon's room lists.
+    auto& signedColors=materialInputs->colors[slot(split?
+        signedKey^std::rotl(word(src+21),14)^std::rotl(word(src+46),21):signedKey^konstKey)];
+    auto& konstColors=split?materialInputs->colors[slot(word(src+76)^std::rotl(word(src+96),11)^
+        std::rotl(word(src+61),22)^std::rotl(word(src+86),1))]:signedColors;
+    // Compare the complete command bytes, including headers and repetitions.
+    // The two halves of each slot always describe their own decoded values.
+    const bool allHit=!split&&!std::memcmp(src,signedColors.source.data(),100);
+    const bool signedHit=split?!std::memcmp(src,signedColors.source.data(),60):allHit;
+    const bool konstHit=split?!std::memcmp(src+60,konstColors.source.data()+60,40):allHit;
+    auto validGroup=[&](unsigned first,unsigned end){
+        for(unsigned i=first;i<end;++i){
+            const u8* at=src+i*5;
+            if(at[0]!=GX_LOAD_BP_REG||at[1]!=addresses[i]||bool(at[2]&0x80)!=(i>=12))return false;
+            if(i<12&&i%4>=2&&word(at+1)!=word(at-4))return false;
+        }
+        return true;
+    };
+    if((!signedHit&&!validGroup(0,12))||(!konstHit&&!validGroup(12,20)))return false;
+    if(!signedHit){
+        for(unsigned i=0;i<6;++i)signedColors.values[i]=word(src+5*((i/2)*4+i%2)+1)&0xffffff;
+        std::memcpy(signedColors.source.data(),src,60);
+    }
+    if(!konstHit){
+        for(unsigned i=0;i<8;++i)konstColors.values[6+i]=word(src+5*(i+12)+1)&0xffffff;
+        std::memcpy(konstColors.source.data()+60,src+60,40);
+    }
+    if(signedHit&&konstHit)++materialInputs->colorHits;
+    ++materialInputs->colorRuns;
+    const u32 valid=static_cast<u32>(regs.tevColorValid.to_ulong());
+    constexpr u32 latches=0xfffc; // signed E2-E7 followed by konst E0-E7
+    if((valid&latches)!=latches)regs.tevColorValid|=std::bitset<16>(latches);
+    u32& bpBits=bankWordsOf(regs)[bank_layout::bpValidAt+0xe0/32];
+    if((bpBits&255)!=255){bpBits|=255;bankLog.grewValid=true;}
+    auto assign=[&](unsigned bank,unsigned slot,u32 value){
+        if(!(valid&(1u<<(bank*8+slot)))||regs.tevColor[bank][slot]!=value)++regs.stateEpoch;
+        regs.tevColor[bank][slot]=value;
+        auto& raw=regs.bp[0xe0+slot];
+        if(raw!=value){raw=value;bankLog.store(bank_layout::bpAt+0xe0+slot,value);}
+    };
+    for(unsigned i=0;i<6;++i)assign(0,i+2,signedColors.values[i]);
+    for(unsigned i=0;i<8;++i)assign(1,i,konstColors.values[6+i]);
+    return true;
+}
+// paintCalls (perf_features.hpp). A J3D material packet calls two or three
+// register lists (the material's, the shape's differential list, the vertex
+// setup) and each call cost a template lookup, a pass over the list's bytes
+// and the template to prove the template still parses them, then a second
+// pass that reads the values: console, Alpha 24 village, 2.7 ms a picture
+// for 105 calls (list.lookup 0.96, list.run 1.79), most of it memory traffic
+// over the bytes and the template entries. The bytes alone say how they
+// parse: one pass over them makes the same applyBp, applyCp, XF stores,
+// array bindings and NOP counts, in the same order, with the same no-op
+// answers as runTemplateFast. A command no template would take (anything but
+// a register load) hands the rest of the list to execute(), which handles it
+// and what follows exactly as it would inside the whole list (it only ever
+// looks at one command at a time, and the primitive runs it groups start at
+// a primitive). A malformed command is execute()'s too: the same error at the
+// same offset after the same commands before it.
+bool CommandProcessor::runListDirect(std::span<const u8> bytes){
+    const u8* const base=bytes.data();const std::size_t size=bytes.size();
+    std::size_t cursor=0;
+    while(cursor<size){
+        const u8* const at=base+cursor;const std::size_t rest=size-cursor;
+        switch(at[0]){
+        case GX_NOP:{
+            std::size_t n=1;while(n<rest&&at[n]==GX_NOP)++n;
+            cursor+=n;stats.commands+=n;continue;}
+        case GX_CMD_INVL_VC:++regs.vertexCacheEpoch;++cursor;++stats.commands;continue;
+        case GX_LOAD_BP_REG:{
+            if(rest<5||at[1]==0x52)break;
+            if(materialInputs&&at[1]==0xe2&&rest>=100&&loadMaterialColors(at)){
+                cursor+=100;stats.commands+=20;continue;
+            }
+            const u32 reg=at[1],value=(u32(at[2])<<16)|(u32(at[3])<<8)|at[4];
+            if(regs.bpMask==0xffffff&&plainBpTable[reg]){
+                if(regs.bp[reg]!=value||!regs.bpValid[reg])applyPlainBpChange(reg,value);
+            }else applyBp(u8(reg),value);
+            cursor+=5;++stats.commands;continue;}
+        case GX_LOAD_CP_REG:{
+            if(rest<6||!cpLoadable(at[1]))break;
+            const u32 reg=at[1],value=word(at+2);
+            if(!(regs.cp[reg]==value&&regs.cpValid[reg]&&reg!=0x30&&reg!=0x40&&reg!=0x50))(void)applyCp(u8(reg),value,cursor);
+            cursor+=6;++stats.commands;continue;}
+        case GX_LOAD_XF_REG:{
+            if(rest<5)break;
+            const u32 count=u32(half(at+1))+1,address=half(at+3);
+            if(address>=0x1058||count>0x1058-address||rest<5+std::size_t(count)*4)break;
+            if(materialInputs&&count==3&&rest>=72&&loadMaterialLight(at)){
+                cursor+=72;stats.commands+=4;continue;
+            }
+            const u8* const values=at+5;
+            u32 i=0;
+            while(i<count&&regs.xfValid[address+i]&&regs.xf[address+i]==word(values+i*4))++i;
+            if(i<count){
+                bool changed=false,moved=false;
+                for(i=0;i<count;++i){
+                    const u32 a=address+i,value=word(values+i*4);
+                    if(!regs.xfValid[a]||regs.xf[a]!=value){
+                        if(epochWord(a))changed=true;
+                        if(!regs.xfValid[a])bankLog.grewValid=true;
+                        if(regs.xf[a]!=value)moved=true;
+                    }
+                    hashXf(regs,a,regs.xf[a],value);regs.xf[a]=value;regs.xfValid.set(a);
+                }
+                if(moved)bankLog.store(bank_layout::xfAt+address,regs.xf.data()+address,count);
+                if(changed){++regs.stateEpoch;if(address<=0x1008&&address+count>0x1008)++regs.vertexSetupEpoch;}
+            }
+            updateMatrixIndices(address,count);
+            cursor+=5+std::size_t(count)*4;++stats.commands;continue;}
+        case GX_AURORA:{
+            if(rest<16)break;
+            const u16 sub=half(at+1);
+            if(sub<GX_AURORA_LOAD_ARRAYBASE||sub>=GX_AURORA_LOAD_ARRAYBASE+16||at[15]>1)break;
+            if(!applyBinding(sub-GX_AURORA_LOAD_ARRAYBASE,(std::uint64_t(word(at+3))<<32)|word(at+7),word(at+11),at[15]!=0,cursor))return false;
+            cursor+=16;++stats.commands;continue;}
+        default:break;
+        }
+        // Not a register load this pass takes: the interpreter from here.
+        ++paintDirectTails;
+        const bool ran=execute(bytes.subspan(cursor));
+        if(!ran&&failure!=CommandError::none&&failure!=CommandError::reentrant)failureOffset+=cursor;
+        return ran;
+    }
+    return true;
+}
+bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast,bool direct) {
+    if(!direct)return executeList(bytes,fast);
+    noteForeignCommand(*this,MaterialMemoRefusal::list);
+    // executeList's own conditions for a template run (the rest goes to the
+    // interpreter as there).
+    if(!compiledEnabled||bytes.size()<16||bytes.size()>65536||active||failure!=CommandError::none||regs.bpMask!=0xffffff)
+        return execute(bytes);
+    ++paintDirectRuns;
+    if(compiledVerify){
+        // Run it, keep the result, put everything back and run the
+        // interpreter: the interpreter's result stays. The copies are taken
+        // from the heap on the first verified list: the executable's static
+        // size has no room for them (main.cpp: code, data and the 96 MiB of
+        // heaps fill the application region).
+        struct VerifyCopies {CommandRegisters before,walked;std::array<std::uint32_t,4096> words;};
+        static VerifyCopies* copies=new(std::nothrow)VerifyCopies;
+        if(!copies)return runListDirect(bytes);
+        auto& before=copies->before;auto& walked=copies->walked;auto& walkedWords=copies->words;
+        before=regs;const auto savedStats=stats;const auto savedBindings=bindings;const auto savedLog=bankLog;
+        const bool savedAliases=normalAliasesValid;
+        const bool ran=runListDirect(bytes);
+        walked=regs;const auto walkedBindings=bindings;const auto walkedCommands=stats.commands;
+        const auto walkedFailure=failure;const auto walkedOffset=failureOffset;const auto walkedLog=bankLog;
+        // The words the walk logged (the interpreter writes the same buffer).
+        const std::uint32_t logged=walkedLog.used>savedLog.used&&!walkedLog.lost?walkedLog.used-savedLog.used:0;
+        const bool comparable=logged<=walkedWords.size();
+        if(logged&&comparable)std::memcpy(walkedWords.data(),walkedLog.words+savedLog.used,logged*4);
+        regs=before;stats=savedStats;bindings=savedBindings;bankLog=savedLog;normalAliasesValid=savedAliases;clearFailure();
+        const bool okay=execute(bytes);
+        bool sameBindings=true; // field by field: a Binding has padding bytes
+        for(unsigned slot=0;slot<bindings.size();++slot){
+            const auto& a=walkedBindings[slot];const auto& b=bindings[slot];
+            sameBindings&=a.handle==b.handle&&a.offset==b.offset&&a.size==b.size&&a.little==b.little&&a.liveAddress==b.liveAddress;
+        }
+        const bool sameLog=walkedLog.used==bankLog.used&&walkedLog.lost==bankLog.lost&&walkedLog.grewValid==bankLog.grewValid&&
+            (!logged||!comparable||!std::memcmp(walkedWords.data(),bankLog.words+savedLog.used,logged*4));
+        if(ran!=okay||std::memcmp(&walked,&regs,sizeof(regs))||!sameBindings||walkedCommands!=stats.commands||
+           walkedFailure!=failure||(!okay&&walkedOffset!=failureOffset)||!sameLog)++paintDirectMismatches;
+        return okay;
+    }
+    dusk::native::GxProfileScope profile(dusk::native::GxProfilePart::stream);
+    static const auto runIndex=dusk::native::registerGxNamedProfile("list.run");dusk::native::GxNamedProfileScope runScope(runIndex);
+    return runListDirect(bytes);
 }
 bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast) {
     noteForeignCommand(*this,MaterialMemoRefusal::list);
@@ -1565,13 +2223,14 @@ void mixWord(MaterialMemoSum& sum,u32 w){sum.a=(sum.a^w)*16777619u;sum.b=((sum.b
 // through the BP mask and read nothing, so the state they overwrite (the
 // previous pane's colours and stages) need not match: a recorded masked
 // write merges with the current bank exactly as the setter's write does.
-void mixMaterialFootprint(const CommandRegisters& r,MaterialMemoSum& sum,unsigned texGens){
+void mixMaterialFootprint(const CommandRegisters& r,MaterialMemoSum& sum,unsigned texGens,bool coloursApart){
     u32 bits=0;unsigned count=0;
     auto valid=[&](bool v){bits=(bits<<1)|u32(v);if(++count==32){mixWord(sum,bits);bits=0;count=0;}};
     auto bp=[&](unsigned reg){mixWord(sum,r.bp[reg]);valid(r.bpValid[reg]);};
     auto xf=[&](unsigned at){mixWord(sum,r.xf[at]);valid(r.xfValid[at]);};
     bp(0);bp(0x41);
-    for(const unsigned at:{0x1009u,0x100cu,0x100du,0x100eu,0x100fu,0x1010u,0x1011u,0x103fu})xf(at);
+    if(coloursApart)for(const unsigned at:{0x1009u,0x100eu,0x100fu,0x1010u,0x1011u,0x103fu})xf(at);
+    else for(const unsigned at:{0x1009u,0x100cu,0x100du,0x100eu,0x100fu,0x1010u,0x1011u,0x103fu})xf(at);
     for(unsigned i=0;i<texGens;++i){xf(0x1040+i);xf(0x1050+i);}
     for(unsigned slot=0;slot<2&&texGens>slot*4;++slot){
         mixWord(sum,r.matrixIndex[slot]);valid(r.matrixIndexValid[slot]);
@@ -1669,7 +2328,7 @@ void materialMemoSource(const CommandRegisters& r,const void* object,std::size_t
     if(!object||!matrix||!size||size>0xffff){refuseRecording(MaterialMemoRefusal::matrix);return;}
     recorder.pendingObject=object;recorder.pendingSize=size;recorder.pendingMatrix=matrix;
 }
-MaterialMemoTicket materialMemoLookup(const CommandRegisters& r,const void* material,MaterialMemoSum sum,unsigned tevStages,unsigned texGens){
+MaterialMemoTicket materialMemoLookup(const CommandRegisters& r,const void* material,MaterialMemoSum sum,unsigned tevStages,unsigned texGens,bool coloursApart){
     ++materialStats.calls;
     MaterialMemoTicket ticket{};
     // A pending BP mask from outside is runtime state the recorded writes
@@ -1683,7 +2342,7 @@ MaterialMemoTicket materialMemoLookup(const CommandRegisters& r,const void* mate
         clearMaterialVariants();materialProcessor=nullptr;
     }
     const std::uint32_t materialA=sum.a;
-    mixMaterialFootprint(r,sum,texGens);
+    mixMaterialFootprint(r,sum,texGens,coloursApart);
     auto& store=*materialStore;
     const unsigned home=materialHome(material);
     MaterialSlot* slot=nullptr;MaterialSlot* empty=nullptr;

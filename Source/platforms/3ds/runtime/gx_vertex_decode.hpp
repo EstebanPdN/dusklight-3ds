@@ -22,6 +22,7 @@ struct RasterColorPlan;
 struct RigidVertexPlan;
 struct CommandRegisters;
 class CompactVertexCache;
+enum class CompactMTStorage { resident, residentWarp, arena };
 struct VertexDecodePlan {
     unsigned packedStride() const { return stride; }
     // Diagnostics: the layout as " attribute:descriptor:type:components" items.
@@ -35,13 +36,15 @@ struct VertexDecodePlan {
         return used;
     }
 private:
+    friend class RetainedIndirectMesh;
     friend bool planVertexDecode(const aurora::gx::dl::VtxLayout&, std::span<const GXVtxAttrFmtList>,
                                  VertexDecodePlan&, VertexDecodeError*);
     friend bool decodeVertex(const VertexDecodePlan&, std::span<const u8>, const VertexArrays&,
                              DecodedVertex&, VertexDecodeError*);
+    friend bool proveConstantVertexAlpha(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,unsigned,float&);
     friend bool decodeRigidBatch(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,std::span<GpuVertex>,const RasterColorPlan&,const std::array<float,2>&,std::span<const std::int8_t>);
     friend bool decodeCompactRigidBatch(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,std::span<GpuVertex>,const std::array<float,2>&,RigidVertexPlan&,CompactVertexCache*);
-    friend bool decodeCompactRigidBatchMT(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,std::span<GpuVertex>,RigidVertexPlan&);
+    friend bool decodeCompactRigidBatchMT(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,std::span<GpuVertex>,RigidVertexPlan&,CompactMTStorage);
     friend bool decodePositionTransformBatch(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,std::span<GpuVertex>,const CommandRegisters&,const std::array<float,16>&);
     struct Attribute {
         u8 attribute=0, offset=0, packedSize=0, type=0, scalarSize=0, components=0;
@@ -63,6 +66,9 @@ bool planVertexDecode(const aurora::gx::dl::VtxLayout& layout,
 bool decodeVertex(const VertexDecodePlan& plan, std::span<const u8> packed,
                   const VertexArrays& arrays, DecodedVertex& output,
                   VertexDecodeError* error=nullptr);
+// Prove the primary vertex alpha is constant, using CLR0, then CLR1, then
+// white. All referenced extents and float attributes are still validated.
+bool proveConstantVertexAlpha(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,unsigned count,float& alpha);
 // Native F32/S16/S8 indexed rigid records directly into the shared GPU stream.
 // No cache or retained pointers; all referenced source extents are checked.
 // False means unsupported/invalid input; caller rewrites through the general
@@ -77,9 +83,10 @@ bool decodeCompactRigidBatch(const VertexDecodePlan&,std::span<const u8>,const V
                              std::span<GpuVertex>,const std::array<float,2>&,RigidVertexPlan&,CompactVertexCache* cache=nullptr);
 // Native multi-texture variant: 32-byte CompactRigidVertexMT records with TEX0
 // and TEX1, for plans from planRigidMultiVertex. Folds the fixed-point texture
-// fractions into the plan's texgen rows. Static J3D draws use the resident cache.
+// fractions into the plan's texgen rows. With arena storage a static cache
+// hit is copied into the caller's reservation for further editing.
 bool decodeCompactRigidBatchMT(const VertexDecodePlan&,std::span<const u8>,const VertexArrays&,
-                               std::span<GpuVertex>,RigidVertexPlan&);
+                               std::span<GpuVertex>,RigidVertexPlan&,CompactMTStorage storage=CompactMTStorage::resident);
 // Shared compact-uniform tail (decoders and native shape replay).
 bool finishCompactRigidUniforms(RigidVertexPlan&,const std::array<float,2>& textureScale);
 // Exact position-only CPU path for draws consuming no raster/texture/fog.

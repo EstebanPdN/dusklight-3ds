@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 namespace dusk::native::gx {
+struct Texture; // gx_state.hpp
 // Return false if no command stream is selected. Otherwise validate and update
 // the same register bank used by J3D lists, or fail explicitly through OSPanic.
 bool commandProjection(const float* matrix,unsigned type);
@@ -20,6 +21,9 @@ bool commandLineWidth(std::uint8_t width,unsigned offsets);
 // bytes before changing object/map lifetimes; this does not emulate BP pointers.
 void finishCommandBoundary(const char* call);
 void commandTextureBinding(unsigned unit);
+// The same, with textureBinding(unit) already asked by the caller (`bound`
+// its answer, `texture` the binding): nothing between the two changes it.
+void commandTextureBinding(unsigned unit,const Texture& texture,bool bound);
 // Game policy (see CommandDrawContext::skipUnsupportedDraws): a texture object
 // whose image this port never retained leaves its unit without an image, so
 // the draws that sample it are left out and counted instead of ending the game.

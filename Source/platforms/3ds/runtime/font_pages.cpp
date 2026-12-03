@@ -5,11 +5,12 @@
 #include "texture_gx.hpp"
 #include <dolphin/os.h>
 #include <array>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 namespace dusk::native {
 namespace {
-struct Page {const void* image{};std::uint8_t* bti{};std::size_t bytes{};gx::TextureHandle handle{};unsigned references{};};
+struct Page {const void* image{};std::uint8_t* bti{};std::size_t bytes{};gx::TextureHandle handle{};unsigned references{};const void* atlasSource{};};
 struct Borrower {const void* font{};Page* page{};};
 std::array<Page,64> pages{};
 std::array<Borrower,128> borrowers{};
@@ -56,6 +57,83 @@ bool registerFontPage(const void* font,std::span<const std::uint8_t> gly1,unsign
     }
     if(!gx::aliasTextureImage(handle,image)){gx::unregisterTexture(handle);std::free(bti);return false;}
     *slot={image,bti,size+32,handle,1};*borrower={font,slot};used+=size+32;return true;
+}
+namespace {
+unsigned i4Offset(unsigned width, unsigned x, unsigned y) {
+    return ((y / 8) * (width / 8) + x / 8) * 32 + (y % 8) * 4 + (x % 8) / 2;
+}
+
+void packFontPage(std::uint8_t* atlas, const std::uint8_t* page, unsigned slot) {
+    const unsigned ox = FontAtlas::pageX(slot), oy = FontAtlas::pageY(slot);
+    constexpr int side = FontAtlas::pageSize, guard = FontAtlas::gutter;
+    for (int y = -guard; y < side + guard; ++y) {
+        const unsigned sy = std::clamp(y, 0, side - 1);
+        for (int x = -guard; x < side + guard; x += 8) {
+            auto* dst = atlas + i4Offset(FontAtlas::size, ox + x, oy + y);
+            if (x >= 0 && x < side) {
+                std::memcpy(dst, page + i4Offset(side, x, sy), 4);
+            } else {
+                const auto edge = page[i4Offset(side, x < 0 ? 0 : side - 1, sy)];
+                std::memset(dst, (x < 0 ? edge >> 4 : edge & 15) * 17, 4);
+            }
+        }
+    }
+}
+}
+
+void* registerFontAtlas(const void* font, std::span<const std::uint8_t> gly1) {
+    constexpr unsigned pageBytes = FontAtlas::pageSize * FontAtlas::pageSize / 2;
+    constexpr unsigned bytes = 32 + FontAtlas::size * FontAtlas::size / 2;
+    const auto* header = gly1.data();
+    if (!font || gly1.size() != 32 + 9 * pageBytes ||
+        word(header) != 0x474c5931 || word(header + 4) != gly1.size() ||
+        word(header + 16) != pageBytes || half(header + 20) != 0 ||
+        half(header + 26) != FontAtlas::pageSize || half(header + 28) != FontAtlas::pageSize)
+        return nullptr;
+
+    const unsigned cellWidth = half(header + 12), cellHeight = half(header + 14);
+    const unsigned columns = half(header + 22), rows = half(header + 24);
+    if (!cellWidth || !cellHeight || !columns || !rows ||
+        columns * cellWidth > FontAtlas::pageSize || rows * cellHeight > FontAtlas::pageSize)
+        return nullptr;
+
+    Borrower* available = nullptr;
+    for (auto& entry : borrowers) {
+        if (entry.font == font && entry.page->atlasSource == header) return entry.page->bti + 32;
+        if (!available && !entry.font) available = &entry;
+    }
+    if (!available || !owner()) return nullptr;
+    Page* slot = nullptr;
+    for (auto& page : pages) {
+        if (page.atlasSource == header) {
+            *available = {font, &page};
+            ++page.references;
+            return page.bti + 32;
+        }
+        if (!slot && !page.image) slot = &page;
+    }
+    if (!slot || bytes > budget - used) return nullptr;
+    auto* bti = static_cast<std::uint8_t*>(std::calloc(1, bytes));
+    if (!bti) return nullptr;
+    bti[2] = bti[4] = FontAtlas::size >> 8;
+    bti[20] = bti[21] = bti[24] = 1;
+    bti[31] = 32;
+    for (unsigned i = 0; i < 9; ++i)
+        packFontPage(bti + 32, header + 32 + i * pageBytes, i);
+    gx::TextureHandle handle{};
+    if (!gx::registerTexture({bti, bytes}, handle, true)) {
+        std::free(bti);
+        return nullptr;
+    }
+    if (!gx::aliasTextureImage(handle, bti + 32)) {
+        gx::unregisterTexture(handle);
+        std::free(bti);
+        return nullptr;
+    }
+    *slot = {bti + 32, bti, bytes, handle, 1, header};
+    *available = {font, slot};
+    used += bytes;
+    return bti + 32;
 }
 bool releaseFontPages(const void* font){
     bool found=false;for(const auto& borrower:borrowers)found|=borrower.font==font;

@@ -1,3 +1,5 @@
+#include "runtime/gx_foliage_lod.hpp"
+#include "runtime/gx_resident_cull.hpp"
 #include "gx_pica.hpp"
 #include "gx_geometry_pica.hpp"
 #include "runtime/gpu_sync.hpp"
@@ -27,6 +29,14 @@ extern "C" {
 #include <c3d/buffers.h>
 #include <c3d/base.h>
 }
+#ifdef __3DS__
+#include "runtime/tape_context.hpp"
+#include "runtime/retained_draw.hpp"
+#include "runtime/guarded_draw_ctru.hpp"
+#include "runtime/pica_indexed_packet.hpp"
+extern "C" void C3Di_UpdateContext();
+extern "C" void __real_C3D_DrawElements(GPU_Primitive_t,int,int,const void*);
+#endif
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -119,6 +129,16 @@ bool setVertexBuffer(const void* vertices,std::size_t stride){
 // Persistent linear index pool for native shape records; reset only at a
 // frame boundary (queued GPU work may still read it).
 std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
+struct ResidentIndexList {std::uint32_t hash{},offset{},count{};};
+std::array<ResidentIndexList,1024> residentIndexLists;
+unsigned residentIndexReuses{},residentIndexBytesSaved{};
+void resetResidentIndices(){
+    residentIndexLists.fill({});
+    residentIndexReuses=residentIndexBytesSaved=0;
+    indexPoolUsed=0;
+    indexPoolResetPending=false;
+    ++indexPoolEpoch;
+}
 // 1 MiB since Alpha 12 (512 KiB before). A full arena mid-picture waits for
 // the whole GPU queue before reuse: console Alpha 11, F_SP104 r1, 6 waits per
 // 300 pictures at about 27 ms each. The lowest linear free in that run was
@@ -293,6 +313,9 @@ void destroyGxGeometry(){
     tapeMemory=nullptr;tapeArena={};active=&arena;
     if(screenMemory)linearFree(screenMemory);
     screenMemory=nullptr;screenArena={};screenBase=0;
+    if(indexPool)linearFree(indexPool);
+    indexPool=nullptr;indexPoolCapacity=0;
+    resetResidentIndices();
     attributeContext=nullptr;bufferContext=nullptr;resendAttributes=resendBuffers=true;
 }
 // Changes whenever the arena starts again from its beginning (new frame or a
@@ -319,9 +342,10 @@ bool beginGxGeometryFrame(){
     clipStats={};
     if(indexPoolResetPending){
         static unsigned lines; // diagnostics, at most 160 lines
-        if(lines<160){++lines;OSReport("Native resident indices cleared reason=%s bytes-before=%u/%u\n",stageClear?"stage":"full",
-            unsigned(indexPoolUsed*sizeof(std::uint16_t)),unsigned(indexPoolCapacity*sizeof(std::uint16_t)));}
-        indexPoolUsed=0;indexPoolResetPending=false;++indexPoolEpoch;
+        if(lines<160){++lines;OSReport("Native resident indices cleared reason=%s bytes-before=%u/%u reused=%u saved=%u\n",stageClear?"stage":"full",
+            unsigned(indexPoolUsed*sizeof(std::uint16_t)),unsigned(indexPoolCapacity*sizeof(std::uint16_t)),
+            residentIndexReuses,residentIndexBytesSaved);}
+        resetResidentIndices();
     }
     dropPendingCapture(); // an unconsumed deferred capture is never read back
     flushedBytes=0;return true;
@@ -456,6 +480,8 @@ bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes){
     return okay;
 }
 void recycleGxScreenGeometry(){if(active!=&screenArena){screenBase=0;screenArena={};}}
+const void* gxScreenGeometryMemory(std::size_t& bytes){bytes=screenBudget;return screenMemory;}
+const void* gxTapeGeometryMemory(std::size_t& bytes){bytes=tapeMemory?tapeBudget:0;return tapeMemory;}
 std::size_t gxScreenGeometryUsed(){return screenBase;}
 std::size_t gxScreenGeometryCapacity(){return screenBudget;}
 bool reserveGxGeometry(std::size_t vertices,std::size_t indices,gx::GpuGeometryBatch& out){
@@ -724,7 +750,7 @@ bool submitGxTriangleAlphaInterval(const gx::GpuGeometryBatch& batch,bool (*befo
     return true;
 }
 static bool submitCompact(const gx::GpuGeometryBatch& batch,const void* resident,bool multiTexture,bool wide,
-                          const gx::RigidVertexPlan* fog,unsigned& indexCount){
+                          const gx::RigidVertexPlan* fog,unsigned& indexCount,std::span<const std::uint16_t> selected={}){
     // Resident static vertices were validated when decoded and stored. Wide
     // records (a third texture coordinate) belong to the multi-texture
     // program and are never resident.
@@ -734,35 +760,148 @@ static bool submitCompact(const gx::GpuGeometryBatch& batch,const void* resident
     if(!setVertexBuffer(resident?resident:batch.vertices.data(),wide?sizeof(gx::CompactRigidVertexMTWide):
         multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))
         return reject(multiTexture?"GX multi-texture rigid address invalid":"GX compact rigid address invalid");
-    indexCount=batch.indices.size();
+    const std::span<const std::uint16_t> indices=selected.empty()?batch.indices:selected;
+    indexCount=indices.size();
     // A retained recording can run under a later camera. Its index list must stay complete.
     if(fog && active==&arena && resident && multiTexture && !wide && fog->matrices==1)
         indexCount=fogVisibility.select(fog->staticVertices,batch.indices,fog->uniforms);
-    if(indexCount)C3D_DrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,batch.indices.data());
+    if(indexCount)C3D_DrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,indices.data());
     return active->commit(batch);
 }
-bool submitGxCompactRigidGeometry(const gx::GpuGeometryBatch& batch,const void* resident,bool multiTexture,bool wide){
+bool submitGxCompactRigidGeometry(const gx::GpuGeometryBatch& batch,const void* resident,bool multiTexture,bool wide,
+                                  std::span<const std::uint16_t> selected){
     unsigned count;
-    return submitCompact(batch,resident,multiTexture,wide,nullptr,count);
+    return submitCompact(batch,resident,multiTexture,wide,nullptr,count,selected);
 }
 bool submitGxCompactFogGeometry(const gx::GpuGeometryBatch& batch,const gx::RigidVertexPlan& rigid,unsigned& indexCount){
     return submitCompact(batch,rigid.staticVertices,rigid.multiTexture,rigid.wideRecord,&rigid,indexCount);
 }
 // Second pass over the batch just submitted: same buffers, attributes and
 // indices (the caller changed raster/material/uniform state only).
-void redrawGxGeometry(const gx::GpuGeometryBatch& batch){
-    C3D_DrawElements(GPU_TRIANGLES,batch.indices.size(),C3D_UNSIGNED_SHORT,batch.indices.data());
+void redrawGxGeometry(std::span<const std::uint16_t> indices){
+    C3D_DrawElements(GPU_TRIANGLES,indices.size(),C3D_UNSIGNED_SHORT,indices.data());
 }
+#ifdef __3DS__
+namespace {
+// Citro3D 1.7.1 drawElements.c, after C3Di_UpdateContext. The only two
+// operands that depend on the shape are filled from this particular draw,
+// after culling and LOD selected its index buffer. No addresses are retained.
+static_assert(GPU_GEOMETRY_PRIM == 0x300 && GPUREG_PRIMITIVE_CONFIG == pica_indexed::primitive &&
+              GPUREG_DRAWELEMENTS == pica_indexed::drawElements);
+constexpr auto& triangleDraw = pica_indexed::words;
+void emitRetainedTriangles(GPU_Primitive_t primitive,int count,int type,const void* indices){
+    static bool qualified=false,refused=false;
+    const u32 pa=osConvertVirtToPhys(indices);
+    if(refused||!bufferContext||pa<bufferContext->base_paddr||!tapeContextUsable()){
+        __real_C3D_DrawElements(primitive,count,type,indices);
+        return;
+    }
+    const u32 index=(pa-bufferContext->base_paddr)|0x80000000u;
+    C3Di_UpdateContext();
+    u32* target=gpuCmdBuf;
+    const u32 start=gpuCmdBufOffset;
+    if(!qualified||retainedDraw::verify){
+        // The library issues the real draw. Compare inside the guard, before
+        // it can rewrite a learned trigger or submit the span as a canary.
+        __real_C3D_DrawElements(primitive,count,type,indices);
+        if(target!=gpuCmdBuf||gpuCmdBufOffset<start||gpuCmdBufOffset-start!=std::size(triangleDraw)){
+            refused=true;++retainedDraw::different;
+            OSReport("Native retained indexed span changed; continuing with Citro3D\n");
+            return;
+        }
+        u32 expected[std::size(triangleDraw)];
+        std::memcpy(expected,triangleDraw,sizeof(expected));
+        expected[4]=index;expected[6]=u32(count);
+        if(std::memcmp(expected,target+start,sizeof(expected))){
+            refused=true;++retainedDraw::different;
+            OSReport("Native retained draw: SDK words differ; using Citro3D for this session\n");
+        }else{qualified=true;++retainedDraw::compared;}
+        return;
+    }
+    if(start>gpuCmdBufSize||gpuCmdBufSize-start<std::size(triangleDraw)){
+        __real_C3D_DrawElements(primitive,count,type,indices);
+        return;
+    }
+    std::memcpy(target+start,triangleDraw,sizeof(triangleDraw));
+    target[start+4]=index;target[start+6]=u32(count);
+    GPUCMD_SetBufferOffset(start+std::size(triangleDraw));
+    __C3D_Context.flags|=BIT(1); // C3DiF_DrawUsed, as in C3D_DrawElements
+    ++retainedDraw::issued;
+}
+}
+#endif
 // Native engine: draw persistent resident vertices/indices (no frame arena).
-bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture){
+bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained){
     if(!vertices||!indices||!indexCount||indexCount%3)return reject("GX resident rigid draw invalid");
     if(!setVertexLayout(1))return reject("GX attribute state unavailable");
     if(!setVertexBuffer(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))
         return reject("GX resident rigid address invalid");
+#ifdef __3DS__
+    if(retained){guardedDrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,indices,emitRetainedTriangles);return true;}
+#else
+    (void)retained;
+#endif
     C3D_DrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,indices);
     return true;
 }
-std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count){
+const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs){
+    if(active!=&arena||runs.size>gx::resident_cull::maxRuns)return nullptr;
+    const auto ranges=std::span(runs.ranges,runs.size);
+    std::size_t end=0,count=0;
+    for(const auto& run:ranges){
+        if(run.first<end||run.first>source.size()||run.count>source.size()-run.first)return nullptr;
+        end=run.first+run.count;
+        count+=run.count;
+    }
+    gx::GpuGeometryBatch batch;
+    if(count!=runs.indices||!arena.reserve(3,count,batch))return nullptr;
+    auto out=batch.indices.begin();
+    for(const auto& run:ranges)out=std::copy_n(source.begin()+run.first,run.count,out);
+    if(arena.commit(batch))return batch.indices.data();
+    arena.cancel(batch);
+    return nullptr;
+}
+// Frame-owned morph output, exactly one draw with the original raster state
+// and triangle order. At both endpoints the GPU keeps the resident vertices.
+bool stageFoliageGeometry(const void*& sceneVertices,const std::uint16_t*& sceneIndices,unsigned& sceneCount,
+                          unsigned vertices,const std::uint16_t* full,const gx::resident_cull::Runs& visible,
+                          std::span<const std::uint16_t> recipe,const gx::resident_cull::Uniform* rows) {
+    namespace lod=gx::foliage_lod;
+    static float scales[1024]; // drawing thread; measured assets fit, bigger recipes draw whole
+    if(active!=&arena || recipe.size()/3>std::size(scales) || !visible.indices) return false;
+    unsigned saved=0;
+    bool mixed=false;
+    lod::walk(visible,recipe,[&](unsigned first,unsigned end,int span) {
+        if(span<0) return;
+        const float s=lod::scale(rows,lod::position(sceneVertices,recipe[3*span+2]));
+        scales[span]=s;
+        if(s==0) saved+=end-first;
+        else mixed |= s<1;
+    });
+    if(!saved && !mixed) return false;
+    const unsigned kept=visible.indices-saved;
+    if(!kept) {sceneCount=0;return true;}
+    gx::GpuGeometryBatch batch;
+    const unsigned bytes=mixed ? vertices*32 : 0;
+    const unsigned slots=std::max(3u,unsigned((bytes+sizeof(gx::GpuVertex)-1)/sizeof(gx::GpuVertex)));
+    if(!arena.reserve(slots,kept,batch)) return false;
+    auto* dst=static_cast<void*>(batch.vertices.data());
+    if(mixed) std::memcpy(dst,sceneVertices,bytes);
+    auto out=batch.indices.begin();
+    lod::walk(visible,recipe,[&](unsigned first,unsigned end,int span) {
+        const float s=span<0 ? 1.f : scales[span];
+        if(s==0) return;
+        out=std::copy(full+first,full+end,out);
+        if(s<1) lod::shrink(dst,sceneVertices,{full+first,end-first},lod::position(sceneVertices,recipe[3*span+2]),s);
+    });
+    if(!arena.commit(batch)) {arena.cancel(batch);return false;}
+    if(mixed) sceneVertices=dst;
+    sceneIndices=batch.indices.data();
+    sceneCount=kept;
+    return true;
+}
+const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count){
+    if(!count)return nullptr;
     if(!indexPool){
         // 1 MiB: with 256 KiB the pool filled up to five times per zone in
         // Azahar (D_MN11 r6), and each full reset retires every record using
@@ -776,10 +915,30 @@ std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned coun
         if(!indexPool){indexPoolCapacity=0;unavailable=true;return nullptr;}
         OSReport("Native resident index pool: %u KiB\n",unsigned(indexPoolCapacity*sizeof(std::uint16_t)/1024));
     }
-    const std::size_t aligned=(count+7)&~std::size_t(7);
+    const std::size_t aligned=(std::size_t(count)+7)&~std::size_t(7);
+    ResidentIndexList* freeSlot=nullptr;
+    std::uint32_t hash=count;
+    if(aligned<=indexPoolCapacity){
+        // Material records can be evicted before their index lists. A sparse
+        // fingerprint only selects candidates; compare every index before reuse.
+        const unsigned step=std::max(1u,count/12);
+        for(unsigned i=0;i<count;i+=step)hash=(hash^source[i])*16777619u;
+        const unsigned home=(hash^(hash>>16))&(residentIndexLists.size()-1);
+        for(unsigned probe=0;probe<16;++probe){
+            auto& entry=residentIndexLists[(home+probe)&(residentIndexLists.size()-1)];
+            if(!entry.count){freeSlot=&entry;break;}
+            if(entry.hash==hash&&entry.count==count&&
+               !std::memcmp(indexPool+entry.offset,source,count*sizeof(std::uint16_t))){
+                ++residentIndexReuses;
+                residentIndexBytesSaved+=aligned*sizeof(std::uint16_t);
+                return indexPool+entry.offset;
+            }
+        }
+    }
     if(indexPoolResetPending||aligned>indexPoolCapacity-indexPoolUsed){indexPoolResetPending=true;return nullptr;}
     auto* out=indexPool+indexPoolUsed;std::memcpy(out,source,count*sizeof(std::uint16_t));
-    GSPGPU_FlushDataCache(out,count*sizeof(std::uint16_t));
+    if(R_FAILED(GSPGPU_FlushDataCache(out,count*sizeof(std::uint16_t))))return nullptr;
+    if(freeSlot)*freeSlot={hash,std::uint32_t(indexPoolUsed),count};
     indexPoolUsed+=aligned;return out;
 }
 std::uint32_t residentIndexEpoch(){return indexPoolEpoch;}

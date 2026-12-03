@@ -18,6 +18,7 @@ bool refreshCopyImagePalette(const void* identity);
 // takes it only for an indexed image. SD switch gx-palette-fast-off.txt: always.
 [[gnu::noinline]] bool refreshCopyImagePaletteOwned(const void* identity);
 void setCopyPaletteFastPath(bool on);
+void configureGpuCaptureFromSd();
 std::size_t copyImageBytes();
 // Game-side access to a retained R8 map layer drains the draw queue first.
 bool copyAreaMapBase(unsigned side, gx::TextureHandle previous, std::span<std::uint8_t> destination);

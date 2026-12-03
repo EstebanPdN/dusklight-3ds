@@ -1,4 +1,5 @@
 #include "gx_vertex_decode.hpp"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -151,6 +152,58 @@ bool decodeVertex(const VertexDecodePlan& plan,std::span<const u8> packed,
             }
         }
     }
+    return true;
+}
+
+bool proveConstantVertexAlpha(const VertexDecodePlan& plan,std::span<const u8> packed,
+                             const VertexArrays& arrays,unsigned count,float& alpha){
+    if(!count||!plan.stride||count>packed.size()/plan.stride||plan.count>plan.attributes.size())return false;
+    float constant=1.f;
+    bool colorFound=false;
+    for(unsigned i=0;i<plan.count;++i){
+        const auto& a=plan.attributes[i];
+        if(a.attribute<=GX_VA_TEX7MTXIDX)continue;
+        const bool isColor=a.attribute==GX_VA_CLR0||a.attribute==GX_VA_CLR1;
+        const bool sampleAlpha=isColor&&!colorFound&&(a.type==GX_RGBA4||a.type==GX_RGBA6||a.type==GX_RGBA8);
+        colorFound|=isColor;
+        const bool checkFloat=!isColor&&a.type==GX_F32;
+        const bool indexed=a.descriptor!=GX_DIRECT;
+        if(!indexed&&!sampleAlpha&&!checkFloat)continue;
+        const auto& array=arrays[a.attribute];
+        const bool little=indexed&&array.littleEndian;
+        const unsigned width=a.descriptor==GX_INDEX16?2:1;
+        const unsigned components=a.nbt3?3:a.components;
+        const unsigned elementBytes=components*a.scalarSize;
+        for(unsigned slice=0;slice<(a.nbt3?3u:1u);++slice){
+            const unsigned within=slice*elementBytes;
+            std::size_t maxIndex=width==1?255u:65535u;
+            if(indexed){
+                if(array.bytes.size()<within+elementBytes)return false;
+                if(array.stride)maxIndex=std::min<std::size_t>(maxIndex,(array.bytes.size()-within-elementBytes)/array.stride);
+                // Fixed-point values are finite by construction of the
+                // decode plan. A complete array needs no per-index scan.
+                if(!sampleAlpha&&!checkFloat&&maxIndex==(width==1?255u:65535u))continue;
+            }
+            for(unsigned n=0;n<count;++n){
+                const auto* record=packed.data()+std::size_t(n)*plan.stride+a.offset;
+                const u8* data=record;
+                if(indexed){
+                    const auto index=integer({record+slice*width,width},false);
+                    if(index>maxIndex)return false;
+                    data=array.bytes.data()+std::size_t(index)*array.stride+within;
+                }
+                if(checkFloat)for(unsigned c=0;c<components;++c)
+                    if((integer({data+4*c,4},little)&0x7f800000u)==0x7f800000u)return false;
+                if(sampleAlpha){
+                    float rgba[4];
+                    color({data,elementBytes},a.type,little,rgba);
+                    if(!n)constant=rgba[3];
+                    else if(rgba[3]!=constant)return false;
+                }
+            }
+        }
+    }
+    alpha=constant;
     return true;
 }
 }

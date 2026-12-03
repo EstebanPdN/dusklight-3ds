@@ -7,7 +7,11 @@ using FramebufferHandle=void*;
 FramebufferHandle platformCreateFramebuffer(unsigned pixelWidth,unsigned pixelHeight);
 bool platformBindFramebuffer(FramebufferHandle);
 bool platformClearFramebuffer(FramebufferHandle,std::uint32_t color,std::uint32_t depth);
+void configureFramebufferReadbackFromSd();
 bool platformReadFramebufferColor(FramebufferHandle,std::span<const std::byte>&);
+// Completed tiled RGBA8 read directly from VRAM. The caller consumes it before
+// another draw, clear or capture. Transfer and comparison modes use the copy.
+bool platformReadFramebufferColorView(FramebufferHandle,std::span<const std::byte>&);
 bool platformReadFramebufferDepth(FramebufferHandle,unsigned logicalX,unsigned logicalY,std::uint32_t&);
 bool platformReadFramebufferDepthImage(FramebufferHandle,std::span<const std::byte>&);
 // Depth words read in place (VRAM) for a few samples; no copy. Valid until the next draw.

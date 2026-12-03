@@ -3,6 +3,7 @@
 #include "gx_raster_color.hpp"
 #include "gx_fog.hpp"
 #include "gx_gpu_geometry.hpp"
+#include "perf_features.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -29,7 +30,9 @@ struct VertexWarpPlan {
     bool projected{};
     // The map as the vertex sampler reads it (sampleIndirectImage): one level,
     // or two blended by `blend` (the second weighs `blend`).
-    struct Level {const std::uint8_t* texels{};std::uint32_t bytes{};std::uint16_t width{},height{};bool linear{};};
+    struct Level {const std::uint8_t* texels{};std::uint32_t bytes{};std::uint16_t width{},height{};bool linear{};
+        bool operator==(const Level&) const = default;
+    };
     std::array<Level,2> levels{};
     float blend{};
     std::uint8_t format{},wrapS{},wrapT{};
@@ -42,6 +45,7 @@ struct VertexWarpPlan {
     std::array<std::array<float,3>,2> functional{};
     std::array<float,3> mean{};
     float recordScale{};
+    bool operator==(const VertexWarpPlan&) const = default;
 };
 // Diagnostics: vertices whose warp the pass without floats wrote
 // (VertexWarpSampler::runTurns); the others took a float form.
@@ -50,7 +54,7 @@ inline std::uint64_t vertexWarpIntegerVertices{};
 // copies those warps (gx_rigid_decode.cpp, WarpStore). A/B switch (SD file
 // warp-repeat-off.txt) and what it saved.
 inline bool vertexWarpRepeats{true};
-inline std::uint64_t vertexWarpRepeatDraws{},vertexWarpRepeatVertices{};
+inline std::uint64_t vertexWarpRepeatDraws{},vertexWarpRepeatVertices{},vertexWarpResidentVertices{};
 // Original rigid GX vertices: position/normal matrices, clamped spot lighting,
 // identity TEX0 and linear perspective range fog executed by PICA. The shared
 // 60-byte stream carries raw position.xyz/normal.z and normal.xy in UV1.
@@ -125,10 +129,21 @@ struct RigidVertexPlan {
     // the registers): finishing a plan twice does not fold it twice.
     std::array<float,3> foldedOrigin{};
     bool normalsUnused{}; // unlit: normal matrix rows may be absent (zeroed)
+    // Multi-texture: the combiner reads the lit alpha and no rasterized RGB
+    // (Midna's shadow form). The light loop sums the alpha channel's lights in
+    // x, y and z, which nothing reads, and the program multiplies the material
+    // alpha by that clamped sum (u[17].w < 0), as GX lights an alpha. Until
+    // Alpha 22 such a draw was rigid plan reject 4 (the CPU vertex route).
+    bool litAlpha{};
     // A merged skin draw (runtime/gx_skin_palette.hpp): its palette entries,
     // three rows each at skin::row(k), named by the records' matrix bytes;
     // matrixOffsets are then unused. 0: the slot palette above.
     std::uint8_t skinEntries{};
+    std::uint8_t skinPaletteBase{};
+    // Unit 0 samples the view position through a post matrix whose last
+    // row is exactly (0,0,0,1). The compact decoder
+    // verifies that its GX texture selector equals the position selector.
+    bool viewPositionTexgen{};
     // Fixed-point scales of the decoded compact records (native shape replay).
     float decodedNormalScale{},decodedTex0Scale{1},decodedTex1Scale{1},decodedTex2Scale{1};
     RasterColorPlan color;
@@ -140,6 +155,13 @@ struct RigidVertexPlan {
     unsigned paletteBase() const { return projectionBase()+(projectedTexture?6:0); }
     unsigned uniformCount() const { return compactPalette?std::max(paletteEnd,paletteBase()):paletteBase()+6*(matrices?matrices-1:0); }
 };
+// The factor the decoders fold into the material alpha: the clamped ambient
+// alpha of a lit alpha channel that has no lights (the planner refuses lights
+// there, reject 7), or 1 when the program lights the alpha (litAlpha): its
+// loop starts from the ambient alpha.
+inline float foldedAmbientAlpha(const RigidVertexPlan& p){
+    return (p.color.lit&2)&&!p.litAlpha?std::clamp(p.color.ambient[3],0.f,1.f):1.f;
+}
 // A/B switch (SD file mt-wide-palette-off.txt): off keeps the palette below
 // row 81 whatever the number of texture units, as before 2026-11-14.
 inline bool multiTextureWidePalette{true};
@@ -159,6 +181,7 @@ inline std::uint64_t gxCompactSingleAttributeDecodes{};
 constexpr unsigned multiUnitRow(unsigned unit){return 89-4*unit;}
 inline float& multiRole(RigidVertexPlan& p,unsigned unit){return unit==0?p.uniforms[13][2]:unit==1?p.uniforms[13][3]:p.uniforms[18][3];}
 inline float multiRole(const RigidVertexPlan& p,unsigned unit){return unit==0?p.uniforms[13][2]:unit==1?p.uniforms[13][3]:p.uniforms[18][3];}
+inline constexpr float viewPositionRole=3.f;
 // GX clip-disabled draws: the shader keeps clip z inside [-w,0].
 inline void setMultiDepthClamp(RigidVertexPlan& p){p.uniforms[10][3]=1;}
 // Diagnostics: first failing condition of planRigidMultiVertex (see game_startup).
@@ -172,6 +195,18 @@ inline std::array<std::uint32_t,64> gxCompactDecodeRejects{};
 // Diagnostics: accepted multi-texture plans with a unit generated from the
 // normal (role -1); before 2026-11-16 these were rigid plan reject 15.
 inline std::uint32_t gxRigidNormalTexgenPlans{};
+// Diagnostics: accepted plans that light the alpha (RigidVertexPlan::litAlpha)
+// and the alpha channel of the last lit-alpha draw refused (reject 4 with the
+// switch off, 62 and 63 for a diffuse or attenuation function the program does
+// not have): with the raster pass the drawing side prints beside it
+// (gx_command_draw.cpp reportLitAlpha), the log names the material.
+inline std::uint64_t gxRigidLitAlphaPlans{};
+struct RefusedLitAlpha {
+    std::uint32_t code{},alphaControl{},colorControl{};
+    std::uint8_t mask{},diffuse{},attenuation{},vertex{},ambientVertex{},units{};
+    float ambient{},material{};
+};
+inline RefusedLitAlpha gxRigidLastRefusedLitAlpha{};
 // Diagnostics: the last texgen refused with reject 10, 15 or 16 (XF
 // 0x1040+n and 0x1050+n words), to name the forms still left on the CPU.
 struct RefusedTexgen {std::uint32_t gen{},post{},code{};};
@@ -221,7 +256,7 @@ inline bool multiTextureThirdCoordinate{true};
 inline std::uint64_t gxWideRecordPlans{};
 inline std::uint64_t gxPairedTexgenPlans{},gxPairedTexgenRefusals{};
 // False when a word is missing or not finite, the post matrix normalises or
-// the normal matrix has no inverse.
+// a non-copied texture matrix needs a normal matrix with no usable inverse.
 inline bool pairedTexgenRows(const CommandRegisters& r,unsigned coordinate,unsigned index,std::array<std::array<float,4>,2>& rows){
     if(index>27||index%3||coordinate>7||!r.xfValid[0x1050+coordinate])return false;
     auto word=[&](unsigned at,double& value){
@@ -234,6 +269,16 @@ inline bool pairedTexgenRows(const CommandRegisters& r,unsigned coordinate,unsig
     for(unsigned row=0;row<2;++row)for(unsigned k=0;k<4;++k)if(!word(4*(index+30)+4*row+k,t[row][k]))return false;
     const auto post=r.xf[0x1050+coordinate];const unsigned postRow=post&63;
     if((post&0x100)||(postRow!=61&&(postRow>57||postRow%3)))return false;
+    double n[3][3];
+    for(unsigned row=0;row<3;++row)for(unsigned k=0;k<3;++k)if(!word(0x400+3*index+3*row+k,n[row][k]))return false;
+    // J3D can load the same normal matrix into the texture slot. In that
+    // case the texture reads x and y of the transformed normal directly,
+    // even when an animation makes the normal matrix singular.
+    const bool copied=std::equal(t[0],t[0]+3,n[0]) && std::equal(t[1],t[1]+3,n[1]);
+    if(copied){
+        t[0][0]=1;t[0][1]=t[0][2]=0;
+        t[1][1]=1;t[1][0]=t[1][2]=0;
+    }
     if(postRow!=61){
         // uv = P.(s',t',1,1), as for the texgens with one matrix.
         double composed[2][4];
@@ -245,8 +290,10 @@ inline bool pairedTexgenRows(const CommandRegisters& r,unsigned coordinate,unsig
         }
         for(unsigned row=0;row<2;++row)for(unsigned k=0;k<4;++k)t[row][k]=composed[row][k];
     }
-    double n[3][3];
-    for(unsigned row=0;row<3;++row)for(unsigned k=0;k<3;++k)if(!word(0x400+3*index+3*row+k,n[row][k]))return false;
+    if(copied){
+        for(unsigned row=0;row<2;++row)std::copy_n(t[row],4,rows[row].begin());
+        return true;
+    }
     const double c00=n[1][1]*n[2][2]-n[1][2]*n[2][1],c01=n[1][2]*n[2][0]-n[1][0]*n[2][2],c02=n[1][0]*n[2][1]-n[1][1]*n[2][0];
     const double det=n[0][0]*c00+n[0][1]*c01+n[0][2]*c02;
     if(!(std::abs(det)>1e-12))return false;
@@ -272,25 +319,40 @@ inline bool pairedTexgenHolds(const CommandRegisters& r,unsigned index,const Rig
     }
     return true;
 }
-inline bool addRigidMatrix(const CommandRegisters& r,unsigned index,RigidVertexPlan& p){
+template<bool checkPairedTexgen>
+inline bool placeRigidMatrix(const CommandRegisters& r,unsigned index,RigidVertexPlan& p){
     if(index>27||index%3)return false;
     if(p.matrixOffsets[index/3]>=0)return true;
     if(p.matrices>=10)return false;
-    if(p.pairedUnits&&!pairedTexgenHolds(r,index,p)){++gxPairedTexgenRefusals;return false;}
+    if(checkPairedTexgen&&p.pairedUnits&&!pairedTexgenHolds(r,index,p)){++gxPairedTexgenRefusals;return false;}
     // A paired texgen reads the normal rows whatever the lighting does.
     const bool normalsUnused=p.normalsUnused&&!p.pairedUnits;
     std::array<std::array<float,4>,6> values{};
     for(unsigned row=0;row<3;++row){
-        for(unsigned c=0;c<4;++c){const auto at=4*index+4*row+c;if(!r.xfValid[at])return false;values[row][c]=std::bit_cast<float>(r.xf[at]);}
+        // GX stores IEEE-754 binary32. In magnitude order the finite limit
+        // precedes infinities and NaNs, so each word needs one integer test.
+        constexpr u32 limit=std::bit_cast<u32>(1e8f);
+        for(unsigned c=0;c<4;++c){
+            const auto at=4*index+4*row+c;
+            if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;
+            values[row][c]=std::bit_cast<float>(r.xf[at]);
+        }
         for(unsigned c=0;c<3;++c){const auto at=0x400+3*index+3*row+c;
             if(!r.xfValid[at]){if(normalsUnused){values[3+row][c]=0;continue;}return false;}
+            if((r.xf[at]&0x7fffffffu)>limit)return false;
             values[3+row][c]=std::bit_cast<float>(r.xf[at]);}
     }
-    for(const auto& row:values)for(float value:row)if(!std::isfinite(value)||std::abs(value)>1e8f)return false;
     if(p.compactPalette&&p.matrices){
         // Normal 3x3 == k * position 3x3 (k > 0) gives the same unit normal
         // (not the same normal: a paired texgen keeps its own rows).
         bool shared=normalsUnused;
+        if(p.pairedUnits){
+            // The shader uses dp3 for both lighting and the raw normal fed
+            // to the texgen. Translation in the position rows is ignored.
+            shared=true;
+            for(unsigned row=0;row<3;++row)
+                shared &= std::equal(values[row].begin(),values[row].begin()+3,values[3+row].begin());
+        }
         if(!shared&&!p.pairedUnits){
             float num=0,den=0;
             for(unsigned row=0;row<3;++row)for(unsigned c=0;c<3;++c){num+=values[3+row][c]*values[row][c];den+=values[row][c]*values[row][c];}
@@ -311,6 +373,9 @@ inline bool addRigidMatrix(const CommandRegisters& r,unsigned index,RigidVertexP
     if(base+6>(p.multiTexture?p.paletteLimit():unsigned(p.uniforms.size())))return false;
     for(unsigned row=0;row<6;++row)p.uniforms[base+row]=values[row];
     p.matrixOffsets[index/3]=base;p.normalOffsets[index/3]=std::int8_t(base+3);++p.matrices;return true;
+}
+inline bool addRigidMatrix(const CommandRegisters& r,unsigned index,RigidVertexPlan& p){
+    return placeRigidMatrix<true>(r,index,p);
 }
 // Restart a multi-texture palette in compact form, keeping the first matrix
 // (rows 0..5) that the plan placed.
@@ -426,6 +491,32 @@ inline bool replayTexgenMask(const CommandRegisters& r,std::uint8_t requested,st
     }
     return true;
 }
+inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,bool litAlpha,bool unlit,bool noNormals){
+    const auto& channel=color.channels[litAlpha?1:0];
+    auto& u=p.uniforms;
+    p.lights=0;
+    if(noNormals){
+        if(unlit)u[10]={1,1,1,1};
+        const unsigned n=19+4*p.lights++;
+        u[n]={0,0,0,0};u[n+1]={0,0,0,0};u[n+2]={0,0,0,0};u[n+3]={1,0,0,0};
+    }else for(unsigned i=0;i<8;++i)if(channel.mask&(1u<<i)){
+        const auto& l=color.lights[i];const unsigned n=19+4*p.lights++;
+        auto distance=l.distance;auto cosine=l.cosine;
+        // All-zero distance coefficients: GX divides by zero and the light is
+        // not attenuated (see evaluateRasterColor). With a constant positive
+        // angle term that is exactly a factor of one.
+        if(distance[0]==0&&distance[1]==0&&distance[2]==0&&cosine[0]>0&&cosine[1]==0&&cosine[2]==0){distance={1,0,0};cosine={1,0,0};}
+        if(distance[0]<=0||distance[1]<0||distance[2]<0)return false;
+        for(unsigned c=0;c<3;++c){u[n][c]=l.position[c];u[n+2][c]=l.direction[c];u[n+3][c]=distance[c];}
+        u[n][3]=cosine[0];u[n+2][3]=cosine[1];u[n+3][3]=cosine[2];
+        u[n+1]=litAlpha?std::array{l.color[3],l.color[3],l.color[3],l.color[3]}:l.color;
+        // The multi-texture shader reads only RGB from this light colour.
+        // Mark lights whose angular term is one and whose distance term
+        // depends only on squared distance. Keep the quadratic coefficient.
+        u[n+1][3]=cosine[0]==1&&cosine[1]==0&&cosine[2]==0&&distance[1]==0?-1.f:0.f;
+    }
+    return true;
+}
 // Body of planRigidMultiVertex (below). The clip projection and the mask of
 // projected coordinates come from a VertexTransformPlan, or on the native
 // shape replay from cached results of the same computation. `out` must hold
@@ -445,11 +536,15 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     // Lighting that only feeds an RGB the material never reads (and leaves
     // alpha unlit) is the same as no lighting: any RGB may be output.
     const bool unlit=!color.lit||(!(color.required&1)&&!(color.lit&2));
+    // Lit alpha read alone (RigidVertexPlan::litAlpha): the loop lights the
+    // alpha channel instead of the RGB one. Off, reject 4 as before Alpha 22.
+    const bool litAlpha=!unlit&&!(color.required&1)&&features::on(features::Id::litAlpha);
+    const auto& channel=color.channels[litAlpha?1:0];
     // Lit by ambient only: lighting is on but no light is in the channel mask
     // (dark-world scenery). The light sum is zero, so normals and the diffuse
     // and attenuation functions cannot matter; one zero-colour light keeps the
     // shader loop legal, exactly as for unlit draws.
-    const bool ambientOnly=!unlit&&!color.channels[0].mask;
+    const bool ambientOnly=!unlit&&!channel.mask;
     const bool noNormals=unlit||ambientOnly;
     const unsigned needed=(1u<<GX_VA_POS)|(noNormals?0u:(1u<<GX_VA_NRM));
     if(textureUnits>3)return reject(0);
@@ -457,12 +552,19 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     if(!noNormals&&first.normalCount<1)return reject(3);
     // Unlit draws whose TEV ignores rasterized RGB (effects, billboards) may
     // output any RGB; only lit draws need the channel-0 colour itself.
-    if(!(color.required&1)&&!unlit)return reject(4);
-    if(!unlit&&!(color.lit&1))return reject(5);
+    auto refuseLitAlpha=[&](unsigned code){
+        gxRigidLastRefusedLitAlpha={code,r.xfValid[0x1010]?r.xf[0x1010]:~0u,r.xfValid[0x100e]?r.xf[0x100e]:~0u,
+            color.channels[1].mask,color.channels[1].diffuse,color.channels[1].attenuation,color.vertex,color.ambientVertex,
+            std::uint8_t(textureUnits),color.ambient[3],color.material[3]};
+        return reject(code);
+    };
+    if(!(color.required&1)&&!unlit&&!litAlpha)return refuseLitAlpha(4);
+    if(!unlit&&!litAlpha&&!(color.lit&1))return reject(5);
     if(!unlit&&(color.ambientVertex&2))return reject(6);
-    if(color.channels[1].mask)return reject(7);
-    if(!noNormals&&color.channels[0].diffuse!=2)return reject(8);
-    if(!noNormals&&color.channels[0].attenuation!=1)return reject(9);
+    if(color.channels[1].mask&&!litAlpha)return reject(7);
+    // The program's loop: clamped diffuse, spot attenuation (as for RGB).
+    if(!noNormals&&channel.diffuse!=2)return litAlpha?refuseLitAlpha(62):reject(8);
+    if(!noNormals&&channel.attenuation!=1)return litAlpha?refuseLitAlpha(63):reject(9);
     // One texture projected from the position is planned, on unit 0 (where
     // routeProjectiveTexture puts it); the shader divides it per vertex.
     const bool projected=material.projectiveTexture0;
@@ -475,6 +577,7 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     struct Gen {std::array<std::array<float,4>,2> rows{};std::uint8_t source{};bool paired{};}; // source: 0 and 1 the record's coordinates, 2 normal
     std::array<Gen,3> gens{};
     std::uint8_t pairedUnits=0,pairedSelectors=0;
+    bool viewPositionTexgen=false;
     // Which GX coordinates the texgens read (bit n: TEXn). A record carries
     // two: TEX0 and TEX1 in their places, as always; a material that reads
     // TEX2 or beyond gets its own two in rising order (until Alpha 8 such a
@@ -514,6 +617,25 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
         if(c>7||!r.xfValid[0x1040+c]||!r.xfValid[0x1050+c])return reject(27);
         const auto gen=r.xf[0x1040+c],post=r.xf[0x1050+c];
         const unsigned source=(gen>>7)&31;
+        if(u==0&&projected&&(first.present&1)&&
+           (first.present&(1u<<(GX_VA_TEX0MTXIDX+c)))&&
+           first.matrix[1+c]==first.matrix[0]&&!((gen>>4)&7)&&(gen&2)&&source==0){
+            // The projector's homogeneous divisor is identically one. Its
+            // first matrix already lives in the position palette.
+            const unsigned postRow=post&63;
+            if((post&0x100)||postRow>57||postRow%3)return reject(2);
+            const unsigned at=0x500+4*postRow;
+            for(unsigned k=0;k<12;++k){
+                if(!r.xfValid[at+k])return reject(2);
+                const float value=std::bit_cast<float>(r.xf[at+k]);
+                if(!std::isfinite(value)||std::abs(value)>1e6f)return reject(2);
+                if(k<8)gens[u].rows[k/4][k%4]=value;
+                else if(value!=float(k==11))return reject(2);
+            }
+            viewPositionTexgen=true;
+            pairedSelectors|=std::uint8_t(1u<<c);
+            continue;
+        }
         // A per-vertex texture matrix selector is refused only for a
         // coordinate the material reads; formats often carry unused ones.
         // One kind stays: the 2x4 texgen from the normal whose selector
@@ -620,6 +742,7 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     }
     // One switch in the shader turns every unit of role -1: a draw is paired
     // in all its normal texgens or in none.
+    if(viewPositionTexgen&&pairedUnits)return reject(2);
     if(pairedUnits)for(unsigned u=0;u<textureUnits;++u)if(gens[u].source==2&&!gens[u].paired&&!(u==0&&projected))return reject(2);
     if(!r.xfValid[0x1040]||!r.xfValid[0x1050])return reject(30);
     const unsigned position=first.present&1?first.matrix[0]:r.matrixIndex[0]&63;
@@ -635,18 +758,23 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     }
     struct FailureReset {RigidVertexPlan& plan;bool keep=false;~FailureReset(){if(!keep)plan={};}} reset{out};
     auto& p=out;if(&p.color!=&color)p.color=color;
-    p.indexedMatrices=first.present&1;p.multiTexture=true;p.normalsUnused=noNormals;p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);
+    p.indexedMatrices=first.present&1;p.multiTexture=true;p.normalsUnused=noNormals;p.litAlpha=litAlpha;p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);
     p.pairedUnits=pairedUnits;p.pairedSelectors=pairedSelectors;p.texcoordAttribute=texcoordAttribute;p.wideRecord=wideRecord;
+    p.viewPositionTexgen=viewPositionTexgen;
     for(unsigned unit=0;unit<textureUnits;++unit)if(gens[unit].paired){
         p.pairedCoordinate[unit]=std::uint8_t(material.textures[unit].coordinate);p.pairedRows[unit]=gens[unit].rows;
     }
-    if(!addRigidMatrix(r,position,p))return reject(21);
+    // The comparison rows above came from this very selector. Further
+    // bones, including the first bone of a replay, use addRigidMatrix.
+    if(!placeRigidMatrix<false>(r,position,p))return reject(21);
     auto& u=p.uniforms;
     for(unsigned row=0;row<4;++row)for(unsigned c=0;c<4;++c)u[6+row][c]=projection[row*4+c];
     // Units that need rows: the textures (the fog ramp unit, after them,
     // only needs its role). Their count sets where the palette may end.
     p.multiRowUnits=std::uint8_t(multiTextureWidePalette?textureUnits:3);
     u[10]=color.ambient;u[93]=color.material;
+    // The alpha channel's ambient in the lanes the loop adds its lights to.
+    if(litAlpha)u[10]={color.ambient[3],color.ambient[3],color.ambient[3],0};
     // u[12].w: units of role -1 read the normal after the bone's matrix
     // (finishCompactRigidUniforms writes it again).
     // Castle sewers encodes linear fog with a very large positive A and C
@@ -664,25 +792,12 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
         u[13]={float(-double(logicalWidth)/fog.viewportWidth),float((logicalWidth-2*fog.rangeCenter)/fog.viewportWidth),0,0};
         for(unsigned i=0;i<5;++i)u[14+i]={float(fog.rangeK[2*i]),float(fog.rangeK[2*i+1]),float(fog.rangeK[std::min(2*i+2,9u)]),0};
     }
-    if(noNormals){
-        if(unlit)u[10]={1,1,1,1};
-        const unsigned n=19+4*p.lights++;
-        u[n]={0,0,0,0};u[n+1]={0,0,0,0};u[n+2]={0,0,0,0};u[n+3]={1,0,0,0};
-    }else for(unsigned i=0;i<8;++i)if(color.channels[0].mask&(1u<<i)){
-        const auto& l=color.lights[i];const unsigned n=19+4*p.lights++;
-        auto distance=l.distance;auto cosine=l.cosine;
-        // All-zero distance coefficients: GX divides by zero and the light is
-        // not attenuated (see evaluateRasterColor). With a constant positive
-        // angle term that is exactly a factor of one.
-        if(distance[0]==0&&distance[1]==0&&distance[2]==0&&cosine[0]>0&&cosine[1]==0&&cosine[2]==0){distance={1,0,0};cosine={1,0,0};}
-        if(distance[0]<=0||distance[1]<0||distance[2]<0)return reject(22);
-        for(unsigned c=0;c<3;++c){u[n][c]=l.position[c];u[n+2][c]=l.direction[c];u[n+3][c]=distance[c];}
-        u[n][3]=cosine[0];u[n+2][3]=cosine[1];u[n+3][3]=cosine[2];
-        u[n+1]=l.color;
-    }
+    if(!writeRigidLightRows(p,color,litAlpha,unlit,noNormals))return reject(22);
     if(p.paletteBase()>p.paletteLimit())return reject(23);
     u[14][3]=float(color.vertex&1);
-    u[17][3]=unlit?0.f:float(color.ambientVertex&1);
+    // Negative: the program multiplies the material alpha by the loop's sum
+    // (no ambient vertex colour then: reject 6 refuses it).
+    u[17][3]=litAlpha?-1.f:unlit?0.f:float(color.ambientVertex&1);
     // u[10].w is the depth clamp switch in this program (the ambient alpha
     // is folded into the material by the decoders).
     u[10][3]=0;
@@ -690,7 +805,7 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     // normal, 0.5 = fog ramp coordinate.
     for(unsigned unit=0;unit<3;++unit){
         const unsigned base=multiUnitRow(unit);
-        if(unit==0&&projected){
+        if(unit==0&&projected&&!viewPositionTexgen){
             const float su=scales[0][0],sv=scales[0][1];
             if(!std::isfinite(su)||!std::isfinite(sv)||su<=0||sv<=0)return reject(24);
             for(unsigned row=0;row<3;++row)u[base+row]=projectedRows[row];
@@ -712,7 +827,8 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
                 u[base+0]={0,0,su*m0[2],su*m0[3]};u[base+1]={su*m0[0],su*m0[1],0,0};
                 u[base+2]={0,0,-sv*m1[2],1-sv*m1[3]};u[base+3]={-sv*m1[0],-sv*m1[1],0,0};
             }
-            p.unitSource[unit]=g.source;multiRole(p,unit)=g.source==2?-1.f:1.f;
+            p.unitSource[unit]=g.source;
+            multiRole(p,unit)=unit==0&&viewPositionTexgen?viewPositionRole:g.source==2?-1.f:1.f;
         }else if(int(unit)==fogUnit)multiRole(p,unit)=0.5f;
     }
     for(unsigned row=0;row<p.uniformCount();++row)
@@ -728,6 +844,7 @@ inline bool buildRigidMultiVertex(const CommandRegisters& r,const DecodedVertex&
     if(pairedUnits)++gxPairedTexgenPlans;
     if(wideRecord)++gxWideRecordPlans;
     if(constantFogRamp)++gxRigidConstantFogRampPlans;
+    if(litAlpha)++gxRigidLitAlphaPlans;
     reset.keep=true;return true;
 }
 // Native PICA engine: rigid draws whose material samples 1-3 textures through
@@ -778,7 +895,7 @@ inline bool packRigidVertex(const RigidVertexPlan& p,const DecodedVertex& v,
     for(unsigned c=0;c<4;++c)if((p.color.vertex|p.color.ambientVertex)&(c==3?2:1)){
         const float value=vertexColor[c];if(!std::isfinite(value)||value<0||value>1)return false;color[c]=value;
     }
-    if(p.color.lit&2)color[3]*=std::clamp(p.color.ambient[3],0.f,1.f);
+    color[3]*=foldedAmbientAlpha(p);
     out={};out.position={v.position[0],v.position[1],v.position[2],v.normal[0][2]};out.color=color;
     out.texcoord[0]={v.texcoord[0][0]*scale[0],1-v.texcoord[0][1]*scale[1]};
     out.texcoord[1]={v.normal[0][0],v.normal[0][1]};

@@ -1,4 +1,6 @@
 #include "model_lod_store.hpp"
+#include "disc_read_ahead.hpp"
+#include <cstdio>
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -42,25 +44,40 @@ std::uint32_t modelLodCrc32(std::uint32_t crc, const void* data, std::size_t siz
     return ~crc;
 }
 
-bool ModelLodRecord::parse(std::span<const std::uint8_t> bytes) {
+bool ModelLodRecord::parse(std::span<const std::uint8_t> bytes, std::uint32_t format) {
     data = {};
-    shapeCount = groupCount = batchCount = 0;
+    shapeCount = groupCount = batchCount = materialCount = 0;
     firstIndex.reset();
-    if (bytes.size() < modelLodRecordHeader || le32(bytes.data()) != modelLodRecordMagic) return false;
+    // Format 1 exactly as before Alpha 26; format 2 adds the material classes
+    // and allows a record without batches (a model with classes only).
+    const bool second = format == 2;
+    if (format != 1 && !second) return false;
+    const std::size_t header = second ? modelLodRecordHeader2 : modelLodRecordHeader;
+    if (bytes.size() < header || le32(bytes.data()) != (second ? modelLodRecordMagic2 : modelLodRecordMagic)) return false;
     const u32 shapes = le16(bytes.data() + 4), groups = le16(bytes.data() + 6), batches = le32(bytes.data() + 8),
               words = le32(bytes.data() + 12);
-    if (!shapes || !groups || !batches || batches > (1u << 20) || words > (64u << 20)) return false;
-    const std::size_t gAt = modelLodRecordHeader + std::size_t(shapes) * modelLodShapeBytes;
+    const u32 materials = second ? le16(bytes.data() + 16) : 0;
+    if (!shapes || !groups || (!batches && !second) || batches > (1u << 20) || words > (64u << 20)) return false;
+    if (second && (!materials || le16(bytes.data() + 18) != 0)) return false;
+    const std::size_t sAt = header;
+    const std::size_t gAt = sAt + std::size_t(shapes) * modelLodShapeBytes;
     const std::size_t bAt = gAt + std::size_t(groups) * modelLodGroupBytes;
     const std::size_t iAt = bAt + std::size_t(batches) * modelLodBatchBytes;
-    if (iAt > bytes.size() || std::size_t(words) * 2 != bytes.size() - iAt || iAt % 2) return false;
-    std::unique_ptr<u32[]> first(new (std::nothrow) u32[batches]);
+    const std::size_t cAt = iAt + std::size_t(words) * 2;
+    if (iAt > bytes.size() || iAt % 2 || cAt > bytes.size() || cAt + std::size_t(materials) * 2 != bytes.size()) return false;
+    for (u32 m = 0; m < materials; ++m) {
+        const u32 c = le16(bytes.data() + cAt + 2 * m);
+        if (c != modelLodJoinNone && c >= materials) return false;
+    }
+    std::unique_ptr<u32[]> first(new (std::nothrow) u32[batches ? batches : 1]);
     if (!first) return false;
     // Groups cover the batches in order; shapes cover the groups in order.
     u32 nextGroup = 0, nextBatch = 0, nextWord = 0;
     for (u32 s = 0; s < shapes; ++s) {
-        const u8* r = bytes.data() + modelLodRecordHeader + std::size_t(s) * modelLodShapeBytes;
-        const u32 firstGroup = le16(r), count = r[2], levels = r[3];
+        const u8* r = bytes.data() + sAt + std::size_t(s) * modelLodShapeBytes;
+        const u32 firstGroup = le16(r), count = r[2], levels = second ? r[3] & ~(modelLodProtectedRim | modelLodFoliage) : r[3];
+        if ((r[3] & modelLodFoliage) && r[3] != (modelLodFoliage | 1)) return false;
+        if ((r[3] & modelLodProtectedRim) && !levels) return false;
         if (firstGroup != nextGroup || !count || levels > modelLodLevels || count > groups - nextGroup) return false;
         for (u32 l = 0; l < levels; ++l) {
             const float e = lef(r + 4 + 4 * l);
@@ -80,7 +97,14 @@ bool ModelLodRecord::parse(std::span<const std::uint8_t> bytes) {
                     const u32 c = le32(br + 12 + 4 * l);
                     if (l >= levels ? c != 0 : (c % 3 || c > full || c > words - nextWord)) return false;
                     const u8* at = bytes.data() + iAt + std::size_t(nextWord) * 2;
-                    for (u32 k = 0; k < c; ++k)
+                    if (r[3] & modelLodFoliage) {
+                        u32 end = 0;
+                        for (u32 k = 0; k < c; k+=3) {
+                            const u32 start=le16(at+2*k), length=le16(at+2*k+2);
+                            if (!length || start<end || start+length>full/3 || le16(at+2*k+4)>=vertices) return false;
+                            end=start+length;
+                        }
+                    } else for (u32 k = 0; k < c; ++k)
                         if (le16(at + 2 * k) >= vertices) return false;
                     nextWord += c;
                 }
@@ -91,15 +115,20 @@ bool ModelLodRecord::parse(std::span<const std::uint8_t> bytes) {
     }
     if (nextGroup != groups || nextBatch != batches || nextWord != words) return false;
     data = bytes;
-    shapeCount = shapes; groupCount = groups; batchCount = batches;
-    groupsAt = gAt; batchesAt = bAt; indicesAt = iAt;
+    shapeCount = shapes; groupCount = groups; batchCount = batches; materialCount = materials;
+    shapesAt = sAt; groupsAt = gAt; batchesAt = bAt; indicesAt = iAt; classesAt = cAt;
     firstIndex = std::move(first);
     return true;
 }
+std::uint16_t ModelLodRecord::joinClass(unsigned material) const {
+    return material < materialCount ? std::uint16_t(le16(data.data() + classesAt + 2 * std::size_t(material))) : modelLodJoinNone;
+}
 ModelLodShapeView ModelLodRecord::shape(unsigned i) const {
     ModelLodShapeView v;
-    const u8* r = data.data() + modelLodRecordHeader + std::size_t(i) * modelLodShapeBytes;
-    v.firstGroup = std::uint16_t(le16(r)); v.groups = r[2]; v.levels = r[3];
+    const u8* r = data.data() + shapesAt + std::size_t(i) * modelLodShapeBytes;
+    v.firstGroup = std::uint16_t(le16(r)); v.groups = r[2]; v.levels = r[3] & ~(modelLodProtectedRim | modelLodFoliage);
+    v.foliage = (r[3] & modelLodFoliage) != 0;
+    v.protectedRim = (r[3] & modelLodProtectedRim) != 0;
     for (unsigned l = 0; l < modelLodLevels; ++l) v.error[l] = l < v.levels ? lef(r + 4 + 4 * l) : 0.0f;
     return v;
 }
@@ -135,13 +164,17 @@ const char* ModelLodStore::statusText(Status status) {
 }
 void ModelLodStore::close() {
     if (file) std::fclose(file);
-    file = nullptr; index.reset(); count = largest = 0; dataOffset = fileBytes = 0;
+    file = nullptr; index.reset(); count = largest = format = 0; dataOffset = fileBytes = 0;
 }
 ModelLodStore::Status ModelLodStore::open(const char* path) {
     close();
     if (!path) return Status::missing;
     file = std::fopen(path, "rb");
     if (!file) return Status::missing;
+    // Each model's record is one read on the game thread at its first sight:
+    // one FS call instead of a direct one plus a 1 KiB refill (newlib's
+    // buffer for libctru's SD files, emptied again by the next seek).
+    if (unbufferedSdReads) std::setvbuf(file, nullptr, _IONBF, 0);
     const auto status = load();
     if (status != Status::ready) close();
     return status;
@@ -163,7 +196,10 @@ ModelLodStore::Status ModelLodStore::load() {
     std::memset(header + 60, 0, 4);
     if (std::memcmp(header, modelLodMagic, 8) || modelLodCrc32(0, header, sizeof(header)) != headerCrc ||
         le64(header + 24) != modelLodHeaderBytes || le64(header + 40) != fileBytes) return Status::malformed;
-    if (le32(header + 8) != modelLodFormatVersion || le32(header + 12) != modelLodBatchRule) return Status::stale;
+    const u32 version = le32(header + 8);
+    if (version < modelLodFormatOldest || version > modelLodFormatVersion || le32(header + 12) != modelLodBatchRule)
+        return Status::stale;
+    format = version;
     count = le32(header + 16);
     largest = le32(header + 20);
     dataOffset = le64(header + 32);

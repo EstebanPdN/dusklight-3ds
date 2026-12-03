@@ -1,6 +1,8 @@
 #include "gx_worker_runtime.hpp"
 #include "gx_worker_sync.hpp"
+#include "gx_front.hpp"
 #include "native_packets.hpp"
+#include "packet_tape.hpp"
 #include "gx_texture_commands.hpp"
 #include "gpu_sync.hpp"
 #include "gpu_canary.hpp"
@@ -97,9 +99,15 @@ void workerIdle(unsigned microseconds){
 // addresses found on the stack above this call (callers, and now and then a
 // stale word); resolve them with addr2line against the image's ELF.
 const std::uintptr_t* gameStackTop{};
+// The game thread itself (gameRecord is the GX game party, the second
+// painter's front thread during a run): the stack walks below read the game
+// thread's stack only.
+OSThread* gameThread{};
 // The code addresses found on the game thread's stack above the caller (the
 // callers, now and then a stale word), and a sum of the first few.
 unsigned stackCodeAddresses(std::uintptr_t (&found)[10],std::uint32_t& sum){
+    sum=2166136261u;
+    if(OSGetCurrentThread()!=gameThread)return 0;
     const auto low=reinterpret_cast<std::uintptr_t>(__start__),high=reinterpret_cast<std::uintptr_t>(&_fini);
     const auto* words=static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
     unsigned count=0;
@@ -126,6 +134,7 @@ void reportDrawSync(bool overlapping){
     OSReport("Native GX worker draw sync with shapes queued (%s): stack code addresses:%s\n",overlapping?"after the painter":"in the painter",text);
 }
 void reportOwnerSync(){
+    if(OSGetCurrentThread()!=gameThread)return;
     static std::uint32_t seen[48];static unsigned seenCount,reports;
     const auto low=reinterpret_cast<std::uintptr_t>(__start__),high=reinterpret_cast<std::uintptr_t>(&_fini);
     const auto* words=static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
@@ -157,6 +166,9 @@ std::array<SyncSite,24> syncSites{};
 // count), for the overlap line.
 std::array<std::pair<std::uintptr_t,std::uint32_t>,6> overlapEndSites{};
 void syncAt(void* site){
+    // A run of the second painter ends first (gx_front.hpp): the GPU work
+    // that asked for this sync was issued after every call the run wrote.
+    front::claimFrontEnd(front::EndCause::gpu);
     auto& queue=gxworker::queue();
     if(!queue.busy()||gxworker::Queue::consuming()){queue.sync(gxworker::SyncCause::gpu);return;}
     if(queue.overlapping()){
@@ -183,6 +195,23 @@ void wanted(void* site){
 // Overlap syncs by where they came from (reason of gxOverlapSync).
 std::uint64_t overlapHooks[5]{};
 void gpuToWorker(){platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,true,wanted);}
+bool frontWord{};
+}
+// The second painter (gx_front_runtime.hpp): for a run the front thread is
+// the game side of the queue and the GPU, the game thread again afterwards.
+// Called on the game thread with the front thread idle. The loan follows the
+// party: its owner check runs the sync hook on the party's thread.
+void setGxGameParty(OSThread* party){
+    if(!party||party==gameRecord)return;
+    gameRecord=party;
+    platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,gxworker::queue().busy(),wanted);
+}
+OSThread* gxGameThread(){return gameThread;}
+// The words of the GPU guard's session record: the threads a bad end of this
+// start may be blamed on (game_startup.cpp and gx_front_ctru.cpp read them).
+void gxSessionWords(bool front){
+    frontWord=front;
+    gpuCanarySessionWord(threadRunning?(front?"core2 front":"core2"):front?"front":nullptr);
 }
 // The game processor's draw barrier (game_startup.cpp): it is about to draw.
 void syncGxWorkerForDraw(){
@@ -232,7 +261,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         }
         std::fclose(file);
     }
-    gameRecord=OSGetCurrentThread();gameFpscr=readFpscr();gameCore=svcGetProcessorID();
+    gameRecord=gameThread=OSGetCurrentThread();gameFpscr=readFpscr();gameCore=svcGetProcessorID();
     gameStackTop=static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
     // Deferred mode has no worker, but the GPU functions still draw what is
     // queued before they go on (the same order as with the worker).
@@ -268,7 +297,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         // Every session record of this start says the worker was on: a fatal
         // end or a GPU stop then leaves it off on the next start
         // (game_startup.cpp).
-        gpuCanarySessionWord("core2");
+        gxSessionWords(frontWord);
     }
     gxWorkerSyncHook=+[]{syncAt(__builtin_return_address(0));};
     fatalRelayHook=relayWorkerFatal;gpuHangRelayHook=relayWorkerGpuHang;
@@ -277,6 +306,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
     OSReport("Native GX worker: %s%s, %lu KiB of records\n",modeName(mode),verify?" with verify":"",static_cast<unsigned long>(bytes/1024));
     return true;
 }
+bool gxWorkerDrawing(){return threadRunning;}
 void stopGxWorker(){
     auto& queue=gxworker::queue();
     if(queue.mode()==gxworker::Mode::off)return;
@@ -285,8 +315,14 @@ void stopGxWorker(){
     queue.stop();
     const auto deadline=svcGetSystemTick()+2*SYSCLOCK_ARM11;
     while(!OSIsThreadTerminated(&workerRecord)&&svcGetSystemTick()<deadline)svcSleepThread(1000000);
-    if(OSIsThreadTerminated(&workerRecord))OSJoinThread(&workerRecord,nullptr);
-    else OSReport("Native GX worker: the thread did not end within 2 s\n");
+    if(OSIsThreadTerminated(&workerRecord)){
+        OSJoinThread(&workerRecord,nullptr);
+        // Its thread is gone: whatever ends this start from here on is not the
+        // worker's doing and must not count against it at the next start
+        // (Alpha 21 on the console: a loader caught by the exit barrier ended
+        // the start on a fatal error, and the whole build then ran on one core).
+        threadRunning=false;gxSessionWords(frontWord);
+    }else OSReport("Native GX worker: the thread did not end within 2 s\n");
     threadRunning=false;
 }
 // When the worker rests. A shape the game thread ends up drawing itself (at a
@@ -458,6 +494,13 @@ void reportGxWorker(bool always){
         per(c.deltaWords,reported.deltaWords),ms(wait-reportedWait)/pictures,
         now>reportTick?100.0-100.0*double(idle-reportedIdle)/double(now-reportTick):0.0,
         static_cast<unsigned long long>(c.unmarkedBlocks),static_cast<unsigned long long>(c.sumMismatches),static_cast<unsigned long long>(c.damaged));
+    // compactRecords: per picture, tail words left out, array records with
+    // every slot left out, slots sent alone, whole array records.
+    OSReport("Native GX worker records (records), per picture: tail words kept %.0f, array records kept %.1f, slots sent %.1f, whole array records %.1f; "
+        "unmarked=%llu sums=%llu damaged=%llu\n",
+        per(c.tailWordsKept,reported.tailWordsKept),per(c.arrayRecordsKept,reported.arrayRecordsKept),per(c.arraySlots,reported.arraySlots),
+        per(c.arrayRecords,reported.arrayRecords),
+        static_cast<unsigned long long>(c.unmarkedBlocks),static_cast<unsigned long long>(c.sumMismatches),static_cast<unsigned long long>(c.damaged));
     {
         // address:syncs/shapes the game thread drew there/ms a picture it
         // spent there (addr2line on the image's ELF). Lines under 200 characters.
@@ -540,6 +583,8 @@ void reportGxWorker(bool always){
     }
     // Native packets (native_packets.hpp): their lines over the same pictures.
     packets::report(picturesSinceReport);
+    // Packet tapes (packet_tape.hpp): theirs.
+    tape::report(picturesSinceReport);
     reported=c;reportedWait=wait;reportedIdle=idle;reportTick=now;picturesSinceReport=0;
 }
 }
@@ -552,6 +597,10 @@ namespace dusk::native {
 // threads (the loader thread frees too) and pictures without an overlap pass
 // through.
 void gxOverlapSync(int reason){
+    // Game code about to free, create or rewrite what queued work reads: an
+    // open run of the second painter (whose calls read game memory too) ends
+    // first, on the thread that writes them.
+    front::claimFrontEnd(front::EndCause::hook);
     auto& queue=gxworker::queue();
     if(!queue.overlapping()||!threadRunning||OSGetCurrentThread()!=gameRecord||gxworker::Queue::consuming())return;
     using Cause=gxworker::SyncCause;

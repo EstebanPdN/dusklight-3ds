@@ -104,15 +104,30 @@ inline double fogCurve(unsigned function,double f) {
 // material does not read that component (required bit1/bit0 respectively).
 inline bool appendVertexFog(PicaMaterialPlan& m,const VertexFogPlan& p,bool primaryAlpha=false,bool primaryRed=false) {
     if(!p.enabled)return true;
-    if(m.stageCount>=m.stages.size()||(!(primaryAlpha||primaryRed)&&m.textureCount>=m.textures.size()))return false;
+    if(!(primaryAlpha||primaryRed) && m.textureCount>=m.textures.size())return false;
+    const bool full=m.stageCount==m.stages.size();
+    if(m.stageCount>m.stages.size())return false;
+    MaterialInput scene{MaterialSource::previous,MaterialOperand::color};
+    if(full){
+        // Fuse the fog interpolation into a pure final RGB restore. Its alpha
+        // combiner keeps running and must not depend on the stage constant.
+        const auto& tail=m.stages.back();
+        if(tail.rgb.function!=MaterialFunction::replace || tail.rgb.scale ||
+           tail.rgb.inputs[0]!=MaterialInput{MaterialSource::buffer,MaterialOperand::color})
+            return false;
+        for(const auto& input:tail.alpha.inputs)if(input.source==MaterialSource::constant)return false;
+        scene=tail.rgb.inputs[0];
+    }
     const auto texture=(primaryAlpha||primaryRed)?MaterialSource::primary:static_cast<MaterialSource>(unsigned(MaterialSource::texture0)+m.textureCount);
-    auto& stage=m.stages[m.stageCount++];stage={};stage.constant=p.color;
+    auto& stage=m.stages[full?m.stageCount-1:m.stageCount++];
+    if(!full){
+        stage={};
+        stage.alpha.inputs[0]={MaterialSource::previous,MaterialOperand::alpha};
+    }
+    stage.constant=p.color;
     stage.rgb.function=MaterialFunction::interpolate;
-    stage.rgb.inputs={MaterialInput{MaterialSource::constant,MaterialOperand::color},
-                      MaterialInput{MaterialSource::previous,MaterialOperand::color},
+    stage.rgb.inputs={MaterialInput{MaterialSource::constant,MaterialOperand::color},scene,
                       MaterialInput{texture,primaryRed?MaterialOperand::red:MaterialOperand::alpha}};
-    stage.alpha.function=MaterialFunction::replace;
-    stage.alpha.inputs[0]={MaterialSource::previous,MaterialOperand::alpha};
     if(!(primaryAlpha||primaryRed))m.textures[m.textureCount++]={255,255}; // Utility coordinate supplied by caller.
     return true;
 }

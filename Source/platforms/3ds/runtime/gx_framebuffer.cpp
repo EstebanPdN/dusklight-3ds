@@ -1,4 +1,5 @@
 #include "gx_framebuffer.hpp"
+#include "gx_front.hpp"
 #include "alpha_interval_target.hpp"
 #include "gx_worker_sync.hpp"
 #include "../gx_pica.hpp"
@@ -104,8 +105,9 @@ bool beginOffscreenFramebuffer(unsigned width,unsigned height){
     return false;
 }
 bool restoreMainFramebuffer(){settle();return alphaIntervalCopySafe()&&inFrame&&active&&active!=&mainSurface&&bind(mainSurface);}
-FramebufferHandle activeFramebuffer(){return inFrame&&active?active->handle:nullptr;}
-FramebufferHandle mainFramebuffer(){return mainSurface.handle;}
+// The second painter: the front end is taken back first (gx_front.hpp).
+FramebufferHandle activeFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return inFrame&&active?active->handle:nullptr;}
+FramebufferHandle mainFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return mainSurface.handle;}
 bool deferMainFramebufferClear(std::uint32_t color,std::uint32_t depth){
     settle();
     if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;

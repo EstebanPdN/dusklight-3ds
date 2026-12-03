@@ -41,15 +41,21 @@
         cmp k.x, lt, lt, r7.z
         ifc cmp.x
             rsq r5.y, r7.z
-            mul r7.y, r7.z, r5.y
             mul r4.xyz, r4, r5.y
-            dp3 r6.y, u[aL+21], r4
-            max r6.y, k.x, r6.y
-            mul r6.z, r6.y, r6.y
-            mov r11.x, u[aL+19].w
-            mov r11.y, u[aL+21].w
-            mov r11.z, u[aL+22].w
-            dp3 r8.x, r11, r6
+            cmp u[aL+20].w, lt, lt, r15.x
+            ifc cmp.x
+                mov r8.x, k.y
+                mov r7.y, k.x
+            .else
+                mul r7.y, r7.z, r5.y
+                dp3 r6.y, u[aL+21], r4
+                max r6.y, k.x, r6.y
+                mul r6.z, r6.y, r6.y
+                mov r11.x, u[aL+19].w
+                mov r11.y, u[aL+21].w
+                mov r11.z, u[aL+22].w
+                dp3 r8.x, r11, r6
+            .end
             dp3 r8.y, u[aL+22], r7
             rcp r8.y, r8.y
             mul r8.x, r8.x, r8.y

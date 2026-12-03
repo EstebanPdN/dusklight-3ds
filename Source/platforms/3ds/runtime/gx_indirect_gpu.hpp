@@ -40,6 +40,7 @@
 #include "gx_indirect.hpp"
 #include "gx_pica_material.hpp"
 #include "gx_rigid_vertex.hpp"
+#include "gx_profile.hpp"
 #include <cstdio>
 #include <limits>
 
@@ -50,7 +51,42 @@ namespace dusk::native::gx {
 struct IndirectImageStats {
     std::array<float,3> mean{},low{},high{};
 };
+// Full intensity tiles contain no padding and A, B and G are identical.
+// Combine the integer samples in storage order instead of decoding each texel.
+template<bool FourBit>
+inline void scanIndirectIntensity(const Texture& image,IndirectImageStats& out,std::array<double,3>* sum){
+    const auto count=std::size_t(image.width)*image.height;
+    unsigned low=255,high=0;
+    std::uint64_t total=0;
+    for(const unsigned byte:image.image.first(FourBit?count/2:count)){
+        if constexpr(FourBit){
+            const unsigned a=byte>>4,b=byte&15;
+            low=std::min(low,std::min(a,b));
+            high=std::max(high,std::max(a,b));
+            total+=a+b;
+        }else{
+            low=std::min(low,byte);
+            high=std::max(high,byte);
+            total+=byte;
+        }
+    }
+    constexpr unsigned scale=FourBit?17:1;
+    out.low.fill(std::min(out.low[0],float(low*scale)));
+    out.high.fill(std::max(out.high[0],float(high*scale)));
+    if(sum)sum->fill(double(total*scale));
+}
 inline bool computeIndirectImageStats(const Texture& t,IndirectImageStats& out){
+#if defined(__3DS__)
+    struct Profile {
+        std::uint64_t start=entry::active()?gxProfileTick():0;
+        ~Profile(){
+            if(!start)return;
+            const unsigned thread=entry::gameThread?0:1;
+            entry::add(entry::indirectStatsTicks[thread],std::uint32_t(gxProfileTick()-start));
+            entry::add(entry::indirectStatsCalls[thread],1);
+        }
+    } profile;
+#endif
     if(!validIndirectImage(t))return false;
     const float lod=indirectVertexLod(t);
     const bool blend=t.minFilter>=4;
@@ -60,6 +96,12 @@ inline bool computeIndirectImageStats(const Texture& t,IndirectImageStats& out){
     out.low.fill(std::numeric_limits<float>::infinity());out.high.fill(-std::numeric_limits<float>::infinity());
     auto scan=[&](unsigned selected,std::array<double,3>* sum){
         const auto image=indirectLevel(t,selected);
+        const auto tile=indirectTile(image.format);
+        if(image.format<=1&&image.width%tile.width==0&&image.height%tile.height==0){
+            if(image.format==0)scanIndirectIntensity<true>(image,out,sum);
+            else scanIndirectIntensity<false>(image,out,sum);
+            return double(image.width)*image.height;
+        }
         for(unsigned y=0;y<image.height;++y)for(unsigned x=0;x<image.width;++x){
             const auto abg=indirectTexel(image,x,y);
             for(unsigned c=0;c<3;++c){
@@ -297,7 +339,7 @@ inline bool planIndirectConstant(const CommandRegisters& r,const MaterialState& 
 // plan does not fit (the caller translates the draw again with its warp).
 inline bool applyIndirectConstant(RigidVertexPlan& p,const IndirectConstantPlan& plan,const PicaMaterialPlan& material,
                                   unsigned textureUnits,const std::array<std::array<float,2>,3>& scales){
-    if(!plan.enabled||!p.multiTexture||textureUnits>3||textureUnits!=plan.count||(p.multiProjected&&!plan.perPixel))return false;
+    if(!plan.enabled||!p.multiTexture||p.viewPositionTexgen||textureUnits>3||textureUnits!=plan.count||(p.multiProjected&&!plan.perPixel))return false;
     auto& u=p.uniforms;
     // Only the unit rows change (81-92): the plan is written back when every
     // one of them holds, and a warped draw does not copy the whole block
@@ -566,10 +608,10 @@ inline void reportIndirectConstant(void(*sink)(const char*)){
         {const auto& w=vertexWarpCounters;using W=VertexWarpRefusal;
          auto refused=[&](W why){return static_cast<unsigned long long>(w.refused[unsigned(why)]);};
          std::snprintf(line,sizeof(line),"Native vertex warps (%s): planned=%llu draws=%llu vertices=%llu without floats=%llu copied=%llu units=%llu "
-            "units left with the constant=%llu\n",vertexWarpEnabled?"on":"off",static_cast<unsigned long long>(w.planned),
+            "units left with the constant=%llu resident vertices=%llu\n",vertexWarpEnabled?"on":"off",static_cast<unsigned long long>(w.planned),
             static_cast<unsigned long long>(w.draws),static_cast<unsigned long long>(w.vertices),static_cast<unsigned long long>(vertexWarpIntegerVertices),
             static_cast<unsigned long long>(vertexWarpRepeatVertices),
-            static_cast<unsigned long long>(w.units),static_cast<unsigned long long>(w.constantUnits));
+            static_cast<unsigned long long>(w.units),static_cast<unsigned long long>(w.constantUnits),static_cast<unsigned long long>(vertexWarpResidentVertices));
          sink(line);
          std::snprintf(line,sizeof(line),"Native vertex warp refusals: record=%llu role=%llu texgen=%llu attribute=%llu uniform=%llu range=%llu\n",
             refused(W::record),refused(W::role),refused(W::texgen),refused(W::attribute),refused(W::uniform),refused(W::range));

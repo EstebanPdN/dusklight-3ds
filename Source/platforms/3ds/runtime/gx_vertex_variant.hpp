@@ -16,7 +16,7 @@
 namespace dusk::native::gx {
 namespace vertexKey {
 // Unit roles (u[13].z, u[13].w, u[18].w), three bits per unit.
-enum Role : std::uint32_t {roleNone=0,roleCoordinate=1,roleNormal=2,roleFogRamp=3,roleProjectedHere=4,roleProjectedPica=5,roleOther=6};
+enum Role : std::uint32_t {roleNone=0,roleCoordinate=1,roleNormal=2,roleFogRamp=3,roleProjectedHere=4,roleProjectedPica=5,roleOther=6,roleViewPosition=7};
 constexpr unsigned unitShift(unsigned unit){return 3*unit;}
 constexpr std::uint32_t depthClamp=1u<<9,paired=1u<<10,ambientVertex=1u<<11,materialVertex=1u<<12,alphaVertex=1u<<13;
 // Fog: u[12].x 0 off, 1 linear, else constant ramp coordinate; u[12].y range; u[12].z carrier.
@@ -29,6 +29,9 @@ constexpr unsigned lightShift=19;   // the light loop's count, 1..8
 // -0: the loop adds +-0 to it, which changes no bit (see darkLights).
 constexpr std::uint32_t darkLights=1u<<23;
 constexpr std::uint32_t fogOnly=1u<<24; // b0: the fog pass of a rigid fog pair
+// u[17].w < 0: the material alpha is multiplied by the loop's sum (the lit
+// alpha read alone, RigidVertexPlan::litAlpha). No variant has that step.
+constexpr std::uint32_t litAlpha=1u<<25;
 constexpr std::uint32_t role(std::uint32_t key,unsigned unit){return key>>unitShift(unit)&7;}
 constexpr std::uint32_t fog(std::uint32_t key){return key>>fogShift&3;}
 constexpr std::uint32_t carrier(std::uint32_t key){return key>>carrierShift&3;}
@@ -37,7 +40,7 @@ constexpr unsigned lights(std::uint32_t key){return key>>lightShift&15;}
 using UniformRows=std::array<std::array<float,4>,94>;
 inline bool signBit(float value){return std::bit_cast<std::uint32_t>(value)>>31;}
 // The tests of the program, in its words: unit 0 "cmp u[13].z, eq, lt, (1,0)"
-// (== 1, < 0), "cmp u[13].z, gt, gt, 1" (projected) and "== 0.5" (fog ramp);
+// (== 1, < 0), then == 2 (projected), > 2 (view position) and == 0.5 (fog ramp);
 // units 1 and 2 the same without the projected form.
 inline std::uint32_t vertexUnitRole(float role,unsigned unit,float projectionMode){
     using namespace vertexKey;
@@ -45,6 +48,7 @@ inline std::uint32_t vertexUnitRole(float role,unsigned unit,float projectionMod
     if(role<0)return roleNormal;
     if(role==0.5f)return roleFogRamp;
     if(role==0)return roleNone;
+    if(unit==0&&role>2)return roleViewPosition;
     if(unit==0&&role>1)return projectionMode>0?roleProjectedPica:roleProjectedHere;
     return roleOther;
 }
@@ -56,6 +60,7 @@ inline std::uint32_t vertexPlanKey(const UniformRows& u,unsigned lights,bool fog
     if(u[10][3]>0)key|=depthClamp;
     if(u[12][3]>0)key|=paired;
     if(u[17][3]>0)key|=ambientVertex;
+    if(u[17][3]<0)key|=litAlpha;
     if(u[14][3]>0)key|=materialVertex;
     if(u[15][3]>=0)key|=alphaVertex;
     if(u[12][0]>0){
@@ -90,8 +95,8 @@ struct VertexVariant {std::uint32_t mask,value;const char* name;};
 namespace vertexKey {
 constexpr std::uint32_t roles=0x1ffu;
 // What every variant fixes: the roles, the fog form, the carrier, and no
-// depth clamp, paired texgen, ambient vertex colour or fog-only pass.
-constexpr std::uint32_t variantMask=roles|depthClamp|paired|ambientVertex|3u<<fogShift|fogRange|3u<<carrierShift|fogOnly;
+// depth clamp, paired texgen, ambient vertex colour, lit alpha or fog-only pass.
+constexpr std::uint32_t variantMask=roles|depthClamp|paired|ambientVertex|3u<<fogShift|fogRange|3u<<carrierShift|fogOnly|litAlpha;
 constexpr std::uint32_t units(Role u0,Role u1,Role u2){return u0<<unitShift(0)|u1<<unitShift(1)|u2<<unitShift(2);}
 constexpr std::uint32_t rangeFog=fogLinear<<fogShift|fogRange;
 }

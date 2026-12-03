@@ -34,4 +34,13 @@ inline void applyPicaBlend(const gx::RasterPlan& p) {
         p.storesAlpha&&p.blend.mode?factor(p.blend.src,false,true):GPU_ONE,
         p.storesAlpha&&p.blend.mode?factor(p.blend.dst,true,true):GPU_ZERO);
 }
+// Rule "fade" (runtime/gx_fade.hpp, route constantBlend): a draw that does
+// not blend, mixed with the target by `fade`/255 through the blend constant.
+// A stored alpha is mixed the same way; an RGB8 target keeps one/zero.
+inline void applyPicaFadeBlend(const gx::RasterPlan& p,unsigned fade){
+    assert(!p.blend.mode&&!p.subtractBlend&&fade<255);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_CONSTANT_ALPHA,GPU_ONE_MINUS_CONSTANT_ALPHA,
+        p.storesAlpha?GPU_CONSTANT_ALPHA:GPU_ONE,p.storesAlpha?GPU_ONE_MINUS_CONSTANT_ALPHA:GPU_ZERO);
+    C3D_BlendingColor(u32(fade)<<24);
+}
 }

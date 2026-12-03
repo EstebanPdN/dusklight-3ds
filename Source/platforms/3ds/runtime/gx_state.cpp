@@ -1,4 +1,5 @@
 #include "gx_state.hpp"
+#include "gx_front.hpp"
 #include "gx_worker_sync.hpp"
 #include "resource_archive.hpp"
 #include <algorithm>
@@ -104,9 +105,9 @@ std::array<std::uint16_t*,2> twoPlaces(std::array<std::uint16_t,N>& table,std::u
 // Lookups that found nothing, valid until the registrations change. The game
 // initialises texture objects every frame for images that are registered only
 // when first loaded; each of those misses walked the whole table.
-struct ImageMiss {const void* image{};unsigned width{},height{},format{};std::uint32_t epoch{};};
+struct ImageMiss {const void* image{};unsigned width{},height{},format{};std::uint64_t epoch{};};
 std::array<ImageMiss,256> imageMisses{};
-std::uint32_t registrationEpoch{1};
+std::uint64_t registrationEpoch{1};
 void clearImageHints(){imageHints.fill(0);++registrationEpoch;}
 // textureObjects[n].address, packed: the lookups that miss their hint and the
 // search for a free record read 16 KiB instead of striding the whole table.
@@ -115,6 +116,14 @@ std::array<void*,std::tuple_size<decltype(textureObjects)>::value> objectAddress
 // lowest record that may be free.
 SlotIndex<2*std::tuple_size<decltype(textureObjects)>::value> objectIndex;
 std::size_t lowestFreeObject{};
+void rebuildObjectIndex(){
+    // The second painter's front thread must not rebuild it (the game thread
+    // finds other objects in it meanwhile): compactTextureRegistry rebuilds it
+    // at each picture's close long before it fills (counted if that fails).
+    if(dusk::native::front::onFrontThread)++dusk::native::front::frontSweeps;
+    objectIndex.clear();
+    for(std::size_t n=0;n<objectAddresses.size();++n)if(objectAddresses[n])objectIndex.insert(reinterpret_cast<std::uintptr_t>(objectAddresses[n]),unsigned(n));
+}
 void setObjectAddress(std::size_t slot,void* address){
     auto& place=objectAddresses[slot];
     if(place==address)return;
@@ -122,10 +131,7 @@ void setObjectAddress(std::size_t slot,void* address){
     place=address;
     if(address)objectIndex.insert(reinterpret_cast<std::uintptr_t>(address),unsigned(slot));
     // Removed places lengthen every search: start over once they add up.
-    if(objectIndex.removed>objectAddresses.size()/2){
-        objectIndex.clear();
-        for(std::size_t n=0;n<objectAddresses.size();++n)if(objectAddresses[n])objectIndex.insert(reinterpret_cast<std::uintptr_t>(objectAddresses[n]),unsigned(n));
-    }
+    if(objectIndex.removed>objectAddresses.size()/2)rebuildObjectIndex();
 }
 // The first free record, as a walk from the start finds it.
 TextureObject* freeTextureObject();
@@ -230,6 +236,7 @@ void drop(Error code, const char* call) {
     if (!state.dropped) { error(code, call); state.dropped = true; }
 }
 bool setter(const char* call) {
+    dusk::native::front::noteViolation(call); // second painter, verify mode (gx_front.hpp)
     if (state.active) { drop(Error::vertexProtocol, call); return false; }
     return true;
 }
@@ -475,6 +482,7 @@ bool textureBinding(unsigned unit,Texture& output){
     if(!bound.supported||!object||object->generation!=bound.generation||!registration(bound.texture.handle))return false;
     output=bound.texture;return true;
 }
+std::uint64_t textureRegistrationSerial(){return registrationEpoch;}
 std::size_t textureRegistrationCapacity(){return registrations.size();}
 bool registeredTextureAt(std::size_t slot,Texture& output){
     output={};
@@ -625,6 +633,9 @@ bool releaseTextureBlock(TextureBlockResources& block){
 void compactTextureRegistry(){
     // Removed places lengthen every search (SlotIndex).
     if(handleIndex.removed>handleIndex.places.size()/8||identityIndex.removed>identityIndex.places.size()/8)rebuildRegistrationIndex();
+    // The object index too, well before setObjectAddress would (the second
+    // painter's front thread changes objects while the game thread finds them).
+    if(objectIndex.removed>objectAddresses.size()/8)rebuildObjectIndex();
 }
 Statistics statistics() { return state.stats; }
 bool queryViewport(Viewport& output) {
@@ -834,6 +845,21 @@ bool textureObjectTagged(const TextureObject&){return true;}
 // Texture object initialisations dropped because a primitive was open
 // (GXBegin without its GXEnd yet): the last few addresses, for reports.
 std::array<const void*,16> droppedInits{};unsigned droppedInitCount{};
+// The game frees whole heaps without destroying the GX objects inside them,
+// so their records pile up until the table is full (thirteen zone changes
+// filled 2048). Drop every record the game cannot reach again: its storage
+// no longer carries the tag written when it was initialised (the memory was
+// reused), or is no longer an allocation.
+unsigned reclaimTextureObjects() {
+    if (!textureObjectStorageLive) return 0;
+    unsigned reclaimed=0;
+    for (auto& entry:textureObjects) if (entry.address && (!textureObjectTagged(entry) || !textureObjectStorageLive(entry.address))) {
+        for (auto& bound:state.bindings) if (bound.address==entry.address) bound={};
+        if (textureObjectReclaimed) textureObjectReclaimed(entry.address);
+        entry={};setObjectAddress(&entry-textureObjects.data(),nullptr);++textureObjectReclaims;++reclaimed;
+    }
+    return reclaimed;
+}
 void initTextureObject(void* address, const void* image, std::uint16_t width, std::uint16_t height,
                         unsigned format, unsigned wrapS, unsigned wrapT, unsigned mipmap, bool palette,unsigned tlut) {
     if (!setter("GXInitTexObj")) { droppedInits[droppedInitCount++%droppedInits.size()]=address; return; }
@@ -848,18 +874,12 @@ void initTextureObject(void* address, const void* image, std::uint16_t width, st
         pressure=used>=textureObjectSoftLimit;
     }
     if (pressure && textureObjectStorageLive && !(sweepHoldoff && sweepHoldoff--)) {
-        // The game frees whole heaps without destroying the GX objects inside
-        // them, so their records pile up until the table is full (thirteen
-        // zone changes filled 2048). Drop every record the game cannot reach
-        // again: its storage no longer carries the tag written when it was
-        // initialised (the memory was reused), or is no longer an allocation.
-        unsigned reclaimed=0;
-        for (auto& entry:textureObjects) if (entry.address && (!textureObjectTagged(entry) || !textureObjectStorageLive(entry.address))) {
-            for (auto& bound:state.bindings) if (bound.address==entry.address) bound={};
-            if (textureObjectReclaimed) textureObjectReclaimed(entry.address);
-            entry={};setObjectAddress(&entry-textureObjects.data(),nullptr);++textureObjectReclaims;++reclaimed;
-            if (!object) object=&entry;
-        }
+        // The second painter's front thread never sweeps (it would walk the
+        // game's heap beside it): its painter starts with room (counted here
+        // if that ever fails; gx_front_ctru.cpp duskFrontPainterBegin).
+        if (dusk::native::front::onFrontThread) ++dusk::native::front::frontSweeps;
+        const unsigned reclaimed=reclaimTextureObjects();
+        if (!object) object=freeTextureObject();
         // A sweep walks the heap for every record; do not repeat one that
         // found almost nothing on each of the next initialisations.
         if (reclaimed<16) sweepHoldoff=64;
@@ -874,31 +894,48 @@ void initTextureObject(void* address, const void* image, std::uint16_t width, st
     *object={}; object->address=address; setObjectAddress(object-textureObjects.data(),address);
     object->generation=nextObjectGeneration++;object->imageIdentity=image;
     tagTextureObject(*object);
-    object->metadataValid=width>0&&width<=1024&&height>0&&height<=1024&&
+    TextureObjectFields fields;
+    const bool valid=initTextureObjectFields(fields,image,width,height,format,wrapS,wrapT,mipmap,palette,tlut);
+    object->texture=fields.texture;object->supported=fields.supported;object->baseSupported=fields.baseSupported;
+    object->metadataValid=fields.metadataValid;object->samplerValid=fields.samplerValid;
+    object->indexed=fields.indexed;object->tlut=fields.tlut;
+    if(!valid)invalid("GXInitTexObjCI/format-tlut");
+}
+bool initTextureObjectFields(TextureObjectFields& object,const void* image,std::uint16_t width,std::uint16_t height,
+                             unsigned format,unsigned wrapS,unsigned wrapT,unsigned mipmap,bool palette,unsigned tlut){
+    object={};
+    object.metadataValid=width>0&&width<=1024&&height>0&&height<=1024&&
         format<=255&&wrapS<=2&&wrapT<=2&&mipmap<=1;
     // Original dMirror_packet_c explicitly constructs this empty descriptor
     // and queries width before its first capture. It has metadata but no image;
     // loading it remains unsupported. Unknown/destroyed objects still reject.
-    object->metadataValid|=!image&&!width&&!height&&format==6&&!wrapS&&!wrapT&&!mipmap&&!palette;
-    object->texture.width=width;object->texture.height=height;
-    object->texture.format=static_cast<std::uint8_t>(format);
-    object->texture.wrapS=static_cast<std::uint8_t>(wrapS);
-    object->texture.wrapT=static_cast<std::uint8_t>(wrapT);
-    object->texture.minFilter=object->texture.magFilter=1;
-    object->indexed=palette;object->tlut=tlut;
-    if(palette&&((format!=8&&format!=9&&format!=10)||tlut>=loadedTluts.size())){
-        invalid("GXInitTexObjCI/format-tlut");return;
-    }
+    object.metadataValid|=!image&&!width&&!height&&format==6&&!wrapS&&!wrapT&&!mipmap&&!palette;
+    object.texture.width=width;object.texture.height=height;
+    object.texture.format=static_cast<std::uint8_t>(format);
+    object.texture.wrapS=static_cast<std::uint8_t>(wrapS);
+    object.texture.wrapT=static_cast<std::uint8_t>(wrapT);
+    object.texture.minFilter=object.texture.magFilter=1;
+    object.indexed=palette;object.tlut=tlut;
+    if(palette&&((format!=8&&format!=9&&format!=10)||tlut>=loadedTluts.size()))return false;
     if (const auto* entry=imageRegistration(image,width,height,format)) {
         const auto& registered=entry->texture;
-            object->texture=registered;
-            if (wrapS>2 || wrapT>2 || mipmap>1) return;
-            object->texture.wrapS=wrapS; object->texture.wrapT=wrapT;
-            object->texture.minFilter=1; object->texture.magFilter=1;
-            object->supported=true; object->baseSupported=true; return;
+            object.texture=registered;
+            if (wrapS>2 || wrapT>2 || mipmap>1) return true;
+            object.texture.wrapS=wrapS; object.texture.wrapT=wrapT;
+            object.texture.minFilter=1; object.texture.magFilter=1;
+            object.supported=true; object.baseSupported=true; return true;
     }
     // The raw pointer has no size in the GX ABI. No read is attempted until it
     // has an exact match in the explicitly validated registration table.
+    return true;
+}
+bool textureObjectFields(const void* address,TextureObjectFields& output){
+    const auto* object=textureObject(const_cast<void*>(address));
+    if(!object)return false;
+    output.texture=object->texture;output.supported=object->supported;output.baseSupported=object->baseSupported;
+    output.metadataValid=object->metadataValid;output.samplerValid=object->samplerValid;
+    output.indexed=object->indexed;output.tlut=object->tlut;
+    return true;
 }
 void setTextureObjectSoftLimit(unsigned limit) { textureObjectSoftLimit=limit; }
 void textureObjectUsage(unsigned& used,unsigned& capacity,unsigned* reclaimed) {
@@ -906,11 +943,90 @@ void textureObjectUsage(unsigned& used,unsigned& capacity,unsigned* reclaimed) {
     used=0;capacity=unsigned(textureObjects.size());
     for(const auto& entry:textureObjects)used+=entry.address!=nullptr;
 }
+// The second painter (gx_front.hpp): the game thread's view of the texture
+// objects whose written GXInitTexObj(CI), GXInitTexObjLOD or GXDestroyTexObj
+// its front thread may not have made yet (gx_front_wrap.cpp notes them as it
+// writes them). It holds for one ownership of the front end (the run counter)
+// and is computed by the record's own functions, so a query reads what the
+// record will hold in program order. Game thread only.
+namespace {
+struct WrittenObject {const void* address;bool exists;TextureObjectFields fields;};
+// From the heap on the first noted object (18 KiB): the executable's static
+// size has no room to spare (main.cpp), and only a start with the second
+// painter uses it. Without it a written object is not noted and its call is
+// made at once (gx_front_wrap.cpp FRONT_OBJECT).
+std::array<WrittenObject,256>* writtenObjects{};unsigned writtenObjectCount{};std::uint64_t writtenObjectRuns{};
+WrittenObject* writtenObject(const void* address,bool add){
+    if(!writtenObjects){
+        if(!add)return nullptr;
+        writtenObjects=new(std::nothrow)std::array<WrittenObject,256>{};
+        if(!writtenObjects)return nullptr;
+    }
+    auto& table=*writtenObjects;
+    const auto runs=dusk::native::front::front().counters().runs;
+    if(writtenObjectRuns!=runs){writtenObjectRuns=runs;writtenObjectCount=0;}
+    for(unsigned n=0;n<writtenObjectCount;++n)if(table[n].address==address)return &table[n];
+    if(!add||writtenObjectCount==table.size())return nullptr;
+    auto& entry=table[writtenObjectCount++];entry={address,false,{}};return &entry;
+}
+// Verify mode: the front thread compares the game thread's answer with the
+// record when the answer's place among the calls is reached.
+void checkTextureAnswer(const void* address,bool found,Texture answer){
+    Texture real;const bool present=queryTextureObject(address,real);
+    const bool same=present==found&&(!found||(real.handle==answer.handle&&real.width==answer.width&&real.height==answer.height&&
+        real.format==answer.format&&real.wrapS==answer.wrapS&&real.wrapT==answer.wrapT&&real.minFilter==answer.minFilter&&
+        real.magFilter==answer.magFilter&&real.minLod==answer.minLod&&real.maxLod==answer.maxLod&&real.lodBias==answer.lodBias&&
+        real.mipCount==answer.mipCount&&real.image.data()==answer.image.data()));
+    dusk::native::front::noteAnswer(same,"texture object");
+}
+}
+bool noteWrittenTextureInit(const void* address,const void* image,std::uint16_t width,std::uint16_t height,unsigned format,
+                            unsigned wrapS,unsigned wrapT,unsigned mipmap,bool palette,unsigned tlut){
+    auto* entry=writtenObject(address,true);if(!entry)return false;
+    entry->exists=true;(void)initTextureObjectFields(entry->fields,image,width,height,format,wrapS,wrapT,mipmap,palette,tlut);
+    return true;
+}
+bool noteWrittenTextureLod(const void* address,unsigned minFilter,unsigned magFilter,float minLod,float maxLod,float lodBias,
+                           unsigned biasClamp,unsigned edgeLod,unsigned anisotropy){
+    auto* entry=writtenObject(address,false);
+    if(!entry){
+        // Not changed in this ownership: its record stands as it is (read as
+        // queryTextureObject reads an object this ownership has not written).
+        TextureObjectFields fields;
+        if(!textureObjectFields(address,fields))return true; // no record: the written call changes nothing
+        entry=writtenObject(address,true);if(!entry)return false;
+        entry->exists=true;entry->fields=fields;
+    }
+    if(entry->exists)lodTextureObjectFields(entry->fields,minFilter,magFilter,minLod,maxLod,lodBias,biasClamp,edgeLod,anisotropy);
+    return true;
+}
+bool noteWrittenTextureDestroy(const void* address){
+    auto* entry=writtenObject(address,true);if(!entry)return false;
+    entry->exists=false;return true;
+}
 bool queryTextureObject(const void* address,Texture& output) {
+    const bool frontOwns=dusk::native::front::gameSide&&dusk::native::front::front().owns();
+    if(frontOwns){
+        if(const auto* entry=writtenObject(address,false)){
+            const bool found=entry->exists&&entry->fields.metadataValid;
+            output=found?entry->fields.texture:Texture{};
+            if(dusk::native::front::verifying())(void)dusk::native::front::defer<&checkTextureAnswer>(address,found,output);
+            return found;
+        }
+    }
+    // An object this ownership has not written: the front thread does not
+    // change its record (every call that does is written and noted above),
+    // and the index stays readable beside the front thread's insertions (an
+    // insertion fills an empty or removed place, an erase leaves its place
+    // taken, and rebuildObjectIndex never runs there: counted if it did).
+    // JUTTexture::load asks this for each 2D texture of a picture. Verify
+    // mode checks this answer at its place among the calls too.
     output={};
     const auto* object=textureObject(const_cast<void*>(address));
-    if(!object||!object->metadataValid)return false;
-    output=object->texture;return true;
+    const bool found=object&&object->metadataValid;
+    if(found)output=object->texture;
+    if(frontOwns&&dusk::native::front::verifying())(void)dusk::native::front::defer<&checkTextureAnswer>(address,found,output);
+    return found;
 }
 const char* textureObjectProblem(const void* address) {
     const auto* object=textureObject(const_cast<void*>(address));
@@ -924,16 +1040,22 @@ void setTextureObjectLod(void* address, unsigned minFilter, unsigned magFilter, 
     if (!setter("GXInitTexObjLOD")) return;
     auto* object=textureObject(address);
     if (!object) { invalid("GXInitTexObjLOD/object"); return; }
-    object->samplerValid=object->metadataValid && minFilter<=5 && magFilter<=1 &&
+    TextureObjectFields fields;(void)textureObjectFields(address,fields);
+    lodTextureObjectFields(fields,minFilter,magFilter,minLod,maxLod,lodBias,biasClamp,edgeLod,anisotropy);
+    object->texture=fields.texture;object->supported=fields.supported;object->samplerValid=fields.samplerValid;
+}
+void lodTextureObjectFields(TextureObjectFields& object,unsigned minFilter,unsigned magFilter,float minLod,float maxLod,
+                            float lodBias,unsigned biasClamp,unsigned edgeLod,unsigned anisotropy){
+    object.samplerValid=object.metadataValid && minFilter<=5 && magFilter<=1 &&
         std::isfinite(minLod)&&std::isfinite(maxLod)&&std::isfinite(lodBias)&&
-        minLod>=0&&maxLod>=minLod&&maxLod<16&&(!object->baseSupported||maxLod<object->texture.mipCount)&&
+        minLod>=0&&maxLod>=minLod&&maxLod<16&&(!object.baseSupported||maxLod<object.texture.mipCount)&&
         std::floor(minLod)==minLod&&std::floor(maxLod)==maxLod&&
         lodBias>=-4&&lodBias<4&&biasClamp<=1&&(!biasClamp||(maxLod==0&&lodBias==0))&&edgeLod<=1&&anisotropy==0;
-    object->supported=object->baseSupported&&object->samplerValid;
-    if (!object->samplerValid) return;
-    object->texture.minFilter=minFilter; object->texture.magFilter=magFilter;
-    object->texture.minLod=static_cast<std::uint8_t>(minLod);object->texture.maxLod=static_cast<std::uint8_t>(maxLod);
-    object->texture.lodBias=lodBias;
+    object.supported=object.baseSupported&&object.samplerValid;
+    if (!object.samplerValid) return;
+    object.texture.minFilter=minFilter; object.texture.magFilter=magFilter;
+    object.texture.minLod=static_cast<std::uint8_t>(minLod);object.texture.maxLod=static_cast<std::uint8_t>(maxLod);
+    object.texture.lodBias=lodBias;
 }
 void loadTextureObject(void* address, unsigned unit) {
     if (!setter("GXLoadTexObj")) return;
@@ -990,6 +1112,8 @@ void loadTlutObject(const void* address,unsigned tlut){
     invalid("GXLoadTlut/object");
 }
 void destroyTlutObject(void* address){
+    // The second painter: the front end is taken back first (gx_front.hpp).
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);
     if(!setter("GXDestroyTlutObj"))return;
     for(auto& object:tlutObjects)if(object.address==address){object={};return;}
 }

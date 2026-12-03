@@ -106,6 +106,10 @@ struct Hooks {
     bool (*drawShape)(std::uint32_t generation,const void* list,std::uint32_t size){};
     unsigned (*casterSlot)(){};
     void (*setCasterSlot)(unsigned){};
+    // Rule "fade" (gx_fade.hpp): the opacity shapes are issued with now, and
+    // the one a recorded shape is drawn under (optional: 255 without them).
+    unsigned (*drawFade)(){};
+    void (*setDrawFade)(unsigned){};
     void (*staticGeometry)(std::uint32_t generation,const void* list){};
     std::uint64_t (*now)(){};          // a clock in ticks (optional)
     std::uint64_t ticksPerMillisecond{1};
@@ -141,6 +145,9 @@ bool capturing();
 // capture in progress ends first (its shapes go to the queue the original
 // way, before the work, as they were issued before it).
 void endCapture();
+// The stream's settle function of this module (gx_stream.hpp PacketSettle),
+// for the packet tapes, which stand in front of it (packet_tape.cpp).
+bool settleStream(gx::CommandStream& stream);
 // duskNativeDrawShape while capturing: the shape is part of the record.
 // False: the capture ended here, draw the shape the usual way.
 bool captureShape(std::uint32_t generation,const void* list,std::uint32_t size,unsigned caster);

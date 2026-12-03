@@ -1,10 +1,13 @@
+#include "runtime/retained_draw.hpp"
 #include "runtime/gx_worker_sync.hpp"
+#include "runtime/gx_front.hpp"
 #include "gx_pica.hpp"
 #include "runtime/gx_geometry_pack.hpp"
 #include "runtime/gx_profile.hpp"
 #include "runtime/gx_rigid_vertex.hpp"
 #include "runtime/skin_palette.hpp"
 #include "runtime/gx_resident_cull.hpp"
+#include "runtime/gx_spring_visibility.hpp"
 #include "runtime/gx_compact_cache.hpp"
 #include "runtime/gx_pica_math.hpp"
 #include "runtime/gx_pica_tev.hpp"
@@ -15,6 +18,7 @@
 #include "gx_geometry_pica.hpp"
 #include "gx_uniform_row.hpp"
 #include "runtime/gx_raster_plan.hpp"
+#include "runtime/gx_fade.hpp"
 #include "runtime/gpu_sync.hpp"
 #include "runtime/gx_framebuffer.hpp"
 #include "runtime/gx_copy_pixels.hpp"
@@ -49,6 +53,61 @@ extern const unsigned char gx_caster_shader[];
 extern const unsigned int gx_caster_shader_size;
 namespace dusk::native {
 namespace {
+namespace spring = gx::spring_visibility;
+// GX owners are the original actor profile plus one.
+constexpr unsigned roomModelOwner=0x2dc+1;
+constexpr unsigned mirrorChainOwner=0xb1+1; // Obj_MirrorChain
+struct SpringFoliageList {
+    std::uint16_t* indices{};
+    unsigned count{};
+    const std::uint16_t* residentSource{};
+    std::uint32_t residentEpoch{};
+    bool residentMatches{};
+};
+std::array<SpringFoliageList,spring::foliageBatchCount> springFoliage;
+std::atomic<std::uint32_t> springThinDraws{},springThinFresh{},springThinIndices{};
+
+int springFoliageSlot(const gx::RasterPlan& raster,const void* vertices,unsigned count){
+    if(features::ordonStage!=features::OrdonStage::spring||gxDrawOwnerNow()!=roomModelOwner||
+       !features::on(features::Id::roomFoliage)||raster.alphaUnion||raster.alpha.comparison==7||
+       !raster.depth.enabled||!raster.depth.write)return -1;
+    const int slot=spring::batchCandidate(vertices,count);
+    return unsigned(slot)<springFoliage.size()?slot:-1;
+}
+
+std::span<const std::uint16_t> selectSpringFoliage(int slot,const void* vertices,
+        std::span<const std::uint16_t> source,bool resident,std::size_t vertexBytes=0){
+    if(slot<0)return source;
+    auto& kept=springFoliage[slot];
+    const unsigned verticesInBatch=spring::batches[slot].vertices;
+    if(vertexBytes&&vertexBytes<verticesInBatch*sizeof(gx::CompactRigidVertexMT))return source;
+    if(resident){
+        const auto epoch=residentIndexEpoch();
+        if(kept.residentSource!=source.data()||kept.residentEpoch!=epoch){
+            kept.residentMatches=spring::matchesBatch(slot,source);
+            kept.residentSource=source.data();
+            kept.residentEpoch=epoch;
+        }
+        if(!kept.residentMatches)return source;
+    }else if(!spring::matchesBatch(slot,source))return source;
+    if(!kept.indices){
+        std::unique_ptr<spring::FoliageScratch> scratch(new(std::nothrow) spring::FoliageScratch);
+        if(!scratch)return source;
+        const unsigned count=spring::thinFoliage(source,vertices,verticesInBatch,*scratch);
+        if(!count||count>=source.size())return source;
+        const auto bytes=count*sizeof(std::uint16_t);
+        auto* output=static_cast<std::uint16_t*>(linearMemAlign(bytes,16));
+        if(!output)return source;
+        std::memcpy(output,scratch->indices.data(),bytes);
+        if(R_FAILED(GSPGPU_FlushDataCache(output,bytes))){linearFree(output);return source;}
+        kept.indices=output;
+        kept.count=count;
+    }
+    springThinDraws.fetch_add(1,std::memory_order_relaxed);
+    if(!resident)springThinFresh.fetch_add(1,std::memory_order_relaxed);
+    springThinIndices.fetch_add(source.size()-kept.count,std::memory_order_relaxed);
+    return {kept.indices,kept.count};
+}
 DVLB_s* shader;
 DVLB_s* rigidShader;
 shaderProgram_s rigidProgram{};
@@ -101,6 +160,7 @@ bool reject(const char* reason) { failure = reason; return false; }
 // fog) as two whole-mesh passes; false restores one pair of draws per
 // triangle. The stencil bit is distinct from the alpha interval's.
 bool cullOn=true;
+bool springGeometry=false;
 bool triangleFogMeshPass=true;
 constexpr unsigned triangleFogStencilBit=2;
 static_assert(triangleFogStencilBit!=gx::alphaIntervalStencilBit);
@@ -313,6 +373,10 @@ void destroyGxPica() {
     // Teardown does not clear framebuffer pixels. A failed mask stays poisoned
     // for this process lifetime, including renderer reinitialization.
     destroyGxTextures(); destroyGxGeometry();
+    for(auto& kept:springFoliage){
+        if(kept.indices)linearFree(kept.indices);
+        kept={};
+    }
     // C3D_Fini owns render targets. The texture owns its separate VRAM.
     if(screenProjectorTexture.data)C3D_TexDelete(&screenProjectorTexture);
     screenProjectorTexture={};screenProjectorTarget=nullptr;screenProjectorKey={};
@@ -332,9 +396,17 @@ namespace {
 // Native PICA state filter: consecutive draws with an identical raster plan,
 // PICA material and target extent do not re-send fixed-function state. Any
 // other path that changes Citro3D raster/TEV state invalidates this record.
-struct AppliedCommandState {bool valid{};gx::RasterPlan raster;gx::PicaMaterialPlan material;unsigned width{},height{};};
+struct AppliedCommandState {bool valid{};gx::RasterPlan raster;gx::PicaMaterialPlan material;unsigned width{},height{},fade{255};};
 AppliedCommandState appliedState;
+bool pruneCommandTextureUnits{};
 std::uint64_t appliedSkips{},appliedApplies{};
+// Rule "fade" (runtime/gx_fade.hpp): the opacity of the draws this thread
+// issues or draws now, 255 for the original draw. Per thread, like the
+// shadow caster: the worker draws a queued shape under the opacity it was
+// issued with while the game thread issues the next one.
+thread_local unsigned drawFade=255;
+// Faded state applications by route (either drawing thread; a census).
+std::atomic<std::uint32_t> fadeStates{},fadeConstant{},fadeCombiner{},fadeKept{},fadeMultipass{};
 void invalidateAppliedState(){appliedState.valid=false;++gxPicaStateSerial;}
 void applyCommandRaster(const gx::RasterPlan& p){
     disableStencil();
@@ -351,16 +423,40 @@ void applyCommandRaster(const gx::RasterPlan& p){
     C3D_AlphaTest(p.alpha.comparison!=7,comparisons[p.alpha.comparison],p.alpha.reference);
     applyPicaBlend(p);
 }
-void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material){
-    auto& a=appliedState;
-    if(a.valid&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
-       !std::memcmp(&a.raster,&p,sizeof(p))&&!std::memcmp(&a.material,&material,sizeof(material))){++appliedSkips;return;}
+// A draw of a fading actor: its raster as planned (depth test and write,
+// alpha test, scissor, cull), mixed with the target by one of the routes of
+// gx_fade.hpp.
+void applyFadedState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,unsigned fade){
+    fadeStates.fetch_add(1,std::memory_order_relaxed);
     applyCommandRaster(p);
-    applyPicaMaterial(material);
-    a.raster=p;a.material=material;a.width=gx::currentTargetExtent.pixelWidth;a.height=gx::currentTargetExtent.pixelHeight;a.valid=true;
+    const auto route=gx::fadeRoute(p,material);
+    if(route==gx::FadeRoute::constantBlend){
+        applyPicaFadeBlend(p,fade);applyPicaMaterial(material);
+        fadeConstant.fetch_add(1,std::memory_order_relaxed);
+    }else if(route==gx::FadeRoute::kept){
+        applyPicaMaterial(material);
+        fadeKept.fetch_add(1,std::memory_order_relaxed);
+    }else{
+        applyPicaMaterial(gx::fadedMaterial(material,fade,route==gx::FadeRoute::combinerColor));
+        fadeCombiner.fetch_add(1,std::memory_order_relaxed);
+    }
+}
+void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material){
+    if(pruneCommandTextureUnits)pruneUnusedGxTextureUnits(material.textureCount);
+    auto& a=appliedState;
+    const unsigned fade=drawFade;
+    if(a.valid&&a.fade==fade&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
+       !std::memcmp(&a.raster,&p,sizeof(p))&&!std::memcmp(&a.material,&material,sizeof(material))){++appliedSkips;return;}
+    if(fade<255)applyFadedState(p,material,fade);
+    else{
+        applyCommandRaster(p);
+        applyPicaMaterial(material);
+    }
+    a.raster=p;a.material=material;a.width=gx::currentTargetExtent.pixelWidth;a.height=gx::currentTargetExtent.pixelHeight;a.fade=fade;a.valid=true;
     ++appliedApplies;
 }
 }
+void setPicaTextureUnitPruning(bool enabled){pruneCommandTextureUnits=enabled;}
 namespace {
 bool intervalTarget(gx::AlphaIntervalTarget& target){
     const auto* fb=C3D_GetFrameBuf();
@@ -477,7 +573,7 @@ void rememberCaster(const gx::RigidVertexPlan& rigid,const void* vertices,const 
         for(unsigned row=0;row<3;++row)casterRows[casterRowCount++]=rigid.uniforms[offset+row];
     };
     for(const auto offset:rigid.matrixOffsets)if(offset>=0)keep(unsigned(offset));
-    for(unsigned k=0;k<rigid.skinEntries;++k)keep(skin::row(k));
+    for(unsigned k=0;k<rigid.skinEntries;++k)keep(skin::row(k,rigid.skinPaletteBase));
     ++casterStats.remembered;
 }
 }
@@ -736,6 +832,7 @@ bool submitGxTriangleFogGeometry(const gx::RasterPlan& original,const gx::PicaMa
     const gx::RasterPlan& fog,const gx::PicaMaterialPlan& fogMaterial,const gx::GpuGeometryBatch& batch){
     GxProfileScope profile(GxProfilePart::submit);
     ++gxPicaStateSerial;
+    if(drawFade<255)fadeMultipass.fetch_add(1,std::memory_order_relaxed); // two passes: drawn without the fade
     if(!ready)return reject("PICA not initialized");
     if(batch.qPolicy!=gx::GeometryQPolicy::positiveOnly)return reject("PICA signed-q fog pair unsupported");
     if(original.alphaInterval.enabled||fog.alphaInterval.enabled||!alphaIntervalCopySafe())
@@ -784,6 +881,7 @@ bool submitGxAdditiveTextureGeometry(const gx::RasterPlan& original,const gx::Pi
     const gx::Texture& baseTexture,const gx::Texture& extraTexture,const gx::GpuGeometryBatch& batch,bool mesh){
     GxProfileScope profile(GxProfilePart::submit);
     ++gxPicaStateSerial;
+    if(drawFade<255)fadeMultipass.fetch_add(1,std::memory_order_relaxed); // two or three passes: drawn without the fade
     if(!ready||!alphaIntervalCopySafe()||(mesh&&!picaRigidTriangleFogAvailable()))
         return reject("PICA additive texture state invalid");
     struct State {
@@ -832,6 +930,17 @@ bool submitGxAdditiveTextureGeometry(const gx::RasterPlan& original,const gx::Pi
     if(submitted||state.failed)return submitted;
     return reject(gxGeometryFailure());
 }
+bool springFoliageCandidate(const gx::RasterPlan& raster,const void* vertices,unsigned count){
+    return springFoliageSlot(raster,vertices,count)>=0;
+}
+namespace {
+std::span<const std::uint16_t> springFoliageForBatch(const gx::RasterPlan& p,const gx::RigidVertexPlan& rigid,
+        const gx::GpuGeometryBatch& batch,const void* vertices){
+    if(!rigid.compact||!rigid.multiTexture||rigid.wideRecord)return batch.indices;
+    return selectSpringFoliage(springFoliageSlot(p,vertices,batch.indices.size()),vertices,batch.indices,false,
+                               rigid.staticVertices?0:batch.vertices.size_bytes());
+}
+}
 bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,const gx::GpuGeometryBatch& batch,const gx::RigidVertexPlan& rigid){
     GxProfileScope profile(GxProfilePart::submit);
     ++gxPicaStateSerial;
@@ -844,6 +953,8 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     if(!platformPrepareGpuDraw())return reject("PICA command block completion failed");}
     const bool mt=rigid.multiTexture;
     if(mt&&!rigid.compact)return reject("PICA multi-texture requires compact records");
+    const void* const vertices=rigid.staticVertices?rigid.staticVertices:static_cast<const void*>(batch.vertices.data());
+    const auto indices=springFoliageForBatch(p,rigid,batch,vertices);
     const auto chosen=rigidProgramFor(rigid,false);
     const bool fresh=uniformOwner!=chosen.layout;
     bindProgram(chosen.program);uniformOwner=chosen.layout;
@@ -857,17 +968,15 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     {static const auto i=registerGxNamedProfile("rigid.state");GxNamedProfileScope scope(i);
     applyCommandState(p,material);}
     {static const auto i=registerGxNamedProfile("rigid.draw");GxNamedProfileScope scope(i);
-    if(!(rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord):submitGxGeometry(batch,false))){
+    if(!(rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord,indices):submitGxGeometry(batch,false))){
         if(unionMesh)invalidateAppliedState();
         return reject(gxGeometryFailure());
     }
-    if(unionMesh&&!drawAlphaUnionSecond(p,[&]{redrawGxGeometry(batch);return true;}))return false;}
-    if(mt)countVertexPlan(chosen,rigid,unsigned(batch.indices.size())*(unionMesh?2:1),
-                          rigid.staticVertices?static_cast<const void*>(rigid.staticVertices):batch.vertices.data(),batch.indices.data());
+    if(unionMesh&&!drawAlphaUnionSecond(p,[&]{redrawGxGeometry(indices);return true;}))return false;}
+    if(mt)countVertexPlan(chosen,rigid,unsigned(indices.size())*(unionMesh?2:1),vertices,indices.data());
     // Wide records are left out of the caster pass (it draws 32-byte records).
     if(casterSlot&&rigid.compact&&!rigid.wideRecord)
-        rememberCaster(rigid,rigid.staticVertices?rigid.staticVertices:static_cast<const void*>(batch.vertices.data()),
-                       batch.indices.data(),unsigned(batch.indices.size()),casterSlot,batch.vertices.size_bytes());
+        rememberCaster(rigid,vertices,indices.data(),unsigned(indices.size()),casterSlot,batch.vertices.size_bytes());
     ++drawCount;return true;
 }
 bool picaRigidTriangleFogAvailable(){
@@ -878,6 +987,7 @@ bool submitGxRigidFogGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan
     const gx::GpuGeometryBatch& batch,const gx::RigidVertexPlan& rigid,const gx::RigidVertexPlan& fogRigid){
     GxProfileScope profile(GxProfilePart::submit);
     ++gxPicaStateSerial;
+    if(drawFade<255)fadeMultipass.fetch_add(1,std::memory_order_relaxed); // two passes: drawn without the fade
     if(batch.qPolicy!=gx::GeometryQPolicy::positiveOnly)return reject("PICA signed-q rigid fog unsupported");
     const bool mt=rigid.multiTexture;
     if(!picaRigidTriangleFogAvailable()||p.alphaUnion||p.alphaInterval.enabled||fogRaster.alphaInterval.enabled||!alphaIntervalCopySafe()||
@@ -895,17 +1005,18 @@ bool submitGxRigidFogGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan
     applyCommandRaster(p);applyPicaMaterial(material);
     C3D_StencilTest(true,GPU_ALWAYS,bit,bit,bit);
     C3D_StencilOp(GPU_STENCIL_KEEP,GPU_STENCIL_KEEP,GPU_STENCIL_REPLACE);
-    unsigned visibleIndices=batch.indices.size();
+    const void* const recordVertices=rigid.staticVertices?rigid.staticVertices:static_cast<const void*>(batch.vertices.data());
+    const auto indices=springFoliageForBatch(p,rigid,batch,recordVertices);
+    unsigned visibleIndices=indices.size();
     // The fog plan copies the base position palette and projection. Validated
     // resident compact records can share an ordered visible prefix for both draws.
-    const bool filter=cullOn&&mt&&rigid.compact&&rigid.staticVertices&&rigid.matrices==1&&
+    const bool filter=indices.data()==batch.indices.data()&&cullOn&&mt&&rigid.compact&&rigid.staticVertices&&rigid.matrices==1&&
         !std::memcmp(rigid.uniforms.data(),fogRigid.uniforms.data(),10*sizeof(rigid.uniforms[0]));
     if(!(filter?submitGxCompactFogGeometry(batch,rigid,visibleIndices):
-         rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord):submitGxGeometry(batch,false))){
+         rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord,indices):submitGxGeometry(batch,false))){
         disableStencil();invalidateAppliedState();return reject(gxGeometryFailure());
     }
-    const void* const recordVertices=rigid.staticVertices?static_cast<const void*>(rigid.staticVertices):batch.vertices.data();
-    if(mt)countVertexPlan(chosen,rigid,visibleIndices,recordVertices,batch.indices.data());
+    if(mt)countVertexPlan(chosen,rigid,visibleIndices,recordVertices,indices.data());
     // Fog pass: equal depth and the mark, cleared on use (one fog per pixel).
     bool okay=platformPrepareGpuDraw();
     if(okay){
@@ -930,10 +1041,8 @@ bool submitGxRigidFogGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan
         C3D_StencilOp(GPU_STENCIL_KEEP,GPU_STENCIL_KEEP,GPU_STENCIL_ZERO);
         if(fogOnly)C3D_BoolUnifSet(GPU_VERTEX_SHADER,fogOnlyBool,true);
         if(visibleIndices){
-            auto visible=batch;
-            visible.indices=batch.indices.first(visibleIndices);
-            redrawGxGeometry(visible);
-            if(mt)countVertexPlan(fogChosen,fogRigid,visibleIndices,recordVertices,batch.indices.data());
+            redrawGxGeometry(indices.first(visibleIndices));
+            if(mt)countVertexPlan(fogChosen,fogRigid,visibleIndices,recordVertices,indices.data());
         }
         if(fogOnly){
             C3D_BoolUnifSet(GPU_VERTEX_SHADER,fogOnlyBool,false);
@@ -1044,13 +1153,29 @@ struct CullEntry {
     const void* vertices;
     const std::uint16_t* indices;
     unsigned count,first,blocks;
-    std::int32_t row;
+    std::int16_t row,springBatch;
     std::uint32_t refinementFirst,refinementCount;
+    unsigned paletteOffset{},paletteCount{};
 };
 CullEntry* cullEntries{};
 residentCull::Box* cullBlocks{};
 residentCull::MatrixBox* cullRefinement{};
 unsigned cullBlocksUsed{},cullRefinementUsed{},refinementCapacity{};
+struct OrderedCullCache {
+    struct Entry {
+        unsigned offset;
+        residentCull::Box bounds;
+    };
+    Entry entries[cullEntryCapacity];
+    residentCull::Bounds boxes[residentCull::orderedBoxCapacity];
+};
+OrderedCullCache* orderedCull{};
+unsigned orderedCullUsed{};
+bool orderedCullUnavailable{};
+constexpr unsigned paletteRunsCapacity=4096;
+std::unique_ptr<residentCull::PaletteRun[]> paletteRuns;
+unsigned paletteRunsUsed{};
+bool paletteRunsUnavailable{};
 std::uint32_t cullVertexEpoch{};
 constexpr unsigned edgeRefinementCapacity=2048;
 constexpr unsigned minEdgeIndices=8*residentCull::coarseIndices;
@@ -1058,6 +1183,82 @@ std::uint32_t cullEpoch{};
 bool cullRefine{},cullUnavailable{};
 // Counters for reportGxCulling (game thread): atomics, written by the drawing side.
 std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIndicesCut{},cullDrawCalls{},cullMisses{},cullFull{};
+std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
+std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
+struct SpringSelection {
+    const CullEntry* entry{};
+    std::unique_ptr<std::uint16_t[]> selected;
+    spring::Point extent{};
+    spring::Envelope envelope{};
+    unsigned count{};
+    bool facing{}, ready{}, observing{};
+    std::uint32_t lastProbe = ~0u;
+};
+std::array<SpringSelection, std::size(spring::batches)> springSelections;
+std::unique_ptr<spring::Scratch> springScratch;
+
+// Only compact a verified spring batch when its single submission beats the
+// current cull. Reuse the CPU list while its conservative clip bounds hold.
+// The regular frame arena owns each GPU copy until its fence.
+bool springIndices(const CullEntry& entry, const gx::RigidVertexPlan& rigid, bool facing,
+                   unsigned previousCount, const std::uint16_t*& result, unsigned& count) {
+    const unsigned slot = unsigned(entry.springBatch);
+    if (slot >= springSelections.size() || entry.row < 0 || previousCount < 96) return false;
+    auto& s = springSelections[slot];
+    const auto nv = spring::batches[slot].vertices;
+    const auto frame = std::uint32_t(gx::textureFrameCounter);
+    const bool probe = frame % std::size(spring::batches) == slot && s.lastProbe != frame;
+    if (s.entry != &entry) {
+        if (!probe) return false;
+        s.entry = nullptr;
+        if (!s.selected) s.selected.reset(new(std::nothrow) std::uint16_t[entry.count]);
+        if (!springScratch) springScratch.reset(new(std::nothrow) spring::Scratch);
+        if (!s.selected || !springScratch) return false;
+        s.extent = {};
+        const auto* records = static_cast<const std::uint8_t*>(entry.vertices);
+        for (unsigned i = 0; i < nv; ++i) {
+            spring::Point p;
+            std::memcpy(p.data(), records+32*i, sizeof(p));
+            for (unsigned k = 0; k < 3; ++k) {
+                if (!(std::fabs(p[k]) <= residentCull::inputLimit)) return false;
+                s.extent[k] = std::max(s.extent[k], std::fabs(p[k]));
+            }
+        }
+    }
+    spring::View view;
+    if (!spring::view(rigid.uniforms, unsigned(entry.row), s.extent, view)) return false;
+    const bool reusable = s.entry == &entry && s.facing == facing && s.envelope.contains(view,s.extent);
+    if (!reusable || !s.ready) {
+        // A single batch may rebuild per picture. Moving outside its envelope
+        // uses the ordinary cull until two successive probes agree on a view.
+        if (!probe) return false;
+        s.lastProbe = frame;
+        if (!reusable || !s.observing) {
+            s.envelope.reset(view);
+            s.entry = &entry;
+            s.facing = facing;
+            s.ready = false;
+            s.observing = true;
+            return false;
+        }
+        springBuilds.fetch_add(1,std::memory_order_relaxed);
+        s.count = spring::select({entry.indices,entry.count}, static_cast<const std::uint8_t*>(entry.vertices),
+                                 nv, *springScratch, s.selected.get(), s.envelope, facing);
+        s.ready = true;
+        s.observing = false;
+    }
+    if (s.count + 96 > previousCount) return false;
+    if (s.count) {
+        residentCull::Runs whole;
+        whole.add(0,s.count);
+        result = stageGxIndexRuns({s.selected.get(),s.count},whole);
+        if (!result) return false;
+    }
+    count = s.count;
+    springUses.fetch_add(1,std::memory_order_relaxed);
+    springCuts.fetch_add(previousCount-s.count,std::memory_order_relaxed);
+    return true;
+}
 void prepareCullRefinement(CullEntry& entry) {
     if (!cullRefine && (entry.row < 0 || entry.count < minEdgeIndices)) return;
     if (!refinementCapacity) {
@@ -1114,7 +1315,7 @@ void prepareCullRefinement(CullEntry& entry) {
     entry.refinementCount = written;
     cullRefinementUsed += written;
 }
-CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned count,unsigned vertexBytes){
+CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned count,unsigned vertexBytes,bool identifySpring){
     if(cullUnavailable)return nullptr;
     if(!cullEntries){
         cullEntries=static_cast<CullEntry*>(std::calloc(cullEntryCapacity,sizeof(CullEntry)));
@@ -1126,13 +1327,24 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
     const auto* vertexCache=gx::staticCompactCache();
     const auto vertexEpoch=vertexCache?vertexCache->epoch:0;
     if(const auto epoch=residentIndexEpoch();epoch!=cullEpoch||vertexEpoch!=cullVertexEpoch){
+        for (auto& selection : springSelections) selection = {};
+        springScratch.reset();
         cullVertexEpoch=vertexEpoch;
         std::memset(cullEntries,0,cullEntryCapacity*sizeof(CullEntry));cullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
+        if(orderedCull){
+            std::memset(orderedCull->entries,0,sizeof(orderedCull->entries));
+            orderedCullUsed=0;
+        }
+        paletteRunsUsed=0;
     }
     unsigned slot=unsigned((reinterpret_cast<std::uintptr_t>(indices)>>4)*2654435761u)%cullEntryCapacity;
     for(unsigned probe=0;probe<16;++probe,slot=(slot+1)%cullEntryCapacity){
         auto& e=cullEntries[slot];
-        if(e.indices==indices&&e.vertices==vertices&&e.count==count)return &e;
+        if(e.indices==indices&&e.vertices==vertices&&e.count==count){
+            if(identifySpring&&e.springBatch==-2)
+                e.springBatch=std::int16_t(e.row>=0?spring::identify(vertices,indices,count):-1);
+            return &e;
+        }
         if(e.indices)continue;
         // A list seen for the first time: its blocks, read from the resident
         // records (position at 0, position matrix row at 26, gx_gpu_geometry.hpp).
@@ -1158,7 +1370,8 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
                 block.center[c]=0.5f*(low[c]+high[c]);block.extent[c]=0.5f*(high[c]-low[c]);
             }
         }
-        e={vertices,indices,count,cullBlocksUsed,blocks,row<0?-1:row,0,0};cullBlocksUsed+=blocks;
+        const int springBatch = identifySpring ? (row>=0?spring::identify(vertices,indices,count):-1) : -2;
+        e={vertices,indices,count,cullBlocksUsed,blocks,std::int16_t(row<0?-1:row),std::int16_t(springBatch),0,0};cullBlocksUsed+=blocks;
         prepareCullRefinement(e);
         return &e;
     }
@@ -1213,6 +1426,83 @@ bool placedRow(const gx::RigidVertexPlan& rigid, unsigned row) {
                (row >= skin::paletteRow && (row - skin::paletteRow) % 3 == 0 && 2 + (row - skin::paletteRow) / 3 < rigid.skinEntries);
     return std::find(rigid.matrixOffsets.begin(), rigid.matrixOffsets.end(), std::int8_t(row)) != rigid.matrixOffsets.end();
 }
+bool cullOrderedRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEntry& entry, residentCull::Runs& runs, residentCull::Runs* exact=nullptr) {
+    if (entry.count < residentCull::minOrderedIndices || entry.row < 0 ||
+        orderedCullUnavailable || !placedRow(rigid, unsigned(entry.row))) return false;
+    if (!orderedCull) {
+        // Allocate only on the switched path. These bounds are CPU-only.
+        orderedCull = static_cast<OrderedCullCache*>(std::malloc(sizeof(OrderedCullCache)));
+        if (!orderedCull) {
+            orderedCullUnavailable = true;
+            return false;
+        }
+        std::memset(orderedCull->entries, 0, sizeof(orderedCull->entries));
+    }
+    auto& ordered = orderedCull->entries[&entry - cullEntries];
+    constexpr unsigned unavailable = ~0u;
+    const unsigned count = residentCull::orderedBoxCount(entry.count);
+    if (!ordered.offset) {
+        ordered.offset = unavailable;
+        if (count > residentCull::orderedBoxCapacity - orderedCullUsed) return false;
+        const auto* vertices = static_cast<const std::uint8_t*>(entry.vertices);
+        if (!residentCull::buildOrderedBounds({entry.indices, entry.count},
+                [vertices](std::uint16_t index, float (&position)[3]) {
+                    std::memcpy(position, vertices + std::size_t(index) * sizeof(gx::CompactRigidVertex), sizeof(position));
+                }, {orderedCull->boxes + orderedCullUsed, count}, ordered.bounds)) return false;
+        ordered.offset = orderedCullUsed + 1;
+        orderedCullUsed += count;
+    }
+    if (ordered.offset == unavailable) return false;
+    const unsigned mask = multiTexture && rigid.uniforms[10][3] > 0 ?
+        residentCull::sidePlanes : residentCull::allPlanes;
+    residentCull::Planes planes;
+    return residentCull::makePlanes(rigid.uniforms, unsigned(entry.row), mask, planes) &&
+        residentCull::orderedRuns(planes, mask, ordered.bounds, {cullBlocks + entry.first, entry.blocks},
+                                  {orderedCull->boxes + ordered.offset - 1, count}, entry.count, runs, exact);
+}
+bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEntry& entry, residentCull::Runs& runs) {
+    if (paletteRunsUnavailable) return false;
+    if (!paletteRuns) {
+        paletteRuns.reset(new(std::nothrow) residentCull::PaletteRun[paletteRunsCapacity]);
+        if (!paletteRuns) {
+            paletteRunsUnavailable = true;
+            return false;
+        }
+    }
+    if (entry.paletteOffset == 0) {
+        entry.paletteOffset = paletteRunsUsed + 1;
+        const auto* vertices = static_cast<const std::uint8_t*>(entry.vertices);
+        entry.paletteCount = residentCull::buildPaletteRuns({entry.indices, entry.count},
+            [vertices](std::uint16_t index, float (&position)[3]) {
+                const auto* record = vertices + std::size_t(index) * sizeof(gx::CompactRigidVertex);
+                std::memcpy(position, record, sizeof(position));
+                return unsigned(record[offsetof(gx::CompactRigidVertex,matrix)]);
+            }, {paletteRuns.get() + paletteRunsUsed, paletteRunsCapacity - paletteRunsUsed});
+        paletteRunsUsed += entry.paletteCount;
+    }
+    if (!entry.paletteCount) return false;
+
+    const unsigned mask = multiTexture && rigid.uniforms[10][3] > 0 ?
+        residentCull::sidePlanes : residentCull::allPlanes;
+    const auto* spans = paletteRuns.get() + entry.paletteOffset - 1;
+    residentCull::OrderedRuns selected;
+    residentCull::Planes planes;
+    unsigned previousRow = residentCull::mixedRows, first = 0;
+    bool canCull = false;
+    for (unsigned i = 0; i < entry.paletteCount; ++i) {
+        const auto& [bound, end] = spans[i];
+        if (bound.row != previousRow) {
+            previousRow = bound.row;
+            canCull = bound.row < rigid.uniforms.size() && placedRow(rigid, bound.row) &&
+                residentCull::makePlanes(rigid.uniforms, bound.row, mask, planes);
+        }
+        if (!canCull || !residentCull::classify(planes, bound.box, mask).outside)
+            selected.keep(first, end);
+        first = end;
+    }
+    selected.finish(runs);
+    return true;
+}
 bool cullRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEntry& entry, residentCull::Runs& runs) {
     if (cullRefine && entry.refinementCount) {
         const std::span boxes(cullRefinement + entry.refinementFirst, entry.refinementCount);
@@ -1253,7 +1543,7 @@ bool cullRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEnt
     return true;
 }
 }
-void setGxCulling(bool on,bool refine){cullOn=on;cullRefine=on&&refine;}
+void setGxCulling(bool on,bool refine,bool spring){cullOn=on;cullRefine=on&&refine;springGeometry=on&&spring;}
 void reportGxCulling(){
     static unsigned pictures;
     if(++pictures<300)return;
@@ -1261,6 +1551,13 @@ void reportGxCulling(){
     const auto take=[](std::atomic<std::uint32_t>& value){return value.exchange(0,std::memory_order_relaxed);};
     const auto draws=take(cullDraws),whole=take(cullDrawsWhole),seen=take(cullIndicesSeen),cut=take(cullIndicesCut);
     const auto runs=take(cullDrawCalls),misses=take(cullMisses),full=take(cullFull);
+    const unsigned builds=take(springBuilds),uses=take(springUses),cuts=take(springCuts);
+    const unsigned thinDraws=take(springThinDraws),thinFresh=take(springThinFresh),thinIndices=take(springThinIndices);
+    const unsigned candidates=take(foliageBatches),changed=take(foliageChanged),removed=take(foliageRemoved);
+    if(candidates)OSReport("Native distant foliage over %u pictures: candidate batches=%u changed=%u removed indices=%u\n",
+        unsigned(n),candidates,changed,removed);
+    if(thinDraws)OSReport("Native SP104 reduced foliage: %u draws (%u fresh), %u source indices removed over 300 pictures\n",thinDraws,thinFresh,thinIndices);
+    if(builds||uses)OSReport("Native background visibility: selections=%u submissions=%u indices_saved=%u over 300 pictures\n",builds,uses,cuts);
     if(!cullOn&&!draws)return;
     OSReport("Native off-screen culling%s, last %u pictures, per picture: resident draws %.1f (%.1f left out whole), indices %.0f of %.0f left out (%.1f %%), "
         "draw calls %.1f; new lists %lu, cache full %lu\n",cullRefine?" (refined)":cullOn?"":" (off: SD switch)",unsigned(n),draws/n,whole/n,cut/n,seen/n,seen?100.0*cut/seen:0.0,runs/n,
@@ -1276,7 +1573,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     if(unionMesh)chained=false;
     // A block capture sends the whole state (the same state a continuation
     // runs under) and is never an alpha union (two draws).
-    const bool capturing=blockCapture.requested&&!unionMesh;
+    const bool capturing=blockCapture.requested&&!unionMesh&&drawFade==255;
     blockCapture.requested=false;blockCapture.done=false;
     if(!chained)++gxPicaStateSerial;
     if(!ready||(p.alphaUnion&&!unionMesh)||p.alphaInterval.enabled||!alphaIntervalCopySafe()||!rigid.lights||rigid.lights>8)return reject("PICA rigid state invalid");
@@ -1291,12 +1588,84 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         return reject("PICA rigid palette invalid");
     residentCull::Runs runs;
     bool bounded=false;
+    const bool wantOrdered=features::on(features::Id::worldCull)&&!cullRefine;
+    const unsigned owner=gxDrawOwnerNow();
+    const bool mirrorGeometry=features::mirrorChamber&&features::on(features::Id::modelLod)&&
+        (owner==roomModelOwner||owner==mirrorChainOwner)&&p.depth.enabled&&p.depth.write&&indexCount>=3072;
+    const bool chooseLevel=levels&&levels->scene&&!capturing;
+    const bool compactFoliage=features::on(features::Id::roomFoliage)&&p.alpha.comparison!=7&&
+        p.depth.enabled&&p.depth.write&&gxDrawOwnerNow()==roomModelOwner&&!chooseLevel;
+    if(!chooseLevel&&mt&&rigid.compact&&!rigid.wideRecord){
+        const auto selected=selectSpringFoliage(springFoliageSlot(p,vertices,indexCount),vertices,{indices,indexCount},true);
+        if(selected.data()!=indices){
+            indices=selected.data();
+            indexCount=selected.size();
+            // Level and shadow recipes address the original list.
+            levels=nullptr;
+        }
+    }
+    residentCull::Runs exact;
+    const std::uint16_t* compactIndices=nullptr;
+    unsigned compactCount=0;
+    const void* sceneVertices=vertices;
+    unsigned submittedForLevel=indexCount;
     // Block recording must retain the full list for replay under other cameras.
     // Alpha unions use the full list twice under different tests.
     if(cullOn&&rigid.compact&&!unionMesh&&!capturing&&indices&&indexCount>=3&&indexCount%3==0){
         static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
-        if(const auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex)))
-            bounded=cullRuns(rigid,mt,*entry,runs);
+        auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
+        if(entry) {
+            if(mirrorGeometry&&entry->row<0){
+                bounded=cullPaletteRuns(rigid,mt,*entry,runs);
+            }else if((wantOrdered||compactFoliage||mirrorGeometry)&&!chooseLevel) {
+                bounded=cullOrderedRuns(rigid,mt,*entry,runs,(compactFoliage||mirrorGeometry)?&exact:nullptr);
+                // Compare with the submission this switch replaces. Leave
+                // less than one list's estimated vertex cost in the arena.
+                if(!wantOrdered){runs.size=runs.indices=0;bounded=false;}
+            }
+            if(!bounded) bounded=cullRuns(rigid,mt,*entry,runs);
+            const unsigned originalCount=bounded?runs.indices:indexCount;
+            const unsigned originalRuns=bounded?runs.size:1;
+            const bool useExact=exact.size>1&&exact.indices<=originalCount&&
+                (originalCount-exact.indices>=384||originalRuns>=3);
+            const bool springRoom=springGeometry&&entry->springBatch>=0&&!chooseLevel&&mt&&!rigid.wideRecord&&
+                gxDrawOwnerNow()==roomModelOwner&&features::on(features::Id::modelLod)&&
+                placedRow(rigid,unsigned(entry->row));
+            const bool facing=springRoom&&gx::picaCull(p.cull)==1&&rigid.uniforms[10][3]==0&&
+                gx::currentTargetExtent.pixelWidth==400&&gx::currentTargetExtent.pixelHeight==240;
+            const bool foliage=levels && levels->foliage && !rigid.wideRecord && entry->row>=0 &&
+                gxDrawOwnerNow()==roomModelOwner && placedRow(rigid,unsigned(entry->row));
+            residentCull::Runs fullRun;
+            if(foliage && !bounded) fullRun.add(0,indexCount);
+            const auto& visible=useExact?exact:bounded?runs:fullRun;
+            if(foliage)foliageBatches.fetch_add(1,std::memory_order_relaxed);
+            if(foliage && stageFoliageGeometry(sceneVertices,compactIndices,compactCount,levels->vertexCount,
+                    indices,visible,{levels->foliage,levels->foliageWords},rigid.uniforms.data()+entry->row)) {
+                foliageChanged.fetch_add(1,std::memory_order_relaxed);
+                foliageRemoved.fetch_add(visible.indices-compactCount,std::memory_order_relaxed);
+                if(!compactCount){bounded=true;runs.size=runs.indices=0;}
+            }else if(!foliage&&springRoom&&springIndices(*entry,rigid,facing,useExact?exact.indices:originalCount,compactIndices,compactCount)){
+                if(!compactCount){bounded=true;runs.size=runs.indices=0;}
+            }else if(useExact){
+                compactIndices=stageGxIndexRuns({indices,indexCount},exact);
+                compactCount=exact.indices;
+            }
+            if(compactIndices)bounded=false;
+            if(chooseLevel) {
+                // The original cull still decides which surface is
+                // drawn. Only refine the full list if it won that choice.
+                submittedForLevel=bounded?runs.indices:indexCount;
+                if(wantOrdered&&levels->sceneCount>=submittedForLevel&&submittedForLevel>=residentCull::minOrderedIndices) {
+                    residentCull::Runs ordered;
+                    if(cullOrderedRuns(rigid,mt,*entry,ordered)&&ordered.indices<=submittedForLevel) {
+                        std::copy_n(ordered.ranges,ordered.size,runs.ranges);
+                        runs.size=ordered.size;
+                        runs.indices=ordered.indices;
+                        bounded=true;
+                    }
+                }
+            }
+        }
     }
     // Levels of detail: the scene's list only when it is shorter than what
     // the full list submits after the cull (a block capture keeps the full
@@ -1304,9 +1673,8 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const std::uint16_t* casterIndices=indices;unsigned casterIndexCount=indexCount;
     if(levels){
         model_lod::DrawCounters counted;
-        const unsigned fullSubmitted=bounded?runs.indices:indexCount;
-        if(levels->scene&&!capturing&&levels->sceneCount<fullSubmitted){
-            counted.reduced=1;counted.indicesSaved=fullSubmitted-levels->sceneCount;
+        if(chooseLevel&&levels->sceneCount<submittedForLevel){
+            counted.reduced=1;counted.indicesSaved=submittedForLevel-levels->sceneCount;
             indices=levels->scene;indexCount=levels->sceneCount;bounded=false;
             casterIndices=indices;casterIndexCount=indexCount;
         }
@@ -1336,16 +1704,22 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     // A continuation runs under the state its predecessor applied (see above).
     if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}
     static const auto drawIndex=registerGxNamedProfile("submit.draw");GxNamedProfileScope drawScope(drawIndex);
-    if(bounded){
+    const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!capturing;
+    if(compactIndices){
+        if(!drawResidentRigid(sceneVertices,compactIndices,compactCount,mt,retained))return reject(gxGeometryFailure());
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(indexCount-compactCount,std::memory_order_relaxed);cullDrawCalls.fetch_add(1,std::memory_order_relaxed);
+        if(mt)countVertexPlan(chosen,rigid,compactCount,sceneVertices,compactIndices);
+    }else if(bounded){
         for(unsigned r=0;r<runs.size;++r){
             const auto& run=runs.ranges[r];
-            if(!drawResidentRigid(vertices,indices+run.first,run.count,mt))return reject(gxGeometryFailure());
+            if(!drawResidentRigid(vertices,indices+run.first,run.count,mt,retained))return reject(gxGeometryFailure());
         }
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,runs.indices,vertices,indices+runs.ranges[0].first);
     }else{
-        if(!rigid.compact||!drawResidentRigid(vertices,indices,indexCount,mt)){
+        if(!rigid.compact||!drawResidentRigid(vertices,indices,indexCount,mt,retained)){
             if(unionMesh)invalidateAppliedState();
             return reject(gxGeometryFailure());
         }
@@ -1394,13 +1768,28 @@ namespace {
 // Two sizes stay resident: the scene capture and the shadow image are both
 // taken in the same frame, and reallocating one for the other would wait for
 // the GPU twice per frame.
-struct CaptureSurfaces {C3D_Tex scratch{};C3D_RenderTarget* target{};C3D_Tex vram{};std::uint64_t used{};};
+struct CaptureSurfaces {
+    C3D_Tex scratch{};
+    C3D_RenderTarget* target{};
+    C3D_Tex vram{};
+    std::uint64_t used{};
+    gx::TextureHandle attached{};
+    bool fixed{};
+};
 std::array<CaptureSurfaces,2> captureSurfaces{};std::uint64_t captureClock{};
 unsigned pow2(unsigned v){unsigned r=8;while(r<v)r<<=1;return r;}
 }
 std::uint64_t gpuCaptures;
 extern "C" void OSReport(const char*,...);
-namespace {bool captureFail(int code){static unsigned reports;if(reports<6){++reports;OSReport("Native GPU capture fallback reason=%d\n",code);}return false;}}
+namespace {
+bool captureFail(int code){static unsigned reports;if(reports<6){++reports;OSReport("Native GPU capture fallback reason=%d\n",code);}return false;}
+bool copyCaptureBack(const C3D_Tex& source,const C3D_Tex& destination){
+    if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return false;
+    C3D_SyncTextureCopy(static_cast<u32*>(source.data),0,static_cast<u32*>(destination.data),0,
+                        C3D_TexCalcTotalSize(destination.size,0),8);
+    return true;
+}
+}
 bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& plan,unsigned orient){
     if(!ready||!framebuffer||!alphaIntervalCopySafe()||plan.redChannel||plan.format!=6)return captureFail(1);
     unsigned dw{},dh{};auto* dst=static_cast<C3D_Tex*>(gpuCaptureTexture(handle,dw,dh));
@@ -1412,7 +1801,11 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     if(sw>1024||sh>1024)return captureFail(4);
     CaptureSurfaces* surfaces=nullptr;
     for(auto& c:captureSurfaces)if(c.scratch.data&&c.scratch.width==sw&&c.scratch.height==sh&&c.vram.data&&c.vram.width==dst->width&&c.vram.height==dst->height)surfaces=&c;
-    if(!surfaces){surfaces=&captureSurfaces[0];for(auto& c:captureSurfaces)if(c.used<surfaces->used)surfaces=&c;}
+    if(!surfaces){
+        for(auto& c:captureSurfaces)
+            if(!c.fixed&&(!surfaces||c.used<surfaces->used))surfaces=&c;
+        if(!surfaces)return captureFail(7);
+    }
     surfaces->used=++captureClock;
     auto& captureScratch=surfaces->scratch;auto& captureTarget=surfaces->target;auto& captureVram=surfaces->vram;
     if(!captureScratch.data||captureScratch.width!=sw||captureScratch.height!=sh){
@@ -1430,6 +1823,21 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
         captureTarget=C3D_RenderTargetCreateFromTex(&captureVram,GPU_TEXFACE_2D,0,none);
         if(!captureTarget){C3D_TexDelete(&captureVram);captureVram={};return captureFail(8);}
     }
+    // This surface may still be serving another scene capture. Update its
+    // linear copy before overwriting it, unless it has already been replaced
+    // by a CPU refresh or the game released its handle.
+    if(surfaces->attached&&surfaces->attached!=handle){
+        const auto old=surfaces->attached;
+        if(gpuCaptureAttachment(old)==captureVram.data){
+            unsigned w{},h{};
+            const auto* previous=static_cast<C3D_Tex*>(gpuCaptureTexture(old,w,h));
+            if(!previous||!copyCaptureBack(captureVram,*previous))return captureFail(14);
+            gpuCaptureCommit(old);
+        }
+        surfaces->attached=0;
+    }
+    const bool direct=features::on(features::Id::directCapture)&&framebuffer==mainFramebuffer()&&
+        sw==256&&sh==512&&dst->width==512&&dst->height==256;
     // Earlier draws must reach the queue before the transfer reads the target.
     if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return captureFail(9);
     const u32 line=fb.width*8*4/16,gap=(sw-fb.width)*8*4/16;
@@ -1500,11 +1908,24 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     const bool drawn=submitGxGeometry(batch);
     if(drawn&&quads>1)++capturePaddingFills;
     if(!drawn)cancelGxGeometry(batch);
+    if(drawn&&direct){
+        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH,1);
+        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_INVALIDATE,1);
+    }
     // Back to the game's target; this also invalidates every filtered state.
     if(!platformBindFramebuffer(activeFramebuffer())||!drawn)return captureFail(12);
-    if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return captureFail(14);
-    C3D_SyncTextureCopy(static_cast<u32*>(captureVram.data),0,static_cast<u32*>(dst->data),0,C3D_TexCalcTotalSize(dst->size,0),8);
-    gpuCaptureCommit(handle);++gpuCaptures;++drawCount;
+    if(direct){
+        // A sampler may keep the address across draws that do not read it.
+        // Never free or resize this one surface while such a bind can survive.
+        surfaces->fixed=true;
+        surfaces->attached=handle;
+        gpuCaptureCommit(handle,captureVram.data);
+    }else{
+        if(!copyCaptureBack(captureVram,*dst))return captureFail(14);
+        surfaces->attached=0;
+        gpuCaptureCommit(handle);
+    }
+    ++gpuCaptures;++drawCount;
     return true;
 }
 namespace {
@@ -1657,7 +2078,24 @@ void runGxBloomJob(const void* arguments,std::size_t bytes){
     std::memcpy(static_cast<void*>(&settings),arguments,sizeof(settings));
     if(!runBloom(settings)){bloomProven.store(false,std::memory_order_relaxed);bloomJobFailures.fetch_add(1,std::memory_order_relaxed);}
 }
+namespace {
+bool drawGxBloomBody(const BloomSettings& settings);
+void drawGxBloomWritten(BloomSettings settings){(void)drawGxBloomBody(settings);}
+}
 bool drawGxBloom(const BloomSettings& settings){
+    namespace front=dusk::native::front;
+    if(!settings.glow&&!settings.mono[3]&&!settings.haze)return false;
+    // The second painter (gx_front.hpp): a pass that goes to the worker's
+    // queue (one on this thread succeeded before) is written for the front
+    // thread; the first one is made here once the front end is back.
+    if(front::recording||front::wantRecording(front::siteOf(__builtin_return_address(0)))){
+        if(bloomJobs&&bloomProven.load(std::memory_order_relaxed)&&front::defer<&drawGxBloomWritten>(settings))return true;
+        front::endRun(front::EndCause::claim);
+    }
+    return drawGxBloomBody(settings);
+}
+namespace {
+bool drawGxBloomBody(const BloomSettings& settings){
     if(!settings.glow&&!settings.mono[3]&&!settings.haze)return false;
     // Queued after a pass on the game thread succeeded (its surfaces exist);
     // one that fails later puts the passes back on the game thread.
@@ -1667,6 +2105,7 @@ bool drawGxBloom(const BloomSettings& settings){
     const bool drawn=drawGxBloomNow(settings);
     bloomProven.store(drawn,std::memory_order_relaxed);
     return drawn;
+}
 }
 namespace {
 // The thread that draws: every draw issued before the pass has been drawn.
@@ -1838,7 +2277,26 @@ bool shadowArmJobs{true};
 }
 }
 void setGxShadowArmJobs(bool on){shadowArmJobs=on;}
+namespace {
+// The second painter (gx_front.hpp): while its front thread owns the front
+// end, arming and the caster pass are written for it in their place among
+// the calls; this is the game thread's own copy of `casterArmed`, from which
+// drawGxShadowCasters gives the game the answer the front thread will.
+bool gameCasterArmed{};
+void armGxShadowCastersBody();
+}
 void armGxShadowCasters(){
+    // The game thread's copies of what the body sets (it may run on the
+    // front thread): the armed state and this thread's slot.
+    gameCasterArmed=ready;casterSlot=0;
+    if(dusk::native::front::recording||dusk::native::front::wantRecording(dusk::native::front::siteOf(__builtin_return_address(0)))){
+        if(dusk::native::front::defer<&armGxShadowCastersBody>())return;
+        dusk::native::front::endRun(dusk::native::front::EndCause::full);
+    }
+    armGxShadowCastersBody();
+}
+namespace {
+void armGxShadowCastersBody(){
     // The game thread's side: shapes issued from here on belong to their
     // caster (selectGxShadowCaster reads it on this thread only).
     casterArmed=ready;casterSlot=0;
@@ -1849,9 +2307,23 @@ void armGxShadowCasters(){
     if(shadowArmJobs&&queueGxJob(gxJobShadowArm,&none,sizeof(none)))return;
     armGxShadowCastersNow();
 }
+}
 void selectGxShadowCaster(unsigned slot){casterSlot=casterArmed?slot:0;}
+void selectGameShadowCaster(unsigned slot){casterSlot=gameCasterArmed?slot:0;}
 unsigned gxShadowCasterSlot(){return casterSlot;}
 void setGxShadowCasterSlot(unsigned slot){casterSlot=slot;}
+unsigned gxDrawFade(){return drawFade;}
+void setGxDrawFade(unsigned fade){drawFade=fade<255?fade:255;}
+void reportGxFade(){
+    static unsigned pictures;
+    if(++pictures<300)return;
+    const double n=pictures;pictures=0;
+    const auto take=[](std::atomic<std::uint32_t>& value){return value.exchange(0,std::memory_order_relaxed);};
+    const auto states=take(fadeStates),constant=take(fadeConstant),combiner=take(fadeCombiner),kept=take(fadeKept),multipass=take(fadeMultipass);
+    if(!states&&!multipass)return;
+    OSReport("Native fade, last %u pictures, per picture: faded states %.1f (constant blend %.1f, combiner %.1f, kept opaque %.1f), "
+        "two-pass draws kept opaque %.1f\n",unsigned(n),states/n,constant/n,combiner/n,kept/n,multipass/n);
+}
 namespace {
 // What the game thread gave drawGxShadowCasters, for a pass run later.
 struct CasterPass {
@@ -1888,7 +2360,31 @@ ShadowCasterStatistics takeGxShadowCasterStatistics(){
     casterStats={};
     return result;
 }
+namespace {
+bool drawGxShadowCastersBody(const void* identity,unsigned width,unsigned height,std::span<const ShadowCasterView> views);
+struct CasterPassCall {const void* identity;unsigned width,height;std::uint8_t count;std::array<ShadowCasterView,8> views;};
+void drawGxShadowCastersWritten(CasterPassCall c){(void)drawGxShadowCastersBody(c.identity,c.width,c.height,{c.views.data(),c.count});}
+}
 bool drawGxShadowCasters(const void* identity,unsigned width,unsigned height,std::span<const ShadowCasterView> views){
+    namespace front=dusk::native::front;
+    const bool armed=gameCasterArmed;gameCasterArmed=false;casterSlot=0;
+    if(front::recording||front::wantRecording(front::siteOf(__builtin_return_address(0)))){
+        // The answer the front thread's pass will give: false when nothing is
+        // armed; true when the pass goes to the worker's queue (a pass on this
+        // thread succeeded before, the views fit). The first pass, and one
+        // after a failure, is made here once the front end is back.
+        const bool queued=ready&&armed&&casterPassProven.load(std::memory_order_relaxed);
+        if((!ready||!armed||queued)&&views.size()<=CasterPassCall{}.views.size()){
+            CasterPassCall c{identity,width,height,std::uint8_t(views.size()),{}};
+            std::copy(views.begin(),views.end(),c.views.begin());
+            if(front::defer<&drawGxShadowCastersWritten>(c))return ready&&armed;
+        }
+        front::endRun(front::EndCause::claim);
+    }
+    return drawGxShadowCastersBody(identity,width,height,views);
+}
+namespace {
+bool drawGxShadowCastersBody(const void* identity,unsigned width,unsigned height,std::span<const ShadowCasterView> views){
     // The game thread's side: shapes issued from here on belong to no caster.
     const bool armed=casterArmed;
     casterArmed=false;casterSlot=0;
@@ -1908,6 +2404,7 @@ bool drawGxShadowCasters(const void* identity,unsigned width,unsigned height,std
     const bool drawn=runCasterPass(identity,width,height,views,profile);
     casterPassProven.store(drawn,std::memory_order_relaxed);
     return drawn;
+}
 }
 namespace {
 unsigned casterProfilePassTag(unsigned draws,std::span<const ShadowCasterView> views,GpuShadowProfileMode profile){
@@ -2094,3 +2591,5 @@ std::uint32_t gxProgramCodeHash(int kind){
 }
 }
 extern "C" void duskNativeShadowCaster(unsigned slot){dusk::native::selectGxShadowCaster(slot);}
+// J3DShapePacket: the opacity of the shape it draws next (rule "fade").
+extern "C" void duskNativeDrawFade(unsigned fade){dusk::native::setGxDrawFade(fade);}

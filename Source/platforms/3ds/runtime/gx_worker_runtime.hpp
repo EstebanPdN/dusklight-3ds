@@ -33,6 +33,10 @@ void wantGxWorker(bool on,bool measuring);
 // starts (a rest that already runs goes on).
 bool gxWorkerResting();
 void holdGxWorkerTrials(bool hold);
+// This start has the worker's thread (false: every draw is the game thread's,
+// by the SD switch or by what the build learned). Every measurement records
+// it: figures of a start without it are of another kind.
+bool gxWorkerDrawing();
 // The automatic test's zone report: "mode:... queued:... " (counters since the start).
 void describeGxWorker(char* text,std::size_t size);
 // gxOverlapSyncHook's target (gx_worker_sync.hpp), installed with gx-overlap.txt 2.
