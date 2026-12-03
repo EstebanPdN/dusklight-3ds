@@ -82,7 +82,7 @@ inline constexpr ChapterEntry chapterEntries[]{
     {"", {"arbiters-grounds", Checkpoint::arbiter, {"D_MN10",0,1,0}, false, Script::walk, 130,
         0,0,{},-1,{ChapterGoal::movement}}},
     {"", {"arbiters-grounds-death-sword", Checkpoint::arbiter, {"D_MN10B",51,0,0}, false, Script::fight, 470,
-        0,0,{},-1,{ChapterGoal::bossIntro,"E_vt"}}},
+        0,0,{},-1,{ChapterGoal::bossIntro,"E_vt",Ability::none,IntroInput::deathSword}}},
     {"", {"arbiters-grounds-spinner", Checkpoint::arbiterSpinner, {"D_MN10",1,0,0}, false, Script::equipment, 180,
         0,0,{},-1,{ChapterGoal::ability,nullptr,Ability::spinner}}},
     {"", {"arbiters-grounds-stallord", Checkpoint::arbiterSpinner, {"D_MN10A",50,0,0}, false, Script::fight, 450,

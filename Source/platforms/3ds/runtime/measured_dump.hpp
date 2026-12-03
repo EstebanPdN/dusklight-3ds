@@ -30,19 +30,23 @@
 //              time of each is summed by the owner of its model and by
 //              painter phase (ctru_gxqueue.c), with the draws and indices
 //              each owner sent.
-//   settle     one ordinary picture: its start waits for the GPU, so every
-//              list of the gpu stage has completed and been summed.
+//   settle     one more picture: its start waits for the GPU, so every list
+//              of the gpu stage has completed and been summed. An ordinary
+//              picture, except in a dump, where it keeps one draw per list:
+//              its lists are the ones the dump's RAM holds.
 //
 // Who asks for one:
-// - the full dump (L+R+A): 4 + 12 + 6 + 3 + 1 pictures before the RAM is copied;
-//   the result goes into the dump's info.txt and the job ring into dump.dpk
-//   (gpu-jobs, gpu-job-owners) for the per-draw view;
+// - the full dump (L+R+A): first its comparisons (4 + 6 ordinary pictures as
+//   chosen, without each improvement that changes what the PICA receives and
+//   without any: `[measure compare]`), then 4 + 12 + 6 + 3 + 1 pictures before
+//   the RAM is copied; the result goes into the dump's info.txt and the job
+//   ring into dump.dpk (gpu-jobs, gpu-job-owners) for the per-draw view;
 // - the automatic test (dev_console.cpp): several per zone, 4 + 8 + 2 + 1
 //   pictures each, the first of a zone with the sections, one a reference
-//   (the improvements off) and one without a single improvement (another one
-//   in every zone: what each is worth, zone by zone), each between two
-//   ordinary ones; kept in RAM and written to the zone's measure.txt when the
-//   zone ends;
+//   (the improvements off) and, in a story step, one without a single
+//   improvement (another one in every zone), in a room one without each
+//   improvement of roomKnockouts, each between two ordinary ones; kept in
+//   RAM and written to the zone's measure.txt when the zone ends;
 // - sdmc:/3ds/DuskLight/measure-at.txt (game_startup.cpp): at given picture
 //   numbers, for scripted emulator runs; appended to measure.txt on the SD.
 // Tools/3ds/measure_report.py reads all three.
@@ -82,6 +86,16 @@ struct Plan {
     bool changed()const{return reference||without;}
 };
 inline constexpr Plan dumpPlan{12,6,3,false};
+// Pictures with one draw per GPU list are left out where the PICA has stopped
+// in them. The owner's console test ended twice in the same room, F_SP117
+// room 3: Alpha 21 (a command list never completed) and Alpha 24 (the
+// picture's present never completed, then a fill), both in a picture that sent
+// one draw per list; 105 zones and about 2,500 such pictures had run before
+// the second stop. The cause is not decided (Build/alpha25/reports/hang-agent.md),
+// so the room keeps its other measurements and loses only this stage. The
+// automatic test sets it per room; SD switch one-draw-everywhere.txt keeps the
+// stage there too.
+inline bool oneDrawPictures{true};
 struct Sums {
     unsigned pictures{},ticks{},draws{};
     std::uint64_t loop{},execution{},paint{},update{},draw{},audio{},gpuLists{},gpuCopies{},gpuIdle{},gpuWait{};
@@ -90,7 +104,7 @@ struct State {
     Stage stage=Stage::idle;
     Plan plan{};
     unsigned left{},workerRested{};
-    bool have{},forDump{};
+    bool have{},forDump{},oneDrawLeftOut{};
     char label[160]{};
     std::uint64_t firstFrame{},lastFrame{};
     std::array<Sums,stageCount> sums{};
@@ -112,13 +126,28 @@ struct State {
     std::array<std::uint16_t,gpuPhases> phaseLists{};
 };
 inline State state;
+// A dump on the console is the only place where the PICA's time is seen (the
+// emulator has none). Before its full measurement a dump therefore takes a
+// few ordinary pictures as chosen, the same without each improvement that
+// changes what the PICA is sent, and without all of them: what each one is
+// worth at the very spot the dump is taken, within the same seconds.
+inline constexpr unsigned comparePictures=6;
+struct Compare {unsigned without{};bool reference{};Sums sums{};};
+inline std::array<Compare,8> compares{};
+inline unsigned compareCount{},compareAt{};
+inline constexpr const char* compareNames[]{"ordon","mips","cull","lod","shadow","vertex"};
 // The GPU time diagnostics chosen at boot (gpu-phases.txt, gpu-draw-times.txt):
 // the gpu stage turns one draw per list on and the settle stage restores these.
 inline bool basePhases{},baseDrawTimes{};
 inline void setBaseDiagnostics(bool phases,bool drawTimes){basePhases=phases;baseDrawTimes=drawTimes;}
 // Measurements that are not part of a dump wait here, as text, for a moment
-// where an SD write does not disturb what is measured (flush()).
-inline char pending[48*1024];
+// where an SD write does not disturb what is measured (flush()). A room of
+// the automatic test takes twelve: the first, with the named sections, is 22
+// to 28 KB of text in a busy room and each of the others 4 to 5 KB. With 48
+// KiB the last three to five of the twelve were dropped (Alpha 24's first
+// emulator run; measure.txt says `[measurements refused]` and
+// measure_report.py prints it).
+inline char pending[128*1024];
 inline std::size_t pendingBytes{};
 inline unsigned pendingRefused{};
 
@@ -177,13 +206,23 @@ inline void enter(Stage stage){
     if(stage==Stage::settle){
         duskGxOwnerTiming=0;gxOwnerCounting=false;
         state.ownerIndices=gxOwnerIndices;state.ownerDraws=gxOwnerDraws;state.casterIndices=gxCasterIndices;
-        platformSetGpuDiagnostics(basePhases,baseDrawTimes);
+        // A dump keeps one draw per list for this last picture too: its
+        // command lists are the ones still in RAM when the dump is written,
+        // so every job of the ring can be decoded draw by draw
+        // (Tools/3ds/gpu_jobs_report.py --draws). In Alpha 21 and 22 this
+        // picture was an ordinary one and its lists overwrote the measured
+        // ones (the arena starts again with every picture): the times of the
+        // draws were in the dump, but which draw each one was had to be
+        // guessed from their order.
+        if(!state.forDump)platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     }
 }
 // Starts a measurement that is not part of a dump. False while another one
 // runs. `label`: one line of key=value words that says where and when.
 inline void begin(const Plan& plan,bool forDump,const char* label){
     state.plan=plan;state.forDump=forDump;state.have=false;state.firstFrame=state.lastFrame=0;state.workerRested=0;
+    state.oneDrawLeftOut=plan.gpu&&!oneDrawPictures;
+    if(state.oneDrawLeftOut)state.plan.gpu=0;
     holdGxWorkerTrials(true);
     state.sums={};state.named={};state.parts={};
     state.ownerTicks={};state.ownerIndices={};state.ownerLists={};state.ownerDraws={};state.phaseTicks={};state.phaseLists={};
@@ -192,6 +231,26 @@ inline void begin(const Plan& plan,bool forDump,const char* label){
     if(plan.reference)features::setReference(true);
     features::setWithout(plan.without);
     enter(Stage::warm);
+}
+// The comparisons of a dump (above): the chosen improvements only, and none
+// while the bottom-screen button holds every improvement off.
+inline void planCompares(){
+    compareCount=compareAt=0;
+    const unsigned chosen=features::appliedMask();
+    if(!chosen||features::manualReference)return;
+    compares[compareCount++]={};
+    for(const char* name:compareNames){
+        const unsigned mask=features::maskOf(name);
+        if(mask==(1u<<unsigned(features::Id::ordon))&&features::ordonStage==features::OrdonStage::none)continue;
+        if(mask&chosen)compares[compareCount++]={mask,false,{}};
+    }
+    compares[compareCount++]={0,true,{}};
+}
+// The next step of a dump: a comparison, or its full measurement after them.
+inline void beginDumpStep(){
+    features::setReference(false);features::setWithout(0);
+    if(compareAt<compareCount)begin(Plan{comparePictures,0,0,compares[compareAt].reference,compares[compareAt].without},true,nullptr);
+    else begin(dumpPlan,true,nullptr);
 }
 inline bool request(const Plan& plan,const char* label){
     if(state.stage!=Stage::idle||gxWorkerResting())return false;
@@ -222,7 +281,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
     }
     if(state.stage==Stage::idle){
         if(!dumpRequested)return false;
-        begin(dumpPlan,true,nullptr);
+        planCompares();beginDumpStep();
         return false;
     }
     if(!state.firstFrame)state.firstFrame=picture.frame;
@@ -260,11 +319,21 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
     default:
         // The settle picture began with the GPU idle: every measured list is in.
         duskGxOwnerTimesTake(state.ownerTicks.data(),state.ownerLists.data(),state.phaseTicks.data(),state.phaseLists.data());
+        if(state.forDump&&state.plan.gpu)platformSetGpuDiagnostics(basePhases,baseDrawTimes);
         state.stage=Stage::ready;break;
     }
     if(state.stage!=Stage::ready)return false;
     state.have=true;
-    if(state.forDump)return dumpRequested;
+    if(state.forDump){
+        if(compareAt>=compareCount)return dumpRequested;
+        // A comparison ended: the next one, or the full measurement.
+        compares[compareAt++].sums=state.sums[unsigned(Stage::processes)-1];
+        if(dumpRequested){beginDumpStep();return false;}
+        features::setReference(false);features::setWithout(0);
+        holdGxWorkerTrials(false);
+        compareCount=compareAt=0;state.stage=Stage::idle;state.have=false; // the request was withdrawn
+        return false;
+    }
     // Not part of a dump: keep the text and go back to ordinary pictures.
     keep();
     if(state.plan.reference)features::setReference(false);
@@ -278,7 +347,10 @@ inline void finish(){
     if(state.stage==Stage::idle)return;
     duskGxOwnerTiming=0;gxOwnerCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
+    // A dump refused in the middle of a comparison leaves no improvement off.
+    features::setReference(false);features::setWithout(0);
     holdGxWorkerTrials(false);
+    compareCount=compareAt=0;
     state.stage=Stage::idle;state.have=false;
 }
 // A measurement its zone outlived (the automatic test): nothing of it is kept,
@@ -311,10 +383,12 @@ inline bool flush(const char* path){
 inline void write(std::FILE* file){
     if(!state.have)return;
     const double scale=1000.0/double(nativeTickFrequency);
-    std::fprintf(file,"\n[measure]\nversion=2\nframes=%llu-%llu\nkind=%s\nreference=%d\nwithout=%s\nworker_rested=%u\nfeatures=%s\n",
+    std::fprintf(file,"\n[measure]\nversion=2\nframes=%llu-%llu\nkind=%s\nreference=%d\nwithout=%s\nworker_rested=%u\nsecond_core=%d\nfeatures=%s\n",
         static_cast<unsigned long long>(state.firstFrame),static_cast<unsigned long long>(state.lastFrame),
-        state.forDump?"dump":"burst",int(state.plan.reference),features::maskText(state.plan.without),state.workerRested,features::text());
+        state.forDump?"dump":"burst",int(state.plan.reference),features::maskText(state.plan.without),state.workerRested,
+        int(gxWorkerDrawing()),features::text());
     if(state.label[0])std::fprintf(file,"label=%s\n",state.label);
+    if(state.oneDrawLeftOut)std::fprintf(file,"one_draw_lists=left out (the PICA stopped in such a picture in this room on the console)\n");
     std::fprintf(file,"note=ms per picture; processes: exclusive times with the process timers alone; sections: inclusive, "
         "nested, their pictures are slower by the timers themselves; gpu: one draw per GPU list, time summed by owner\n");
     for(unsigned n=0;n<stageCount;++n){
@@ -325,6 +399,23 @@ inline void write(std::FILE* file){
             "audio_call_ms=%.2f gpu_lists_ms=%.2f gpu_copies_ms=%.2f gpu_idle_ms=%.2f gpu_wait_ms=%.2f\n",stageNames[n],s.pictures,
             double(s.ticks)/s.pictures,double(s.draws)/s.pictures,s.loop*per,s.execution*per,s.update*per,s.draw*per,s.paint*per,
             s.audio*per,s.gpuLists*per,s.gpuCopies*per,s.gpuIdle*per,s.gpuWait*per);
+    }
+    if(state.forDump&&compareAt&&compareAt==compareCount){
+        std::fprintf(file,"\n[measure compare] kind pictures ticks_per_picture draws loop_ms exec_ms update_ms draw_ms paint_ms gpu_lists_ms "
+            "gpu_copies_ms gpu_idle_ms gpu_wait_ms (ordinary pictures after 4 warm ones, before the measurement above; "
+            "kind: chosen, -name without that improvement, reference without any)\n");
+        for(unsigned n=0;n<compareCount;++n){
+            const auto& c=compares[n];const auto& m=c.sums;
+            if(!m.pictures)continue;
+            const double per=scale/m.pictures;
+            char kind[24];
+            if(c.reference)std::snprintf(kind,sizeof(kind),"reference");
+            else if(c.without)std::snprintf(kind,sizeof(kind),"-%s",features::maskText(c.without));
+            else std::snprintf(kind,sizeof(kind),"chosen");
+            std::fprintf(file,"%s %u %.2f %.1f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n",kind,m.pictures,double(m.ticks)/m.pictures,
+                double(m.draws)/m.pictures,m.loop*per,m.execution*per,m.update*per,m.draw*per,m.paint*per,m.gpuLists*per,m.gpuCopies*per,
+                m.gpuIdle*per,m.gpuWait*per);
+        }
     }
     if(const unsigned count=state.sums[unsigned(Stage::processes)-1].pictures){
         const double per=scale/count;

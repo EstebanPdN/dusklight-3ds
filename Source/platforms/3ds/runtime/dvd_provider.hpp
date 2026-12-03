@@ -22,6 +22,9 @@ class DvdProvider {
         DVDFileInfo* info = nullptr;
         DiscFile file;
         std::array<char, 1025> path{};
+        // Where the previous read of this record ended: the log counts the
+        // reads that continue it (sequential) against the ones that jump.
+        std::uint32_t nextOffset = UINT32_MAX;
     };
     struct DirectorySlot {
         DVDDir* info = nullptr;
@@ -55,7 +58,11 @@ public:
     bool open(const char* path, DVDFileInfo* info);
     bool openEntry(std::int32_t entry,DVDFileInfo* info);
     bool close(DVDFileInfo* info);
-    std::int32_t read(DVDFileInfo* info, void* output, std::int32_t length, std::int32_t offset);
+    // caller: the game code that asked (a return address), for the log's
+    // readers line; nullptr when unknown.
+    std::int32_t read(DVDFileInfo* info, void* output, std::int32_t length, std::int32_t offset,
+                      const void* caller = nullptr);
+    const Disc& image() const { return disc; }
     // Resolve an ISO FST index without allocating an open-file slot.
     std::int32_t pathEntry(const char* path);
     std::int32_t fileStatus(const DVDFileInfo* info) const;
@@ -72,5 +79,8 @@ public:
     // Unknown, expired or too-small requests return false without inventing data.
     bool entryPath(std::int32_t entry, char* output, std::uint32_t capacity);
 };
-bool initializeOriginalDisc();
+class BootOptions;
+// options: the SD switches (disc-readahead-off.txt, disc-readahead.txt,
+// disc-trace.txt); nullptr reads none of them and keeps the defaults.
+bool initializeOriginalDisc(const BootOptions* options = nullptr);
 }

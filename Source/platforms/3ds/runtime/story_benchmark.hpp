@@ -19,7 +19,7 @@ enum class Checkpoint : std::uint8_t {
 };
 enum class Script : std::uint8_t { walk, cutscene, equipment, route, fight, portal, warp };
 enum class ChapterGoal : std::uint8_t { legacy, movement, exit, ability, event, bossIntro, hit, duel };
-enum class IntroInput : std::uint8_t { standard, dangoro, dekuToad, walkToTrigger, kingBulblin, argorok, phantomZant, aeralfos };
+enum class IntroInput : std::uint8_t { standard, dangoro, dekuToad, walkToTrigger, kingBulblin, argorok, phantomZant, aeralfos, deathSword };
 enum class Ability : std::uint8_t {
     none, horse, wolfSense, boomerang, ironBoots, bow, zoraSwim, clawshot, spinner,
     ironBall, dominionRod, doubleClawshots, lightSword
@@ -63,7 +63,8 @@ inline bool isDarknutFight(const Step& step) {
 }
 
 inline bool usesTickChapterPad(const Step& step) {
-    return step.chapter.introInput == IntroInput::argorok || isDarknutFight(step);
+    return step.chapter.introInput == IntroInput::argorok ||
+           step.chapter.introInput == IntroInput::deathSword || isDarknutFight(step);
 }
 
 // Checkpoints follow the quest order. Target positions for the two short
@@ -86,7 +87,7 @@ inline constexpr Step earlySteps[]{
         -9700,58550},
     {"eldin-field", Checkpoint::eldinCleared, {"F_SP121",0,15,0}, false, Script::walk, 82},
     {"lanayru-field", Checkpoint::lanayruTwilight, {"F_SP121",10,3,-1}, true, Script::walk, 80},
-    {"castle-west-portal", Checkpoint::lanayruTwilight, {"F_SP122",8,6,-1}, true, Script::portal, 900,
+    {"castle-west-portal", Checkpoint::lanayruTwilight, {"F_SP122",8,6,-1}, true, Script::portal, 1500,
         -70000,10500},
     {"castle-town-west-gate", Checkpoint::lanayruCleared, {"F_SP116",2,0,0}, false, Script::route, 90,
         -6575,-264,{"F_SP122",8,1,-1},1},
@@ -99,7 +100,7 @@ inline constexpr Step earlySteps[]{
 };
 #include "story_chapter_steps.inc"
 inline constexpr unsigned stepCount = steps.size();
-inline constexpr unsigned planVersion = 6;
+inline constexpr unsigned planVersion = 9;
 inline constexpr std::uint32_t seed = 0x53544f52; // STOR
 
 inline bool sameArea(const Place& expected, const Place& actual) {
@@ -162,6 +163,12 @@ inline constexpr unsigned requirements(const Step& step) {
     case Script::warp: return base | midna | playerWarp | requested | arrived;
     }
     return base;
+}
+inline constexpr bool chapterCanFinishOnEvidence(const Step& step, unsigned facts, unsigned playableTicks) {
+    if (step.destination.stage || step.chapter.goal < ChapterGoal::ability) return false;
+    if (step.chapter.goal == ChapterGoal::ability && playableTicks < step.ticks) return false;
+    const auto required = requirements(step);
+    return (facts & required) == required;
 }
 inline const char* outcome(const Step& step, unsigned facts, int life, std::uint64_t rejected) {
     if (life == 0) return "died";

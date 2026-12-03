@@ -20,6 +20,9 @@ namespace {
 constexpr unsigned capacity = 24;
 constexpr std::uint32_t stackBudget = 2 * 1024 * 1024;
 constexpr std::uint64_t stopTimeout = 2000000000;
+// The exit barrier stops the workers one after another and a loader may be
+// inside an SD read that takes over a second on the console.
+constexpr std::uint64_t barrierTimeout = 5000000000;
 constexpr std::int64_t waitSlice = 25000000;
 // A lock wait observes suspension/cancellation at least this often, close to
 // the 1 ms polls it replaces (OSSuspendThread waits for that acknowledgement).
@@ -33,12 +36,24 @@ struct Control {
     bool cancelled{}, paused{}, done{}, joining{}, exiting{};
     std::int32_t* waitingCondition{};
     std::array<char, 64> name{};
+    std::uint32_t order{}; // creation order: the exit barrier stops the oldest worker first
 };
 std::array<Control, capacity> controls{};
 std::uint32_t stackBytes;
+std::uint32_t created;
 bool stopping;
 thread_local Control* current;
 struct ThreadExit { void* value; };
+// A worker leaves by unwinding its stack. The original OS never unwinds: its
+// cancellation releases the thread's mutexes where the thread stands. So they
+// are released here, before the throw, while every object on the stack still
+// exists: one of them may hold a locked mutex (JKRDvdAramRipper::loadToAram
+// waits for the stream thread with the mutex of its stack JKRDvdFile held),
+// and after the unwind the list of owned mutexes would run through destroyed
+// storage (Alpha 21 on the console: an exit while the title was still loading
+// ended in "Corrupt native thread mutex ownership"). Destructors that unlock
+// such a mutex on the way up find it not theirs, which OSUnlockMutex ignores.
+[[noreturn]] void leave(void* value) { native::releaseCurrentThreadMutexes(); throw ThreadExit{value}; }
 struct State {
     std::int32_t lock{}, changed{};
     State() { native::lockInit(&lock); native::conditionInit(&changed); }
@@ -167,21 +182,24 @@ namespace dusk::native {
 namespace {
 void checkpoint(bool mutexAcquisition) {
     if (!current) return;
-    Guard guard;
-    // Normal-return destructors (not only exception unwinding) can acquire
-    // heap/command locks. Aggregate stop must not throw through noexcept
-    // cleanup. Defer lock-only cancellation to the next explicit wait/yield;
-    // a stuck mutex then fails closed at the owner's aggregate deadline.
-    if (current->exiting || (mutexAcquisition && stopping)) return;
-    while (current->record->suspend && !current->cancelled) {
-        current->paused = true;
-        current->record->state = OS_THREAD_STATE_WAITING;
-        notify();
-        conditionWait(&state().changed, &state().lock);
+    {
+        Guard guard;
+        // Normal-return destructors (not only exception unwinding) can acquire
+        // heap/command locks. Aggregate stop must not throw through noexcept
+        // cleanup. Defer lock-only cancellation to the next explicit wait/yield;
+        // a stuck mutex then fails closed at the owner's aggregate deadline.
+        if (current->exiting || (mutexAcquisition && stopping)) return;
+        while (current->record->suspend && !current->cancelled) {
+            current->paused = true;
+            current->record->state = OS_THREAD_STATE_WAITING;
+            notify();
+            conditionWait(&state().changed, &state().lock);
+        }
+        current->paused = false;
+        if (!current->cancelled) { current->record->state = OS_THREAD_STATE_RUNNING; return; }
+        current->exiting = true;
     }
-    current->paused = false;
-    if (current->cancelled) { current->exiting = true; throw ThreadExit{nullptr}; }
-    current->record->state = OS_THREAD_STATE_RUNNING;
+    leave(nullptr);
 }
 #if defined(__3DS__)
 // A managed worker's lock wait blocks as a counted LightLock waiter (see
@@ -215,6 +233,7 @@ void noteWatchedWait(bool worker, std::uint64_t nanoseconds) {
 }
 }
 void threadCheckpoint() { checkpoint(false); }
+bool threadExiting() { return current && current->exiting; }
 void threadLock(std::int32_t* value) {
     const bool watched = value == watchedLock.load(std::memory_order_relaxed);
     if (!current) {
@@ -285,7 +304,7 @@ const char* workerShutdownStatusName(WorkerShutdownStatus status) {
 }
 WorkerShutdownResult shutdownWorkers(std::uint64_t timeout) {
     const auto start = platformThreadTime();
-    if (timeout > stopTimeout) timeout = stopTimeout;
+    if (timeout > barrierTimeout) timeout = barrierTimeout;
     const auto remainingTime = [&] {
         const auto elapsed = platformThreadTime() - start;
         return elapsed < timeout ? timeout - elapsed : std::uint64_t(0);
@@ -305,22 +324,39 @@ WorkerShutdownResult shutdownWorkers(std::uint64_t timeout) {
     {
         Guard guard;
         stopping = true; // Serialized with the last creation admission/handle capture.
-        for (auto& slot : controls) if (slot.record) {
-            slot.cancelled = true;
-            if (slot.waitingCondition) conditionBroadcast(slot.waitingCondition);
-        }
-        notify(); // Suspended start, OS sleep, suspension and claim waiters.
+        notify();
     }
     for (;;) {
         Control* ready = nullptr;
         bool any = false;
         {
             Guard guard;
+            // One worker at a time, the oldest first, the next one only when
+            // none is still on its way out. A worker that serves others (the
+            // JKR stream, decompression and ARAM threads, made at start) is
+            // older than the ones that ask it (the DVD thread, the audio task
+            // thread), and those hand it objects of their own stack: the
+            // stream thread reads through the JKRDvdFile that
+            // JKRDvdAramRipper::loadToAram keeps on the asking thread's stack.
+            // Cancelled all at once, the asking thread unwound that file
+            // while the stream thread was still inside an SD read on it
+            // (Alpha 21 on the console: a data abort at exit during a load).
+            // A worker whose cleanup cancels a child of its own marks that
+            // child itself, so the child is "on its way out" here too.
+            Control* next = nullptr;
+            bool leaving = false;
             for (auto& slot : controls) if (slot.record) {
                 any = true;
                 // Do not claim a live child needed by a parent's cleanup. Let
                 // existing nested join claims finish or unwind cooperatively.
                 if (!ready && slot.done && !slot.joining) ready = &slot;
+                if (slot.cancelled && !slot.done) leaving = true;
+                if (!slot.cancelled && !slot.done && (!next || slot.order < next->order)) next = &slot;
+            }
+            if (!leaving && next) {
+                next->cancelled = true;
+                if (next->waitingCondition) conditionBroadcast(next->waitingCondition);
+                notify(); // Suspended start, OS sleep, suspension and claim waiters.
             }
             if (ready) ready->joining = true;
             else if (any) {
@@ -399,6 +435,7 @@ bool createThreadOnCore(OSThread* record, void* (*entry)(void*), void* argument,
     record->stackBase = static_cast<u8*>(stackTop);
     record->stackEnd = stackTop ? reinterpret_cast<u8*>(reinterpret_cast<std::uintptr_t>(stackTop) - size) : nullptr;
     *slot = {}; slot->record = record; slot->entry = entry; slot->argument = argument; slot->stackBytes = bytes;
+    slot->order = ++created;
     slot->handle = native::platformCreateThread(worker, slot, bytes, nativePriority(priority), core);
     if (!slot->handle) { *slot = {}; *record = {}; return FALSE; }
     stackBytes += bytes;
@@ -454,9 +491,10 @@ void OSCancelThread(OSThread* record) {
         if (slot->joining) reject("Concurrent native thread join/cancellation");
         slot->cancelled = true;
         notify();
-        if (slot == current) { slot->exiting = true; throw ThreadExit{nullptr}; }
-        slot->joining = true;
+        if (slot == current) slot->exiting = true;
+        else slot->joining = true;
     }
+    if (slot == current) leave(nullptr);
     collect(slot, stopTimeout);
 }
 void OSDetachThread(OSThread* record) {
@@ -499,7 +537,7 @@ BOOL OSJoinThread(OSThread* record, void** result) {
 void OSExitThread(void* result) {
     if (!current) reject("Cannot exit an unmanaged native thread");
     { Guard guard; current->exiting = true; }
-    throw ThreadExit{result};
+    leave(result);
 }
 BOOL OSIsThreadSuspended(OSThread* record) {
     if (!record) return FALSE;

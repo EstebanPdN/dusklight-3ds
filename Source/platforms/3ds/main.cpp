@@ -1,4 +1,5 @@
 #include "runtime/durable_file.hpp"
+#include "runtime/freeze_guard.hpp"
 #include "runtime/copy_lifecycle_probe.hpp"
 #include "gx_geometry_pica.hpp"
 #include "gx_command_probe.hpp"
@@ -29,6 +30,7 @@
 #include "runtime/clock.hpp"
 #include "dusk/game_clock.h"
 #include "runtime/disc.hpp"
+#include "runtime/memory_budget.hpp"
 #include "gx_pica.hpp"
 #include "gx_texture_pica.hpp"
 #include "j2d_picture_probe.hpp"
@@ -42,16 +44,15 @@
 #include <cstdlib>
 #include <malloc.h>
 
-// Small diagnostic admission, NOT the eventual game's memory budget.
-// Both are counted within application memory; no 178 MiB mode is requested.
+// Both heaps are counted within application memory; no 178 MiB mode is
+// requested. The sizes and their evidence: runtime/memory_budget.hpp.
 extern "C" {
 #ifdef DUSK_GAME_STARTUP
-u32 __stacksize__ = 256 * 1024;
-u32 __ctru_heap_size = 80 * 1024 * 1024;
+u32 __stacksize__ = dusk::native::budget::mainStackBytes;
+u32 __ctru_heap_size = dusk::native::budget::libcHeapBytes;
 // 20 MiB linear (was 16): the texture cache needs ~10 MiB at the title on top
-// of geometry, captures and readbacks. The application region still had
-// ~9.5 MiB free with the old split (measured in a full dump).
-u32 __ctru_linear_heap_size = 20 * 1024 * 1024;
+// of geometry, captures and readbacks.
+u32 __ctru_linear_heap_size = dusk::native::budget::linearHeapBytes;
 #else
 u32 __ctru_heap_size = 24 * 1024 * 1024;
 u32 __ctru_linear_heap_size = 8 * 1024 * 1024;
@@ -176,6 +177,22 @@ void logText(const char* text) {
     for(std::size_t n=0;n<length;++n)logRing[(logHead+n)%logRingBytes]=text[n];
     logHead+=length;
     LightLock_Unlock(&logLock);
+}
+// Freeze guard (another core, game thread stopped): the newest bytes of the
+// ring, at most `n`, without waiting for a lock the stopped thread may hold.
+std::size_t nativeLogTail(char* out,std::size_t n){
+    for(int attempt=0;LightLock_TryLock(&logLock);++attempt){
+        if(attempt==200)return 0;
+        svcSleepThread(1000000);
+    }
+    std::size_t copied=0;
+    if(logRing){
+        copied=n<logHead?n:logHead;
+        if(copied>logRingBytes)copied=logRingBytes;
+        copyRing(logHead-copied,out,copied);
+    }
+    LightLock_Unlock(&logLock);
+    return copied;
 }
 void flushNativeLog(){
     // SD writes take tens of milliseconds each. They used to run under
@@ -499,14 +516,18 @@ int main() {
     using namespace dusk::native;
     installExceptionLogger();
     logText("Native entry: main\n");
+    bool new3ds = false;
+    const bool supported = R_SUCCEEDED(APT_CheckNew3DS(&new3ds)) && new3ds;
+    if (supported) {
+        osSetSpeedupEnable(true);
+        logText("Native entry: automatic New 3DS clock and L2 requested\n");
+    }
     gfxInitDefault(); gfxSet3D(false); consoleInit(GFX_BOTTOM, nullptr); graphicsReady = true;
+    if (!supported) fatal("New Nintendo 3DS is required");
 #ifdef DUSK_GAME_STARTUP
     startBetaScreen();
 #endif
     logText("Native entry: LCD console ready\n");
-    bool new3ds = false;
-    if (R_FAILED(APT_CheckNew3DS(&new3ds)) || !new3ds) fatal("New Nintendo 3DS is required");
-    osSetSpeedupEnable(true); // libctru requests New3DS speed/L2; not a measured clock claim.
     logText("Native entry: Citro3D initialization\n");
 #if defined(DUSK_GAME_STARTUP)
     // The game's PICA command arena. A dungeon frame emits more than 256 KiB of
@@ -553,6 +574,7 @@ int main() {
     copyprobe::initialize(); // One fixed private SD opt-in; no render-loop I/O.
 #ifdef DUSK_GAME_STARTUP
     const int gameResult=runOriginalGame();
+    dusk::native::freezeGuardStop();
     // runOriginalGame has joined audio and every managed game worker. Targets
     // and GPU/service workers must also be stopped before libc unmaps heaps.
     stopNativeSdWriter();

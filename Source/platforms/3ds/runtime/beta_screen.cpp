@@ -142,14 +142,14 @@ void startBetaScreen(){
     paint(0);
     if(ZSTD_decompress(&art,sizeof(art),beta_face,beta_face_size)!=sizeof(art))return;
     const bool trim=loadTrim();
-    OSReport("Public Beta 01: menu art %s, bottom fade 2000 ms\n",trim?"ready":"unavailable");
+    OSReport("Public Beta 02: menu art %s, bottom fade 2000 ms\n",trim?"ready":"unavailable");
     const u64 start=svcGetSystemTick();
     for(;;){
         const int level=std::min<u64>(255,(svcGetSystemTick()-start)*255/(2ULL*SYSCLOCK_ARM11));
         paint(level);if(level==255)break;
         gspWaitForVBlank();
     }
-    OSReport("Public Beta 01: bottom fade complete in %.3f s\n",
+    OSReport("Public Beta 02: bottom fade complete in %.3f s\n",
              double(svcGetSystemTick()-start)/SYSCLOCK_ARM11);
 }
 void updateBetaScreen(float ms,int speed){

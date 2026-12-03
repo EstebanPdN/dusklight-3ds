@@ -10,6 +10,8 @@ namespace dusk::native {
 // 1 (after APT_SetAppCpuTimeLimit) and 3 are tried by the audio mixer only.
 bool createThreadOnCore(OSThread*,void* (*)(void*),void*,void*,std::uint32_t,int,std::uint16_t,int core);
 void threadCheckpoint();
+// The calling worker is leaving (cancelled or exiting): it owns no mutex any more.
+bool threadExiting();
 // Every OSMutex/queue lock acquisition. Managed workers block on the lock (on
 // 3DS as counted waiters of the libctru LightLock, woken by its unlock) in
 // slices, observing suspension/cancellation between slices.
@@ -43,5 +45,5 @@ const char* workerShutdownStatusName(WorkerShutdownStatus status);
 // During aggregate stop, mutex acquisition/destructor cancellation may finish
 // normally before the next explicit wait/yield observes cancellation. Do not
 // hold a worker-needed mutex across this call; contention can time out safely.
-WorkerShutdownResult shutdownWorkers(std::uint64_t timeoutNanoseconds = 2000000000);
+WorkerShutdownResult shutdownWorkers(std::uint64_t timeoutNanoseconds = 5000000000);
 }

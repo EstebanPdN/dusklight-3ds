@@ -10,6 +10,11 @@ namespace dusk::native {
 // tests the SD worker writes captured zone histories while the game continues.
 //   sdmc:/3ds/DuskLight/perf-summary.csv  one row per stage and room, with a loop-time histogram
 //   sdmc:/3ds/DuskLight/frames.csv        the most recent frames, one row each
+//   frame-seconds-<timestamp>-<suffix>.csv   durable segments, batch per elapsed second
+// Tick columns are totals except worst_ticks and create_max_ticks. The first
+// picture uses loopTicks, subsequent intervals are submission to submission.
+// The close receipt reports pictures observed and lost. Without it the file
+// is a recoverable prefix. Tools/3ds/report_frame_seconds.py reads either.
 // All inputs are native system ticks measured by the render owner.
 struct FrameTelemetryInput {
     std::uint64_t frame{},submitTick{};
@@ -26,6 +31,8 @@ struct FrameTelemetryInput {
     int room{};
     // Original 30 Hz logic ticks run for this picture (real-speed scheduling).
     std::uint32_t ticks{1};
+    std::uint16_t playerProc{0xffff}, equippedItem{0xffff};
+    std::uint32_t abilityTicks{}; // confirmed during simulation ticks leading to this picture
 };
 // Legacy diagnostics are excluded from the legacy zone statistics. Capture
 // flags annotate measured intervals without excluding samples.
@@ -37,6 +44,10 @@ constexpr std::uint8_t telemetryFullDump=8;
 void initializeFrameTelemetry();
 // Test-mode attribution of the following samples: zone 0 means ordinary play.
 void setFrameTelemetryTag(std::uint16_t zone,std::uint8_t phase);
+// Optional controller label, e.g. "story-play", "room-idle", "foliage-ab".
+// Copied immediately (23 identifier characters). Step identifies loads before
+// the legacy zone tag is installed. Clear with nullptr, 0 on leaving the test.
+void setFrameTelemetryActivity(const char* activity, unsigned step, bool diagnostic=false);
 // Marks the next recorded sample (only that one) with the given flags.
 void flagNextFrameTelemetry(std::uint8_t flags);
 void recordFrameTelemetry(const FrameTelemetryInput&);

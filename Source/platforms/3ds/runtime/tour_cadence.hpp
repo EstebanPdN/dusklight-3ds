@@ -8,4 +8,5 @@ void beginTourCadence(const char* directory, unsigned step, std::uint64_t tick);
 bool tourCadenceActive();
 void recordTourCadence(const FrameTelemetryInput&, std::uint8_t phase, std::uint8_t flags);
 bool endTourCadence();
+bool saveInterruptedTourCadence();
 }

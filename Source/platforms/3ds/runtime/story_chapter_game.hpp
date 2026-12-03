@@ -1,11 +1,15 @@
 #pragma once
 
 #include "story_chapter_proof.hpp"
+#include "frame_telemetry.hpp"
+#include <array>
 #include "d/actor/d_a_alink.h"
+#include "d/actor/d_a_horse.h"
 #include "d/actor/d_a_b_gg.h"
 #include "d/actor/d_a_b_gnd.h"
 #include "d/actor/d_a_b_tn.h"
 #include "d/actor/d_a_e_pz.h"
+#include "d/actor/d_a_e_vt.h"
 #include "d/actor/d_a_e_wb.h"
 #include "d/actor/d_a_e_rd.h"
 #include "d/actor/d_a_obj_fan.h"
@@ -20,7 +24,10 @@ namespace dusk::native::story {
 
 inline bool usingChapterAbility(Ability ability, const daAlink_c& link) {
     switch (ability) {
-    case Ability::horse: return link.checkHorseRide() && std::abs(link.speedF) > 1.0f;
+    case Ability::horse: {
+        const auto* horse = dComIfGp_getHorseActor();
+        return link.checkHorseRide() && horse && std::abs(horse->speedF) > 1.0f;
+    }
     case Ability::wolfSense: return link.checkWolf() && link.checkWolfEyeUp();
     case Ability::boomerang: return link.checkBoomerangThrowAnime();
     case Ability::ironBoots: return link.checkEquipHeavyBoots();
@@ -110,19 +117,20 @@ struct ChapterWatch {
     int subjectProfile{-1};
     fpc_ProcID observedActor{fpcM_ERROR_PROCESS_ID_e};
     fpc_ProcID aeralfosFinishingActor{fpcM_ERROR_PROCESS_ID_e};
+    std::array<int, 7> previousDuelState{{-1}};
 
-    void observe(const Step& expected) {
+    bool observe(const Step& expected, std::uint64_t duelTracePicture = 0) {
         const auto goal = expected.chapter.goal;
-        if (goal <= ChapterGoal::exit) return;
+        if (goal <= ChapterGoal::exit) return false;
         const Place here{dComIfGp_getStartStageName(), dComIfGp_roomControl_getStayNo(),
             dComIfGp_getStartStagePoint(), dComIfGp_getStartStageLayer()};
         auto* play = fpcM_SearchByName(fpcNm_PLAY_SCENE_e);
         auto* link = static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
-        if (!play || !link || bool(link->checkWolf()) != expected.wolf) return;
+        if (!play || !link || bool(link->checkWolf()) != expected.wolf) return false;
         const auto sceneId = fpcM_GetID(play);
         if (!matches(expected.start, here) &&
             !(inIntroEndRoom(expected, here) && step == &expected &&
-              scene == sceneId && proof.evidence.demoTicks >= 7)) return;
+              scene == sceneId && proof.evidence.demoTicks >= 7)) return false;
         if (step != &expected || scene != sceneId) {
             *this = {};
             step = &expected;
@@ -260,6 +268,29 @@ struct ChapterWatch {
                 control.targetX = actor->current.pos.x;
                 control.targetZ = actor->current.pos.z;
                 control.targetDistance = search.distance;
+                if (expected.chapter.introInput == IntroInput::deathSword && subjectProfile == fpcNm_E_VT_e) {
+                    const auto& boss = *static_cast<const daE_VA_c*>(actor);
+                    control.targetPresent = false;
+                    if (boss.mAction == daE_VA_c::ACTION_DEMO_OP_WAIT_e && boss.mRopesEnabled) {
+                        // The opening is triggered only by a normal sword hit
+                        // on a rope sphere, independently of distance to E_vt.
+                        float nearestSquared = 0;
+                        for (const auto& sphere : boss.mLineSphs) {
+                            const auto& center = sphere.GetC();
+                            const float height = center.y - link->current.pos.y;
+                            if (height < 30.f || height > 90.f) continue;
+                            const float dx = center.x - link->current.pos.x;
+                            const float dz = center.z - link->current.pos.z;
+                            const float squared = dx*dx + dz*dz;
+                            if (control.targetPresent && squared >= nearestSquared) continue;
+                            control.targetPresent = true;
+                            control.targetX = center.x;
+                            control.targetZ = center.z;
+                            nearestSquared = squared;
+                        }
+                        if (control.targetPresent) control.targetDistance = std::sqrt(nearestSquared);
+                    }
+                }
                 if (goal == ChapterGoal::hit && subjectProfile == fpcNm_B_TN_e) {
                     auto& darknut = *static_cast<daB_TN_c*>(actor);
                     sample.acceptedSwordHits = darknut.mAcceptedPlayerSwordHits;
@@ -285,10 +316,23 @@ struct ChapterWatch {
                     // Winning the clash sets this until the stagger ends or Ganondorf falls.
                     control.duelClashOpening = ganondorf.field_0xc7c != 0;
                     control.duelDown = ganondorf.checkDownFlg();
+                    if (duelTracePicture) {
+                        const std::array<int, 7> state{ganondorf.mActionMode, ganondorf.mMoveMode,
+                            ganondorf.mDemoCamMode, int(link->mProcID), control.duelClashPrompt,
+                            control.duelTargeted, int(dComIfGs_getLife())};
+                        if (state != previousDuelState) {
+                            previousDuelState = state;
+                            flagNextFrameTelemetry(telemetryDiagnosticFrame);
+                            OSReport("Native duel picture=%llu boss=%d/%d camera=%d link=%d clash=%d locked=%d life=%d distance=%.1f\n",
+                                static_cast<unsigned long long>(duelTracePicture), state[0], state[1],
+                                state[2], state[3], state[4], state[5], state[6], double(search.distance));
+                        }
+                    }
                 }
             }
         }
         proof.record(sample);
+        return sample.abilityActive;
     }
 };
 

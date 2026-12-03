@@ -95,17 +95,61 @@ void noteDiscRead(std::uint64_t ticks,std::size_t bytes){
     for(auto seen=counter.longest.load(std::memory_order_relaxed);ticks>seen&&!counter.longest.compare_exchange_weak(seen,ticks););
 }
 }
+// Every FS read call of the process (any file: zelda.twilight, zelda.lod,
+// saves), by size, with its time: the console's own split between the cost
+// of a call and the cost of its bytes (CMakeLists.txt wraps FSFILE_Read).
+namespace {
+constexpr unsigned sdSizeClasses=5; // <=1 KiB, <=8 KiB, <=32 KiB, <=128 KiB, larger
+struct SdCallCounter{std::atomic<std::uint64_t> calls{},bytes{},ticks{};};
+SdCallCounter sdCalls[sdSizeClasses];
+std::atomic<std::uint64_t> sdLongest{};
+unsigned sdSizeClass(std::uint32_t size){
+    return size<=1024?0:size<=8192?1:size<=32768?2:size<=131072?3:4;
+}
+}
 void reportDiscReads(unsigned pictures){
     const auto take=[](DiscReadCounter& c){
         return std::array<std::uint64_t,4>{c.reads.exchange(0),c.bytes.exchange(0),c.ticks.exchange(0),c.longest.exchange(0)};
     };
     const auto game=take(gameReads),loader=take(loaderReads);
-    if(!game[0]&&!loader[0])return;
     const auto ms=[](std::uint64_t t){return t*1000.0/SYSCLOCK_ARM11;};
-    OSReport("Native disc reads, last %u pictures: game thread %llu (%llu KiB, %.1f ms, longest %.1f) loaders %llu (%llu KiB, %.1f ms, longest %.1f)\n",pictures,
-        static_cast<unsigned long long>(game[0]),static_cast<unsigned long long>(game[1]/1024),ms(game[2]),ms(game[3]),
-        static_cast<unsigned long long>(loader[0]),static_cast<unsigned long long>(loader[1]/1024),ms(loader[2]),ms(loader[3]));
+    if(game[0]||loader[0])
+        OSReport("Native disc reads, last %u pictures: game thread %llu (%llu KiB, %.1f ms, longest %.1f) loaders %llu (%llu KiB, %.1f ms, longest %.1f)\n",pictures,
+            static_cast<unsigned long long>(game[0]),static_cast<unsigned long long>(game[1]/1024),ms(game[2]),ms(game[3]),
+            static_cast<unsigned long long>(loader[0]),static_cast<unsigned long long>(loader[1]/1024),ms(loader[2]),ms(loader[3]));
+    std::uint64_t calls[sdSizeClasses],bytes[sdSizeClasses],ticks[sdSizeClasses],allCalls=0,allBytes=0,allTicks=0;
+    for(unsigned i=0;i<sdSizeClasses;++i){
+        calls[i]=sdCalls[i].calls.exchange(0);bytes[i]=sdCalls[i].bytes.exchange(0);ticks[i]=sdCalls[i].ticks.exchange(0);
+        allCalls+=calls[i];allBytes+=bytes[i];allTicks+=ticks[i];
+    }
+    const auto longest=sdLongest.exchange(0);
+    // Two lines: OSReport formats into 256 bytes.
+    if(allCalls){
+        OSReport("Native SD file reads, last %u pictures: calls %llu (%llu KiB, %.1f ms, longest %.1f)\n",
+            pictures,static_cast<unsigned long long>(allCalls),static_cast<unsigned long long>(allBytes/1024),ms(allTicks),ms(longest));
+        OSReport("Native SD file reads by size, calls/KiB/ms: <=1K %llu/%llu/%.1f <=8K %llu/%llu/%.1f <=32K %llu/%llu/%.1f <=128K %llu/%llu/%.1f larger %llu/%llu/%.1f\n",
+            static_cast<unsigned long long>(calls[0]),static_cast<unsigned long long>(bytes[0]/1024),ms(ticks[0]),
+            static_cast<unsigned long long>(calls[1]),static_cast<unsigned long long>(bytes[1]/1024),ms(ticks[1]),
+            static_cast<unsigned long long>(calls[2]),static_cast<unsigned long long>(bytes[2]/1024),ms(ticks[2]),
+            static_cast<unsigned long long>(calls[3]),static_cast<unsigned long long>(bytes[3]/1024),ms(ticks[3]),
+            static_cast<unsigned long long>(calls[4]),static_cast<unsigned long long>(bytes[4]/1024),ms(ticks[4]));
+    }
+    reportDiscReaders(pictures);
 }
+}
+extern "C" Result __real_FSFILE_Read(Handle handle,u32* bytesRead,u64 offset,void* buffer,u32 size);
+extern "C" Result __wrap_FSFILE_Read(Handle handle,u32* bytesRead,u64 offset,void* buffer,u32 size){
+    const u64 start=svcGetSystemTick();
+    const Result result=__real_FSFILE_Read(handle,bytesRead,offset,buffer,size);
+    const u64 ticks=svcGetSystemTick()-start;
+    auto& counter=dusk::native::sdCalls[dusk::native::sdSizeClass(size)];
+    counter.calls.fetch_add(1,std::memory_order_relaxed);counter.bytes.fetch_add(size,std::memory_order_relaxed);
+    counter.ticks.fetch_add(ticks,std::memory_order_relaxed);
+    auto& longest=dusk::native::sdLongest;
+    for(auto seen=longest.load(std::memory_order_relaxed);ticks>seen&&!longest.compare_exchange_weak(seen,ticks););
+    return result;
+}
+namespace dusk::native {
 #endif
 bool Disc::readPhysical(std::uint64_t offset, void* output, std::size_t size) {
     if (!file || (!output && size) || !contains(physicalLength, offset, size) ||
@@ -222,8 +266,14 @@ DiscStatus Disc::open(const char* path) {
     if (generation == std::numeric_limits<std::uint64_t>::max()) return recordStatus(DiscStatus::ioError);
     ++generation;
     if (!path) return recordStatus(DiscStatus::missing);
+    readAhead.forget();
     file = std::fopen(path, "rb");
     if (!file) return recordStatus(errno == ENOENT ? DiscStatus::missing : DiscStatus::ioError);
+    // libctru's SD fstat leaves st_blksize 0, so newlib gives the stream a
+    // 1 KiB buffer and treats it as not seekable within that buffer: every
+    // read then cost a direct FS call plus a 1 KiB refill that the next seek
+    // threw away. With the windows doing the buffering, one call per read.
+    if (readAhead.enabled()) std::setvbuf(file, nullptr, _IONBF, 0);
     const auto status = validate();
     validated = status == DiscStatus::ready;
     if (!validated) {
@@ -475,8 +525,22 @@ DiscFileStatus Disc::readDirectory(DiscDirectory& input, DiscDirectoryEntry& out
     return DiscFileStatus::ready;
 }
 bool Disc::readFile(const DiscFile& input, std::uint64_t offset, void* output, std::size_t size) {
-    return validated && input.owner == this && input.generation == generation &&
-           contains(input.bytes, offset, size) && readBytes(std::uint64_t(input.offset) + offset, output, size);
+    if (!validated || input.owner != this || input.generation != generation || !contains(input.bytes, offset, size))
+        return false;
+    const auto start = std::uint64_t(input.offset) + offset;
+    // A zero-length read only checks the handle (DVD status queries make it
+    // without the service lock), so it never reaches the windows.
+    if (!size || !readAhead.enabled()) return readBytes(start, output, size);
+    if (!output) return false;
+    return readAhead.read(start, output, size, std::uint64_t(input.offset) + input.bytes, readAheadFill, this);
+}
+bool Disc::readAheadFill(void* disc, std::uint64_t offset, void* output, std::size_t size) {
+    return static_cast<Disc*>(disc)->readBytes(offset, output, size);
+}
+bool Disc::configureReadAhead(unsigned char* storage, std::size_t bytes, unsigned windows, std::size_t window,
+                              std::size_t first) {
+    if (file) return false;
+    return readAhead.configure(storage, bytes, windows, window, first);
 }
 const char* discStatusText(DiscStatus status) {
     switch (status) {

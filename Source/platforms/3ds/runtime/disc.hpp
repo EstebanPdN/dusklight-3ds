@@ -1,4 +1,5 @@
 #pragma once
+#include "disc_read_ahead.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -70,6 +71,8 @@ class Disc {
     };
     DiscFileStatus readEntry(std::uint32_t index, Entry& output);
     DiscFileStatus findEntry(const char* path, std::uint32_t& index) const;
+    DiscReadAhead readAhead;
+    static bool readAheadFill(void* disc, std::uint64_t offset, void* output, std::size_t size);
 public:
     Disc() = default;
     Disc(const Disc&) = delete;
@@ -95,6 +98,14 @@ public:
     // No FST scanning/allocation. Handles are invalid after any open() attempt
     // and may only be used with the same live Disc that created them.
     bool readFile(const DiscFile& input, std::uint64_t offset, void* output, std::size_t size);
+    // Before open(): readFile serves small reads from read-ahead windows in
+    // storage (which must outlive this Disc's reads) and the image is read
+    // unbuffered, so each source read is one FS call (newlib's 1 KiB stdio
+    // buffer added a second call to every read and was dropped by every seek).
+    // The caller serializes readFile calls (the DVD service lock).
+    bool configureReadAhead(unsigned char* storage, std::size_t bytes, unsigned windows, std::size_t window,
+                            std::size_t first);
+    const DiscReadAhead& readAheadState() const { return readAhead; }
     std::uint64_t size() const { return length; }
     // Loading-owner telemetry, not thread-safe counters or frame-time evidence.
     std::size_t fstCacheSize() const { return validated ? fstBytes : 0; }
@@ -105,7 +116,10 @@ public:
 };
 #if defined(__3DS__)
 // Disc reads since the last call, game thread against loader threads, as one
-// log line (gpu_sync_ctru.cpp, with the GPU completes report).
+// log line (gpu_sync_ctru.cpp, with the GPU completes report), then the SD
+// file reads underneath (every FSFILE_Read, any file) by size, then the
+// provider's readers (reportDiscReaders, dvd_provider.cpp).
 void reportDiscReads(unsigned pictures);
+void reportDiscReaders(unsigned pictures);
 #endif
 }

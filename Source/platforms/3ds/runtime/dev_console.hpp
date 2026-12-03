@@ -77,7 +77,7 @@ struct DevGameStatus {
     // description of the latest request: stages, who, exit, caller, speed.
     std::uint32_t sceneChanges{};
     const char* sceneChange{""};
-    // Populated only during the story benchmark.
+    // Story evidence. Room surveys also sample the event, dialogue and camera direction.
     story::Change storyChange{};
     story::PortalWarpSample portalWarp{};
     story::ChapterEvidence chapterEvidence{};
@@ -91,6 +91,26 @@ struct DevGameStatus {
     float cameraForwardX{}, cameraForwardZ{}, enemyX{}, enemyZ{}, enemyDistance{};
     bool attacked{};
 };
+// The default forward run crosses a loading boundary at these two starts.
+// Follow the street's RPPN points with the same camera and normal player movement.
+inline void steerCastleStreetSurvey(const DevGameStatus& status, unsigned phase, unsigned percent,
+                                   std::int16_t& x, std::int16_t& y) {
+    if ((!x && !y) || (phase != 2 && phase != 3) || !status.playScene || status.stageChanging ||
+        !status.stage || std::string_view(status.stage) != "F_SP116") return;
+    const bool near = phase == 2 && (percent < 25 || percent >= 75);
+    story::RoutePoint target;
+    if (status.room == 2 && status.point == 0) {
+        target = near ? story::RoutePoint{-6030, 107} : story::RoutePoint{-5657, 60};
+    } else if (status.room == 4 && status.point == 5) {
+        target = near ? story::RoutePoint{7240, -720} : story::RoutePoint{6675, -563};
+    } else {
+        return;
+    }
+    const float dx = target.x - status.position[0], dz = target.z - status.position[2];
+    x = y = 0;
+    if (dx * dx + dz * dz > 16 * 16)
+        story::steer(dx, dz, status.cameraForwardX, status.cameraForwardZ, x, y);
+}
 // What the automatic test asks of the second-core worker: off (the onecore
 // phase: every draw on the game thread), as in play (it may rest where it
 // draws too little, gx_worker_ctru.cpp), or on for a measurement (the still
@@ -126,6 +146,8 @@ struct DevGameHooks {
     // pictures (SecondCoreTest). Does nothing when the worker is off for
     // the session.
     void (*secondCore)(SecondCoreTest state){};
+    void (*logRoomPose)(const char*,const DevGameStatus&){};
+    bool (*doorPrompt)(){};
 };
 // The zone the automatic test is entering: its form (0 human, 1 wolf) and,
 // in the random test, the seed of its random state (0: the fixed test
@@ -148,6 +170,10 @@ struct DevStoryContext {
 };
 DevStoryContext devConsoleStoryContext();
 DevZoneLoadout devConsoleZoneLoadout();
+// Whether this start draws on the second core, and when it does not, why (a
+// few words): the STATS page and the test's tour.txt say it. A start on one
+// core paints about as fast as the build before with two.
+void devConsoleSecondCoreState(bool on,const char* why);
 struct DevZoneCaptureContext {
     DevZoneLoadout loadout;
     const char* phase{};
@@ -157,7 +183,11 @@ struct DevZoneCaptureContext {
     unsigned phasePicture{}; // zero-based, before the harness advances
 };
 DevZoneCaptureContext devConsoleZoneCaptureContext();
+bool requestDevRoomGpuLists();
 bool devConsoleTourVisualActive();
+// The automatic test is running (any mode, from its first warp to its end).
+bool devConsoleTourRunning();
+void labelDevConsoleFrameTelemetry();
 // Before the boot stage is read and before the log file is first opened.
 void initializeDevConsole(const DevGameHooks&);
 // A resumed or automatic test starts directly in its next zone.

@@ -4,7 +4,7 @@
 namespace dusk::native {
 // Request the next ordinary picture. Its commands are copied at submission
 // and matched to completed GSP jobs after the following frame admission.
-void requestGpuListCapture(const char* directory,const char* phase,const char* stage,int room);
+bool requestGpuListCapture(const char* directory,const char* phase,const char* stage,int room);
 void recordSubmittedGpuList(const std::uint32_t* list,std::uint32_t bytes);
 bool gpuListCaptureBoundary(std::uint64_t frame);
 void closeGpuListCapture(std::uint64_t frame,std::uint64_t submitTick,const char* stage,int room);

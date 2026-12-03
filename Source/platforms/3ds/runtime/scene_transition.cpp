@@ -1,4 +1,5 @@
 #include "scene_transition.hpp"
+#include "entry_window.hpp"
 #include "d/d_com_inf_game.h"
 #include "f_pc/f_pc_create_iter.h"
 #include "m_Do/m_Do_audio.h"
@@ -17,8 +18,8 @@ std::uint64_t loadStart{}, lastProgress{};
 unsigned minCreates{};
 int lastDvd{};
 // warming
-unsigned warmPictures{};
-float previousLoop{}, warmLoops[2]{};
+dusk::native::CurtainWarmup warmup;
+bool paintedWorld{};
 std::uint64_t warmStart{};
 unsigned transitions{};
 float loadMs{};
@@ -47,26 +48,23 @@ void initializeSceneTransition(bool on) {
 }
 bool transitionWarming() { return state == State::warming; }
 bool transitionHeld() { return state != State::idle; }
+bool transitionHoldEnabled() { return enabled; }
 
-TransitionEvent sceneTransitionPictureEnd(float loopMs) {
+void sceneTransitionPaintedWorld() {
+    if(state==State::warming)paintedWorld=true;
+}
+
+TransitionEvent sceneTransitionPictureEnd(float loopMs,unsigned long long frame) {
     if (state != State::warming) return TransitionEvent::none;
-    ++warmPictures;
-    if (warmPictures == 1) {
-        previousLoop = loopMs;
-        return TransitionEvent::warmingStarted;
-    }
-    warmLoops[0] = warmLoops[1];
-    warmLoops[1] = loopMs;
-    // Steady: this picture and the one before each cost at most 1.5 times the
-    // picture before it, and nothing is still being created or loaded.
-    const bool steady = warmPictures >= 3 && warmLoops[1] <= previousLoop * 1.5f && warmLoops[0] > 0 &&
-                        warmLoops[1] <= warmLoops[0] * 1.5f;
-    const bool idleWork = pendingCreates() == 0 && pendingDvd() == 0;
-    const bool timeout = warmPictures >= 45 || ms(now() - warmStart) >= 4000.0f;
-    previousLoop = loopMs;
-    if (!((steady && idleWork) || timeout)) return TransitionEvent::none;
-    OSReport("Native transition %u: load hold %.0f ms (%s), warm %u pictures / %.0f ms (%s), last picture %.1f ms\n",
-             transitions, loadMs, loadReason, warmPictures, ms(now() - warmStart), timeout ? "timeout" : "ready", loopMs);
+    const bool idleWork=paintedWorld&&pendingCreates()==0&&pendingDvd()==0;
+    warmup.observe(paintedWorld,idleWork,loopMs);
+    paintedWorld=false;
+    if(warmup.pictures==1)return TransitionEvent::warmingStarted;
+    const float elapsed=ms(now()-warmStart);
+    if(!warmup.ready()&&!warmup.expired(elapsed))return TransitionEvent::none;
+    OSReport("Native transition %u: load hold %.0f ms (%s), warm %u pictures / %.0f ms (%s), last picture %.1f ms, frame=%llu world=%u ready=%u\n",
+             transitions, loadMs, loadReason, warmup.pictures, elapsed, warmup.ready()?"ready":"timeout",
+             loopMs,frame,warmup.worldPictures,warmup.readyPictures);
     state = State::idle;
     return TransitionEvent::released;
 }
@@ -107,10 +105,13 @@ extern "C" bool duskNativeTransitionMayOpen() {
     }
     // Warm only behind an opaque curtain: a cut without a fade shows at once.
     JUTFader* fader = mDoGph_gInf_c::getFader();
+    // The first pictures of the new zone are the expensive ones (Alpha 27: 167
+    // draws in 306 ms): measure them, curtain or not (entry_window.hpp).
+    entry::armEntryWindow(loadReason, loadMs, fader && fader->getStatus() == JUTFader::None);
     if (fader && fader->getStatus() == JUTFader::None) {
         state = State::warming;
-        warmPictures = 0;
-        warmLoops[0] = warmLoops[1] = 0;
+        warmup = {};
+        paintedWorld = false;
         warmStart = t;
         // The original loads the second sound bank when the fade-in ends,
         // while the zone is visible; it is idempotent, so start it now.

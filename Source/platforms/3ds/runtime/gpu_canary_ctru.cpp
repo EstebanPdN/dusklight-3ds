@@ -1,4 +1,5 @@
 #include "gpu_canary.hpp"
+#include "pica_indexed_packet.hpp"
 #include "gpu_sync.hpp"
 #include "gx_profile.hpp"
 #include "bootstrap.hpp"
@@ -7,6 +8,7 @@
 #include "release.hpp"
 #include <3ds.h>
 #include <citro3d.h>
+#include "guarded_draw_ctru.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -26,11 +28,14 @@ std::uint32_t gxProgramCodeHash(int kind);
 // The draw being emitted uses the multi-texture program with its unit 0
 // projected from the position (gx_pica.cpp).
 bool gxDrawMultiProjected();
-// gpu_sync_ctru.cpp: the last transfer counted complete without its event.
-bool gpuRecentAssumedTransfer(unsigned& ageMilliseconds,unsigned& type,std::uint32_t words[8]);
 }
 // ctru_gxqueue.c: the last jobs sent to GSP (14 words per record).
 extern "C" unsigned duskGxJobRingCopy(u32* out,unsigned max,u32* submittedTotal);
+// A GSP word that names this process's memory (a command list address): a
+// plain pointer on the console; the host test maps it back into its arena.
+#ifndef DUSK_GUARD_POINTER
+#define DUSK_GUARD_POINTER(address) reinterpret_cast<const void*>(std::uintptr_t(address))
+#endif
 namespace dusk::native {
 // gpu_sync_ctru.cpp: the emulator test marks a completed transfer as stopped.
 [[noreturn]] void transferTestStop(const std::uint32_t words[8]);
@@ -67,6 +72,27 @@ std::array<u32,4> uniformPending{};
 unsigned uniformIndex{},uniformFill{};bool uniformFloat32{};
 u32 codeRunning{0x811C9DC5u},programHash{};
 const u32* parsedBuffer{};u32 parsedOffset{};
+// The shadow as a span of command lists began (the first list of a picture,
+// or the arena start again after a reclaim: parsing starts at or below the
+// span's first list) and the lists queued since, in order. A hang record
+// replays them to give the state the silent list began with: Alpha 21's
+// record held only the state after the last list parsed (hang 1: the 2D list
+// of the same picture, whose textures were not the silent list's). One copy
+// of 4.7 KiB per picture.
+struct SpanStart {const u32* list{};std::array<u32,registerCount> registers{};std::array<std::array<u32,4>,96> uniforms{};
+    std::array<std::uint8_t,96> stored{};u32 program{};bool valid{};};
+SpanStart spanStart;
+struct SpanList {const u32* list;u32 bytes;};
+std::array<SpanList,512> spanLists{};unsigned spanListCount{};bool spanListsFull{};
+inline void beginParse(const u32* list){
+    if(spanStart.valid&&list>spanStart.list)return;
+    spanStart.list=list;spanStart.registers=shadow;spanStart.uniforms=uniforms;spanStart.stored=uniformWordsStored;
+    spanStart.program=programHash;spanStart.valid=true;spanListCount=0;spanListsFull=false;
+}
+// gpu_sync_ctru.cpp's findings about the silent list of the hang being recorded.
+GpuListProbe listProbe{};bool listProbeValid{},hangOneDraw{},hangPreviousOneDraw{};
+// Set once initializeGpuCanary has read the previous start's records.
+bool previousLoaded{};
 // signature() reads a few dozen registers: it is computed again only after a
 // write changed one of them (most consecutive draws keep it). It mixes three
 // groups in order: 1 vertex input, shader, raster and blend; 2 texture units;
@@ -86,6 +112,7 @@ GuardCounters guard{},guardReported{};
 std::uint64_t drawsReported{},canariesReported{};
 
 bool enabled{},isolateAll{},autoAdvance{};
+std::atomic<bool> sdkPackets{true};
 // Canaries: the first draw of each new signature runs alone, after a GPU
 // drain and an SD journal write. Off by default since Alpha 11: the console
 // Alpha 10 run spent up to 3.7 s per 300 pictures in those drains, and 400-650
@@ -221,6 +248,32 @@ inline void storeRegister(unsigned reg,u32 value,unsigned mask){
 // a run of writes leaves only its last value (masked bytes merge the same way).
 constexpr bool uploadRegister(unsigned reg){return reg>=0x2bf&&reg<=0x2d3;}
 inline void mixCode(u32 value){codeRunning=(codeRunning^value)*0x9E3779B1u;codeRunning^=codeRunning>>15;}
+// The SDK cycles between a few shader binaries. Reuse a completed running
+// hash only for the same prefix and an exact match of this upload's words.
+struct CodeUpload {
+    std::array<u32,128> words;
+    u32 length, prefix, result;
+};
+std::array<CodeUpload,16> codeUploads{};
+void readCodeUpload(u32 first,const u32* rest,unsigned extra){
+    const unsigned length=extra+1;
+    if(length<8||length>codeUploads[0].words.size()){
+        mixCode(first);for(unsigned i=0;i<extra;++i)mixCode(rest[i]);
+        return;
+    }
+    const auto prefix=codeRunning;
+    const auto key=prefix^first^rest[extra-1]^length;
+    auto& cached=codeUploads[(key^(key>>8)^(key>>16))%codeUploads.size()];
+    if(cached.length==length&&cached.prefix==prefix&&cached.words[0]==first&&
+       !std::memcmp(cached.words.data()+1,rest,extra*sizeof(u32))){
+        codeRunning=cached.result;
+        return;
+    }
+    mixCode(first);for(unsigned i=0;i<extra;++i)mixCode(rest[i]);
+    cached.words[0]=first;
+    std::memcpy(cached.words.data()+1,rest,extra*sizeof(u32));
+    cached.length=length;cached.prefix=prefix;cached.result=codeRunning;
+}
 inline void applyWrite(unsigned reg,u32 value,unsigned mask){
     if(reg>=registerCount)return;
     storeRegister(reg,value,mask);
@@ -264,16 +317,60 @@ inline void feedUniformWords(const u32* words,unsigned count){
     }
     while(count){uniformPending[uniformFill++]=*words++;--count;}
 }
+
+// The SDK sets a float32 row index and immediately uploads whole rows. The
+// first row straddles the second header. All later rows are contiguous.
+unsigned readFloatRows(const u32* p,unsigned remaining){
+    if(remaining<8||!(p[0]>>31)||(p[3]&0xf00fffffu)!=0x000f02c1u)return 0;
+    const unsigned n=1+((p[3]>>20)&0xff);
+    if(n%4||n+4>remaining)return 0;
+    const unsigned first=p[0]&0xff,rows=n/4;
+    uniformPending={p[2],p[4],p[5],p[6]};
+    if(first<uniforms.size()){
+        const unsigned room=std::min<unsigned>(rows,uniforms.size()-first);
+        uniforms[first]=uniformPending;
+        if(room>1)std::memcpy(uniforms.data()+first+1,p+7,(room-1)*sizeof(uniforms[0]));
+        std::memset(uniformWordsStored.data()+first,4,room);
+    }
+    uniformIndex=first+rows;uniformFill=0;uniformFloat32=true;
+    shadow[0x2c0]=p[0];shadow[0x2c1]=p[n+2];
+    guard.blockWords+=n;
+    return n+4;
+}
+
+// Only the final writes of this SDK packet survive in the shadow. No shader
+// or uniform upload intervenes. The returned trigger still names the one
+// command the learned-skip path may replace.
+void readIndexedTriangle(const u32* p){
+    namespace packet=pica_indexed;
+    storeRegister(packet::primitive,0x300,0xa);
+    shadow[packet::restart]=1;
+    shadow[packet::indexBuffer]=p[packet::addressWord];shadow[packet::vertexCount]=p[packet::countWord];
+    shadow[packet::vertexOffset]=0;
+    shadow[packet::geoStage]&=~0xff00u;shadow[packet::geoStage2]&=~0xff00u;
+    shadow[packet::startDraw]=(shadow[packet::startDraw]&~0xffu)|1u;
+    shadow[packet::drawElements]=1;shadow[packet::vertexFunction]=1;
+}
 // PICA command words [begin,end) of one buffer. Returns the word index of the
 // header of a draw trigger (DRAWARRAYS/DRAWELEMENTS), or ~0 when there is none.
 // The shadow it leaves is the one a write-by-write pass leaves (the host test
 // gpu_canary_test.cpp compares both); runs of writes to one register cost one
 // store instead of one per word.
-u32 parse(const u32* list,u32 begin,u32 end){
+template<bool useSdkPackets>
+u32 parseCommands(const u32* list,u32 begin,u32 end){
     u32 trigger=~0u;
     if(end>begin)guard.words+=end-begin;
     for(u32 i=begin;i+1<end;){
         const u32 header=list[i+1];
+        if(useSdkPackets&&header==0x000f02c0&&!(i&1)){
+            const unsigned consumed=readFloatRows(list+i,end-i);
+            if(consumed){i+=consumed;continue;}
+        }
+        if(useSdkPackets&&header==pica_indexed::header(pica_indexed::primitive,2)&&!(i&1)&&
+           end-i>=pica_indexed::count&&pica_indexed::matches(list+i)){
+            readIndexedTriangle(list+i);
+            trigger=i+pica_indexed::triggerHeader;i+=pica_indexed::count;continue;
+        }
         // Most commands write one whole word to one register that is neither
         // an upload nor a draw trigger: only the shadow store is left of the
         // general case below.
@@ -303,7 +400,8 @@ u32 parse(const u32* list,u32 begin,u32 end){
                 guard.blockWords+=extra;
             }else if(reg>=0x2cc&&reg<=0x2d3){
                 // Shader code: every word goes into the program hash.
-                mixCode(first);for(unsigned n=0;n<extra;++n)mixCode(rest[n]);
+                if constexpr(useSdkPackets)readCodeUpload(first,rest,extra);
+                else{mixCode(first);for(unsigned i=0;i<extra;++i)mixCode(rest[i]);}
                 storeRegister(reg,extra?rest[extra-1]:first,mask);
             }else{
                 applyWrite(reg,first,mask);for(unsigned n=0;n<extra;++n)applyWrite(reg,rest[n],mask);
@@ -317,6 +415,9 @@ u32 parse(const u32* list,u32 begin,u32 end){
         i+=2+extra;i+=i&1;
     }
     return trigger;
+}
+u32 parse(const u32* list,u32 begin,u32 end){
+    return sdkPackets.load(std::memory_order_relaxed)?parseCommands<true>(list,begin,end):parseCommands<false>(list,begin,end);
 }
 // Vertex format, shader, textures and raster state: what a draw is, without
 // its addresses, sizes, uniforms or viewport. Mixed in three groups, in this
@@ -579,22 +680,29 @@ void runCanary(u32* buffer,u32 size,u32 before,u32 end,u32 value,u32 format){
     parsedBuffer=now;parsedOffset=nowOffset;
 }
 }
-// Every draw of the game renderer passes here (linker --wrap).
-extern "C" void __wrap_C3D_DrawElements(GPU_Primitive_t primitive,int count,int type,const void* indices){
+// Both issuers enter the same guard before writing a single command. The
+// canary observes and can replace the trigger from either one.
+namespace dusk::native {
+bool gpuCanaryHasLearnedDrawSkips(){return skipCount||skipFormatCount;}
+void guardedDrawElements(GPU_Primitive_t primitive,int count,int type,const void* indices,
+                         void (*emit)(GPU_Primitive_t,int,int,const void*)){
     dusk::native::gxCountOwnerDraw(count); // measured pictures: draws and indices by owner
-    if(!enabled||platformGpuOwner()!=OSGetCurrentThread()){__real_C3D_DrawElements(primitive,count,type,indices);return;}
+    if(!enabled||platformGpuOwner()!=OSGetCurrentThread()){emit(primitive,count,type,indices);return;}
     u32* buffer{};u32 size{},before{};GPUCMD_GetBuffer(&buffer,&size,&before);
-    __real_C3D_DrawElements(primitive,count,type,indices);
+    emit(primitive,count,type,indices);
     u32* after{};u32 afterSize{},end{};GPUCMD_GetBuffer(&after,&afterSize,&end);
     if(after!=buffer||end<before){
         // The SDK moved the span inside the call: keep the shadow, no canary.
-        parse(after,0,end);parsedBuffer=after;parsedOffset=end;return;
+        beginParse(after);parse(after,0,end);parsedBuffer=after;parsedOffset=end;return;
     }
-    if(parsedBuffer!=buffer){parsedBuffer=buffer;parsedOffset=0;}
+    if(parsedBuffer!=buffer){beginParse(buffer);parsedBuffer=buffer;parsedOffset=0;}
     if(parsedOffset<before)parse(buffer,parsedOffset,before);
     const u32 trigger=parse(buffer,before,end);parsedOffset=end;
     if(trigger==~0u)return;
     ++counters.draws;
+    // The watchdog records the parsed registers on a hang. Only tracing,
+    // isolated draws and the learned-skip check consume a draw signature.
+    if(!tracing&&!canaries&&!skipCount&&!skipFormatCount)return;
     const u32 format=shadow[0x201],value=currentSignature();
     if(tracing)[[unlikely]]{
         u32 sum=2166136261u;
@@ -639,6 +747,10 @@ extern "C" void __wrap_C3D_DrawElements(GPU_Primitive_t primitive,int count,int 
     }
     runCanary(buffer,size,before,end,value,format);
 }
+}
+extern "C" void __wrap_C3D_DrawElements(GPU_Primitive_t primitive,int count,int type,const void* indices){
+    dusk::native::guardedDrawElements(primitive,count,type,indices,__real_C3D_DrawElements);
+}
 namespace dusk::native {
 // gpu_sync_ctru.cpp: every command list about to be queued.
 void gpuCanaryListSubmitted(const u32* list,u32 bytes){
@@ -655,9 +767,10 @@ void gpuCanaryListSubmitted(const u32* list,u32 bytes){
     if(shadowPassActive)shadowPassLists[shadowPassListCount++%shadowPassLists.size()]=list;
     if(tapePending){tapeLists[tapeListCount++%tapeLists.size()]=list;tapePending=false;}
     const u32 words=bytes/4;
-    if(parsedBuffer!=list){parsedBuffer=list;parsedOffset=0;}
+    if(parsedBuffer!=list){beginParse(list);parsedBuffer=list;parsedOffset=0;}
     if(parsedOffset<words)parse(list,parsedOffset,words);
     parsedBuffer=list+words;parsedOffset=0;
+    if(spanListCount<spanLists.size())spanLists[spanListCount++]={list,bytes};else spanListsFull=true;
 }
 // Learned entries belong to the build that learned them. Alpha 2 recorded a
 // stopped transfer as two innocent draws (left out from then on: missing
@@ -695,7 +808,15 @@ static bool previousFontPaneOom(const char* session,const char* journal){
                        &pane,&heap,&free,&end)==3&&end>0&&pane<70&&heap>0&&free<=heap&&
         endOfRecord(session+end);
 }
+bool gpuCanaryReadPacketControl(){
+    auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-canary-packets-off.txt","rb");
+    const bool active=!file;
+    if(file)std::fclose(file);
+    sdkPackets.store(active,std::memory_order_relaxed);
+    return active;
+}
 void initializeGpuCanary(){
+    gpuCanaryReadPacketControl();
     enabled=true;markSignatureRegisters();
     if(auto* off=std::fopen("sdmc:/3ds/DuskLight/gpu-canary-off.txt","rb")){std::fclose(off);enabled=false;}
     if(auto* on=std::fopen("sdmc:/3ds/DuskLight/gpu-canary-on.txt","rb")){std::fclose(on);canaries=enabled;}
@@ -738,6 +859,7 @@ void initializeGpuCanary(){
         previousHangPending=std::strncmp(sessionText,"ended (GPU hang",15)==0;
         if(enabled){
             std::snprintf(previousSession,sizeof(previousSession),"%s",sessionText);
+            previousLoaded=true;
             previousEnd=std::sscanf(journalText,"running sig=%lx fmt=%lx",&value,&format)==2||previousHangPending?GpuPreviousEnd::gpuStop:
                 previousFontPaneOom(sessionText,journalText)?GpuPreviousEnd::fontOom:
                 !std::strncmp(sessionText,"ended fatal",11)?GpuPreviousEnd::fatal:!std::strncmp(sessionText,"running",7)?GpuPreviousEnd::unfinished:
@@ -832,6 +954,67 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
     OSReport("Native GPU job completed late: %u ms type=%lu bytes=%lu; %s\n",milliseconds,
         static_cast<unsigned long>(entry[0]&0xff),static_cast<unsigned long>(entry[2]),text);
 }
+namespace {
+// Register writes of a list over `r` (masks, runs, consecutive registers as
+// the PICA takes them); `draw(r,trigger)` at every draw trigger.
+template<class Draw> void replayRegisters(std::array<u32,registerCount>& r,const u32* list,u32 words,Draw draw){
+    for(u32 i=0;i+1<words;){
+        const u32 header=list[i+1],reg=header&0xffff,mask=(header>>16)&0xf,extra=(header>>20)&0xff;
+        if(i+2+extra>words)break;
+        u32 bits=0;for(unsigned b=0;b<4;++b)if(mask>>b&1)bits|=0xffu<<(8*b);
+        for(u32 k=0;k<=extra;++k){
+            const u32 at=header>>31?reg+k:reg,value=k?list[i+1+k]:list[i];
+            if(at>=registerCount)continue;
+            r[at]=(r[at]&~bits)|(value&bits);
+            if((at==0x22e||at==0x22f)&&(value&bits&1))draw(r,at);
+        }
+        i+=2+extra;i+=i&1;
+    }
+}
+u32 fnv(const u8* data,u32 bytes){u32 h=2166136261u;for(u32 i=0;i<bytes;++i)h=(h^data[i])*16777619u;return h;}
+// The silent list's draws: what each reads, as ranges of mapped memory.
+// kind 0 the list, 1 indices, 2 a vertex buffer; draw counts from 1.
+struct MemoryRange {u32 address,bytes,kind,draw;const u8* data;u32 before,after;std::int32_t result;};
+std::array<MemoryRange,48> memoryRanges;unsigned memoryRangeCount{};
+std::array<u32,registerCount> replayed;
+void addRange(u32 address,u32 bytes,u32 kind,u32 draw,const void* data){
+    if(data&&bytes&&bytes<=1024*1024&&memoryRangeCount<memoryRanges.size())
+        memoryRanges[memoryRangeCount++]={address,bytes,kind,draw,static_cast<const u8*>(data),0,0,0};
+}
+void collectRanges(const u32* list,u32 words,const std::array<u32,registerCount>& start){
+    replayed=start;unsigned draws=0;
+    addRange(u32(reinterpret_cast<std::uintptr_t>(list)),words*4,0,0,list);
+    replayRegisters(replayed,list,words,[&draws](const std::array<u32,registerCount>& r,u32 trigger){
+        ++draws;const u32 base=r[0x200]<<3,count=r[0x228];
+        u32 highest=0;
+        if(trigger==0x22f){
+            if(count>256*1024)return;
+            const bool wide=r[0x227]>>31;const u32 bytes=count*(wide?2:1),at=base+(r[0x227]&0x0fffffffu);
+            const auto* data=static_cast<const u8*>(physicalToVirtual(at,bytes));
+            if(!data||bytes>512*1024)return;
+            addRange(at,bytes,1,draws,data);
+            for(u32 i=0;i<count;++i){const u32 v=wide?u32(data[2*i]|data[2*i+1]<<8):data[i];if(v>highest)highest=v;}
+        }else if(count&&count<=1024*1024&&r[0x22a]<=1024*1024-count)highest=r[0x22a]+count-1;
+        else return;
+        for(unsigned buffer=0;buffer<12;++buffer){
+            const u32 config=r[0x205+3*buffer],stride=(config>>16)&0xff;
+            if(!(config>>28)||!stride)continue;
+            const u32 at=base+(r[0x203+3*buffer]&0x0fffffffu),bytes=(highest+1)*stride;
+            if(bytes<=1024*1024)addRange(at,bytes,2,draws,physicalToVirtual(at,bytes));
+        }
+    });
+}
+}
+void gpuCanaryHangPicture(bool oneDraw,bool previousOneDraw){hangOneDraw=oneDraw;hangPreviousOneDraw=previousOneDraw;}
+void gpuCanaryListProbe(const GpuListProbe& probe){listProbe=probe;listProbeValid=true;}
+void gpuCanaryNote(const char* text){durableAppendText(historyPath,text);}
+bool gpuCanaryPreviousStartStoppedGpu(){
+    // After initializeGpuCanary the files already hold this start's records.
+    if(previousLoaded)return previousEnd==GpuPreviousEnd::gpuStop;
+    char session[200]{},journal[64]{};
+    durableReadText(sessionPath,session,sizeof(session));durableReadText(journalPath,journal,sizeof(journal));
+    return !std::strncmp(session,"ended (GPU hang",15)||!std::strncmp(journal,"running sig=",12);
+}
 [[noreturn]] void gpuHang(const std::uint32_t entry[8],unsigned index,unsigned count,unsigned milliseconds){
     // Nothing here talks to GSP or the GPU before the evidence is on the card:
     // a stopped PICA can also stop the GSP service (CIA f saved nothing).
@@ -843,12 +1026,9 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
         durableAppendText(historyPath,note);OSReport("Native GPU guard: %s",note);flushNativeLog();
         restartAfterGpuHang("The GPU is still stopped from\nthe last start.",true);
     }
-    // A transfer counted complete without its event shortly before: this job
-    // waits behind a stopped transfer engine. Alpha 2 blamed the draw that
-    // happened to run alone next (a capture or bloom quad) and left it out.
-    unsigned assumedAge=0,assumedType=0;std::uint32_t assumedWords[8]{};
-    const bool afterLostTransfer=gpuRecentAssumedTransfer(assumedAge,assumedType,assumedWords)&&assumedAge<15000;
-    const bool transfer=type==3||type==4||afterLostTransfer;
+    // A verified lost PPF is recovered at the transfer itself. A later
+    // fill or list keeps its own failure classification.
+    const bool transfer=type==3||type==4;
     const bool list=type==1;
     // A list that drew into the shadow image: whatever in it stopped the PICA,
     // the caster pass is what the next start can leave out (blob shadows).
@@ -861,13 +1041,17 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
     const bool tapeStop=list&&!transfer&&!shadowPass&&!attributed&&entry[1]&&tapeList(reinterpret_cast<const void*>(entry[1]));
     char text[512]="";
     if(attributed)describe(text,sizeof(text),canary.signature);
-    else if(transfer)std::snprintf(text,sizeof(text),"transfer type=%u words=%08lx %08lx %08lx %08lx %08lx %08lx %08lx counted complete %u ms before",
-        afterLostTransfer?assumedType:type,static_cast<unsigned long>(assumedWords[0]),static_cast<unsigned long>(assumedWords[1]),static_cast<unsigned long>(assumedWords[2]),
-        static_cast<unsigned long>(assumedWords[3]),static_cast<unsigned long>(assumedWords[4]),static_cast<unsigned long>(assumedWords[5]),static_cast<unsigned long>(assumedWords[6]),
-        afterLostTransfer?assumedAge:0u);
-    // The last GPU jobs, oldest first (ctru_gxqueue.c ring).
-    static u32 jobs[14*32];u32 submittedTotal=0;
-    const unsigned jobCount=duskGxJobRingCopy(jobs,32,&submittedTotal);
+    static u32 jobs[14*512];u32 submittedTotal=0;
+    const unsigned jobCount=duskGxJobRingCopy(jobs,list?32:512,&submittedTotal);
+    unsigned stoppedJob=jobCount;
+    for(unsigned i=jobCount;i>0;--i)if(!std::memcmp(jobs+(i-1)*14,entry,32)){stoppedJob=i-1;break;}
+    // For PPF/PSC the relevant PICA state comes from the preceding P3D
+    // lists, not the GX words of the silent transfer or fill.
+    const u32* focus=list?entry:nullptr;
+    if(!list&&stoppedJob!=jobCount)for(unsigned i=stoppedJob;i>0;--i){
+        const auto* candidate=jobs+(i-1)*14;
+        if((candidate[0]&0xff)==1){focus=candidate;break;}
+    }
     char jobText[1300]="";
     {int used=0;const u64 now=svcGetSystemTick();
      for(unsigned i=jobCount>10?jobCount-10:0;i<jobCount&&used>=0&&std::size_t(used)<sizeof(jobText)-1;++i){
@@ -879,14 +1063,15 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
             completed?"done":"never signalled",j[13]?" (counted complete, no event)":"");
      }}
     char record[2900];
-    std::snprintf(record,sizeof(record),"Hang %u: job %u of %u type=%u silent for %u ms; words=%08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\n%s%s\nlast GPU jobs:\n%s",
+    std::snprintf(record,sizeof(record),"Hang %u: job %u of %u type=%u silent for %u ms; words=%08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx\npicture: one-draw=%u previous-one-draw=%u\n%s%s\nlast GPU jobs:\n%s",
         number,index,count,type,milliseconds,
         static_cast<unsigned long>(entry[0]),static_cast<unsigned long>(entry[1]),static_cast<unsigned long>(entry[2]),static_cast<unsigned long>(entry[3]),
         static_cast<unsigned long>(entry[4]),static_cast<unsigned long>(entry[5]),static_cast<unsigned long>(entry[6]),static_cast<unsigned long>(entry[7]),
-        transfer?"the transfer engine stopped: ":shadowPass?"a list of the model-shadow pass (it drew into the shadow image)":tapeStop?"a list with the HUD tape's 2D pass":attributed?"the draw running alone: ":list?"no single draw to blame (batched list)":"no single draw to blame (not a command list)",text,jobText);
+        unsigned(hangOneDraw),unsigned(hangPreviousOneDraw),transfer?"transfer completion unconfirmed":shadowPass?"a list of the model-shadow pass (it drew into the shadow image)":tapeStop?"a list with the HUD tape's 2D pass":attributed?"the draw running alone: ":list?"no single draw to blame (batched list)":"no single draw to blame (not a command list)",text,jobText);
     // 1. What the next start must do differently.
     char line[160];bool progress=false;
-    if(transfer){std::snprintf(line,sizeof(line),"hang %u transfer-stop type=%u\n",number,afterLostTransfer?assumedType:type);progress=true;}
+    if(hangOneDraw){std::snprintf(line,sizeof(line),"hang %u measurement-stop type=%u\n",number,type);progress=true;}
+    else if(transfer){std::snprintf(line,sizeof(line),"hang %u transfer-stop type=%u\n",number,type);progress=true;}
     else if(shadowPass){std::snprintf(line,sizeof(line),"hang %u shadow-stop\n",number);progress=true;}
     else if(tapeStop){std::snprintf(line,sizeof(line),"hang %u hud-tape-stop\n",number);progress=true;}
     else if(attributed){std::snprintf(line,sizeof(line),"hang %u sig=%08lx fmt=%08lx program=%d code=%08lx%s\n",number,static_cast<unsigned long>(canary.signature),static_cast<unsigned long>(canary.format),canary.program,static_cast<unsigned long>(canary.shader),canary.projected?" projected=1":"");progress=true;}
@@ -907,6 +1092,14 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
     if(restart&&attributed)durableReplaceText(resumePath,"resume\n");
     // 2. The readable record and the log.
     durableAppendText(historyPath,record);
+    if(listProbeValid){
+        char note[240];
+        std::snprintf(note,sizeof(note),"Hang %u: GPU readback for type %u: %u block(s), %s; %s (PROB)\n",number,
+            listProbe.type,listProbe.blocks,listProbe.readsDone?"all calls returned":"incomplete",
+            listProbe.type!=1?"read only":!listProbe.sentDone?"probe submission did not return":
+            listProbe.sendResult<0?"GSP refused the probe list":"the PICA did not run a probe list");
+        durableAppendText(historyPath,note);OSReport("Native GPU guard: %s",note);
+    }
     OSReport("Native GPU hang %s",record);
     flushNativeLog();
     // 3. The draw, the shadow PICA state, uniforms, indices and vertices.
@@ -921,7 +1114,43 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
     chunk("UNIF",uniforms.data(),u32(uniforms.size()*16));
     chunk("UNIW",uniformWordsStored.data(),u32(uniformWordsStored.size()));
     if(jobCount)chunk("JOBS",jobs,jobCount*14*4);
-    if(list&&entry[1]&&entry[2]&&entry[2]<=1024*1024&&!(entry[2]&3))chunk("CMDS",reinterpret_cast<const void*>(entry[1]),entry[2]);
+    const bool listWords=focus&&focus[1]&&focus[2]&&focus[2]<=1024*1024&&!(focus[2]&3);
+    unsigned focusInSpan=~0u;
+    if(listWords&&spanStart.valid)for(unsigned i=0;i<spanListCount;++i)
+        if(u32(reinterpret_cast<std::uintptr_t>(spanLists[i].list))==focus[1]&&spanLists[i].bytes==focus[2])focusInSpan=i;
+    // For an unmatched transfer predecessor the arena may have been reused.
+    // Only copy known intact lists, and identify the context list explicitly.
+    const bool haveFocus=listWords&&(list||focusInSpan!=~0u);
+    const u32 context[]{unsigned(hangOneDraw),unsigned(hangPreviousOneDraw),haveFocus?focus[1]:0,
+        haveFocus?focus[2]:0,spanListsFull,submittedTotal-jobCount,
+        stoppedJob<jobCount?submittedTotal-jobCount+stoppedJob:~0u};
+    chunk("GCTX",context,sizeof(context));
+    if(haveFocus)chunk("CMDS",DUSK_GUARD_POINTER(focus[1]),focus[2]);
+    u32 spanBase=0,spanBytes=0;
+    if(focusInSpan!=~0u){
+        chunk("PREG",spanStart.registers.data(),u32(spanStart.registers.size()*4));
+        chunk("PUNI",spanStart.uniforms.data(),u32(spanStart.uniforms.size()*16));
+        chunk("PUNW",spanStart.stored.data(),u32(spanStart.stored.size()));
+        static u32 table[2+2*spanLists.size()];table[0]=focusInSpan+1;table[1]=spanStart.program;
+        for(unsigned i=0;i<=focusInSpan;++i){table[2+2*i]=u32(reinterpret_cast<std::uintptr_t>(spanLists[i].list));table[3+2*i]=spanLists[i].bytes;}
+        chunk("PLST",table,(2+2*(focusInSpan+1))*4);
+        const u32 first=table[2],end=focus[1]+focus[2];
+        if(end>first&&end-first<=1024*1024){
+            spanBase=first;spanBytes=end-first;
+            chunk("PICT",DUSK_GUARD_POINTER(spanBase),spanBytes);
+        }
+    }
+    if(listProbeValid){
+        // flags, GSP result of the probe, wait, blocks; then per block offset,
+        // words, result; then the words.
+        static u32 words[4+3*GpuListProbe::blockCapacity+GpuListProbe::wordCapacity];unsigned n=0,used=0;
+        words[n++]=u32(listProbe.tried)|u32(listProbe.helperStarted)<<1|u32(listProbe.readsDone)<<2|u32(listProbe.sentDone)<<3|u32(listProbe.answered)<<4|u32(listProbe.type)<<8;
+        words[n++]=u32(listProbe.sendResult);words[n++]=listProbe.waitedMilliseconds;words[n++]=listProbe.blocks;
+        for(unsigned b=0;b<listProbe.blocks&&b<GpuListProbe::blockCapacity;++b){
+            words[n++]=listProbe.blockOffset[b];words[n++]=listProbe.blockWords[b];words[n++]=u32(listProbe.blockResult[b]);used+=listProbe.blockWords[b];}
+        for(unsigned w=0;w<used&&w<GpuListProbe::wordCapacity;++w)words[n++]=listProbe.words[w];
+        chunk("PROB",words,n*4);
+    }
     if(attributed){
         const u32 base=shadow[0x200]<<3,indices=shadow[0x228],stride=(shadow[0x205]>>16)&0xff;
         const bool wide=shadow[0x227]>>31;const u32 indexBytes=indices*(wide?2:1);
@@ -937,11 +1166,44 @@ void gpuSlowJob(const std::uint32_t entry[8],unsigned milliseconds){
     // Final: an exception after this point must not relabel the hang as a fatal.
     sessionFinal.store(true,std::memory_order_release);
     {char record[64];std::snprintf(record,sizeof(record),"ended (GPU hang recorded)%s\n",sessionWord);finalSessionWrite(record);}
+    // 4. RAM against the CPU's view of the context list and of what its draws
+    // read (MEMV; the list as RAM holds it, CMDR). Last, with the session
+    // over: the invalidate drops lines the CPU had not written back, which is
+    // the question (a line the GPU never saw differs), and nothing reads
+    // these buffers afterwards. A kernel that left the New 3DS L2 alone would
+    // hide a difference, never invent one.
+    if(haveFocus){
+        const auto* listData=static_cast<const u32*>(DUSK_GUARD_POINTER(focus[1]));
+        // The registers as the silent list began (the shadow is the state after
+        // the last list parsed, possibly lists later).
+        static std::array<u32,registerCount> start;
+        if(focusInSpan!=~0u){
+            start=spanStart.registers;
+            for(unsigned i=0;i<focusInSpan;++i)replayRegisters(start,spanLists[i].list,spanLists[i].bytes/4,[](const std::array<u32,registerCount>&,u32){});
+        }else start=shadow;
+        memoryRangeCount=0;
+        if(!list&&spanBytes>focus[2])addRange(spanBase,spanBytes-focus[2],3,0,DUSK_GUARD_POINTER(spanBase));
+        collectRanges(listData,focus[2]/4,start);
+        for(unsigned i=0;i<memoryRangeCount;++i)memoryRanges[i].before=fnv(memoryRanges[i].data,memoryRanges[i].bytes);
+        for(unsigned i=0;i<memoryRangeCount;++i)
+            memoryRanges[i].result=svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE,u32(reinterpret_cast<std::uintptr_t>(memoryRanges[i].data)),memoryRanges[i].bytes);
+        static u32 table[1+7*48];unsigned n=0,differing=0;table[n++]=memoryRangeCount;
+        for(unsigned i=0;i<memoryRangeCount;++i){
+            auto& range=memoryRanges[i];range.after=fnv(range.data,range.bytes);differing+=range.after!=range.before;
+            for(const u32 word:{range.address,range.bytes,range.kind,range.draw,range.before,range.after,u32(range.result)})table[n++]=word;
+        }
+        chunk("MEMV",table,n*4);
+        chunk("CMDR",listData,focus[2]);
+        if(!list&&differing&&spanBytes)chunk("PRAM",DUSK_GUARD_POINTER(spanBase),spanBytes);
+        char note[160];std::snprintf(note,sizeof(note),"Hang %u: RAM and the CPU's cache held different bytes in %u of %u ranges of the %s list (MEMV)\n",
+            number,differing,memoryRangeCount,list?"silent":"preceding P3D");
+        durableAppendText(historyPath,note);OSReport("Native GPU guard: %s",note);
+    }
     OSReport("Native GPU hang %u: evidence written; %s\n",number,restart?"starting the game again":"nothing new to learn; stopping");
     flushNativeLog();
     char message[400];
     std::snprintf(message,sizeof(message),"Hang %u (%s).\n%.250s",number,
-        transfer?"GPU transfer stopped; the next start avoids transfers":shadowPass?"model-shadow pass; the next start uses blob shadows":tapeStop?"HUD tape list; the next start draws the 2D pass in every picture":attributed?"one draw, now left out":list?"batched list":"GPU job",transfer||shadowPass?"":text);
+        hangOneDraw?"GPU timed out during one-draw profiling":transfer?"GPU transfer timed out; the next start avoids in-frame transfers":shadowPass?"model-shadow pass; the next start uses blob shadows":tapeStop?"HUD tape list; the next start draws the 2D pass in every picture":attributed?"one draw, now left out":list?"batched list":"GPU job",transfer||shadowPass?"":text);
     restartAfterGpuHang(message,restart);
 }
 namespace {

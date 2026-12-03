@@ -19,12 +19,19 @@
 //     freezes there learns it on the next start);
 //   - a job silent for six seconds is a hang: the draw, the PICA registers and
 //     its vertex data are saved to the SD, its signature is added to
-//     sdmc:/3ds/DuskLight/gpu-skip.txt and the game starts again;
+//     sdmc:/3ds/DuskLight/gpu-skip.txt and the game starts again; a silent
+//     command list also leaves the state its span of lists began with and
+//     those lists (PREG/PUNI/PUNW/PLST/PICT), the bytes RAM held for the list
+//     and its buffers after a cache invalidate (MEMV/CMDR) and what the PICA
+//     answered (PROB), so one record tells a stop from a lost event or a
+//     stale cache line (Tools/3ds/gpu_hang_report.py);
 //   - draws with a learned signature are left out (their state still applies),
 //     so each start gets further and the files say exactly what to fix.
 namespace dusk::native {
 // Main thread, once the SD card is readable and before the first game frame.
 void initializeGpuCanary();
+// Reread the packet parser switch at a requested diagnostic checkpoint.
+bool gpuCanaryReadPacketControl();
 // One line with the counters of this session (profiled frames).
 void reportGpuCanary();
 // Queue waits (gpu_sync_ctru.cpp): a job in flight that has not signalled
@@ -44,6 +51,9 @@ bool gpuCanaryMultiProjectedRefused();
 // A learned hang of a variant of the multi-texture program (kind 4,
 // features::Id::vertexVariants): the general program draws their plans.
 bool gpuCanaryVertexVariantsRefused();
+// A regrouped draw has a different guard signature. Keep the original runs
+// when any signatures or formats are already on this console's skip list.
+bool gpuCanaryHasLearnedDrawSkips();
 // Transfer-engine stops recorded with this build: 1 = no transfer jobs inside
 // a frame (GPU-resident captures and bloom off), 2 = no offscreen targets.
 unsigned gpuCanaryTransferLevel();
@@ -91,6 +101,28 @@ void gpuCanarySessionFatal(const char* text);
 // an idle GPU journal.
 enum class GpuPreviousEnd:std::uint8_t {unknown,clean,fatal,gpuStop,unfinished,fontOom};
 GpuPreviousEnd gpuCanaryPreviousEnd();
+// The same question for gpuStop alone, answerable before initializeGpuCanary
+// (the automatic test resumes before the guard starts and must not retry the
+// zone where the PICA stopped: a second power cycle in the same place).
+bool gpuCanaryPreviousStartStoppedGpu();
+// Bounded register readback for a silent job (chunk PROB). A silent P3D job
+// can also be probed with a FINALIZE list.
+void gpuCanaryHangPicture(bool oneDraw,bool previousOneDraw);
+struct GpuListProbe {
+    bool tried{},helperStarted{},readsDone{},sentDone{},answered{};
+    std::int32_t sendResult{};
+    unsigned waitedMilliseconds{},type{1};
+    // Blocks of PICA registers: GSP register offset (0x401000 + 4 * PICA
+    // register, or 0x400000.. for the external block), word count, the
+    // GSPGPU_ReadHWRegs result and the words, in that order.
+    static constexpr unsigned blockCapacity=8,wordCapacity=160;
+    unsigned blocks{};
+    std::uint32_t blockOffset[blockCapacity]{},blockWords[blockCapacity]{};std::int32_t blockResult[blockCapacity]{};
+    std::uint32_t words[wordCapacity]{};
+};
+void gpuCanaryListProbe(const GpuListProbe& probe);
+// A line for gpu-hangs.txt (a silent list the PICA turned out to have run).
+void gpuCanaryNote(const char* text);
 // A word of up to 15 letters carried by every session record written from
 // now on, and whether the previous start's record carried it: a feature
 // that may be to blame for a bad end marks the starts it was on in (the

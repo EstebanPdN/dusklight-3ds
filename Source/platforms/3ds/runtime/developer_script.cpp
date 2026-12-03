@@ -7,6 +7,7 @@
 #include "gx_pica_material.hpp"
 #include "gx_indirect_gpu.hpp"
 #include "hud_tape.hpp"
+#include "kept_work.hpp"
 #include "screen_tape.hpp"
 #include "../gx_command_draw.hpp"
 #include "../gx_pica.hpp"
@@ -90,6 +91,12 @@ bool parseInputScriptLine(std::string_view line,ScriptedInput& out){
         int cx{},cy{};
         if(!number(x,cx)||!number(token(line),cy)||cx<-156||cx>156||cy<-156||cy>156)return false;
         parsed.circle=true;parsed.x=std::int16_t(cx);parsed.y=std::int16_t(cy);
+        const auto sx=token(line);
+        if(!sx.empty()){
+            int scx{},scy{};
+            if(!number(sx,scx)||!number(token(line),scy)||scx<-156||scx>156||scy<-156||scy>156)return false;
+            parsed.cstick=true;parsed.cx=std::int16_t(scx);parsed.cy=std::int16_t(scy);
+        }
     }
     if(!token(line).empty())return false;
     out=parsed;return true;
@@ -174,6 +181,8 @@ void loadDeveloperScripts(){
         setNativeLeanReplay(c!='0');
         OSReport("Native lean shape replay: %s\n",c=='0'?"off (SD switch)":"on");
     }
+    // Kept work outside J3D packets (kept_work.hpp): its parts and verify mode.
+    kept::configureKeptWork();
     // HUD tape (hud_tape.hpp): pictures per recording of the 2D pass. '1'
     // draws the pass in every picture (Alpha 6), '2' every second one (the
     // default since Alpha 7), up to '8'.
@@ -190,6 +199,8 @@ void loadDeveloperScripts(){
         else if(c=='v')setScreenTapeMode(ScreenTapeMode::verify);
         else if(c=='1')setScreenTapeMode(ScreenTapeMode::on);
     }
+    // Report only: each screen's pane tree timed once more without a fingerprint.
+    if(auto* file=options.open("screen-walk.txt")){std::fclose(file);setScreenTapeWalkTiming(true);}
     // The two work together: in a picture the HUD tape records, the retained
     // screens replay what did not change; the picture after it runs the tape.
     OSReport("Native retained 2D screens: %s (screen-tape.txt)\n",screenTapeMode()==ScreenTapeMode::off?"off":
@@ -311,6 +322,13 @@ void applyScriptedInput(std::uint32_t& keys,std::int16_t& circleX,std::int16_t& 
         if(currentFrame<entry.first||currentFrame>entry.last)continue;
         keys|=entry.keys;
         if(entry.circle){circleX=entry.x;circleY=entry.y;}
+    }
+}
+void applyScriptedCstick(std::int16_t& cstickX,std::int16_t& cstickY){
+    for(unsigned i=0;i<inputCount;++i){
+        const auto& entry=inputs[i];
+        if(currentFrame<entry.first||currentFrame>entry.last||!entry.cstick)continue;
+        cstickX=entry.cx;cstickY=entry.cy;
     }
 }
 bool developerCaptureRequested(std::uint64_t frame){return contains(captures,captureCount,frame);}

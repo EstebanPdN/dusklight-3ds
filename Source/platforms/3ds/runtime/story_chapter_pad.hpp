@@ -9,14 +9,15 @@ inline void castleWestPad(const Step& step, const DevGameStatus& state, bool aft
     unsigned tick, std::uint32_t& keys, std::int16_t& x, std::int16_t& y) {
     if (state.portalOpen) return;
     const unsigned alive = state.enemyCount, tagged = state.portalLockCount;
-    // One survivor can call its fallen group back. Take the first beast
-    // alone, then keep B held until the remaining pair is bound.
-    if (state.portalChargeActive && tagged &&
-        (tagged >= alive || (alive == 3 && tagged == 1))) return;
+    // A survivor can revive the group while Link is crossing the arena.
+    // Keep the dome up until every living beast is bound.
+    if (state.portalChargeActive && alive && tagged >= alive) return;
 
     float gx = step.x, gz = step.z;
     if (afterIntro) {
-        const bool followBeast = alive == 3 || (alive == 2 && tagged == 1);
+        // Draw the pack to the overlap of their home ranges before pursuing
+        // an unbound target. The grown dome reaches 550 world units.
+        const bool followBeast = tagged && tagged < alive;
         if (followBeast) {
             gx = state.enemyX;
             gz = state.enemyZ;
@@ -27,7 +28,7 @@ inline void castleWestPad(const Step& step, const DevGameStatus& state, bool aft
         }
         if (alive && (state.portalChargeActive || (state.enemyDistance < 1100.0f && tick % 16 < 8)))
             keys |= nativeB;
-        if (followBeast && state.enemyDistance < 350.0f) return;
+        if (followBeast && state.enemyDistance < 475.0f) return;
     }
     const float dx = gx - state.position[0], dz = gz - state.position[2];
     const float distance = std::hypot(dx, dz);
@@ -135,8 +136,7 @@ inline bool chapterPad(const Step& step, const DevGameStatus& last, unsigned tic
         const unsigned cycle = tick % 65;
         switch (step.chapter.ability) {
         case Ability::horse:
-            y = 125;
-            if (tick % 50 == 15) keys |= nativeA;
+            y = 58;  // Keep the ride inside the pasture during the timed sample.
             break;
         case Ability::zoraSwim:
             y = 110;
@@ -247,6 +247,15 @@ inline bool chapterPad(const Step& step, const DevGameStatus& last, unsigned tic
     if (step.chapter.introInput == IntroInput::walkToTrigger) {
         steer(step.x - last.position[0], step.z - last.position[2],
             last.cameraForwardX, last.cameraForwardZ, x, y);
+        return true;
+    }
+    if (step.chapter.introInput == IntroInput::deathSword) {
+        if (!target.targetPresent) return true;
+        if (target.targetDistance > 40.f) {
+            steer(target.targetX - last.position[0], target.targetZ - last.position[2],
+                  last.cameraForwardX, last.cameraForwardZ, x, y);
+        }
+        if (target.targetDistance <= 95.f && tick % 10 == 0) keys |= nativeB;
         return true;
     }
     if (step.chapter.introInput == IntroInput::dekuToad) {

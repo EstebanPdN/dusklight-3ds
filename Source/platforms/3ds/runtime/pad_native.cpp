@@ -173,7 +173,11 @@ extern "C" u32 PADRead(PADStatus* status) {
     irrstCstickRead(&cstick);
     u32 keys=hidKeysHeld();
 #endif
+    // Physical C-Stick only: pushing right turns the camera right. Scripted
+    // and test-console input below keeps the original sign.
+    cstick.dx=static_cast<s16>(-cstick.dx);
     dusk::native::applyScriptedInput(keys, circle.dx, circle.dy);
+    dusk::native::applyScriptedCstick(cstick.dx, cstick.dy);
 #ifdef DUSK_GAME_STARTUP
     // After a restart of the console GPU guard: pass the warnings and logos.
     if(dusk::native::gpuCanaryPressA())keys|=KEY_A;

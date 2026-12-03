@@ -160,15 +160,16 @@ void waitForGpuListCaptureWrite() {
     while (gpuListCaptureWritePending()) waitForNativeCaptureProgress();
 }
 
-void requestGpuListCapture(const char* directory,const char* phase,const char* stage,int room){
-    if(pendingPath[0])return; // One request for the next picture, including while the current one retires.
+bool requestGpuListCapture(const char* directory,const char* phase,const char* stage,int room){
+    if(pendingPath[0])return false; // One request for the next picture, including while the current one retires.
     if(std::snprintf(pendingPath,sizeof(pendingPath),"%s/gpu-%s.bin",directory,phase)>=int(sizeof(pendingPath))){
         pendingPath[0]=0;
-        return;
+        return false;
     }
     std::memset(pendingStage,0,sizeof(pendingStage)); // All 16 bytes go to disk.
     std::snprintf(pendingStage,sizeof(pendingStage),"%.15s",stage);
     pendingRoom=room;
+    return true;
 }
 
 void recordSubmittedGpuList(const std::uint32_t* list,std::uint32_t bytes){

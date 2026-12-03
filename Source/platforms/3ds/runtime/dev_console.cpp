@@ -4,6 +4,7 @@
 #include "story_chapter_pad.hpp"
 #include "core_probe.hpp"
 #include "release.hpp"
+#include "tour_card.hpp"
 #include "frame_telemetry.hpp"
 #include "gpu_sync.hpp"
 #include "gpu_list_capture.hpp"
@@ -13,6 +14,7 @@
 #include "tour_cadence.hpp"
 #include "tour_visual_capture.hpp"
 #include "measured_dump.hpp"
+#include "model_lod.hpp"
 #include "helpers/native_effects.h"
 #include <3ds.h>
 #include <algorithm>
@@ -32,7 +34,13 @@ namespace dusk::native {
 namespace {
 constexpr char tourBinaryHeader[]="build=" DUSK_DUMP_BUILD_ID "\ncompiled=" __DATE__ " " __TIME__ "\n";
 constexpr char dataRoot[]="sdmc:/3ds/DuskLight";
-constexpr char statePath[]="sdmc:/3ds/DuskLight/tour-state.txt";
+#if defined(DUSK_ALPHA32_DIAGNOSTIC)
+constexpr char statePath[]="sdmc:/3ds/DuskLight/alpha32-tour-state.txt";
+constexpr char firstTourReceipt[]="sdmc:/3ds/DuskLight/alpha32-tour-started.txt";
+#else
+constexpr char statePath[]="sdmc:/3ds/DuskLight/alpha31-tour-state.txt";
+constexpr char firstTourReceipt[]="sdmc:/3ds/DuskLight/alpha31-tour-started.txt";
+#endif
 constexpr unsigned stageTotal=sizeof(zoneStages)/sizeof(*zoneStages);
 constexpr unsigned roomTotal=sizeof(zoneRooms)/sizeof(*zoneRooms);
 // libctru console: 40 x 30 cells of 8 px. Never print in the last cell of the
@@ -98,10 +106,12 @@ struct Phase {const char* name;unsigned frames;};
 constexpr Phase phases[]={{"idle",60},{"camera",90},{"walk",150},{"action",120},{"target",60},{"items",120},{"still",60},{"onecore",60},{"plain",60},
     {"profile",62},{"menu",150}};
 constexpr unsigned phaseCount=sizeof(phases)/sizeof(*phases),menuPhase=phaseCount-1,profilePhase=phaseCount-2,plainPhase=phaseCount-3,
-    oneCorePhase=phaseCount-4,stillPhase=phaseCount-5;
+    oneCorePhase=phaseCount-4,stillPhase=phaseCount-5,targetPhase=4;
 // Phases left out of a zone's overall figures (profile frames are flagged).
 constexpr std::uint32_t apartPhases=(1u<<plainPhase)|(1u<<menuPhase)|(1u<<oneCorePhase);
 bool menuPhaseOn=true;
+// This start draws on the second core (game_startup.cpp tells; devConsoleSecondCoreState).
+bool secondCoreOn=true;char secondCoreWhy[24]{};
 // The probe of the other cores at the end of a test that ran every zone
 // (core_probe.hpp); tour-options.txt probe=0 leaves it out.
 bool coreProbeOn=true;
@@ -127,10 +137,14 @@ unsigned entryCount;
 struct Tour {
     int state{tourIdle},mode{modeEverything},scale{100};
     std::uint32_t seed{};
-    bool fullDumps{},autoExit{},bootWarp{},moved{},died{},restarting{},invalidPosition{},roomRetry{};
+    bool idleDump{},targetProfile{},fullDumps{},autoExit{},bootWarp{},moved{},died{},restarting{},invalidPosition{},roomRetry{};
     unsigned index{},limit{},phase{},phaseFrame{},waitFrames{},stableFrames{},failures{},finished{},diedPhase{};
     // Pictures of the menu phase the game was paused in (its menu was open).
-    unsigned menuPictures{};
+    unsigned menuPictures{},blockedDoorInputs{};
+    // Pictures an arrival event held the room's start, and pictures of the room
+    // an event ran in. Alpha 24's console run measured four zones with a message
+    // window up (14-19 ms of 2D per picture that the room itself does not cost).
+    unsigned arrivalEventPictures{},eventPictures{};
     // startTick is this launch's start; elapsedBefore the test time of the
     // launches before a restart (crash or stuck zone), and startedMs the
     // wall clock (osGetTime) of the test's first start. Alpha 6 reset the
@@ -145,6 +159,7 @@ struct Tour {
             enemyPeak{}, damageSamples{}, midnaPictures{}, lanternPictures{}, attackPictures{};
         bool cutsceneSeen{}, portalInitiallyOpen{}, portalActivated{}, passedWaypoint{};
         unsigned playableTicks{};
+        unsigned lastPortalSample{~0u};
         float startX{}, startZ{}, furthest{};
         story::Change change{};
         story::ChapterEvidence chapterEvidence{};
@@ -181,12 +196,30 @@ struct Finished {
 bool validPlayerPosition(const DevGameStatus& status){
     return std::isfinite(status.position[0]) && std::isfinite(status.position[1]) && std::isfinite(status.position[2]);
 }
-const char* zoneStatus(const DevGameStatus& status){
+const char* zoneStatus(const DevGameStatus& status,int requestedRoom){
     if(tour.invalidPosition)return "invalid-player-position";
     if(status.rejected>tour.rejected0)return "render-rejected";
-    return tour.died?"died":tour.moved?"moved":"ok";
+    if(tour.died)return "died";
+    if(tour.moved)return "moved";
+    if(tour.mode==modeEverything){
+        if(!status.playScene || !status.playerReady || status.stageChanging || status.transitionHeld || status.room<0)
+            return "room-unavailable";
+        if(status.room!=requestedRoom)return "moved";
+    }
+    return "ok";
 }
 bool hasStory(int mode){return mode==modeStory||mode==modeEverything;}
+// The first pass measures normal cadence. Detailed repeats retain the visual
+// evidence, GPU list snapshots and per-feature comparisons of the full tour.
+bool cadenceSurvey(){
+    if(tour.mode!=modeEverything||tour.fullDumps)return false;
+    static const bool detailed=[]{
+        struct stat info{};
+        return stat("sdmc:/3ds/DuskLight/survey-details.txt",&info)==0;
+    }();
+    return !detailed;
+}
+unsigned roomOwnerPhase(){return tour.limit==1 && tour.targetProfile ? targetPhase : profilePhase;}
 bool storyZone(unsigned index){return hasStory(tour.mode)&&index<story::stepCount;}
 bool randomLoadout(){return tour.mode==modeRandom||(tour.mode==modeEverything&&!storyZone(tour.index));}
 unsigned roomIndex(unsigned index){return tour.mode==modeEverything?index-story::stepCount:index;}
@@ -248,10 +281,10 @@ enum ResumePoint {inZone,nextUntested,afterRoomResult};
 bool writeState(ResumePoint resume=inZone){
     if(auto* file=std::fopen(statePath,"wb")){
         const int written=std::fprintf(file,"dir=%s\nmode=%d\nnext=%u\nscale=%d\nfull=%d\nautoexit=%d\nlimit=%u\nfailures=%u\nresume=%d\nfinished=%u\nseed=%08lx\n"
-            "elapsed=%llu\nstarted_ms=%llu\nhold=%u\nmenu=%d\nprobe=%d\nstory_first=%u\nstory_version=%u\nforensic_buckets=%u\nroom_retry=%d\nslow_room_dumps=%u\nlast_slow_room=%u\n",tour.dir,tour.mode,tour.index,
+            "elapsed=%llu\nstarted_ms=%llu\nhold=%u\nmenu=%d\nprobe=%d\nstory_first=%u\nstory_version=%u\nforensic_buckets=%u\nroom_retry=%d\nslow_room_dumps=%u\nlast_slow_room=%u\ntarget_profile=%d\nidle_dump=%d\n",tour.dir,tour.mode,tour.index,
             tour.scale,int(tour.fullDumps),int(tour.autoExit),tour.limit,tour.failures,int(resume),tour.finished,static_cast<unsigned long>(tour.seed),
             static_cast<unsigned long long>(elapsedSeconds()),static_cast<unsigned long long>(tour.startedMs),holdSeconds,int(menuPhaseOn),
-            int(coreProbeOn),tour.storyFirst,story::planVersion,tour.forensicBuckets,int(tour.roomRetry),tour.slowRoomDumps,tour.lastSlowRoom);
+            int(coreProbeOn),tour.storyFirst,story::planVersion,tour.forensicBuckets,int(tour.roomRetry),tour.slowRoomDumps,tour.lastSlowRoom,int(tour.targetProfile),int(tour.idleDump));
         if(!std::fclose(file)&&written>=0)return true;
     }
     OSReport("Native test: could not write checkpoint for zone %u\n",tour.index+1);
@@ -328,8 +361,8 @@ bool createTour(){
     if(!directory(tour.dir))return false;
     if(hasStory(tour.mode)){
         if(!tour.seed||tour.mode==modeStory)tour.seed=story::seed;
-        tour.autoExit=true;
-        menuPhaseOn=coreProbeOn=false;
+        coreProbeOn=false;
+        if(tour.mode==modeStory)menuPhaseOn=false;
     }else if(!tour.seed)tour.seed=mix(std::uint32_t(svcGetSystemTick())^std::uint32_t(osGetTime()));
     buildEntries(tour.mode);
     tour.storyFirst=std::min(tour.storyFirst,entryCount-1);
@@ -345,16 +378,21 @@ bool createTour(){
             static_cast<unsigned long>(linearSpaceFree()),static_cast<unsigned long>(vramSpaceFree()));
         std::fprintf(out,"seed=%08lx\n",static_cast<unsigned long>(tour.seed));
         powerLine(out,"at_start");
-        std::fprintf(out,"finished_screen=%u s without input, then power off (tour-options.txt hold=)\nmenu_phase=%d\ncore_probe=%d\n",holdSeconds,
+        std::fprintf(out,"finished_screen=%u s without input, then power off (tour-options.txt hold=)\nmenu_phase=%d\ncore_probe=%d\n",(tour.autoExit?0u:holdSeconds),
             int(menuPhaseOn),int(coreProbeOn));
-        if(tour.mode==modeEverything)std::fputs("room_scale_factor=0.40\nautomatic_forensic_dump_cap=24\ndistributed_dump_cap=16\nslow_room_dump_cap=8\nslow_room_trigger=12+ capture-free pictures in still or ordinary room play, median >=100 ms or mean GPU busy >=80 ms\n",out);
+        // Of this start; every measurement says it again (a restart can change it).
+        std::fprintf(out,"second_core=%s%s%s\n",secondCoreOn?"on":"off",secondCoreOn?"":": ",secondCoreOn?"":secondCoreWhy);
+        if(tour.limit==1 && tour.idleDump)std::fputs("room_dump_phase=idle\n",out);
+        if(cadenceSurvey())std::fprintf(out,"room_scale_factor=0.40\nsurvey=cadence\nautomatic_forensic_dump_cap=0\nroom_owner_profile=%s phase\n",phases[roomOwnerPhase()].name);
+        else if(tour.mode==modeEverything)std::fputs("room_scale_factor=0.40\nautomatic_forensic_dump_cap=24\ndistributed_dump_cap=16\nslow_room_dump_cap=8\nslow_room_trigger=12+ capture-free pictures in still or ordinary room play, median >=100 ms or mean GPU busy >=80 ms\n",out);
         if(hasStory(tour.mode)){
             std::fprintf(out,"story_version=%u\nfirst_step=%u\nlast_step=%u\nphases=0:loading 1:play 2:arrival 3:evidence\n",
                 story::planVersion,tour.storyFirst+1,std::min(lastZone(),story::stepCount));
         }
         if(tour.mode!=modeStory){
             if(tour.mode==modeEverything)
-                std::fprintf(out,"first_case=%u\nlast_case=%u\ngpu_samples=camera,still\n",tour.storyFirst+1,lastZone());
+                std::fprintf(out,"first_case=%u\nlast_case=%u\ngpu_samples=%s\n",tour.storyFirst+1,lastZone(),
+                    cadenceSurvey()?"owner profile":"camera,still");
             std::fputs(tour.mode==modeEverything?"room_phases=":"phases=",out);
             for(unsigned p=0;p<phaseCount;++p)std::fprintf(out,"%u:%s:%u ",p,phases[p].name,phaseFrames(p));
             std::fputc('\n',out);
@@ -376,7 +414,7 @@ bool createTour(){
         std::snprintf(file,sizeof(file),"%s/story.csv",tour.dir);
         if(auto* out=std::fopen(file,"wb")){
             std::fputs("zone,step,result,required,facts,ticks,pictures,movement,cutscene_first,cutscene_last,enemies,damage_samples,midna_pictures,lantern_pictures,attack_pictures,portal_activated,life,rejected,"
-                 "from_stage,from_room,to_stage,to_room,to_point,to_layer,exit,final_stage,final_room,final_point,final_layer,origin_scene,final_scene,arrival_pictures,ability_ticks,demo_ticks,timeline_ticks,target_hits,finishing_blow,duel_ending,origin_stage,origin_room,origin_point,origin_layer,origin_form,demo_ended,warp_portal,warp_spawn,warp_confirmed,warp_departure_pictures\n",out);
+                 "from_stage,from_room,to_stage,to_room,to_point,to_layer,exit,final_stage,final_room,final_point,final_layer,origin_scene,final_scene,arrival_pictures,ability_ticks,demo_ticks,timeline_ticks,target_hits,finishing_blow,duel_ending,origin_stage,origin_room,origin_point,origin_layer,origin_form,demo_ended,warp_portal,warp_spawn,warp_confirmed,warp_departure_pictures,playable_ticks\n",out);
             std::fclose(out);
         }else return false;
         std::snprintf(file,sizeof(file),"%s/story-plan.csv",tour.dir);
@@ -403,9 +441,17 @@ bool createTour(){
     if(auto* out=std::fopen(file,"wb")){std::fputs("zone,stage,room,point,form,state_seed\n",out);std::fclose(out);}
     tour.roomRetry=false;
     tour.index=0;tour.slowRoomDumps=tour.lastSlowRoom=0;tour.failures=tour.finished=tour.forensicBuckets=0;tour.startTick=svcGetSystemTick();tour.elapsedBefore=0;tour.startedMs=osGetTime();
+    useTourCard();
     return true;
 }
 const Entry& current(){return entries[roomIndex(tour.index)];}
+int roomSurveyLayer(const Entry& entry){
+    // The fresh save selects the first-day Ilia and Epona event here. The wolf
+    // revisit needs the playable spring after Faron Twilight has cleared.
+    if(tour.mode==modeEverything && entry.form && zoneRooms[entry.room].room==1 &&
+       !std::strcmp(zoneStages[entry.stage].stage,"F_SP104"))return 2;
+    return -1;
+}
 void roomDirectory(char* path,std::size_t size){
     const auto& e=current();
     std::snprintf(path,size,"%s/%03u-%s-r%02d-%c",tour.dir,tour.index+1,zoneStages[e.stage].stage,
@@ -512,6 +558,12 @@ void failZone(const char* status){
 void appendStoryResult(unsigned index,const char* result,const DevGameStatus& status);
 // A stage that never finishes loading leaves no scene to travel from: record
 // it and start the game again in the next zone.
+// A warp the scene keeps refusing, in seconds since the zone was asked for,
+// as the load after it. It was 900 pictures: the logos and the title run at 60
+// pictures a second and load from the SD meanwhile, so a test started at the
+// first logo gave up after 15 s on a title that was still loading (Alpha 21
+// on the console; the restart then met a loader in the middle of a read).
+bool warpWaitedTooLong(){return seconds(svcGetSystemTick()-tour.zoneTick)>=150;}
 void restartAfterStuckZone(const char* status){
     if(hooks.stuck)hooks.stuck();
     if(storyZone(tour.index))appendStoryResult(tour.index,status,last);
@@ -534,6 +586,10 @@ std::uint32_t hexNumber(const char* text,const char* key,std::uint32_t fallback)
 bool readText(const char* path,char* text,std::size_t capacity);
 void startTour(){
     if(tour.state!=tourIdle)return;
+    tour.autoExit=false;
+    tour.targetProfile=false;
+    tour.idleDump=false;
+    holdSeconds=defaultHoldSeconds;
     tour.seed=0; // a new plan unless tour-options.txt names a seed
     tour.storyFirst=0;
     // Optional settings for a test started by hand (START+SELECT or the TEST
@@ -545,6 +601,8 @@ void startTour(){
         tour.mode=configuredMode(text,tour.mode);tour.scale=std::clamp(int(number(text,"scale=",tour.scale)),10,400);
         tour.storyFirst=number(text,"first=",0);
         tour.limit=number(text,"limit=",tour.limit);tour.fullDumps=number(text,"full=",tour.fullDumps)!=0;
+        tour.targetProfile=number(text,"target_profile=",0)!=0;
+        tour.idleDump=number(text,"idle_dump=",0)!=0;
         tour.autoExit=number(text,"exit=",tour.autoExit)!=0;tour.seed=hexNumber(text,"seed=",0);
         holdSeconds=std::min(number(text,"hold=",defaultHoldSeconds),24u*60u*60u);
         menuPhaseOn=number(text,"menu=",1)!=0;coreProbeOn=number(text,"probe=",1)!=0;
@@ -592,9 +650,10 @@ void statsLine(std::FILE* file,const char* name,const TelemetryStats& s){
         static_cast<unsigned long>(s.over34),static_cast<unsigned long>(s.over40),static_cast<unsigned long>(s.over50),s.gpuBusy,s.gpuIdle);
 }
 bool writeZoneMeasurements(const char* dir);
-void finishZone(const DevGameStatus& status){
+bool finishZone(const DevGameStatus& status){
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
     const std::uint16_t zone=std::uint16_t(tour.index+1);
+    const char* result=zoneStatus(status,r.room);
     writeZoneMeasurements(tour.zoneDir);
     char path[160];
     TelemetryStats all{};frameTelemetryStats(zone,-1,all,apartPhases);
@@ -602,15 +661,17 @@ void finishZone(const DevGameStatus& status){
     if(auto* file=std::fopen(path,"wb")){
         std::fprintf(file,"zone=%u\nstage=%s\nlabel=%s\nroom=%d\npoint=%d\nform=%s\nstatus=%s\nfinal_stage=%.8s\nfinal_room=%d\nfinal_layer=%d\n"
             "load_seconds=%.2f\nplayer_position=%.1f %.1f %.1f\nrejected_draws_in_zone=%llu\ndegraded_draws_in_zone=%llu\n",
-            unsigned(zone),z.stage,z.label,int(r.room),int(r.point),e.form?"wolf":"human",zoneStatus(status),status.stage,status.room,status.layer,
+            unsigned(zone),z.stage,z.label,int(r.room),int(r.point),e.form?"wolf":"human",result,status.stage,status.room,status.layer,
             double(tour.loadTicks)/SYSCLOCK_ARM11,status.position[0],status.position[1],status.position[2],
             static_cast<unsigned long long>(status.rejected-tour.rejected0),static_cast<unsigned long long>(status.degraded-tour.degraded0));
         std::fprintf(file,"state_seed=%08lx\nloadout=%s\n",static_cast<unsigned long>(randomLoadout()?zoneSeed(tour.index):0),
             hooks.loadout?hooks.loadout():"unknown");
+        std::fprintf(file,"arrival_event_pictures=%u\nevent_pictures_in_zone=%u\n",tour.arrivalEventPictures,tour.eventPictures);
         // Why a zone ended "died" or "moved", without the disc or a dump.
         std::fprintf(file,"life_at_end=%d\ndied_in_phase=%s\nscene_change_in_zone=%s\n",status.life,tour.died?phases[tour.diedPhase].name:"none",
             tour.leftBy[0]?tour.leftBy:"none");
-        std::fprintf(file,"menu_pictures_open=%u\nmenu_phase_pictures=%u\n",tour.menuPictures,menuPhaseOn?phaseFrames(menuPhase):0u);
+        std::fprintf(file,"menu_pictures_open=%u\nmenu_phase_pictures=%u\nblocked_door_inputs=%u\n",
+                     tour.menuPictures,menuPhaseOn?phaseFrames(menuPhase):0u,tour.blockedDoorInputs);
         // The section keeps its Alpha 6 name: the menu phase is left out of it too.
         statsLine(file,"all phases except plain and profile",all);
         for(unsigned p=0;p<phaseCount;++p)if(p!=profilePhase){TelemetryStats part{};frameTelemetryStats(zone,int(p),part);statsLine(file,phases[p].name,part);}
@@ -640,7 +701,7 @@ void finishZone(const DevGameStatus& status){
     std::snprintf(path,sizeof(path),"%s/summary.csv",tour.dir);
     if(auto* file=std::fopen(path,"ab")){
         std::fprintf(file,"%u,%s,%d,%d,%s,%s,%.1f,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%lu,%lu,%lu,%llu,%llu,%lu,%lu,%lu",
-            unsigned(zone),z.stage,int(r.room),int(r.point),e.form?"wolf":"human",zoneStatus(status),double(tour.loadTicks)/SYSCLOCK_ARM11,
+            unsigned(zone),z.stage,int(r.room),int(r.point),e.form?"wolf":"human",result,double(tour.loadTicks)/SYSCLOCK_ARM11,
             static_cast<unsigned long>(all.frames),all.loopMean,all.loopP50,all.loopP95,all.loopP99,all.loopMax,
             all.loopMean>0?1000.0f/all.loopMean:0.0f,all.execMean,all.execP95,all.paint,all.update,all.draw,all.gpuWait,all.gpuTail,all.audio,
             all.draws,static_cast<unsigned long>(all.over34),static_cast<unsigned long>(all.over40),static_cast<unsigned long>(all.over50),
@@ -651,8 +712,10 @@ void finishZone(const DevGameStatus& status){
         std::fprintf(file,",%.2f,%.2f",all.gpuBusy,all.gpuIdle);
         std::fputc('\n',file);std::fclose(file);
     }
-    if(tour.invalidPosition || status.rejected>tour.rejected0 || tour.died)++tour.failures;
+    const bool passed=std::strcmp(result,"ok")==0;
+    if(!passed && (tour.mode==modeEverything || std::strcmp(result,"moved")!=0))++tour.failures;
     ++tour.finished;
+    return passed;
 }
 const char* tourStateName();
 // The game's first own scene change request of the zone goes to report.txt
@@ -677,7 +740,7 @@ void appendStoryResult(unsigned index,const char* result,const DevGameStatus& st
     const auto& chapter=run.chapterEvidence;
     char path[128];std::snprintf(path,sizeof(path),"%s/story.csv",tour.dir);
     if(auto* file=std::fopen(path,"ab")){
-        std::fprintf(file,"%u,%s,%s,%u,%u,%u,%u,%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%d,%llu,%s,%d,%s,%d,%d,%d,%d,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%s,%d,%d,%d,%s,%u,%d,%d,%u,%u\n",
+        std::fprintf(file,"%u,%s,%s,%u,%u,%u,%u,%.1f,%u,%u,%u,%u,%u,%u,%u,%u,%d,%llu,%s,%d,%s,%d,%d,%d,%d,%s,%d,%d,%d,%u,%u,%u,%u,%u,%u,%u,%u,%u,%s,%d,%d,%d,%s,%u,%d,%d,%u,%u,%u\n",
             index+1,step.id,result,story::requirements(step),run.facts,tour.phaseFrame,run.rendered,run.furthest,
             run.cutsceneFirst,run.cutsceneLast,run.enemyPeak,run.damageSamples,run.midnaPictures,run.lanternPictures,
             run.attackPictures,unsigned(run.portalActivated),status.life,
@@ -686,7 +749,7 @@ void appendStoryResult(unsigned index,const char* result,const DevGameStatus& st
             status.stage,status.room,status.point,status.layer,unsigned(run.startScene),unsigned(status.playSceneId),run.destinationFrames,
             chapter.abilityTicks,chapter.demoTicks,chapter.timelineTicks,chapter.hits,unsigned(chapter.finishingBlow),unsigned(chapter.duelEnding),
             run.originStage,run.originRoom,run.originPoint,run.originLayer,run.originWolf?"wolf":"human",unsigned(chapter.demoEnded),
-            change.warpPortal,change.warpSpawn,unsigned(run.warpProof.confirmed),run.warpProof.departurePictures);
+            change.warpPortal,change.warpSpawn,unsigned(run.warpProof.confirmed),run.warpProof.departurePictures,run.playableTicks);
         std::fclose(file);
     }
     OSReport("Native story result %u %s %s: facts=%03x required=%03x ticks=%u pictures=%u enemies=%u damage=%u\n",
@@ -696,6 +759,7 @@ void appendStoryResult(unsigned index,const char* result,const DevGameStatus& st
 // A slow view can share its regular dump bucket with a fast room visited
 // earlier. Capture the active view while its PICA job buffers still describe it.
 void captureSlowRoom(const DevGameStatus& status){
+    if(cadenceSurvey())return;
     const unsigned zone=tour.index+1;
     if(tour.mode!=modeEverything || tour.fullDumps || !hooks.fullDump ||
        tour.slowRoomDumps>=8 || tour.lastSlowRoom==zone || tour.moved || tour.died ||
@@ -724,7 +788,7 @@ void captureSlowRoom(const DevGameStatus& status){
 }
 
 bool requestZoneFullDump(bool failed){
-    if(!hooks.fullDump)return false;
+    if(!hooks.fullDump||cadenceSurvey())return false;
     if(!tour.fullDumps){
         if(tour.mode!=modeEverything||tour.lastSlowRoom==tour.index+1)return false;
         TelemetryStats timing{};
@@ -746,6 +810,7 @@ bool requestZoneFullDump(bool failed){
 }
 
 void captureTourEvidence(TourVisualReason reason){
+    if(cadenceSurvey())return;
     if(tour.mode==modeEverything){
         if(hooks.tourVisualCapture)hooks.tourVisualCapture(reason);
     }else if(hooks.benchmarkCapture){
@@ -754,7 +819,7 @@ void captureTourEvidence(TourVisualReason reason){
 }
 
 void captureScheduledTourPicture(const DevGameStatus& status){
-    if(tour.mode!=modeEverything||!hooks.tourVisualCapture)return;
+    if(tour.mode!=modeEverything||!hooks.tourVisualCapture||cadenceSurvey())return;
     const auto reason=tour.visualSchedule.sample(status.submitTick,status.draws&&!status.submittedTransition);
     if(reason!=TourVisualReason::none)hooks.tourVisualCapture(reason);
 }
@@ -803,7 +868,10 @@ bool stepStory(const DevGameStatus& status){
             tour.bootWarp=false;tour.state=tourLoad;tour.waitFrames=tour.phaseFrame=tour.stableFrames=0;
             tour.sceneChanges0=status.sceneChanges;
             setStoryPhase(story::loading);
-        }else if(++tour.waitFrames>900)restartAfterStuckZone("warp-refused");
+        }else{
+            ++tour.waitFrames; // the virtual pad presses A by these, to pass the logos
+            if(warpWaitedTooLong())restartAfterStuckZone("warp-refused");
+        }
         return false;
     }
     if(tour.state==tourDump){
@@ -887,6 +955,19 @@ bool stepStory(const DevGameStatus& status){
                 captureTourEvidence(TourVisualReason::evidence);
         }
     }
+    if(tour.limit==1 && step.script==story::Script::portal && !status.eventRunning){
+        // Observe the real encounter when a single-case replay misses its switch.
+        const unsigned sample=(status.enemyCount<<10) | (status.portalLockCount<<2) |
+                              (unsigned(status.portalChargeActive)<<1) | unsigned(status.portalOpen);
+        if(sample!=run.lastPortalSample){
+            OSReport("Native portal picture=%llu tick=%u live=%u tagged=%u charging=%u open=%u "
+                     "link=%.0f,%.0f nearest=%.0f,%.0f distance=%.0f\n",
+                     static_cast<unsigned long long>(status.frame),tour.phaseFrame,status.enemyCount,
+                     status.portalLockCount,unsigned(status.portalChargeActive),unsigned(status.portalOpen),
+                     status.position[0],status.position[2],status.enemyX,status.enemyZ,status.enemyDistance);
+            run.lastPortalSample=sample;
+        }
+    }
     if(status.lanternLit){++run.lanternPictures;run.facts|=story::equipment;}
     if(status.attacked){++run.attackPictures;run.facts|=story::attacked;}
     if(status.midnaVisible){++run.midnaPictures;run.facts|=story::midna;}
@@ -927,13 +1008,15 @@ bool stepStory(const DevGameStatus& status){
             return false;
         }
     }
-    if (step.chapter.goal >= story::ChapterGoal::ability && !step.destination.stage &&
-        (run.facts & story::requirements(step)) == story::requirements(step))
+    if (story::chapterCanFinishOnEvidence(step,run.facts,run.playableTicks))
         return finishStoryStep(status);
     // Count original interactive ticks for controls. An arrival conversation
     // can own Link for longer than the entire planned walk or item sequence.
     const bool interactive=step.script!=story::Script::cutscene && !timedDemo && step.chapter.goal!=story::ChapterGoal::duel;
-    if(interactive && run.playableTicks<step.ticks && tour.phaseFrame<step.ticks+1800)return false;
+    if(interactive && run.playableTicks<step.ticks){
+        if(tour.phaseFrame<step.ticks+1800)return false;
+        if(step.chapter.goal==story::ChapterGoal::ability)return finishStoryStep(status,"play-timeout");
+    }
     return tour.phaseFrame>=step.ticks?finishStoryStep(status):false;
 }
 
@@ -941,21 +1024,67 @@ bool stepStory(const DevGameStatus& status){
 // Each zone of the test is measured several times while it plays
 // (measured_dump.hpp): where each process and each owner's draws spend the
 // picture, at different moments of the same zone. The first measurement of a
-// zone carries the named sections; then two groups of three: an ordinary
+// zone carries the named sections; the others compare: an ordinary
 // measurement, one with improvements of perf_features.hpp off, an ordinary
-// one, starting right after each other: the view moves during a test, and the
-// mean of the two neighbours cancels a steady change. The first group turns
-// every improvement off (the reference: what they are worth together in this
-// zone), the second a single one, the next in every zone the test enters
-// (what each is worth by itself, over the zones it was left out in). Only the phases that count
-// in a zone's figures are measured (not onecore, plain, profile or menu), and
-// only when the whole measurement fits before them. The measurements wait in
+// one, starting right after each other, the mean of the two neighbours
+// cancelling a steady change. One comparison turns every improvement off (the
+// reference: what they are worth together in this zone), the other a single
+// one, the next in every zone the test enters (what each is worth by itself,
+// over the zones it was left out in).
+// A room takes them with Link standing: its still phase goes on after its own
+// pictures for ordinary, reference, ordinary, and then without one and
+// ordinary again for each improvement of roomKnockouts (an ordinary one is
+// the neighbour of the two around it). In Alpha 21 they were taken
+// while the test walked, fought and opened the item wheel, and on the console
+// the measurement without one improvement differed from its neighbours by the
+// phase it fell in (124 draws in one zone), not by the improvement.
+// A story step is one stretch of scripted play and cannot stand still: its two
+// groups of three stay where they fall, to be read over many steps.
+// Only the phases that count in a zone's figures are measured (not onecore,
+// plain, profile or menu). The measurements wait in
 // RAM (an SD write inside the zone would land in its statistics) and are
 // written to the zone's measure.txt where the zone writes its own results:
 // a room zone has its folder from its arrival, a story step only once it
 // ends, so the folder is the one the zone names there, never a remembered one.
-constexpr unsigned measureFirstPictures=20,measureEveryPictures=40,measurePairPictures=2,measureMostPerZone=7;
-struct ZoneMeasure {unsigned zone{},taken{},waited{},zones{};} zoneMeasure; // zone: tour.index+1 of the measurements taken
+// From Alpha 24 a room leaves out, one after the other and each between two
+// ordinary measurements, the improvements whose worth only a console's PICA
+// can tell and that the work on every zone is planned from: the texture
+// levels, the levels of detail, the fade of small things and the finer cull
+// (it took one improvement per room in turn before: a table per improvement
+// needed hundreds of rooms, and a room never said what its own textures cost).
+// Alpha 26 has twelve such improvements and a room's hold has room for four:
+// rooms take the three groups in turn (zone number modulo three), so a table
+// per improvement comes from a third of the rooms of a run (about 100 of the
+// 318 of a whole test). `cull` left the list with its default: it is off
+// since the Alpha 24 console run measured it at +0.5 ms a picture. The third
+// group is Alpha 26's game-thread work, whose console worth is only estimated.
+constexpr const char* roomKnockouts[3][4]{{"mips","lod","fade","shademips"},{"mipsharp","foliage","directcopy","crowd"},
+    {"calls","records","join","matcolor"}};
+constexpr unsigned measureFirstPictures=20,measureEveryPictures=40,measurePairPictures=2,measureMostPerZone=7,
+    // 1 with the sections, ordinary, reference, ordinary, then a knock-out and an ordinary one for each.
+    measureMostPerRoom=4+2*unsigned(sizeof(roomKnockouts[0])/sizeof(roomKnockouts[0][0])),
+    // The hold, in pictures past the still phase's own: the wait below (90 pictures at 30 FPS), then 12
+    // measurements of 15 pictures and the 2 between them, with room to spare. All of a room's
+    // measurements wait in measured::pending, which must hold them (it held 7 to 9 of the 12 in the
+    // first emulator run and dropped the rest: the knock-outs taken last).
+    measureHoldMost=400,
+    // Longest wait for an arrival event before a room's phases start, in
+    // pictures: a message window is answered every 18 pictures, so a long talk
+    // gets about fifty answers; a scene with no window gets the shorter wait.
+    arrivalDialogueMost=900,arrivalEventMost=450,
+    // Logic ticks of standing before the first of them: what the items phase leaves on the screen is gone
+    // within two or three seconds (the 2D pass drew 170 draws more until then, emulator, Goron Mines). No
+    // view is ever exactly still (enemies walk up to Link, effects come and go): measure_report.py leaves
+    // out a comparison whose two ordinary neighbours did not see the same picture.
+    measureSteadyTicks=90;
+struct ZoneMeasure {unsigned zone{},taken{},waited{},zones{},stillTicks{};} zoneMeasure; // zone: tour.index+1 of the measurements taken
+// The n-th improvement a room leaves out, as a mask: only the ones that apply
+// here. 0 past the last.
+unsigned roomKnockout(unsigned n){
+    const unsigned applied=features::appliedMask();
+    for(const char* name:roomKnockouts[tour.index%3u])if(const unsigned mask=features::maskOf(name);mask&applied){if(!n--)return mask;}
+    return 0;
+}
 // The zone writes its results into `dir`: its measurements with them. One
 // still running is dropped: kept later, it would be read as the next zone's.
 bool writeZoneMeasurements(const char* dir){
@@ -980,6 +1109,26 @@ unsigned measurablePicturesLeft(){
     for(unsigned phase=tour.phase+1;phase<=stillPhase;++phase)left+=phaseFrames(phase);
     return left;
 }
+// The still phase of a room has shown its own pictures and Link stands;
+// steady: long enough for the phases before it to have left the screen.
+bool roomHold(){return !storyZone(tour.index)&&tour.state==tourRun&&tour.phase==stillPhase&&tour.phaseFrame>=phaseFrames(stillPhase);}
+bool roomSteady(){return roomHold()&&zoneMeasure.stillTicks>=measureSteadyTicks;}
+// The room's comparison is still to be measured: the still phase goes on. Not
+// for ever: a zone whose measurements cannot start (Link died, the game left
+// the zone, a menu is open) moves on.
+bool roomMeasuresPending(){
+    if(cadenceSurvey())return false;
+    return roomHold()&&zoneMeasure.zone==tour.index+1&&!tour.died&&!tour.moved&&
+        (measured::active()||zoneMeasure.taken<measureMostPerRoom)&&tour.phaseFrame<phaseFrames(stillPhase)+measureHoldMost;
+}
+// Rooms where the console's PICA stopped in a one-draw picture (measured_dump.hpp,
+// oneDrawPictures). Add a room here only with its stop record.
+bool oneDrawStopRoom(const char* stage,int room){return !std::strncmp(stage,"F_SP117",8)&&room==3;}
+bool oneDrawEverywhere(){
+    static int wanted=-1;
+    if(wanted<0){struct stat info;wanted=stat("sdmc:/3ds/DuskLight/one-draw-everywhere.txt",&info)==0;}
+    return wanted!=0;
+}
 // Once per completed frame while a test runs. Returns true after SD work.
 bool measureZone(const DevGameStatus& status){
     if(zoneMeasure.zone!=tour.index+1){
@@ -989,21 +1138,43 @@ bool measureZone(const DevGameStatus& status){
         zoneMeasure.zone=tour.index+1;zoneMeasure.taken=zoneMeasure.waited=0;++zoneMeasure.zones;
         return wrote;
     }
+    zoneMeasure.stillTicks=tour.state==tourRun&&tour.phase==stillPhase?zoneMeasure.stillTicks+status.ticks:0;
     const bool playing=tour.state==tourRun&&status.playScene&&status.playerReady&&!status.stageChanging&&!status.transitionHeld&&!tour.died;
-    if(!playing||measured::active()||zoneMeasure.taken>=measureMostPerZone)return false;
-    // Measurements 1 (with the sections), then 2 3 4: ordinary, reference, ordinary,
-    // and 5 6 7: ordinary, without one improvement, ordinary.
-    const unsigned place=zoneMeasure.taken%3;
-    const bool changed=place==2,afterChanged=place==0&&zoneMeasure.taken;
-    const unsigned wait=!zoneMeasure.taken?measureFirstPictures:changed||afterChanged?measurePairPictures:measureEveryPictures;
+    const bool story=storyZone(tour.index);
+    if(!playing||measured::active()||zoneMeasure.taken>=(story?measureMostPerZone:measureMostPerRoom))return false;
+    bool reference;unsigned one=0,wait,needed;
+    if(cadenceSurvey()){
+        if(zoneMeasure.taken || (story ? tour.storyRun.rendered<60 : tour.phase!=roomOwnerPhase()))return false;
+        reference=false;wait=2;needed=0;
+    }else if(story){
+        // Measurements 1 (with the sections), then 2 3 4: ordinary, reference, ordinary,
+        // and 5 6 7: ordinary, without one improvement, ordinary.
+        const unsigned place=zoneMeasure.taken%3;
+        const bool changed=place==2,afterChanged=place==0&&zoneMeasure.taken;
+        wait=!zoneMeasure.taken?measureFirstPictures:changed||afterChanged?measurePairPictures:measureEveryPictures;
+        // Nothing chosen to leave out: the second group repeats the reference.
+        one=changed&&zoneMeasure.taken>3?features::chosenOne(zoneMeasure.zones):0;
+        reference=changed&&!one;
+        needed=0;
+    }else if(!zoneMeasure.taken){
+        // 1 (with the sections) while the test plays, or first in the hold when the phases were too short for it.
+        if(roomHold()&&!roomSteady())return false;
+        wait=roomHold()?measurePairPictures:measureFirstPictures;reference=false;
+        needed=roomHold()?0:measured::picturesOf({8,6,2});
+    }else{
+        // In the hold: 2 3 4 ordinary, reference, ordinary; then without one
+        // improvement and ordinary again for each of roomKnockouts (every
+        // knock-out has an ordinary neighbour on both sides).
+        if(!roomSteady())return false;
+        wait=measurePairPictures;reference=zoneMeasure.taken==2;needed=0;
+        if(zoneMeasure.taken>=4&&!(zoneMeasure.taken&1u)&&!(one=roomKnockout((zoneMeasure.taken-4)/2))){
+            zoneMeasure.taken=measureMostPerRoom; // nothing more to leave out here
+            return false;
+        }
+    }
     if(++zoneMeasure.waited<wait)return false;
-    // Nothing chosen to leave out: the second group repeats the reference.
-    const unsigned one=changed&&zoneMeasure.taken>3?features::chosenOne(zoneMeasure.zones):0;
-    const measured::Plan plan{8,zoneMeasure.taken?0u:6u,2,changed&&!one,one};
-    // The first of a group of three needs room for the whole group.
-    const unsigned own=measured::picturesOf(plan);
-    const unsigned needed=place==1?2*own+2*measurePairPictures+measured::picturesOf({8,0,2,true}):own;
-    if(measurablePicturesLeft()<needed)return false;
+    const measured::Plan plan{8,zoneMeasure.taken?0u:6u,2,reference,one};
+    if(needed&&measurablePicturesLeft()<needed)return false;
     const auto context=devConsoleZoneCaptureContext();
     char label[160];
     std::snprintf(label,sizeof(label),"zone=%u measurement=%u stage=%.8s room=%d phase=%s picture=%u story=%s",context.loadout.zone,
@@ -1024,12 +1195,15 @@ bool stepTour(const DevGameStatus& status){
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
     switch(tour.state){
     case tourWarp:
-        if(tour.bootWarp||(hooks.warp&&hooks.warp(z.stage,r.room,r.point,-1,e.form,true))){
+        if(tour.bootWarp||(hooks.warp&&hooks.warp(z.stage,r.room,r.point,roomSurveyLayer(e),e.form,true))){
             tour.bootWarp=false;tour.state=tourLoad;tour.waitFrames=tour.stableFrames=0;
             // From here a request by the game itself is the zone's: a start
             // point can hand Link to another stage during the load (zone 92).
             tour.sceneChanges0=status.sceneChanges;tour.leftBy[0]=0;
-        }else if(++tour.waitFrames>900)restartAfterStuckZone("warp-refused");
+        }else{
+            ++tour.waitFrames;
+            if(warpWaitedTooLong())restartAfterStuckZone("warp-refused");
+        }
         return false;
     case tourLoad:{
         ++tour.waitFrames;
@@ -1044,25 +1218,40 @@ bool stepTour(const DevGameStatus& status){
             tour.loadTicks=svcGetSystemTick()-tour.zoneTick;tour.state=tourSettle;tour.waitFrames=0;
         }else if(seconds(svcGetSystemTick()-tour.zoneTick)>=150)restartAfterStuckZone("load-timeout");
         return false;}
-    case tourSettle:
-        if(++tour.waitFrames<std::max(15u,45u*unsigned(tour.scale)/100u))return false;
+    case tourSettle:{
+        const unsigned settle=std::max(15u,45u*unsigned(tour.scale)/100u);
+        if(++tour.waitFrames<settle)return false;
+        // An event that starts on arrival (someone talks, a short scene) is let
+        // finish first; the virtual pad answers its message windows. Bounded: a
+        // room whose event never ends is measured as it is and says so.
+        if(status.eventRunning&&tour.waitFrames<settle+(status.dialogueActive?arrivalDialogueMost:arrivalEventMost))return false;
+        tour.arrivalEventPictures=tour.waitFrames-settle;tour.eventPictures=0;
         roomDirectory(tour.zoneDir,sizeof(tour.zoneDir));
         directory(tour.zoneDir);
         tour.phase=tour.phaseFrame=0;tour.moved=tour.died=tour.invalidPosition=false;tour.diedPhase=0;tour.menuPictures=0;
+        tour.blockedDoorInputs=0;
         tour.rejected0=status.rejected;tour.degraded0=status.degraded;tour.logMark=nativeLogPosition();
         if(hooks.refillLife)hooks.refillLife();
         setFrameTelemetryTag(std::uint16_t(tour.index+1),0);flagNextFrameTelemetry(telemetryDiagnosticFrame);
         tour.state=tourRun;dirty=true;
         tour.visualSchedule.enter();
         captureScheduledTourPicture(status);
-        return true;
+        return true;}
     case tourRun:{
+        const bool singleIdle = tour.limit==1 && tour.phase==0;
+        if(tour.limit==1 && tour.phaseFrame==1 && (singleIdle || tour.phase==targetPhase)){
+            if(hooks.logRoomPose)hooks.logRoomPose(phases[tour.phase].name,status);
+            if(singleIdle && tour.idleDump && hooks.fullDump)hooks.fullDump(false);
+        }
         captureScheduledTourPicture(status);
         bool wrote=false;
+        if(status.eventRunning)++tour.eventPictures;
         if(status.playerReady && !validPlayerPosition(status))tour.invalidPosition=true;
         // The game itself may leave the zone (story events on the empty save).
         // Loading frames are not zone performance: flag them and record the move.
-        if(std::strncmp(status.stage,z.stage,8))tour.moved=true;
+        if(std::strncmp(status.stage,z.stage,8) ||
+           (tour.mode==modeEverything && status.playScene && status.playerReady && !status.stageChanging &&
+            !status.transitionHeld && status.room>=0 && status.room!=r.room))tour.moved=true;
         noteSceneChange(status);
         if(!status.playScene||status.stageChanging)flagNextFrameTelemetry(telemetryDiagnosticFrame);
         // Death: the rest of the zone measures the Game Over sequence, not the
@@ -1084,7 +1273,7 @@ bool stepTour(const DevGameStatus& status){
                 }
             }
         }
-        if(tour.mode==modeEverything && (tour.phase==1||tour.phase==stillPhase) &&
+        if(tour.mode==modeEverything && !cadenceSurvey() && (tour.phase==1||tour.phase==stillPhase) &&
            tour.phaseFrame==phaseFrames(tour.phase)/2 && !tour.moved && !tour.died &&
            status.playScene && !status.stageChanging && status.room==int(r.room)){
             // The completed GSP ring retains timings after the game recycles
@@ -1110,7 +1299,10 @@ bool stepTour(const DevGameStatus& status){
         }
         if(tour.phaseFrame+1>=phaseFrames(tour.phase)&&tour.phase+1==phaseCount)
             captureTourEvidence(TourVisualReason::exit);
-        if(++tour.phaseFrame>=phaseFrames(tour.phase)){
+        // The full dump times several pictures before snapshotting the last GPU lists.
+        // Keep the idle input and camera through that burst on a directed run.
+        const bool capturingIdle=singleIdle && tour.idleDump && hooks.fullDumpBusy && hooks.fullDumpBusy();
+        if(++tour.phaseFrame>=phaseFrames(tour.phase)&&!capturingIdle&&!roomMeasuresPending()){
             if(tour.phase==1){ // shot1: the view after the camera sweep
                 if(tour.mode==modeEverything)captureTourEvidence(TourVisualReason::evidence);
                 else{
@@ -1120,8 +1312,9 @@ bool stepTour(const DevGameStatus& status){
             }
             tour.phaseFrame=0;
             if(++tour.phase==phaseCount){
-                setFrameTelemetryTag(0,0);finishZone(status);
-                if(requestZoneFullDump(std::strcmp(zoneStatus(status),"ok")!=0))return true;
+                setFrameTelemetryTag(0,0);
+                const bool passed=finishZone(status);
+                if(requestZoneFullDump(!passed))return true;
                 nextZone();return true;
             }
             // Every phase starts with the zone's starting life (never after a death).
@@ -1187,6 +1380,14 @@ void drawStats(){
     std::printf("\x1b[12;1H" C_DIM "  Draws " C_VAL "%lu" C_DIM "  rejected " C_VAL "%llu" C_RST "\x1b[K",static_cast<unsigned long>(last.draws),static_cast<unsigned long long>(last.rejected));
     std::printf("\x1b[13;1H" C_DIM "  Simplified draws " C_VAL "%llu" C_RST "\x1b[K",static_cast<unsigned long long>(last.degraded));
     std::printf("\x1b[14;1H" C_DIM "  Pos " C_VAL "%.0f %.0f %.0f" C_RST "\x1b[K",last.position[0],last.position[1],last.position[2]);
+    if(secondCoreOn)std::printf("\x1b[15;1H" C_DIM "  Second core " C_OK "on" C_RST "\x1b[K");
+    else std::printf("\x1b[15;1H" C_BAD "  SECOND CORE OFF: %s" C_RST "\x1b[K",secondCoreWhy);
+    // The level-of-detail file is a separate file on the SD (15 MB of index
+    // lists made from the game's models, never inside the installed build).
+    // Without it `lod` and `shadow` do nothing and only the log said so: the
+    // owner's console ran Alpha 21 and 22 without it.
+    if(model_lod::available())std::printf("\x1b[19;1H" C_DIM "  Model levels file " C_OK "on" C_RST "\x1b[K");
+    else std::printf("\x1b[19;1H" C_BAD "  NO zelda.lod ON SD: lod+shadow off" C_RST "\x1b[K");
     std::printf("\x1b[16;1H" C_HDR " MEMORY" C_RST "\x1b[K");
     std::printf("\x1b[17;1H" C_DIM "  Linear free " C_VAL "%5.1f MB" C_DIM "  Game heap " C_VAL "%5.1f MB" C_RST "\x1b[K",last.linearFree/1048576.0f,last.gameHeapFree/1048576.0f);
     std::printf("\x1b[18;1H" C_DIM "  Textures " C_VAL "%5.1f MB" C_DIM "  Geometry " C_VAL "%lu KB" C_RST "\x1b[K",last.textureBytes/1048576.0f,static_cast<unsigned long>(last.geometryBytes/1024));
@@ -1384,12 +1585,15 @@ void initializeDevConsole(const DevGameHooks& game){
     if(betaScreenEnabled())return;
     char text[512];
     if(readText(statePath,text,sizeof(text))){
+        useTourCard();
         // Resume the checkpoint with the same itinerary and seed.
         if(const auto* dir=std::strstr(text,"dir=")){
             unsigned n=0;for(dir+=4;*dir&&*dir!='\n'&&*dir!='\r'&&n<sizeof(tour.dir)-1;++dir)tour.dir[n++]=*dir;
             tour.dir[n]=0;
         }
         tour.mode=configuredMode(text,modeStages);tour.scale=std::clamp(int(number(text,"scale=",100)),10,400);
+        tour.targetProfile=number(text,"target_profile=",0)!=0;
+        tour.idleDump=number(text,"idle_dump=",0)!=0;
         tour.fullDumps=number(text,"full=",0)!=0;tour.autoExit=number(text,"autoexit=",0)!=0;tour.limit=number(text,"limit=",0);
         tour.seed=hexNumber(text,"seed=",0);
         tour.failures=number(text,"failures=",0);
@@ -1425,7 +1629,10 @@ void initializeDevConsole(const DevGameHooks& game){
             tour.index=failed;tour.finished=number(text,"finished=",0);restoreElapsed(text);
             resumeBootZone();writeState();
         }else if(tour.dir[0]&&failed<lastZone()){
-            if(tour.mode==modeEverything&&!storyZone(failed)&&!number(text,"room_retry=",0)){
+            // A recorded GPU stop is not retried: the same zone can stop the PICA
+            // again, and each stop costs the owner a power cycle (Alpha 21, zone 106).
+            const bool gpuStop=gpuCanaryPreviousStartStoppedGpu();
+            if(tour.mode==modeEverything&&!storyZone(failed)&&!number(text,"room_retry=",0)&&!gpuStop){
                 tour.index=failed;tour.finished=number(text,"finished=",0);restoreElapsed(text);
                 if(archiveInterruptedRoom()){
                     tour.roomRetry=true;
@@ -1439,8 +1646,8 @@ void initializeDevConsole(const DevGameHooks& game){
             }
             char saved[128];std::snprintf(saved,sizeof(saved),"%s/%03u-crash-log.txt",tour.dir,failed+1);
             std::rename("sdmc:/3ds/DuskLight/log.txt",saved);
-            if(storyZone(failed))appendStoryResult(failed,"crash-or-reset",{});
-            summaryFailure(failed,"crash-or-reset");++tour.failures;
+            if(storyZone(failed))appendStoryResult(failed,gpuStop?"gpu-stop":"crash-or-reset",{});
+            summaryFailure(failed,gpuStop?"gpu-stop":"crash-or-reset");++tour.failures;
             // finished= was written when the crashed zone began; earlier failed
             // zones are not finished ones (the old count assumed none).
             tour.index=failed+1;tour.finished=number(text,"finished=",failed);restoreElapsed(text);
@@ -1451,10 +1658,16 @@ void initializeDevConsole(const DevGameHooks& game){
         return;
     }
     char path[96];std::snprintf(path,sizeof(path),"%s/tour-auto.txt",dataRoot);
-    if(readText(path,text,sizeof(text))){
+    const bool configured=readText(path,text,sizeof(text));
+    struct stat receipt{};
+    const bool firstSurvey=!configured && stat(firstTourReceipt,&receipt)!=0 && errno==ENOENT;
+    if(configured||firstSurvey){
+        if(firstSurvey)text[0]='\0';
         // Unattended run (emulator automation): mode= scale= limit= first= exit= full=
-        tour.mode=configuredMode(text,modeStory);tour.scale=std::clamp(int(number(text,"scale=",100)),10,400);
-        tour.limit=number(text,"limit=",0);tour.autoExit=number(text,"exit=",1)!=0;tour.fullDumps=number(text,"full=",0)!=0;
+        tour.mode=configuredMode(text,firstSurvey?modeEverything:modeStory);tour.scale=std::clamp(int(number(text,"scale=",100)),10,400);
+        tour.targetProfile=number(text,"target_profile=",0)!=0;
+        tour.idleDump=number(text,"idle_dump=",0)!=0;
+        tour.limit=number(text,"limit=",0);tour.autoExit=number(text,"exit=",configured?1:0)!=0;tour.fullDumps=number(text,"full=",0)!=0;
         tour.seed=hexNumber(text,"seed=",0);holdSeconds=std::min(number(text,"hold=",defaultHoldSeconds),24u*60u*60u);
         menuPhaseOn=number(text,"menu=",1)!=0;coreProbeOn=number(text,"probe=",1)!=0;
         tour.storyFirst=number(text,"first=",0);
@@ -1462,9 +1675,21 @@ void initializeDevConsole(const DevGameHooks& game){
             tour.index=tour.storyFirst;
             if(!hasStory(tour.mode))tour.finished=tour.index;
             planLine();
-            setFatalUnattended(true);tour.state=tourWarp;tour.bootWarp=true;tour.zoneTick=svcGetSystemTick();page=pageTest;writeState();
+            setFatalUnattended(true);tour.state=tourWarp;tour.bootWarp=true;tour.zoneTick=svcGetSystemTick();page=pageTest;
+            if(writeState() && firstSurvey){
+                auto* file=std::fopen(firstTourReceipt,"wb");
+                bool okay=false;
+                if(file){
+                    const bool wrote=std::fprintf(file,"tour=%s\n",tour.dir)>0;
+                    okay=std::fclose(file)==0 && wrote;
+                }
+                if(!okay)OSReport("Native survey: could not record first launch\n");
+            }
         }
     }
+}
+void devConsoleSecondCoreState(bool on,const char* why){
+    secondCoreOn=on;std::snprintf(secondCoreWhy,sizeof(secondCoreWhy),"%s",why?why:"");
 }
 DevZoneLoadout devConsoleZoneLoadout(){
     if(tour.state==tourIdle||tour.index>=entryCount)return {};
@@ -1474,7 +1699,43 @@ DevZoneLoadout devConsoleZoneLoadout(){
     }
     return {int(current().form),randomLoadout()?zoneSeed(tour.index):0u,tour.index+1,tour.dir};
 }
-bool devConsoleTourVisualActive(){return tour.mode==modeEverything&&tour.state!=tourIdle;}
+bool devConsoleTourVisualActive(){return tour.mode==modeEverything&&tour.state!=tourIdle&&!cadenceSurvey();}
+bool devConsoleTourRunning(){return tour.state!=tourIdle;}
+void labelDevConsoleFrameTelemetry(){
+    const bool running=tour.state!=tourIdle;
+    const unsigned step=running?tour.index+1:0;
+    const bool story=running&&storyZone(tour.index);
+    const char* phase=nullptr;
+    bool diagnostic=false;
+    if(running){
+        switch(tour.state){
+        case tourWarp: phase="request";break;
+        case tourLoad: phase="loading";break;
+        case tourSettle: phase="settling";break;
+        case tourRun:
+            phase=story?story::phaseNames[tour.storyRun.phase]:phases[tour.phase].name;
+            diagnostic=!story&&(tour.phase==oneCorePhase||tour.phase==plainPhase||tour.phase==profilePhase);
+            break;
+        case tourDump: phase="dump";diagnostic=true;break;
+        }
+    }
+    // Phase names have static storage. Only format on a transition.
+    static const char* previous=nullptr;
+    static unsigned previousStep=~0u;
+    static bool previousStory=false;
+    if(phase==previous&&step==previousStep&&story==previousStory)return;
+    previous=phase;previousStep=step;previousStory=story;
+    char label[24];
+    if(phase)std::snprintf(label,sizeof(label),"%s-%s",story?"story":"room",phase);
+    setFrameTelemetryActivity(phase?label:"free-play",step,diagnostic);
+}
+bool requestDevRoomGpuLists(){
+    if(tour.state!=tourRun || storyZone(tour.index) || !tour.zoneDir[0])return false;
+    const auto& entry=current();
+    char label[48];
+    std::snprintf(label,sizeof(label),"%s-%03u",phases[tour.phase].name,tour.phaseFrame);
+    return requestGpuListCapture(tour.zoneDir,label,zoneStages[entry.stage].stage,zoneRooms[entry.room].room);
+}
 DevZoneCaptureContext devConsoleZoneCaptureContext(){
     const auto loadout=devConsoleZoneLoadout();
     if(!loadout.zone)return {};
@@ -1486,7 +1747,7 @@ DevZoneCaptureContext devConsoleZoneCaptureContext(){
     }
     const auto& entry=current();
     const auto& location=zoneRooms[entry.room];
-    return {loadout,tourStateName(),zoneStages[entry.stage].stage,location.room,location.point,-1,
+    return {loadout,tourStateName(),zoneStages[entry.stage].stage,location.room,location.point,roomSurveyLayer(entry),
         route,tour.state==tourRun?tour.phaseFrame:tour.waitFrames};
 }
 DevStoryContext devConsoleStoryContext(){
@@ -1505,7 +1766,7 @@ bool devConsoleBootStage(BootStage& stage){
     }
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
     stage={};std::snprintf(stage.name,sizeof(stage.name),"%s",z.stage);
-    stage.room=r.room;stage.point=r.point;stage.layer=-1;
+    stage.room=r.room;stage.point=r.point;stage.layer=roomSurveyLayer(e);
     return true;
 }
 void updateDevConsoleInput(std::uint32_t held,std::uint32_t down){
@@ -1560,12 +1821,38 @@ void devConsolePadTick(unsigned offset,const DevGameStatus* chapterStatus){
     padTickOffset=offset;
     tickChapterStatus=chapterStatus;
 }
+bool applyRoomProbeMovement(unsigned phase,unsigned step,unsigned length,std::uint32_t& keys,
+                            std::int16_t& circleX,std::int16_t& circleY,std::int16_t& cstickX){
+    const unsigned percent=step*100/length;
+    const auto pulse=[&](unsigned period,unsigned offset){return (step+period-offset)%period<3;};
+    switch(phase){
+    case 1: cstickX=step<length/2?120:-120;return true;
+    case 2:
+        if(percent<25)circleY=150;
+        else if(percent<50)circleX=-150;
+        else if(percent<75)circleX=150;
+        else circleY=-150;
+        return true;
+    case 3:
+        if(percent<50){circleY=150;if(pulse(20,6))keys|=KEY_A;}
+        else if(pulse(12,0))keys|=KEY_B;
+        return true;
+    default:return false;
+    }
+}
 void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t& circleY,std::int16_t& cstickX,std::int16_t& cstickY){
     keys=0;circleX=circleY=cstickX=cstickY=0;
     // Started on the warning screen or the logos: those scenes wait for A and
     // refuse a warp, and the pad is ignored while the test runs. Press A once
     // a second until the warp is accepted (Alpha 5: zone 1 never started).
     if(tour.state==tourWarp){if(tour.waitFrames%60>=30&&tour.waitFrames%60<33)keys|=KEY_A;return;}
+    // A room's message windows are answered wherever they open: on arrival
+    // (the room waits for them) and in any phase (an event the test's own
+    // inputs started), so that the measurements see the room, not the window.
+    if((tour.state==tourSettle||tour.state==tourRun)&&!storyZone(tour.index)&&last.dialogueActive){
+        if((tour.state==tourSettle?tour.waitFrames:tour.phaseFrame)%18==0)keys|=KEY_A;
+        return;
+    }
     if(tour.state!=tourRun)return;
     if(storyZone(tour.index)){
         if(tour.storyRun.phase!=story::play)return;
@@ -1620,15 +1907,8 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
     }
     const unsigned f=tour.phaseFrame,n=phaseFrames(tour.phase),percent=f*100/n;
     auto pulse=[&](unsigned period,unsigned offset){return (f+period-offset)%period<3;};
-    switch(tour.phase){
-    case 1:cstickX=f<n/2?120:-120;break; // camera sweep right, then back
-    case 2: // run forward, left, right and back
-        if(percent<25)circleY=150;else if(percent<50)circleX=-150;else if(percent<75)circleX=150;else circleY=-150;
-        break;
-    case 3: // rolls while running, then sword swings on the spot
-        if(percent<50){circleY=150;if(pulse(20,6))keys|=KEY_A;}else if(pulse(12,0))keys|=KEY_B;
-        break;
-    case 4: // targeting: strafing, swings and jumps
+    if(!applyRoomProbeMovement(tour.phase,f,n,keys,circleX,circleY,cstickX))switch(tour.phase){
+    case targetPhase: // targeting: strafing, swings and jumps
         keys|=KEY_L;if(percent>=50)circleX=150;
         if(pulse(16,0))keys|=KEY_B;
         if(pulse(32,8))keys|=KEY_A;
@@ -1645,6 +1925,13 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
         if(percent>=70&&percent<74)keys|=KEY_START;
         if((percent>=84&&percent<87)||(percent>=92&&percent<95))keys|=KEY_B;
         break;
+    }
+    steerCastleStreetSurvey(last,tour.phase,percent,circleX,circleY);
+    // Room probes ask A for a roll or jump. At a door the same input orders
+    // the exit event, leaving subsequent item and menu samples in another room.
+    if((keys&KEY_A) && hooks.doorPrompt && hooks.doorPrompt()){
+        keys&=~KEY_A;
+        ++tour.blockedDoorInputs;
     }
 }
 bool devConsoleExitRequested(){return exitRequested;}
@@ -1687,6 +1974,9 @@ void devConsoleRates(float& fps,int& speedPercent){fps=smoothLoop>0?1000.0f/smoo
 bool devConsoleProfiling(){return !storyZone(tour.index)&&tour.state==tourRun&&tour.phase==profilePhase;}
 bool serviceDevConsole(const DevGameStatus& status){
     last=status;
+    // Wherever the game is, in the test or in ordinary play: a full dump
+    // (L+R+A) measures with one draw per list too.
+    measured::oneDrawPictures=oneDrawEverywhere()||!oneDrawStopRoom(status.stage,status.room);
     smoothLoop=smoothLoop>0?smoothLoop*0.9f+status.loopMs*0.1f:status.loopMs;
     smoothExec=smoothExec>0?smoothExec*0.9f+status.execMs*0.1f:status.execMs;
     smoothTicks=smoothTicks>0?smoothTicks*0.9f+float(status.ticks)*0.1f:float(status.ticks);
