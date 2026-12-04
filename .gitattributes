@@ -13,5 +13,3 @@
 *.cdc binary
 # Keep source navigation focused on maintained native changes.
 Source/extern/** linguist-vendored
-Source/mods/cosmetics/** linguist-vendored
-Source/mods/randomizer/** linguist-vendored

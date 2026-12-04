@@ -602,7 +602,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     inv = sub.add_parser("inventory", help="read-only disc/FST and source table inventory")
     inv.add_argument("--private-disc", type=Path, required=True)
-    inv.add_argument("--stage-table", type=Path, default=ROOT / "Source/mods/randomizer/src/stages.cpp")
+    # The randomizer is not part of this repository: pass src/stages.cpp from
+    # its pinned upstream revision (docs/UPSTREAM.md).
+    inv.add_argument("--stage-table", type=Path, required=True,
+                     help="allStages table: src/stages.cpp of the pinned Dusklight randomizer")
     plan = sub.add_parser("plan", help="inventory-linked room backlog and situation checklist")
     plan.add_argument("--inventory", type=Path, required=True)
     imp = sub.add_parser("import-evidence", help="retain historical scene results and later corrections")

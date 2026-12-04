@@ -7,15 +7,12 @@ content or to every third-party file in this tree.
 
 | Component | Notice location / scope |
 | --- | --- |
-| Dusklight and reconstructed engine | [Source/LICENSE.md](../../Source/LICENSE.md); original upstream notices remain in source. |
+| Dusklight and reconstructed engine | The root [LICENSE.md](../../LICENSE.md) carries upstream's CC0 dedication unchanged; original upstream notices remain in source. |
 | Aurora | [MIT license](../../Source/extern/aurora/LICENSE). Local native changes do not remove the upstream notice. |
-| Borealis | [Component tree](../../Source/extern/borealis/); preserve its bundled license files and font/resource notices. |
-| Cosmetics and randomizer | [Cosmetics](../../Source/mods/cosmetics/) and [randomizer](../../Source/mods/randomizer/); preserve their component notices. |
 | OpenDSP | [BSD-2-Clause](../../Source/platforms/3ds/vendor/opendsp/LICENSE), [minimp3 notice](../../Source/platforms/3ds/vendor/opendsp/NOTICE.minimp3), [minimp3 dedication](../../Source/platforms/3ds/vendor/opendsp/LICENSE.minimp3). |
 | libctru queue adapter | zlib notice and original source attribution in [ctru_gxqueue.c](../../Source/platforms/3ds/runtime/ctru_gxqueue.c). |
 | devkitARM, libctru and Citro3D | Installed build dependencies; retain their SDK notices when distributing compiled products. |
-| Kenney voiceover sample | The upstream audio-mod example includes CC0 `go.wav` and `go.opus`; see [its attribution](../../Source/mods/audio_mod/res/attribution.txt). This is upstream demo content, not extracted Nintendo audio. |
-| Other engine libraries and resources | Preserve notices under [Source/libs](../../Source/libs/), [Source/res](../../Source/res/) and dependency directories. |
+| Other engine libraries | Preserve notices under [Source/libs](../../Source/libs/) and dependency directories. |
 | Project presentation artwork | [Artwork and presentation notes](../images/README.md); separate from the source-code dedication. |
 
 ## Embedded open-source firmware
