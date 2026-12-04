@@ -11,7 +11,6 @@ arguments and prerequisites before running historical workflows.
 | [analyze_cadence.py](../Tools/3ds/analyze_cadence.py) | Report every submitted picture of an automatic-test folder (`tour/NNN`), including transitions, SD work and diagnostic frames. Its timing gate needs a complete story or Test everything run; a pass never establishes device provenance, story coverage or visual correctness. |
 | [analyze_depth_audit.py](../Tools/3ds/analyze_depth_audit.py) | Verify private PICA depth snapshots, queued queries, and previous-frame retention. |
 | [analyze_gpu_lists.py](../Tools/3ds/analyze_gpu_lists.py) | Validate a DLPC001 GPU sidecar (`gpu-camera.bin`, `gpu-still.bin`) and report its P3D jobs and the ordered state of every draw. |
-| [analyze_gx_trace.py](../Tools/3ds/analyze_gx_trace.py) | Validate private metadata-only GX captures and report workload, never 3DS FPS. |
 | [analyze_story.py](../Tools/3ds/analyze_story.py) | Evaluate a story benchmark folder (`story-plan.csv`, `story.csv`) against its ordered plan and the observed gameplay. |
 | [analyze_texture_dump.py](../Tools/3ds/analyze_texture_dump.py) | Analyze every registered CPU GX image in a private DSKTEX01 snapshot. |
 | [analyze_tour.py](../Tools/3ds/analyze_tour.py) | Summarize an automatic-test folder (`/3ds/DuskLight/tour/NNN`) per zone and phase. |
@@ -34,7 +33,6 @@ arguments and prerequisites before running historical workflows.
 | [check_story_demo_banks.py](../Tools/3ds/check_story_demo_banks.py) | Check named story events against the room, stage and selected layer's disc resources. |
 | [check_svc_access.py](../Tools/3ds/check_svc_access.py) | Fail when the ELF uses an SVC that the CXI exheader does not grant. |
 | [compare_native_profiles.py](../Tools/3ds/compare_native_profiles.py) | Compare sparse native guest profiles; these are not hardware FPS results. |
-| [complete_pinned_checkout.py](../Tools/3ds/complete_pinned_checkout.py) | Complete exact gitlink revisions without creating remotes, branches or commits. |
 | [decode_rejected_material.py](../Tools/3ds/decode_rejected_material.py) | Decode the last native material rejection from a private Azahar text log. |
 | [decode_snapshot_texture.cpp](../Tools/3ds/decode_snapshot_texture.cpp) | Native development fixture or configuration; inspect the source before use. |
 | [depth_retained_probe_host.cpp](../Tools/3ds/depth_retained_probe_host.cpp) | Native development fixture or configuration; inspect the source before use. |
@@ -75,7 +73,6 @@ arguments and prerequisites before running historical workflows.
 | [probe_j3d_link.py](../Tools/3ds/probe_j3d_link.py) | Inspect retained original model dependencies; not a final executable link. |
 | [run_azahar_smoke.py](../Tools/3ds/run_azahar_smoke.py) | Bounded emulator smoke test; private ISO read-only, workspace-only writes. |
 | [run_location_matrix.py](../Tools/3ds/run_location_matrix.py) | Run one CXI across the multi-location matrix in Azahar and summarize each location. |
-| [run_private_pc.py](../Tools/3ds/run_private_pc.py) | Bounded local PC run: immutable input, confined output, no network access. |
 | [serve_private_cia.py](../Tools/3ds/serve_private_cia.py) | Bounded local-only installer server: one explicitly selected CIA, no directory listing. |
 | [survey_material_refusals.py](../Tools/3ds/survey_material_refusals.py) | Mac only: runs the PICA material planner (`tests/material_refusal_survey.cpp`) over material survey files with the Alpha 12 operation rules off and on, counts refusals per error and rule, and checks every added plan against the GX reference evaluator. |
 | [test_alpha_interval.py](../Tools/3ds/test_alpha_interval.py) | Host-only exact alpha interval oracle, real backend emission, and adapter regressions. |
@@ -145,8 +142,6 @@ arguments and prerequisites before running historical workflows.
 | [test_native_gd.py](../Tools/3ds/test_native_gd.py) | Test native command storage with the actual J3D GD and display-list objects. |
 | [test_native_j3d_texture.py](../Tools/3ds/test_native_j3d_texture.py) | Link original J3DTexture/JKR to bounded TEX1 registration under sanitizers. |
 | [test_native_logic.py](../Tools/3ds/test_native_logic.py) | `logic.txt` rules: process id table and shared skin products, with the pinned Aurora matrix code built without fused multiply-add (as the 3DS VFPv2), under ASan/UBSan. |
-| [test_native_material_identity.py](../Tools/3ds/test_native_material_identity.py) | PICA material planner against a reference planner: with the sum rules off identical on every material; with them on, reference plans unchanged and every added plan matching the GX evaluator. |
-| [test_native_material_operation_rules.py](../Tools/3ds/test_native_material_operation_rules.py) | The Alpha 12 operation rules of the material planner against the Alpha 11 planner, the same way; refusals must name their rule. The default reference is a private local snapshot. |
 | [test_native_math.py](../Tools/3ds/test_native_math.py) | Numerically test pinned Aurora C math with native compile policy on the host. |
 | [test_native_original_jut.py](../Tools/3ds/test_native_original_jut.py) | Check actual original JUT console and panic owners with host OS backends. |
 | [test_native_packets.py](../Tools/3ds/test_native_packets.py) | Native packets (`runtime/native_packets.hpp`) against the original path: every shape drawn in order under the same bank and bindings, including the verify modes. |
@@ -187,7 +182,6 @@ arguments and prerequisites before running historical workflows.
 | [test_title_typed_vertex.py](../Tools/3ds/test_title_typed_vertex.py) | Verify the native typed vertex state and list ABI with the owner's title model in memory. |
 | [test_title_vertex.py](../Tools/3ds/test_title_vertex.py) | Read the owner's local title model in memory; verify original DL optimization and native vertex decoding. |
 | [test_tour_cadence.py](../Tools/3ds/test_tour_cadence.py) | Cadence file interchange, every-picture accounting, the strict gate and truncation. |
-| [test_trace.py](../Tools/3ds/test_trace.py) | Synthetic collector regression checks; never reads game input. |
 | [test_twilight_pack.py](../Tools/3ds/test_twilight_pack.py) | Synthetic USA/PAL bundle identity, payload round trips and unsupported revision rejection. |
 | [test_vertex_decode.py](../Tools/3ds/test_vertex_decode.py) | Check bounded native vertex decoding on host sanitizers and ARM compiler. |
 | [test_vertex_variants.py](../Tools/3ds/test_vertex_variants.py) | Vertex program variants (`vertex` switch) against the general multi-texture program, output bit for output bit, by executing the assembled binary; also the 512-word and operand-table limits. |
