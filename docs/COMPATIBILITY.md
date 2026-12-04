@@ -1,7 +1,8 @@
 # Compatibility and development status
 
 Scope: the current New3DS source snapshot, first published in October 2026.
-This is an experimental adaptation. No supported binary release is available.
+This is an experimental adaptation. Public betas are pre-releases, not supported
+releases.
 
 ## Platform and data
 

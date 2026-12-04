@@ -37,6 +37,7 @@ changes honestly and review the produced source and actual results.
 
 ## Release status
 
-The repository currently publishes source only. A build, pull request or merge
-is not authorization to tag or publish a binary. There is no automatic release
-workflow in this repository.
+Binaries are published only as the owner's Public Beta pre-releases. A build,
+pull request or merge is not authorization to tag or publish a binary, or to
+change an existing release. There is no automatic release workflow in this
+repository.

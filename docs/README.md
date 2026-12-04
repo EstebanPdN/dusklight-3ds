@@ -1,6 +1,6 @@
 # Documentation
 
-The root [README](../README.md) describes the project and its source-only status.
+The root [README](../README.md) describes the project, its status and the current public beta.
 The guides below describe the New3DS adaptation, not a supported consumer release.
 
 ## Start here
