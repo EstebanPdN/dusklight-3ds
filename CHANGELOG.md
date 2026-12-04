@@ -2,6 +2,22 @@
 
 This file records public source milestones. Public Beta entries name the matching GitHub pre-release.
 
+## Unreleased — repository cleanup (2026-12-03)
+
+The repository now holds only what the New 3DS build, its host tests and its
+tools read. About 17,000 upstream files that only the desktop port used are
+gone: the desktop CMake build and the other platforms, the desktop interface,
+mod system and mods, Borealis, the GameCube/Wii SDK and runtime
+decompilations, the desktop parts of Aurora and the resource headers of the
+other game versions. They remain at the pinned revisions in
+[Upstream](docs/UPSTREAM.md) and in this repository's history. Built from
+the same path before and after the removal, the public 3DS executable is
+byte-identical.
+
+Six port tools that needed the desktop trace build, Git submodules or
+deleted planner snapshots are removed, and `test_native_contracts.py` keeps
+its heap contracts. CodeRabbit reviews are no longer configured.
+
 ## Public Beta 02 — 2026-12-03
 
 Pre-release `beta-02` (`DuskLight-Public-Beta-02.cia`, title version 6). It
