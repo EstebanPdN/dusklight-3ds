@@ -1,7 +1,7 @@
 # New Nintendo 3DS platform
 
-This is the native CMake entry point. It is independent of the desktop build
-at `Source/CMakeLists.txt`. Start with the repository's [build guide](../../../docs/BUILDING.md).
+This is the repository's only CMake entry point; the upstream desktop build is
+not part of this repository. Start with the repository's [build guide](../../../docs/BUILDING.md).
 
 - `main.cpp`: application initialization and frame loop.
 - `CMakeLists.txt`: kernel, GX, scene/environment and original-game link gates.

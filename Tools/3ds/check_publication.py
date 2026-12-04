@@ -9,13 +9,10 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWED = {'README.md', 'AI_DEVELOPMENT.md', 'LICENSE.md', 'CONTRIBUTING.md',
-           'CHANGELOG.md', '.gitignore', '.gitattributes', '.coderabbit.yaml', '.github', 'Source', 'Tools', 'docs', 'assets'}
+           'CHANGELOG.md', '.gitignore', '.gitattributes', '.github', 'Source', 'Tools', 'docs', 'assets'}
 FORBIDDEN = {'.iso', '.gcm', '.rvz', '.wia', '.twilight', '.sav', '.gci', '.raw',
              '.dna', '.dnp', '.dnt', '.dnm', '.dnl', '.dps', '.lod', '.bmd', '.bdl',
              '.dmp', '.log', '.wav', '.cia', '.cxi', '.3dsx', '.elf', '.o', '.pyc', '.pem', '.key'}
-# Kenney's CC0 sample is upstream demo content, not captured game audio.
-PUBLIC_AUDIO = {'Source/mods/audio_mod/res/go.wav':
-                '781e319fbd61d80905ebd56f6dab8417384eef7e1a3b3df4c61813151c927ab7'}
 FIRMWARE = 'Source/platforms/3ds/vendor/opendsp/opendsp.cdc'
 SHA256 = '1d4f126106e1715eed63393f9787d4fa796412bc60292a23b31b4b6650ca1ab4'
 
@@ -40,17 +37,13 @@ def main():
             errors.append('Unexpected submodule: ' + name)
         if path.parts[0] not in ALLOWED or '.git' in path.parts or '__pycache__' in path.parts:
             errors.append('Unexpected tracked path: ' + name)
-        if (path.suffix.lower() in FORBIDDEN and name not in PUBLIC_AUDIO) or path.name in {'.env', '.DS_Store'} or path.name.startswith('.env.'):
+        if path.suffix.lower() in FORBIDDEN or path.name in {'.env', '.DS_Store'} or path.name.startswith('.env.'):
             errors.append('Private/generated file: ' + name)
         full = ROOT / path
         if not full.is_file():
             errors.append('Missing tracked file: ' + name)
         elif full.stat().st_size > 50 * 1024 * 1024:
             errors.append('Unexpected file over 50 MiB: ' + name)
-    for name, expected in PUBLIC_AUDIO.items():
-        sample = ROOT / name
-        if name not in tracked or not sample.is_file() or hashlib.sha256(sample.read_bytes()).hexdigest() != expected:
-            errors.append('Upstream CC0 audio sample changed: ' + name)
     if not tracked:
         errors.append('No tracked public files; stage the intended source before checking')
     required = ['README.md', 'AI_DEVELOPMENT.md', 'LICENSE.md', 'CONTRIBUTING.md',

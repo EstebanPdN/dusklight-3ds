@@ -2,8 +2,9 @@
 
 Sections are newest first. Each one says where its figures come from: the
 owner's New 3DS (console), the emulator built into Code Atlas (Azahar), or
-host runners. Emulator times are emulator times, not console times. No binary
-is published; the CHANGELOG has the detail behind each section.
+host runners. Emulator times are emulator times, not console times. Binaries
+are published only as the Public Beta pre-releases; the CHANGELOG has the
+detail behind each section.
 
 ## Public Beta 02 — 2026-12-03
 

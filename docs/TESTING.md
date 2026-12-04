@@ -191,8 +191,6 @@ needs that local snapshot or an explicit argument. Dated results are in
 | `test_j3d_skin_matrix_runs.py` | `j3d_skin_matrix_runs_test.cpp` | Skin matrix runs and the worker's bank parity |
 | `test_material_memo.py` | `material_memo_test.cpp` | J2D material memo against the typed GX setters (ARM) |
 | `test_native_logic.py` | `native_logic_test.cpp`, `native_math_exhaustive_test.cpp` | `logic.txt` rules: process id table, shared skin products, maths rules without FMA |
-| `test_native_material_identity.py` | `native_material_identity_test.cpp`, `native_material_identity_reference.cpp` | Material planner against a reference planner (local reference snapshot) |
-| `test_native_material_operation_rules.py` | `native_material_operation_rules_test.cpp`, `native_material_identity_reference.cpp` | Alpha 12 operation rules against the Alpha 11 planner (local reference snapshot) |
 | `test_native_packets.py` | `native_packets_test.cpp` | Native packets against the original path, verify modes included (ARM) |
 | `test_pica_blocks.py` | `pica_blocks_test.cpp` | Kept PICA words against the normal replay path (ARM) |
 | `test_skin_palette.py` | `skin_palette_test.cpp` | Merged matrix groups of skinned shapes |

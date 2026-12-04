@@ -1,6 +1,6 @@
 # Documentation
 
-The root [README](../README.md) describes the project and its source-only status.
+The root [README](../README.md) describes the project, its status and the current public beta.
 The guides below describe the New3DS adaptation, not a supported consumer release.
 
 ## Start here
@@ -22,9 +22,9 @@ The guides below describe the New3DS adaptation, not a supported consumer releas
 
 ## Upstream documentation
 
-[Source/docs](../Source/docs/) retains the original Dusklight documentation.
-Its desktop installation and build instructions do not describe the 3DS target.
-The New3DS entry point is `Source/platforms/3ds/CMakeLists.txt`.
+The original Dusklight documentation describes the desktop port and stays in
+the [pinned upstream repository](UPSTREAM.md). The New3DS entry point is
+`Source/platforms/3ds/CMakeLists.txt`.
 
 Documentation changes belong in the same commit as the behavior they describe.
 Keep status claims dated and distinguish a compilation result from a runtime,

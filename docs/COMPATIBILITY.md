@@ -1,7 +1,8 @@
 # Compatibility and development status
 
 Scope: the current New3DS source snapshot, first published in October 2026.
-This is an experimental adaptation. No supported binary release is available.
+This is an experimental adaptation. Public betas are pre-releases, not supported
+releases.
 
 ## Platform and data
 
@@ -13,7 +14,7 @@ This is an experimental adaptation. No supported binary release is available.
 | Simulation/performance goal | 30 Hz; sustained hardware 30 FPS is unverified |
 | Native runtime data | GameCube USA `GZ2E01` or European/PAL `GZ2P01`, revision 0 |
 | Other GameCube revisions / Wii discs | Not claimed for this native adapter |
-| Desktop upstream | Retained source; not revalidated by this publication |
+| Desktop upstream | Not in this repository; see [Upstream](UPSTREAM.md) for the pinned sources |
 
 ## Implemented systems and evidence limits
 
