@@ -247,6 +247,10 @@ DevZoneLoadout devConsoleZoneLoadout();
 // few words): the STATS page and the test's tour.txt say it. A start on one
 // core paints about as fast as the build before with two.
 void devConsoleSecondCoreState(bool on,const char* why);
+// Beta 03 guards R1-R3: tour.txt says the run's learned worker strikes, its game
+// speed mode and its build code (build_identity.hpp).
+void devConsoleWorkerStrikes(unsigned strikes);
+void devConsoleRealSpeed(bool on);
 struct DevZoneCaptureContext {
     DevZoneLoadout loadout;
     const char* phase{};

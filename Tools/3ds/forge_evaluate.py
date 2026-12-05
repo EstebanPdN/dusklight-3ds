@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forge_common as fc  # noqa: E402
+import forge_guards as fg  # noqa: E402
 
 
 def judge_situation(figures, budget):
@@ -89,7 +90,7 @@ def judge_case(figures, budget):
     return failures
 
 
-def evaluate_run(run, budget):
+def evaluate_run(run, budget, registry=None):
     """Judge one run.  Returns a dict (JSON-ready except the ``situation`` objects kept under ``_objects``)."""
     cases = []
     situations = fc.find_situations(run, budget['situation_phases'])
@@ -111,8 +112,11 @@ def evaluate_run(run, budget):
         # a case with no judged situation has no evidence: it is open, not passed
         cases.append({'case': case, 'figures': figures, 'situations': entries, 'failures': case_failures,
                       'judged_situations': judged, 'passed': judged > 0 and not case_failures and not failing})
+    # Beta 03 guards R1-R5 (forge_guards.py): a run that fails one does not count, whatever its figures.
+    guard = fg.check_run(run, registry if registry is not None else fg.load_registry())
     return {'run': run.id, 'build': run.build, 'date': run.date, 'state': run.state, 'cases': cases,
-            'passed': bool(cases) and all(c['passed'] for c in cases)}
+            'guards': guard, 'valid': not guard['failures'],
+            'passed': bool(cases) and not guard['failures'] and all(c['passed'] for c in cases)}
 
 
 def failing_budgets(result):
@@ -137,7 +141,7 @@ def to_json(result):
 
 
 def format_result(result):
-    lines = []
+    lines = [f"{result['run']}  {fg.headline(result['guards'])}"]
     for case in result['cases']:
         f = case['figures']
         head = (f"{result['run']}  {f.get('stage', '')}/{f.get('room', '')} point {f.get('point', '')} "
@@ -197,7 +201,9 @@ def main(argv=None):
         for result in results:
             print(format_result(result))
         failed = [r for r in results if not r['passed']]
-        print(f'{len(results) - len(failed)} of {len(results)} runs pass the version-2 rule')
+        invalid = [r for r in results if not r['valid']]
+        print(f'{len(results) - len(failed)} of {len(results)} runs pass the version-2 rule; '
+              f'{len(invalid)} invalid under guards R1-R5 (they do not count)')
     return 0 if all(r['passed'] for r in results) else 1
 
 

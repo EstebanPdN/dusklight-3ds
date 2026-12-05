@@ -11,6 +11,7 @@
 #include "os_thread.hpp"
 #include "perf_features.hpp"
 #include "release.hpp"
+#include "build_identity.hpp"
 #include "dev_console.hpp"
 #include <3ds.h>
 #include <malloc.h>
@@ -223,7 +224,7 @@ Choice choose(){
     if(auto* file=std::fopen(switchPath,"rb")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
     if(auto* file=std::fopen(learnedPath,"rb")){(void)std::fread(learned,1,sizeof(learned)-1,file);std::fclose(file);}
     char label[40]{};unsigned strikes=0;
-    const bool thisBuild=std::sscanf(learned,"strikes=%u build=%39[^;\n]",&strikes,label)==2&&!std::strcmp(label,DUSKLIGHT_RELEASE);
+    const bool thisBuild=std::sscanf(learned,"strikes=%u build=%39[^;\n]",&strikes,label)==2&&!std::strcmp(label,dusk::native::build_identity::buildCode());
     if(!thisBuild){if(learned[0])std::remove(learnedPath);learned[0]=0;strikes=0;}
     // A start that had the front thread and ended on a fatal error, a CPU
     // exception or a GPU stop counts against it (its session record carries
@@ -235,7 +236,7 @@ Choice choose(){
         if(how){
             ++strikes;
             std::snprintf(learned,sizeof(learned),"strikes=%u build=%s; the start before had the second painter running and ended on %s "
-                "(see gpu-hangs.txt and log-1.txt); %u such starts turn it off\n",strikes,DUSKLIGHT_RELEASE,how,strikesOff);
+                "(see gpu-hangs.txt and log-1.txt); %u such starts turn it off\n",strikes,dusk::native::build_identity::buildCode(),how,strikesOff);
             if(auto* file=std::fopen(learnedPath,"wb")){std::fputs(learned,file);std::fclose(file);}
         }
     }

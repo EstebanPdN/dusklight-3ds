@@ -36,6 +36,7 @@
 #include "gpu_canary.hpp"
 #include "freeze_guard.hpp"
 #include "release.hpp"
+#include "build_identity.hpp"
 #include "gx_stream.hpp"
 #include "gx_material.hpp"
 #include "gx_transform_commands.hpp"
@@ -221,9 +222,9 @@ WorkerChoice chooseGxWorker(){
     char text[8]{},learned[200]{};
     if(auto* file=std::fopen(switchPath,"rb")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
     if(auto* file=std::fopen(learnedPath,"rb")){(void)std::fread(learned,1,sizeof(learned)-1,file);std::fclose(file);}
-    // Learned by this build only: "strikes=N build=<release>; ...".
+    // Learned by this build only: "strikes=N build=<build code>; ..." (build_identity.hpp).
     char label[40]{};unsigned strikes=0;
-    const bool thisBuild=std::sscanf(learned,"strikes=%u build=%39[^;\n]",&strikes,label)==2&&!std::strcmp(label,DUSKLIGHT_RELEASE);
+    const bool thisBuild=std::sscanf(learned,"strikes=%u build=%39[^;\n]",&strikes,label)==2&&!std::strcmp(label,dusk::native::build_identity::buildCode());
     if(!thisBuild){if(learned[0])std::remove(learnedPath);learned[0]=0;strikes=0;}
     if(strikes<workerStrikesOff&&gpuCanaryPreviousSessionWord("core2")){
         const auto end=gpuCanaryPreviousEnd();
@@ -231,10 +232,11 @@ WorkerChoice chooseGxWorker(){
         if(how){
             ++strikes;
             std::snprintf(learned,sizeof(learned),"strikes=%u build=%s; the start before had the second-core worker drawing and ended on %s (see gpu-hangs.txt and log-1.txt); %u such starts turn it off\n",
-                strikes,DUSKLIGHT_RELEASE,how,workerStrikesOff);
+                strikes,dusk::native::build_identity::buildCode(),how,workerStrikesOff);
             if(auto* file=std::fopen(learnedPath,"wb")){std::fputs(learned,file);std::fclose(file);}
         }
     }
+    devConsoleWorkerStrikes(strikes);
     const bool learnedOff=strikes>=workerStrikesOff&&!forgeTestRun();
     if(strikes>=workerStrikesOff&&forgeTestRun())
         OSReport("Native GX worker: learned off on this SD (%u strikes) but not applied in a forge.test run: the run measures the build as built\n",strikes);
@@ -1985,6 +1987,9 @@ int runOriginalGame(){
     // real-speed-off.txt restores one tick per picture (Alpha 0, slow motion);
     // draw-every-tick.txt also enters the draw lists on the extra ticks.
     const bool realSpeed=!options.present("real-speed-off.txt");
+    devConsoleRealSpeed(realSpeed);
+    OSReport("Native build: code %s, release %s (build_identity.hpp; package.py writes the same code beside the CIA)\n",
+        dusk::native::build_identity::buildCode(),DUSKLIGHT_RELEASE);
     const bool traceDuel=options.present("duel-trace.txt");
     const bool drawEveryTick=options.present("draw-every-tick.txt");
     duskNativeCameraLog=options.present("camera-log.txt");

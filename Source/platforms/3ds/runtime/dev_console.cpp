@@ -4,6 +4,7 @@
 #include "story_chapter_pad.hpp"
 #include "core_probe.hpp"
 #include "release.hpp"
+#include "build_identity.hpp"
 #include "tour_card.hpp"
 #include "frame_telemetry.hpp"
 #include "gpu_sync.hpp"
@@ -135,6 +136,7 @@ constexpr std::uint32_t apartPhases=(1u<<plainPhase)|(1u<<menuPhase)|(1u<<oneCor
 bool menuPhaseOn=true;
 // This start draws on the second core (game_startup.cpp tells; devConsoleSecondCoreState).
 bool secondCoreOn=true;char secondCoreWhy[24]{};
+unsigned workerStrikes=0;int realSpeedMode=-1;
 // The probe of the other cores at the end of a test that ran every zone
 // (core_probe.hpp); tour-options.txt probe=0 leaves it out.
 bool coreProbeOn=true;
@@ -671,6 +673,8 @@ bool createTour(){
             int(menuPhaseOn),int(coreProbeOn));
         // Of this start; every measurement says it again (a restart can change it).
         std::fprintf(out,"second_core=%s%s%s\n",secondCoreOn?"on":"off",secondCoreOn?"":": ",secondCoreOn?"":secondCoreWhy);
+        std::fprintf(out,"worker_strikes=%u\nreal_speed=%s\nbuild_code=%s\nrelease=%s\n",workerStrikes,
+            realSpeedMode<0?"unknown":realSpeedMode?"on":"off",dusk::native::build_identity::buildCode(),DUSKLIGHT_RELEASE);
         if(tour.limit==1 && tour.idleDump)std::fputs("room_dump_phase=idle\n",out);
         if(cadenceSurvey())std::fprintf(out,"room_scale_factor=0.40\nsurvey=cadence\nautomatic_forensic_dump_cap=0\nroom_owner_profile=%s phase\n",phases[roomOwnerPhase()].name);
         else if(tour.mode==modeEverything)std::fputs("room_scale_factor=0.40\nautomatic_forensic_dump_cap=24\ndistributed_dump_cap=16\nslow_room_dump_cap=8\nslow_room_trigger=12+ capture-free pictures in still or ordinary room play, median >=100 ms or mean GPU busy >=80 ms\n",out);
@@ -2668,6 +2672,8 @@ void initializeDevConsole(const DevGameHooks& game){
         }
     }
 }
+void devConsoleWorkerStrikes(unsigned strikes){workerStrikes=strikes;}
+void devConsoleRealSpeed(bool on){realSpeedMode=on;}
 void devConsoleSecondCoreState(bool on,const char* why){
     secondCoreOn=on;std::snprintf(secondCoreWhy,sizeof(secondCoreWhy),"%s",why?why:"");
 }
