@@ -78,6 +78,13 @@ inline std::uint32_t earliest(const Plan& plan, unsigned& cause) {
     return best;
 }
 inline bool expired(std::uint32_t due, std::uint32_t nowMs) { return due && nowMs + 1 >= due; }
+// True when the mark (milliseconds + 1, 0 = none) is more than `limitMs` older than `nowMs`.
+// Another core may write a mark newer than the reader's clock (the writer read its time later):
+// that mark is fresh, never 4 billion ms old. The plain `now - (mark - 1) > limit` wrapped there
+// and the core-1 sentinel reset the console within seconds of a healthy picture (L2, 2026-12-05).
+inline bool staleFor(std::uint32_t mark, std::uint32_t nowMs, std::uint32_t limitMs) {
+    return mark && nowMs + 1 >= mark && nowMs + 1 - mark > limitMs;
+}
 // Milliseconds left until `due` (0 when it passed).
 inline std::uint32_t remaining(std::uint32_t due, std::uint32_t nowMs) { return expired(due, nowMs) ? 0 : due - 1 - nowMs; }
 // "<run> fail <text>\n" into out (terminated); returns its length.

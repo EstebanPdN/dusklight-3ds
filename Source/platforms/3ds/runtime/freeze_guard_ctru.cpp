@@ -272,11 +272,13 @@ constexpr unsigned sentinelSeconds=90,sentinelLeaveSeconds=40;
 void lastResortSentinelMain(void*){
     for(;;){
         svcSleepThread(1000000000LL);
-        const u32 now=lastResortNowMs();
+        // Marks first, then the clock; staleFor also treats a mark newer than the clock as fresh
+        // (the guard on core 3 writes healthyMs with its own later time).
         const u32 healthy=__atomic_load_n(&healthyMs,__ATOMIC_ACQUIRE);
         const u32 leaving=__atomic_load_n(&lr->leavingMs,__ATOMIC_ACQUIRE);
-        const bool stalled=healthy&&now-(healthy-1u)>sentinelSeconds*1000u;
-        const bool stuckLeaving=leaving&&now-(leaving-1u)>sentinelLeaveSeconds*1000u;
+        const u32 now=lastResortNowMs();
+        const bool stalled=last_resort::staleFor(healthy,now,sentinelSeconds*1000u);
+        const bool stuckLeaving=last_resort::staleFor(leaving,now,sentinelLeaveSeconds*1000u);
         if(stalled||stuckLeaving)lastResortMcuReset();
     }
 }
