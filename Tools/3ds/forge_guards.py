@@ -109,7 +109,9 @@ def check_run(run, registry):
     """Guard failures of one run as a dict: facts, entry, failures (list of 'Rn: text')."""
     facts = run_facts(run.path)
     failures = []
-    sha = (run.receipt or {}).get('cia_sha256')
+    # forge.test repackages the CIA for its test slot: receipt.json's source_sha256 is the built file's
+    receipt = run.receipt or {}
+    sha = receipt.get('source_sha256') or receipt.get('cia_sha256')
     entry = registry.get(sha) if sha else None
     # R1
     if facts['second_core'] != 'on':

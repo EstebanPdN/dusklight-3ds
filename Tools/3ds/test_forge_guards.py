@@ -25,7 +25,7 @@ def make_run(root, name, tour=GOOD_TOUR, log=GOOD_LOG, status='ok', pictures=200
     d.mkdir()
     (d / 'tour.txt').write_text(tour)
     (d / 'log.txt').write_text(log)
-    (d / 'receipt.json').write_text(json.dumps({'cia_sha256': sha, 'state': 'passed'}))
+    (d / 'receipt.json').write_text(json.dumps({'cia_sha256': 'f' * 64, 'source_sha256': sha, 'state': 'passed'}))
     (d / 'play-frames.csv').write_text('frame,scenario\n' + ''.join(f'{i},90\n' for i in range(pictures)))
     (d / 'summary.csv').write_text(f'zone,stage,room,status\n90,F_SP103,0,{status}\n')
     return fc.Run(d)
