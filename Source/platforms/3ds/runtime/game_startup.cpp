@@ -1871,6 +1871,17 @@ int runOriginalGame(){
         unsigned value=0;if(std::fscanf(file,"%u",&value)==1&&value<=4096)firstPart=value;
         std::fclose(file);
     }
+    // Step 0.5 of PICA_PROTOCOL.md (gx_pica.hpp runPicaProbe): pica-probe.txt
+    // holds the native draws a picture (32 when it holds no number) and
+    // optionally "mt" for the multi-texture program. Absent: off.
+    if(auto* file=options.open("pica-probe.txt")){
+        unsigned value=32;char program[4]{};
+        const int read=std::fscanf(file,"%u %3s",&value,program);std::fclose(file);
+        if(read<1||value<1||value>1024)value=32;
+        setPicaProbe(value,read==2&&!std::strcmp(program,"mt"));
+        OSReport("Native PICA probe: %u native draws a picture on the %s program (SD switch pica-probe.txt)\n",
+            value,read==2&&!std::strcmp(program,"mt")?"multi-texture":"single-texture rigid");
+    }
     platformSetGpuChunkDraws(gpuChunksOff?0:chunkDraws);
     platformSetGpuFirstPart(firstPart);
     if(!gpuChunksOff)OSReport("Native GPU submission part: %u draws%s; first part of a picture %u draws%s\n",chunkDraws,chunkDraws!=64?" (SD switch)":"",
@@ -2446,6 +2457,9 @@ int runOriginalGame(){
             front::endRun(front::EndCause::picture);front::front().rest();
             const auto beforeJoinShapes=traceRoomJoin?queueCounters.drawnByGame:0;
             gxworker::sync(gxworker::SyncCause::frameEnd);
+            // The picture's scene is all submitted and the GPU is this
+            // thread's again: the step 0.5 probe draws here (off: one test).
+            if(picaProbeDraws)[[unlikely]]runPicaProbe();
             const auto takenJoinShapes=traceRoomJoin?queueCounters.drawnByGame-beforeJoinShapes:0;
             const auto joinTicks=(traceRoomJoin||measureDisappearCost)?gxProfileTick()-(executionStart+executionTicks):0;
             if(measureDisappearCost)itemRenderJoinTicks=joinTicks;

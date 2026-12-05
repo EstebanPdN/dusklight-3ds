@@ -106,6 +106,18 @@ bool takePicaBlockCapture(PicaBlockCapture& out);
 // marks Citro3D's record of the state changed. False: nothing was sent.
 bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture,const gx::RigidVertexPlan& palette,
                      const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster);
+// Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch
+// pica-probe.txt = draws a picture, default 32; "N mt" uses the multi-texture
+// program). Once a picture, on the game thread with the GPU owned, a prepared
+// skinned mesh (300 vertices, 1002 indices, 20 bones, 4 lights) is drawn N
+// times straight to the PICA through the replay's own steps: program bind,
+// uploadRigidUniforms, applyCommandState, drawResidentRigid. Alpha test and
+// depth test NEVER with every write mask off: the PICA runs the vertices and
+// rasterizes, no pixel is written. Logs "Native PICA probe" once a second.
+// Zero: off (nothing allocated, the call site tests the count).
+inline unsigned picaProbeDraws{};
+void setPicaProbe(unsigned draws,bool multiTexture);
+void runPicaProbe();
 // Original J2D code, compiled in a separate TU without libctru typedefs.
 void drawJ2dPrimitiveProbe();
 struct ColorCopyPlan;

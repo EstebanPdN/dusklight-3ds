@@ -2622,6 +2622,230 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
 }
 }
 
+// Step 0.5 of PICA_PROTOCOL.md (gx_pica.hpp runPicaProbe). The draw goes
+// through the steps submitNativeRigid takes for a resident record, without
+// its cull, level and caster work: palette rows written into the plan,
+// platformPrepareGpuDraw, program bind, uploadRigidUniforms (the row filter
+// against Citro3D's mirror), applyCommandState, drawResidentRigid (the
+// guarded C3D_DrawElements, where Citro3D sends the dirty rows and state).
+namespace {
+constexpr unsigned probeRings=15,probeSegments=20,probeVertices=probeRings*probeSegments; // 300
+constexpr unsigned probeIndices=1002,probeBones=20,probeLights=4;
+static_assert(probeIndices%6==0&&probeIndices/6<=(probeRings-1)*probeSegments);
+static_assert(skin::row(probeBones-1)+3<=89&&skin::paletteRow==19+4*probeLights);
+struct PicaProbe {
+    gx::RigidVertexPlan plan;
+    std::array<std::array<std::array<float,4>,3*probeBones>,2> poses; // two poses, alternated draw by draw
+    gx::RasterPlan raster;
+    std::array<gx::PicaMaterialPlan,2> material; // alternated: every draw applies its state
+    std::array<std::array<float,4>,2> ambient,materialColor;
+    gx::CompactRigidVertex* vertices;std::uint16_t* indices;
+    std::uint64_t reportTick,tickCost;
+    std::uint32_t serial;
+    // Since the last report (once a second).
+    struct Stats {
+        std::array<std::uint32_t,1024> histogram; // total microseconds per draw, last bin = 1023 and more
+        std::uint64_t ticks,maxTicks,prepTicks,uploadTicks,stateTicks,drawTicks,rows,words;
+        std::uint32_t draws,wordSamples,pictures,skipped,failed;
+        const char* skip;
+    } s;
+};
+PicaProbe* picaProbe{};
+bool picaProbeMt{},picaProbeBroken{};
+}
+extern "C" OSThread* OSGetCurrentThread();
+namespace gx {bool finishCompactRigidUniforms(RigidVertexPlan&,const std::array<float,2>&);}
+void setPicaProbe(unsigned draws,bool multiTexture){picaProbeDraws=draws;picaProbeMt=multiTexture;}
+namespace {
+// The prepared mesh and its rows, built once at the first picture.
+// The port's own heap (std::malloc), never a game (JKR) heap: global new
+// takes the game's current heap.
+static_assert(std::is_trivially_destructible_v<PicaProbe>);
+PicaProbe* buildPicaProbe(){
+    void* memory=std::malloc(sizeof(PicaProbe));
+    if(!memory)return nullptr;
+    auto* p=new(memory) PicaProbe{};
+    p->vertices=static_cast<gx::CompactRigidVertex*>(linearAlloc(probeVertices*sizeof(gx::CompactRigidVertex)));
+    p->indices=static_cast<std::uint16_t*>(linearAlloc(probeIndices*sizeof(std::uint16_t)));
+    if(!p->vertices||!p->indices){
+        if(p->vertices)linearFree(p->vertices);
+        if(p->indices)linearFree(p->indices);
+        std::free(p);return nullptr;
+    }
+    // A tube 50 units wide and 120 tall (Link's body is about 140), bones in
+    // patches of 15 vertices, every vertex one matrix (3 rows, compact palette).
+    for(unsigned r=0;r<probeRings;++r)for(unsigned s=0;s<probeSegments;++s){
+        const unsigned n=r*probeSegments+s,bone=n*probeBones/probeVertices;
+        const float a=6.2831853f*float(s)/probeSegments,c=std::cos(a),sn=std::sin(a);
+        auto& v=p->vertices[n];
+        v={};v.position={25.f*c,-60.f+120.f*float(r)/(probeRings-1),25.f*sn};
+        v.normal={std::int16_t(16383.f*c),0,std::int16_t(16383.f*sn)};
+        v.texcoord={std::int16_t(s*64),std::int16_t(r*64)};
+        v.matrix={std::int8_t(skin::row(bone)),std::int8_t(skin::row(bone))};
+        v.color={255,255,255,255};
+    }
+    for(unsigned q=0,at=0;at<probeIndices;++q){
+        const unsigned r=q/probeSegments,s=q%probeSegments,s1=(s+1)%probeSegments;
+        const auto i0=std::uint16_t(r*probeSegments+s),i1=std::uint16_t(r*probeSegments+s1);
+        const auto i2=std::uint16_t(i0+probeSegments),i3=std::uint16_t(i1+probeSegments);
+        for(const auto i:{i0,i2,i1,i1,i2,i3})p->indices[at++]=i;
+    }
+    if(R_FAILED(GSPGPU_FlushDataCache(p->vertices,probeVertices*sizeof(gx::CompactRigidVertex)))||
+       R_FAILED(GSPGPU_FlushDataCache(p->indices,probeIndices*sizeof(std::uint16_t)))){
+        linearFree(p->vertices);linearFree(p->indices);std::free(p);return nullptr;
+    }
+    // Two poses: each bone turned a little about z and moved, so that every
+    // palette row differs from the draw before (all 60 are sent each draw).
+    for(unsigned pose=0;pose<2;++pose)for(unsigned k=0;k<probeBones;++k){
+        const float t=(pose?0.02f:-0.02f)*float(k%5),c=std::cos(t),sn=std::sin(t);
+        auto* m=&p->poses[pose][3*k];
+        m[0]={c,-sn,0,pose*0.5f};m[1]={sn,c,0,0.25f*float(k)*float(pose)};m[2]={0,0,1,0};
+    }
+    auto& rigid=p->plan;
+    rigid.matrixOffsets.fill(-1);rigid.normalOffsets.fill(-1);
+    rigid.multiTexture=picaProbeMt;rigid.multiRowUnits=0; // no texture unit rows: palette up to row 92
+    rigid.lights=probeLights;rigid.indexedMatrices=true;
+    rigid.compactPalette=true;rigid.matrices=probeBones;rigid.skinEntries=probeBones;rigid.skinPaletteBase=skin::paletteRow;
+    rigid.paletteEnd=skin::rowsReached(probeBones);
+    rigid.decodedNormalScale=1.f/16384.f;rigid.decodedTex0Scale=1.f/256.f;
+    rigid.color.lit=1;rigid.color.material={1,1,1,1};rigid.color.ambient={0.2f,0.2f,0.2f,1};
+    auto& u=rigid.uniforms;
+    // Clip = (x/125, y/125, -w/2, 1): on screen, inside the reversed depth range.
+    u[6]={0.008f,0,0,0};u[7]={0,0.008f,0,0};u[8]={0,0,0,-0.5f};u[9]={0,0,0,1};
+    u[10]=rigid.color.ambient;
+    for(unsigned i=0;i<probeLights;++i){
+        const unsigned n=19+4*i;
+        u[n]={150.f*float(i)-225.f,200.f,300.f,1};u[n+1]={0.3f,0.3f,0.3f,1};u[n+2]={0,0,1,0};u[n+3]={1,0,0,0};
+    }
+    for(unsigned k=0;k<probeBones;++k)std::copy_n(&p->poses[0][3*k],3,&u[skin::row(k)]);
+    if(!gx::finishCompactRigidUniforms(rigid,{1.f,1.f})||rigid.uniformCount()!=skin::rowsReached(probeBones)){
+        linearFree(p->vertices);linearFree(p->indices);std::free(p);return nullptr;
+    }
+    p->ambient={std::array<float,4>{0.2f,0.2f,0.2f,1},{0.25f,0.2f,0.2f,1}};
+    p->materialColor={std::array<float,4>{0.9f,0.8f,0.7f,1},{0.7f,0.8f,0.9f,1}};
+    // Off-screen: alpha test NEVER kills every fragment after the combiners;
+    // depth test NEVER and no colour, alpha or depth write keep any pixel out
+    // even without it. No stencil, no blend, no fog (applyCommandRaster).
+    auto& r=p->raster;
+    r.scissor=gx::picaScissor({0,0,gx::currentTargetExtent.logicalWidth,gx::currentTargetExtent.logicalHeight});
+    r.depth={true,0,false};r.alpha={0,0};r.alphaSecond={7,0};r.cull=0;r.writeRgb=false;r.writeAlpha=false;
+    for(unsigned m=0;m<2;++m){
+        auto& mat=p->material[m];
+        mat.stageCount=std::uint8_t(1+m);
+        mat.stages[0].rgb={gx::MaterialFunction::replace,{{{gx::MaterialSource::primary,gx::MaterialOperand::color}}}};
+        mat.stages[0].alpha={gx::MaterialFunction::replace,{{{gx::MaterialSource::primary,gx::MaterialOperand::alpha}}}};
+        mat.stages[0].constant={10,20,30,255};
+        if(m){
+            mat.stages[1].rgb={gx::MaterialFunction::modulate,{{{gx::MaterialSource::previous,gx::MaterialOperand::color},{gx::MaterialSource::constant,gx::MaterialOperand::color}}}};
+            mat.stages[1].alpha={gx::MaterialFunction::replace,{{{gx::MaterialSource::previous,gx::MaterialOperand::alpha}}}};
+            mat.stages[1].constant={200,100,50,255};
+        }
+    }
+    // Cost of one svcGetSystemTick, to read the parts (four inside each timed draw).
+    const std::uint64_t first=svcGetSystemTick();
+    std::uint64_t last=first;
+    for(unsigned n=0;n<16;++n)last=svcGetSystemTick();
+    p->tickCost=(last-first)/16;
+    p->reportTick=last;
+    return p;
+}
+void reportPicaProbe(PicaProbe& probe,std::uint64_t now){
+    if(now-probe.reportTick<SYSCLOCK_ARM11)return;
+    auto& p=probe.s;
+    const double us=1e6/double(SYSCLOCK_ARM11),n=p.draws?double(p.draws):1.0;
+    unsigned p95=0;
+    if(p.draws){
+        const std::uint64_t want=(std::uint64_t(p.draws)*95+99)/100;
+        std::uint64_t seen=0;
+        while(p95+1<p.histogram.size()&&(seen+=p.histogram[p95])<want)++p95;
+    }
+    const char* program=picaProbeMt?"multi-texture":"rigid";
+    OSReport("Native PICA probe: program=%s draws=%lu pictures=%lu skipped=%lu us/draw mean=%.1f p95=%u max=%.0f parts prep=%.1f upload=%.1f state=%.1f draw=%.1f\n",
+        program,static_cast<unsigned long>(p.draws),static_cast<unsigned long>(p.pictures),static_cast<unsigned long>(p.skipped),
+        double(p.ticks)*us/n,p95,double(p.maxTicks)*us,double(p.prepTicks)*us/n,double(p.uploadTicks)*us/n,double(p.stateTicks)*us/n,double(p.drawTicks)*us/n);
+    const std::uint64_t elapsed=now-probe.reportTick;
+    OSReport("Native PICA probe uniforms: rows/draw=%.1f bytes/draw=%.0f bytes/s=%llu; command words/draw=%.0f; tick=%.2f us (4 in each draw)%s%s\n",
+        double(p.rows)/n,16.0*double(p.rows)/n,static_cast<unsigned long long>(16*p.rows*SYSCLOCK_ARM11/elapsed),
+        p.wordSamples?double(p.words)/p.wordSamples:0.0,double(probe.tickCost)*us,p.failed?"; draw refused: ":"",p.failed?gxPicaFailure():"");
+    if(p.skip)OSReport("Native PICA probe: pictures skipped or cut short: %s\n",p.skip);
+    p={};probe.reportTick=now;
+}
+}
+void runPicaProbe(){
+    if(!picaProbeDraws||picaProbeBroken)return;
+    if(!picaProbe){
+        if(!ready||!(picaProbeMt?rigidMtProgramCreated:rigidProgramCreated))return;
+        // A stop of the single-texture program learned by the GPU guard: the
+        // next start must not draw it again (it would stop again).
+        if(!picaProbeMt&&gpuCanaryRigidSingleRefused()){
+            picaProbeBroken=true;
+            OSReport("Native PICA probe: off, the GPU guard learned a stop of the single-texture rigid program on this console\n");
+            return;
+        }
+        // With the canaries off (the default) a stop in a probe draw is
+        // recorded unattributed and teaches the guard nothing: a start after
+        // any GPU stop runs without the probe, so a stop never repeats.
+        if(gpuCanaryPreviousStartStoppedGpu()){
+            picaProbeBroken=true;
+            OSReport("Native PICA probe: off for this start: the start before ended on a GPU stop (gpu-hangs.txt); the next start draws it again\n");
+            return;
+        }
+        picaProbe=buildPicaProbe();
+        if(!picaProbe){picaProbeBroken=true;OSReport("Native PICA probe: off, no memory for the mesh\n");return;}
+        OSReport("Native PICA probe: on, %u draws a picture, program %s, %u vertices %u indices %u bones %u lights, %u uniform rows\n",
+            picaProbeDraws,picaProbeMt?"gx_rigid_mt.v.pica":"gx_rigid.v.pica",probeVertices,probeIndices,probeBones,probeLights,
+            picaProbe->plan.uniformCount());
+    }
+    auto& probe=*picaProbe;auto& p=probe.s;
+    ++p.pictures;
+    // The caller holds the GPU (after the picture's sync); a loan to the
+    // worker would end here (platformGpuOwner syncs on the game thread).
+    if(!ready||!alphaIntervalCopySafe()||!gx::currentTargetExtent.valid()||platformGpuOwner()!=OSGetCurrentThread()){
+        ++p.skipped;p.skip=!ready?"renderer not ready":"alpha interval, target or GPU owner";
+        reportPicaProbe(probe,svcGetSystemTick());return;
+    }
+    auto& plan=probe.plan;
+    const auto chosen=rigidProgramFor(plan,false,true);
+    const bool mt=plan.multiTexture;
+    const int uniforms=mt?rigidMtUniforms:rigidUniforms,loop=mt?rigidMtLoop:rigidLoop;
+    const unsigned count=plan.uniformCount();
+    const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes);
+    const unsigned savedFade=drawFade;drawFade=255;
+    auto& u=plan.uniforms;
+    for(unsigned d=0;d<picaProbeDraws;++d){
+        const std::uint64_t t0=svcGetSystemTick();
+        // The bones of this draw, its material colour and ambient.
+        const auto& pose=probe.poses[(probe.serial+d)&1];
+        for(unsigned k=0;k<probeBones;++k)std::memcpy(&u[skin::row(k)],&pose[3*k],3*sizeof(u[0]));
+        const unsigned m=d&1;
+        u[10]=probe.ambient[m];u[93]=probe.materialColor[m];
+        ++gxPicaStateSerial; // never a continuation of the draw before
+        if(!platformPrepareGpuDraw()){++p.failed;break;}
+        u32* buffer{};u32 size{},start{};GPUCMD_GetBuffer(&buffer,&size,&start);
+        const std::uint64_t t1=svcGetSystemTick();
+        const bool fresh=uniformOwner!=chosen.layout;
+        const auto rowsBefore=uniformRowsWritten;
+        bindProgram(chosen.program);uniformOwner=chosen.layout;
+        uploadRigidUniforms(plan,uniforms,loop,count,mt,fresh);
+        p.rows+=uniformRowsWritten-rowsBefore;
+        const std::uint64_t t2=svcGetSystemTick();
+        applyCommandState(probe.raster,probe.material[m]);
+        const std::uint64_t t3=svcGetSystemTick();
+        if(!drawResidentRigid(probe.vertices,probe.indices,probeIndices,mt,retained)){++p.failed;break;}
+        const std::uint64_t t4=svcGetSystemTick();
+        u32* after{};u32 afterSize{},end{};GPUCMD_GetBuffer(&after,&afterSize,&end);
+        if(after==buffer&&end>=start){p.words+=end-start;++p.wordSamples;}
+        const std::uint64_t total=t4-t0;
+        p.ticks+=total;p.maxTicks=std::max(p.maxTicks,total);
+        p.prepTicks+=t1-t0;p.uploadTicks+=t2-t1;p.stateTicks+=t3-t2;p.drawTicks+=t4-t3;
+        ++p.histogram[std::min<std::uint64_t>(total*1000000/SYSCLOCK_ARM11,p.histogram.size()-1)];
+        ++p.draws;
+    }
+    drawFade=savedFade;++probe.serial;
+    if(p.failed)p.skip="a draw was refused (reason on the uniforms line)";
+    reportPicaProbe(probe,svcGetSystemTick());
+}
+
 int gxBoundProgramKind(){
     for(unsigned n=1;n<variantPrograms.size();++n)if(boundProgram==&variantPrograms[n])return 4;
     return boundProgram==&program?0:boundProgram==&rigidProgram?1:boundProgram==&rigidMtProgram?2:boundProgram==&casterProgram?3:-1;
