@@ -12,6 +12,10 @@ void freezeGuardStage(FreezeLoopStage stage);
 // a forge.test run it arms the last resort: if the process has not ended
 // 50 s later, it goes back to the receiver with kernel calls only (P65).
 void freezeGuardExitBegin();
+// forge.test runs only: appends "<ms since guard start> <step>" to /3ds/forge.test/out/exit-steps.txt
+// through the FS service (flushed, no C library), so the last exit step reached survives a frozen
+// console and a power cycle (L2, the 211 and 251 exit freezes). About 27 ms per call on the SD.
+void freezeGuardExitStep(const char* step);
 // A shutdown that cannot finish (containShutdownFailure): in a forge.test
 // run the last resort leaves for the receiver now; returns (after at most
 // 15 s) only when there is no last resort, so the caller ends as before.

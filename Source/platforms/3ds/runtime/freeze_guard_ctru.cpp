@@ -19,6 +19,7 @@
 // begins and at the job's time limit; it leaves for the receiver with kernel
 // and service IPC calls only.
 #include "freeze_guard.hpp"
+#include "durable_file.hpp"
 #include "bootstrap.hpp"
 #include "gx_profile.hpp"
 #include "last_resort.hpp"
@@ -760,7 +761,17 @@ void freezeGuardExitBegin(){
     last_resort::put(text,n,sizeof(text)," s");
     armLastResort(last_resort::causeExit,exitSeconds,text);
     loopStage=unsigned(FreezeLoopStage::exiting);
+    freezeGuardExitStep("exit begin (last resort armed)");
     freezeGuardStallPoint(FreezeStallSite::exit);
+}
+void freezeGuardExitStep(const char* step){
+    if(!lr)return;
+    char line[160];
+    std::size_t n=last_resort::putUnsigned(line,0,sizeof(line),lastResortNowMs());
+    n=last_resort::put(line,n,sizeof(line)," ");
+    n=last_resort::put(line,n,sizeof(line),step);
+    last_resort::put(line,n,sizeof(line),"\n");
+    durableAppendText("/3ds/forge.test/out/exit-steps.txt",line);
 }
 // The Mac's close order (forge.test heartbeat): ft_abort gets closeRebootSeconds to return to
 // the receiver; after that the last resort writes the record and reboots.

@@ -578,14 +578,17 @@ int main() {
     copyprobe::initialize(); // One fixed private SD opt-in; no render-loop I/O.
 #ifdef DUSK_GAME_STARTUP
     const int gameResult=runOriginalGame();
+    dusk::native::freezeGuardExitStep("freeze guard stop");
     dusk::native::freezeGuardStop();
     // runOriginalGame has joined audio and every managed game worker. Targets
     // and GPU/service workers must also be stopped before libc unmaps heaps.
+    dusk::native::freezeGuardExitStep("SD writer stop");
     stopNativeSdWriter();
     const auto remaining=threadStats();
     if(remaining.workers||remaining.stackBytes||remaining.waitingQueues||sdWriter||!alphaIntervalCopySafe()){
         containShutdownFailure("retained workers or unsafe framebuffer");
     }
+    dusk::native::freezeGuardExitStep("graphics stop (C3D_Fini)");
     logText("Native shutdown phase=graphics stop\n");
     releaseCopyImages();
     C3D_Fini();
@@ -595,9 +598,11 @@ int main() {
     releaseFramebufferReadback(); releaseFramebufferRecords();
     destroyPreview(); destroyGxPica(); destroyJ2dPictureProbe(); destroyCommandProbe();
     copyprobe::writeReport(true); // After all copy/cache destruction; outside game timing.
+    dusk::native::freezeGuardExitStep("gfxExit");
     gfxExit(); graphicsReady=false;
     // No heartbeat writer, GPU work or graphics owner can still race the final record.
     gpuCanarySessionEnd();
+    dusk::native::freezeGuardExitStep("shutdown complete, back to the port");
     logText("Native shutdown complete: workers=0 stackBytes=0 waitingQueues=0 graphics=stopped\n");
     return gameResult;
 #endif

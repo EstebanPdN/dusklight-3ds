@@ -2980,6 +2980,7 @@ int runOriginalGame(){
     const auto samplerJoin=stopBenchmarkInputSampler();
     // Stop input at the last picture. Even if its join fails, join the audio
     // mixer before a kernel process exit can meet a live worker on core 3.
+    freezeGuardExitStep("audio stop");
     OSReport("Native shutdown phase=audio stop\n");
     dusk::audio::Shutdown();
     if(samplerJoin!=0)containShutdownFailure("benchmark input sampler wait result=%08lx",static_cast<unsigned long>(samplerJoin));
@@ -2989,13 +2990,16 @@ int runOriginalGame(){
     incompleteInputPicture.room=dComIfGp_roomControl_getStayNo();
     incompleteInputPicture.ticks=0;
     drainBenchmarkInput(incompleteInputPicture,false);
+    freezeGuardExitStep("GX front and worker stop");
     reportGxFront(true);stopGxFront();reportGxWorker(true);stopGxWorker();
     entry::finishEntryOnShutdown();
+    freezeGuardExitStep("GPU completion");
     OSReport("Native shutdown phase=GPU completion\n");
     if(platformCompleteGpu(500000000)!=GpuCompletion::complete)fatal("Original game shutdown GPU timeout");
     finishGpuListCaptures();
     finishTourVisualPicture(true);
     finishBenchmarkPicture(true);
+    freezeGuardExitStep("dev console shutdown");
     shutdownDevConsole();
     // Console telemetry: per-stage summary plus the most recent frames.
     OSReport("Native frame telemetry: %s\n",writeFrameTelemetry(true)?"written to sdmc:/3ds/DuskLight":"not written");
@@ -3005,6 +3009,7 @@ int runOriginalGame(){
     // the same time as the others (the DVD thread on core 2, the JKR, memory
     // card and JAS threads on core 0): runtime/eh_globals.cpp keeps each
     // one's exception state its own (Alpha 13/15: abort in unwind_phase2).
+    freezeGuardExitStep("worker barrier");
     OSReport("Native shutdown phase=worker barrier\n");
     const auto stopped=shutdownWorkers();
     OSReport("Native worker barrier: status=%s joined=%u workers=%u stackBytes=%lu waitingQueues=%u joining=%u\n",
@@ -3018,6 +3023,7 @@ int runOriginalGame(){
             workerShutdownStatusName(stopped.status),stopped.joined,stopped.remaining.workers,
             static_cast<unsigned long>(stopped.remaining.stackBytes),stopped.remaining.waitingQueues,stopped.joining);
     }
+    freezeGuardExitStep("APT unhook");
     OSReport("Native shutdown phase=APT unhook\n");
     reportPicturePace();
     restoreLoaderCore();
@@ -3027,6 +3033,7 @@ int runOriginalGame(){
     memory_peaks::log();
     // An audit run keeps its last word on the SD: story zones write no report.
     if(memory_peaks::everyPicture())if(auto* file=std::fopen("sdmc:/3ds/DuskLight/memory-peaks-report.txt","wb")){memory_peaks::write(file);std::fclose(file);}
+    freezeGuardExitStep("return to graphics owner");
     OSReport("Native shutdown phase=return to graphics owner\n");
     return 0;
 }
