@@ -187,10 +187,17 @@ public:
         return processor.registers();
     }
     // Retained 2D screens: see CommandProcessor::collectChanges. Idle stream only.
-    unsigned collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok)const{
+    unsigned collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok,
+                            const std::bitset<0x1058>* xfWritten=nullptr)const{
         ok=false;
         if(hooked)[[unlikely]]if(!const_cast<CommandStream*>(this)->settleNative("bank changes"))return 0;
-        return idle()?processor.collectChanges(before,out,ok):0;
+        return idle()?processor.collectChanges(before,out,ok,xfWritten):0;
+    }
+    // P42: CommandProcessor::trackXfWrites. Every write made before the call
+    // is in the bank first (a stop then misses none of the recording's).
+    std::bitset<0x1058>* trackXfWrites(std::bitset<0x1058>* written,bool clear=true){
+        if(hooked)[[unlikely]](void)settleNative("XF tracking");
+        return processor.trackXfWrites(written,clear);
     }
     bool applyChanges(std::span<const BankWord> words){
         if(hooked)[[unlikely]]if(!settleNative("bank changes"))return false;

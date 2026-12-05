@@ -513,10 +513,6 @@ f32 floatDummy() {
 }
 
 void daObjKAM_c::Z_BufferChk() {
-    if (!needsParticleDepth(field_0x9c0)) {
-        return;
-    }
-
     cXyz currentProj;
     cXyz currentOffset;
     currentOffset = current.pos;
@@ -539,7 +535,11 @@ void daObjKAM_c::Z_BufferChk() {
     if (currentProj.x > 0.0f && currentProj.x < Z_BUFFERCHK_X_MAX && currentProj.y > cameraHeight &&
         currentProj.y < Z_BUFFERCHK_Y_MAX - cameraHeight)
     {
-        dComIfGd_peekZ(currentProj.x, currentProj.y, &field_0x9bc);
+        dComIfGd_peekZ(currentProj.x, currentProj.y, particleDepthDst(field_0x9c0, &field_0x9bc));
+    }
+    // I-LOGIC-19: the skipped peek above kept its queue slot (d_insect.h particleDepthDst).
+    if (!needsParticleDepth(field_0x9c0)) {
+        return;
     }
     f32 near_ = dComIfGd_getView()->near_;
     f32 far_ = dComIfGd_getView()->far_;

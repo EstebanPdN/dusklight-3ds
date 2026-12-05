@@ -162,6 +162,7 @@ gx::FogVisibility fogVisibility;
 // when the screen is recorded inside a HUD tape recording.
 gx::GpuGeometryArena* screenOuter=&arena;
 std::size_t tapeFlushed{};
+std::size_t tapeLastUsed{}; // hudchange verify: what the last recording took
 bool tapeOverflow{};
 // Retained 2D screens: one buffer for every kept recording. screenArena is
 // attached to the bytes after the last recording for the time of one
@@ -174,6 +175,18 @@ gx::GpuGeometryArena screenArena;
 std::size_t screenBase{},screenAt{},screenFlushed{};
 bool screenOverflow{},screenAppending{};
 bool kernelFlush{};
+// A HUD tape or retained-screen recording whose closing flush GSP refused:
+// the recording is dropped, but its draws are already in this frame's
+// command list, so every later publication retries the range until it
+// succeeds (P16 counterexample: the watermark used to advance anyway and the
+// list ran with those bytes still in the CPU cache). [0] tape, [1] screen.
+struct UnpublishedRange {u8* at{};std::size_t bytes{};};
+std::array<UnpublishedRange,2> unpublished{};
+void keepUnpublished(UnpublishedRange& range,u8* at,std::size_t bytes){
+    if(!range.bytes){range={at,bytes};return;}
+    u8* const begin=std::min(range.at,at);u8* const end=std::max(range.at+range.bytes,at+bytes);
+    range={begin,std::size_t(end-begin)};
+}
 // Caster snapshots can outlive several reclaims of the frame arena. Each
 // page has a stable GPU address, even when another page has to be allocated.
 struct alignas(16) CasterGeometryPage {
@@ -224,6 +237,7 @@ inline std::uint8_t guardCode(const gx::GpuVertex& v){
 // One polygon corner: an original vertex (index) or a new one per half.
 struct ClipCorner {int original;gx::GpuVertex v[2];};
 std::vector<gx::GpuVertex> clipExtra[2];
+std::vector<gx::GpuVertex> clipSource; // the source copied aside (P52, below)
 std::vector<std::uint16_t> clipIndices;
 std::vector<std::uint8_t> clipCodes;
 // 0: nothing to clip (draw the batch as is). 1: `out` holds the clipped mesh
@@ -282,8 +296,17 @@ int clipForHardware(const gx::GpuGeometryBatch& batch,unsigned halves,gx::GpuGeo
     if(!active->commit(batch))return -1;
     if(clipIndices.empty())return 2;
     if(!reserveGxGeometry(total*halves,clipIndices.size()*indexCopies,out))return -1;
+    // A reservation that reclaimed the frame arena starts at its beginning and
+    // can overlap the committed source batch, which the copies below still
+    // read: then the source goes aside first. P52 counterexample: with pairs,
+    // the first half's new corners overwrote the second half's originals
+    // before they were copied. Without a reclaim the two never overlap.
+    std::span<const gx::GpuVertex> source=batch.vertices;
+    {const auto outBegin=reinterpret_cast<std::uintptr_t>(out.vertices.data()),outEnd=outBegin+out.vertices.size_bytes();
+     const auto sourceBegin=reinterpret_cast<std::uintptr_t>(batch.vertices.data()),sourceEnd=sourceBegin+batch.vertices.size_bytes();
+     if(outBegin<sourceEnd&&sourceBegin<outEnd){clipSource.assign(batch.vertices.begin(),batch.vertices.end());source=clipSource;}}
     for(unsigned h=0;h<halves;++h){
-        std::copy(batch.vertices.begin()+h*count,batch.vertices.begin()+(h+1)*count,out.vertices.begin()+h*total);
+        std::copy(source.begin()+h*count,source.begin()+(h+1)*count,out.vertices.begin()+h*total);
         std::copy(clipExtra[h].begin(),clipExtra[h].end(),out.vertices.begin()+h*total+count);
     }
     std::copy(clipIndices.begin(),clipIndices.end(),out.indices.begin());
@@ -312,7 +335,7 @@ void destroyGxGeometry(){
     if(tapeMemory)linearFree(tapeMemory);
     tapeMemory=nullptr;tapeArena={};active=&arena;
     if(screenMemory)linearFree(screenMemory);
-    screenMemory=nullptr;screenArena={};screenBase=0;
+    screenMemory=nullptr;screenArena={};screenBase=0;unpublished={};
     if(indexPool)linearFree(indexPool);
     indexPool=nullptr;indexPoolCapacity=0;
     resetResidentIndices();
@@ -354,6 +377,11 @@ void setGxGeometryKernelFlush(bool enabled){kernelFlush=enabled;}
 // The committed bytes of a tape recording in progress: its draws are in the
 // command list like any others, so every submission publishes them too.
 static bool flushTapeGeometry(){
+    for(auto& range:unpublished){
+        if(!range.bytes)continue;
+        if(R_FAILED(GSPGPU_FlushDataCache(range.at,range.bytes)))return reject("GX geometry cache flush failed");
+        range={};
+    }
     if(screenArena.inFrame()){
         const auto used=screenArena.used();
         if(used>screenFlushed){
@@ -383,6 +411,13 @@ bool flushGxGeometry(){
     if(R_FAILED(flushed))return reject("GX geometry cache flush failed");
     flushedBytes=committed;return true;
 }
+namespace {unsigned unflushedLists{};}
+bool flushGxGeometryForList(){
+    if(flushGxGeometry()||flushGxGeometry())return true;  // the watermark only moves on success
+    ++unflushedLists;
+    return false;
+}
+unsigned unflushedGxLists(){return unflushedLists;}
 // A draw submitted before its reservation is committed (the console GPU guard
 // runs a new kind of draw alone, at once): publish the reserved bytes too. The
 // committed watermark is unchanged; they are flushed again with their block.
@@ -428,15 +463,18 @@ bool endGxTapeGeometry(){
     if(!recording)return false;
     bool okay=!tapeOverflow;
     const auto used=tapeArena.used();
+    tapeLastUsed=used;
     if(used>tapeFlushed){
-        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed)))okay=false;
+        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed))){
+            okay=false;keepUnpublished(unpublished[0],static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed);
+        }
         tapeFlushed=used;
     }
     // A reservation left pending belongs to a draw that failed: no tape, and
     // the arena starts clean again.
     if(!tapeArena.end()){
         okay=false;tapeArena={};
-        if(!tapeArena.attach({static_cast<std::byte*>(tapeMemory),tapeBudget})){linearFree(tapeMemory);tapeMemory=nullptr;}
+        if(!tapeArena.attach({static_cast<std::byte*>(tapeMemory),tapeBudget})){linearFree(tapeMemory);tapeMemory=nullptr;unpublished[0]={};}
     }
     return okay;
 }
@@ -468,7 +506,9 @@ bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes){
     bool okay=!screenOverflow;
     const auto used=screenArena.used();
     if(used>screenFlushed){
-        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed)))okay=false;
+        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed))){
+            okay=false;keepUnpublished(unpublished[1],static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed);
+        }
         screenFlushed=used;
     }
     // A reservation left pending belongs to a draw that failed.
@@ -482,6 +522,7 @@ bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes){
 void recycleGxScreenGeometry(){if(active!=&screenArena){screenBase=0;screenArena={};}}
 const void* gxScreenGeometryMemory(std::size_t& bytes){bytes=screenBudget;return screenMemory;}
 const void* gxTapeGeometryMemory(std::size_t& bytes){bytes=tapeMemory?tapeBudget:0;return tapeMemory;}
+std::size_t gxTapeGeometryLastUsed(){return tapeLastUsed;}
 std::size_t gxScreenGeometryUsed(){return screenBase;}
 std::size_t gxScreenGeometryCapacity(){return screenBudget;}
 bool reserveGxGeometry(std::size_t vertices,std::size_t indices,gx::GpuGeometryBatch& out){

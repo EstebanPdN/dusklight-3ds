@@ -1,0 +1,121 @@
+# Verdicts of check_original_only_sites.py (I-BUILD-3): file, tab, kind, tab, site key, tab, why dropping the
+# original is right on 3DS. "replaced" means the replacement was read and is compiled on 3DS. A reason that starts
+# with OPEN is a known counterexample: printed and counted by the gate, not failing it. Judged 2026-12-03.
+Source/extern/aurora/include/dolphin/os.h	block	#if !DEBUG && !defined(TARGET_PC) | #define OSPhysicalToCached(paddr) ((void*) ((u32)(OS_BASE_CACHED + (u32)(paddr))))	GameCube physical/cached address macros; the port has no such address spaces (os.h declares the functions)
+Source/include/d/actor/d_a_alink.h	block	#if !TARGET_PC | inline BOOL dComIfGs_isTransformLV(int i_no);	forward declarations only, no code: the port headers declare these inline functions elsewhere
+Source/include/d/actor/d_a_player.h	block	#if !TARGET_PC | inline daPy_py_c* dComIfGp_getLinkPlayer();	forward declarations only, no code: the port headers declare these inline functions elsewhere
+Source/libs/JSystem/include/JSystem/J3DGraphAnimator/J3DCluster.h	block	#if !TARGET_PC | J3DDeformer* getDeformer() { return mDeformer; }	accessors only: the TARGET_PC cluster keeps mDeformer as a file offset (OFFSET_PTR_V0); a use would not compile
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | short _unused1;	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused2[0x00C - 0x00A];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | short _unused3;	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused4[0x050 - 0x040];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused5[0x060 - 0x05A];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused7[0x070 - 0x06C];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | short field_0x078[4];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused9[0x148 - 0x130];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JAudio2/JASDSPInterface.h	block	#if !TARGET_PC | u8 _unused10[0x180 - 0x158];	GameCube DSP shared-memory padding and DSP-only fields; the port mixes on the CPU (no DSP), the struct is not shared with hardware
+Source/libs/JSystem/include/JSystem/JGadget/define.h	block	#if !TARGET_PC | JGadget_outMessage& operator<<(int param_1) { return *this << (s32)param_1; }	operator overloads only; s32/u32 overloads serve the port, a use would not compile ambiguously
+Source/libs/JSystem/include/JSystem/JKernel/JKRHeap.h	block	#if !TARGET_PC | static JKRHeap* sCurrentHeap;	sCurrentHeap is replaced by the port thread-local current heap (comment at the site)
+Source/libs/JSystem/src/J3DGraphLoader/J3DClusterLoader.cpp	block	#if !TARGET_PC | cluster->mClusterKey = JSUConvertOffsetToPtr<J3DClusterKey>(arr - (intptr_t)clusterPointer, cluster->mClusterKey);	offset-to-pointer fixups of the 32-bit file; the TARGET_PC loader stores the bases (mArrayBase, mBlockBase) and OFFSET_PTR_V0 resolves them on use (same loop)
+Source/libs/JSystem/src/J3DGraphLoader/J3DClusterLoader.cpp	block	#if !TARGET_PC | for (int i = 0; i < mpDeformData->getClusterKeyNum(); i++) {	offset-to-pointer fixups of the 32-bit file; the TARGET_PC loader stores the bases (mArrayBase, mBlockBase) and OFFSET_PTR_V0 resolves them on use (same loop)
+Source/libs/JSystem/src/JAudio2/JAISoundInfo.cpp	block	#if !TARGET_PC | JUT_ASSERT(14, false);	debug assertion in a destructor the port reaches at shutdown; no game behaviour
+Source/libs/JSystem/src/JAudio2/JAIStreamDataMgr.cpp	block	#if !TARGET_PC | JUT_ASSERT(11, false);	debug assertion in a destructor the port reaches at shutdown; no game behaviour
+Source/libs/JSystem/src/JAudio2/JAIStreamDataMgr.cpp	block	#if !TARGET_PC | JUT_ASSERT(16, false);	debug assertion in a destructor the port reaches at shutdown; no game behaviour
+Source/libs/JSystem/src/JAudio2/JASAiCtrl.cpp	block	#if !TARGET_PC | static u32 old_time = 0;	DSP overrun watchdog (kills DSP channels on timing); the port mixer has no DSP timing (comment at the site)
+Source/libs/JSystem/src/JAudio2/JASAiCtrl.cpp	IF_NOT_DUSK	IF_NOT_DUSK(sDacRate *= 1.0008897f);	GameCube DAC rate correction (48043 Hz hardware clock); the 3DS mixer outputs its own rate
+Source/libs/JSystem/src/JAudio2/JASAramStream.cpp	block	#if !TARGET_PC | if (field_0x0c4 < 0xffffffff) {	computes field_0x0c4/0x0c8, never read (comment at the site)
+Source/libs/JSystem/src/JAudio2/JASAramStream.cpp	block	#if !TARGET_PC | f32 fvar1 = field_0x0c4;	computes field_0x0c4/0x0c8, never read (comment at the site)
+Source/libs/JSystem/src/JAudio2/JASAudioThread.cpp	block	#if !TARGET_PC | JASAudioThread* pAudioThread = getInstance();	DSP mail callback; the port has no DSP
+Source/libs/JSystem/src/JAudio2/JASCalc.cpp	block	#if !TARGET_PC | void JASCalc::bcopyfast(const void* src, void* dest, u32 size) {	bcopyfast definition only; the TARGET_PC JASCalc::bcopy path copies with memcpy
+Source/libs/JSystem/src/JAudio2/JASDSPInterface.cpp	block	#if !TARGET_PC | field_0x060 = 0;	clears DSP-only fields that the TARGET_PC channel struct does not have (JASDSPInterface.h)
+Source/libs/JSystem/src/JAudio2/JASDSPInterface.cpp	block	#if !TARGET_PC | int i;	clears DSP-only fields that the TARGET_PC channel struct does not have (JASDSPInterface.h)
+Source/libs/JSystem/src/JAudio2/JASDSPInterface.cpp	block	#if !TARGET_PC | for (i = 0; i < 16; i++) {	clears DSP-only fields that the TARGET_PC channel struct does not have (JASDSPInterface.h)
+Source/libs/JSystem/src/JFramework/JFWSystem.cpp	block	#ifndef TARGET_PC | JUTDirectPrint* dbPrint = JUTDirectPrint::start();	GameCube direct-print exception screen; the port reports faults through its own fatal path and log
+Source/libs/JSystem/src/JFramework/JFWSystem.cpp	block	#ifndef TARGET_PC | JUTException::create(dbPrint);	GameCube direct-print exception screen; the port reports faults through its own fatal path and log
+Source/libs/JSystem/src/JKernel/JKRAramPiece.cpp	block	#if !TARGET_PC | if ((source & 0x1f) != 0 || (destination & 0x1f) != 0) {	ARAM 32-byte alignment panic; the port ARAM is ordinary memory with no DMA alignment rule
+Source/libs/JSystem/src/JKernel/JKRHeap.cpp	block	#if !TARGET_PC | void* operator new(size_t size, int alignment) {	replaced: the TARGET_PC operator new with the heap token is compiled on 3DS; inside it only the desktop fallback_alloc is excluded, so a failed allocation returns null as the original
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | msr = PPCMfmsr();	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
+Source/libs/JSystem/src/JUtility/JUTProcBar.cpp	block	#if !TARGET_PC | drawProcessBar();	JUTProcBar debug overlay (process and heap bars); the port has its own bottom-screen statistics
+Source/libs/JSystem/src/JUtility/JUTVideo.cpp	block	#ifndef TARGET_PC | if (frameBuffer) {	direct-print frame buffer switch of the exception screen; no port frame buffer for it
+Source/libs/dolphin/include/dolphin/gx/GXGeometry.h	block	#ifndef TARGET_PC | static inline void GXEnd(void) {	GameCube no-op GXEnd; the port GX layer provides GXEnd (GXVert.h)
+Source/libs/dolphin/include/dolphin/os.h	block	#if !DEBUG && !defined(TARGET_PC) | #define OSPhysicalToCached(paddr) ((void*) ((u32)(OS_BASE_CACHED + (u32)(paddr))))	GameCube physical/cached address macros; the port has no such address spaces (os.h declares the functions)
+Source/src/DynamicLink.cpp	block	#if !TARGET_PC | DynamicModuleControlBase* DynamicModuleControlBase::mFirst;	REL module loading; the port links every actor statically (no RELs)
+Source/src/DynamicLink.cpp	block	#if !TARGET_PC | bool DynamicModuleControl::callback(void* moduleControlPtr) {	REL module loading; the port links every actor statically (no RELs)
+Source/src/c/c_dylink.cpp	block	#if !TARGET_PC | {fpcNm_ALLDIE_e, "d_a_alldie"},	REL name table and its DMC heap; the port links every actor statically
+Source/src/c/c_dylink.cpp	block	#if !TARGET_PC | JKRHeap* parentHeap = mDoExt_getArchiveHeap();	REL name table and its DMC heap; the port links every actor statically
+Source/src/d/actor/d_a_alink.cpp	block	#if !TARGET_PC | mpLinkHandModel->setAnmMtx(1, mpLinkModel->getAnmMtx(9));	replaced: the same two setAnmMtx calls run unconditionally under #if TARGET_PC just above (compiled on 3DS)
+Source/src/d/actor/d_a_alink.cpp	block	#if !TARGET_PC | mpLinkHandModel->setAnmMtx(2, mpLinkModel->getAnmMtx(0xE));	replaced: the same two setAnmMtx calls run unconditionally under #if TARGET_PC just above (compiled on 3DS)
+Source/src/d/actor/d_a_alink_effect.inc	block	#if !TARGET_PC | static TGXTexObj texObj;	a texture object declared for the GameCube draw; the port draw path does not use it
+Source/src/d/actor/d_a_balloon_2D.cpp	IF_NOT_DUSK	IF_NOT_DUSK(setComboAlpha());	replaced: on TARGET_PC setComboAlpha runs every drawMeter (compiled on 3DS) instead of in execute and after a combo change
+Source/src/d/actor/d_a_mant.cpp	block	#if !TARGET_PC | #include "assets/l_Egnd_mantDL.h"	GameCube display-list assets; the TARGET_PC packets build their geometry another way (compiled on 3DS)
+Source/src/d/actor/d_a_mant.cpp	block	#if !TARGET_PC | MtxTrans(0.0f, 0.0f, 0.0f, 0.0f);	draw matrices of the cape; the TARGET_PC mant packet builds them at draw time (compiled on 3DS)
+Source/src/d/actor/d_a_movie_player.cpp	block	#if !TARGET_PC | u8* base;	THP movie player of the GameCube (locked-cache work areas, fixed render mode); the TARGET_PC player branch is compiled on 3DS
+Source/src/d/actor/d_a_movie_player.cpp	block	#if !TARGET_PC | static BOOL THPInit() {	THP movie player of the GameCube (locked-cache work areas, fixed render mode); the TARGET_PC player branch is compiled on 3DS
+Source/src/d/actor/d_a_movie_player.cpp	block	#if !TARGET_PC | static daMP_THPPlayer daMP_ActivePlayer;	THP movie player of the GameCube (locked-cache work areas, fixed render mode); the TARGET_PC player branch is compiled on 3DS
+Source/src/d/actor/d_a_movie_player.cpp	block	#if !TARGET_PC | u16 width = JUTVideo::getManager()->getRenderMode()->fbWidth;	THP movie player of the GameCube (locked-cache work areas, fixed render mode); the TARGET_PC player branch is compiled on 3DS
+Source/src/d/actor/d_a_movie_player.cpp	block	#if !TARGET_PC | mDoGph_gInf_c::setFrameRate(1);	movie frame-rate switch: the desktop comment says the retrace interval is not simulated; by reading only, movie timing on 3DS follows the TARGET_PC player
+Source/src/d/actor/d_a_npc_ks.cpp	IF_NOT_DUSK	IF_NOT_DUSK(param_2 == 44);	a statement with no effect (bug in the original: == instead of =); dropping it changes nothing
+Source/src/d/actor/d_a_player.cpp	block	#if !TARGET_PC | #include "assets/l_sightDL__d_a_player.h"	GameCube display-list assets; the TARGET_PC packets build their geometry another way (compiled on 3DS)
+Source/src/d/actor/d_a_player.cpp	IF_NOT_DUSK	IF_NOT_DUSK(TGXTexObj texObj);	a texture object declared for the GameCube draw; the port draw path does not use it
+Source/src/d/actor/d_a_vrbox.cpp	block	#if !TARGET_PC | for (int i = ((J3DModelData*)soraModel_p)->getMaterialNum() - 1; i >= 0; i--) {	dead code of the original (comment: does nothing on real hardware; writes through an uninitialized pointer)
+Source/src/d/actor/d_a_vrbox2.cpp	block	#if !TARGET_PC | sp38 = (J3DModelData*)kumo_model_p;	dead code of the original (comment: does nothing on real hardware; writes through an uninitialized pointer)
+Source/src/d/d_camera.cpp	block	#if !TARGET_PC | int trim_height = body->TrimHeight();	replaced: the trim scissor moved to the TARGET_PC widezoom_correction in camera_execute (compiled on 3DS)
+Source/src/d/d_error_msg.cpp	block	#if !TARGET_PC | #include "assets/black_tex.h"	GameCube disc error screen (reading disc, cover open); the port has no disc drive errors
+Source/src/d/d_error_msg.cpp	block	#if !TARGET_PC | BMG_INF1* inf1;	GameCube disc error screen (reading disc, cover open); the port has no disc drive errors
+Source/src/d/d_error_msg.cpp	block	#if !TARGET_PC | JUtility::TColor backColor = g_clearColor;	GameCube disc error screen (reading disc, cover open); the port has no disc drive errors
+Source/src/d/d_error_msg.cpp	block	#if !TARGET_PC | static bool l_texCopied = false;	GameCube disc error screen (reading disc, cover open); the port has no disc drive errors
+Source/src/d/d_item.cpp	block	#if !TARGET_PC | inline	only the inline keyword
+Source/src/d/d_kankyo_rain.cpp	block	#if !TARGET_PC | cXyz eyeVect;	replaced: lens-flare positions come from dKyr_place_lenzflare under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	block	#if !TARGET_PC | dKyr_get_vectle_calc(&camera->view.lookat.eye, &camera->view.lookat.center, &camFwd);	replaced: lens-flare positions come from dKyr_place_lenzflare under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	block	#if !TARGET_PC | GXLoadTexObj(&texobj, GX_TEXMAP0);	replaced: TEV colour replaced with vertex colours on TARGET_PC (comment at the site; IF_DUSK GXColor4u8 compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXBegin(GX_QUADS, GX_VTXFMT0, 4));	replaced: the TARGET_PC draw batches the quads (IF_DUSK path compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXEnd());	replaced: the TARGET_PC draw batches the quads (IF_DUSK path compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));	replaced: colour passed per vertex by IF_DUSK(GXColor4u8) in the same draw (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));	replaced: colour passed per vertex by IF_DUSK(GXColor4u8) in the same draw (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));	replaced: colour passed per vertex by IF_DUSK(GXColor4u8) in the same draw (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));	replaced: colour passed per vertex by IF_DUSK(GXColor4u8) in the same draw (compiled on 3DS)
+Source/src/d/d_kankyo_rain.cpp	IF_NOT_DUSK	IF_NOT_DUSK(GXSetTevColor(GX_TEVREG0, color_reg0));	replaced: colour passed per vertex by IF_DUSK(GXColor4u8) in the same draw (compiled on 3DS)
+Source/src/d/d_lib.cpp	block	#if !TARGET_PC | if (!(mDirectionTrig & 3)) {	replaced: Xinit and Yinit run after the D-pad hold check under #if TARGET_PC in the same function (compiled on 3DS)
+Source/src/d/d_lib.cpp	block	#if !TARGET_PC | Xinit();	replaced: Xinit and Yinit run after the D-pad hold check under #if TARGET_PC in the same function (compiled on 3DS)
+Source/src/d/d_menu_fmap_map.cpp	block	#if !TARGET_PC | if (mFlashTimer != 0) {	replaced: the flash timer follows mResetFlashFrame under #ifdef TARGET_PC (compiled on 3DS)
+Source/src/d/d_menu_option.cpp	block	#ifndef TARGET_PC | else if (downTrigger) {	replaced: the down trigger is handled by the #if TARGET_PC branch above in vib_move (compiled on 3DS)
+Source/src/d/d_menu_option.cpp	IF_NOT_DUSK	IF_NOT_DUSK(bool downTrigger =) mpStick->checkDownTrigger();	replaced: the down trigger is handled by the #if TARGET_PC branch above in vib_move (compiled on 3DS)
+Source/src/d/d_menu_ring.cpp	block	#if !TARGET_PC | field_0x674[i]++;	replaced: the ring selection step moved to the #if TARGET_PC update (field_0x674 increment, compiled on 3DS)
+Source/src/d/d_meter2_info.cpp	block	#if !TARGET_PC | g_ringHIO.updateOnWide();	ring HIO wide 2D layout (Wii widescreen); the 3DS keeps the 4:3 ring layout, the draw HIO still updates
+Source/src/d/d_meter2_info.cpp	block	#if !TARGET_PC | g_ringHIO.updateOffWide();	ring HIO wide 2D layout (Wii widescreen); the 3DS keeps the 4:3 ring layout, the draw HIO still updates
+Source/src/d/d_meter_button.cpp	block	#if !TARGET_PC | for (int i = 0; i < 2; i++) {	replaced: the button slide follows dusk::vdt present_chase under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_meter_button.cpp	block	#if !TARGET_PC | field_0x4b8[i]++;	replaced: repeat-hit blinking uses advance_repeat_hit in DUSK_IF_ELSE (compiled on 3DS)
+Source/src/d/d_meter_button.cpp	block	#if !TARGET_PC | } else {	replaced: the Z button alpha runs through the DUSK_IF_ELSE(true, ...) conditions that follow (compiled on 3DS)
+Source/src/d/d_meter_button.cpp	IF_NOT_DUSK	IF_NOT_DUSK(dMeter2Info_resetBlinkButton());	replaced: blink state kept in the DUSK_IF_ELSE(blinkA/blinkB) locals of the draw (compiled on 3DS)
+Source/src/d/d_meter_haihai.cpp	IF_NOT_DUSK	IF_NOT_DUSK(setScale(1.0f));	replaced: dusk::vdt present_looping sets the frame under #if TARGET_PC (compiled on 3DS); setScale runs via DUSK_IF_ELSE in _execute
+Source/src/d/d_meter_haihai.cpp	IF_NOT_DUSK	IF_NOT_DUSK(i_bck->setFrame(mBckFrame));	replaced: dusk::vdt present_looping sets the frame under #if TARGET_PC (compiled on 3DS); setScale runs via DUSK_IF_ELSE in _execute
+Source/src/d/d_meter_haihai.cpp	IF_NOT_DUSK	IF_NOT_DUSK(i_btk->setFrame(mBtkFrame));	replaced: dusk::vdt present_looping sets the frame under #if TARGET_PC (compiled on 3DS); setScale runs via DUSK_IF_ELSE in _execute
+Source/src/d/d_meter_haihai.cpp	IF_NOT_DUSK	IF_NOT_DUSK(i_bpk->setFrame(mBpkFrame));	replaced: dusk::vdt present_looping sets the frame under #if TARGET_PC (compiled on 3DS); setScale runs via DUSK_IF_ELSE in _execute
+Source/src/d/d_meter_hakusha.cpp	block	#if !TARGET_PC | if (mHakushaAnimFrame[i] > 0.0f) {	replaced: the spur icon frame advances with dusk::vdt advance_toward_frame under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_msg_object.cpp	IF_NOT_DUSK	IF_NOT_DUSK(while (!iVar8)) {	busy loop of the original: on TARGET_PC the selection animation advances one step per picture instead of looping inside one
+Source/src/d/d_msg_object.cpp	IF_NOT_DUSK	IF_NOT_DUSK(while (!iVar8)) {	busy loop of the original: on TARGET_PC the selection animation advances one step per picture instead of looping inside one
+Source/src/d/d_shop_system.cpp	IF_NOT_DUSK	IF_NOT_DUSK(pos3Dto2D(&pos3d, &pos2d));	replaced: the cursor is placed with setWorldPos(pos3d, offset) under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_shop_system.cpp	IF_NOT_DUSK	IF_NOT_DUSK(pos3Dto2D(&pos3d, &pos2d));	replaced: the cursor is placed with setWorldPos(pos3d, offset) under #if TARGET_PC (compiled on 3DS)
+Source/src/d/d_shop_system.cpp	IF_NOT_DUSK	IF_NOT_DUSK(pos3Dto2D(&last_pos3d, &last_pos2d));	replaced: the cursor is placed with setWorldPos(pos3d, offset) under #if TARGET_PC (compiled on 3DS)
+Source/src/f_pc/f_pc_manager.cpp	IF_NOT_DUSK	IF_NOT_DUSK(dComIfGp_drawSimpleModel());	replaced: the 3DS calls dComIfGp_drawSimpleModel on the drawing tick before the post-execute hook (f_pc_manager.cpp, DUSK_TARGET_3DS block)
+Source/src/m_Do/m_Do_MemCard.cpp	block	#if !TARGET_PC | mCardState = CARD_STATE_NO_FILE_e;	memory-card state: the port save storage reports no file through its own TARGET_PC path
+Source/src/m_Do/m_Do_MemCardRWmng.cpp	block	#if !TARGET_PC | snprintf(header->mTitle, sizeof(header->mTitle), HEADER_TITLE);	memory-card banner title; the port save file has no GameCube banner
+Source/src/m_Do/m_Do_ext.cpp	block	#if !TARGET_PC | #include "assets/l_mat2DL__d_a_grass.h"	GameCube display-list assets; the TARGET_PC packets build their geometry another way (compiled on 3DS)
+Source/src/m_Do/m_Do_graphic.cpp	block	#ifndef TARGET_PC | const	only const on l_tvSize (the port writes the TV size at run time)
+Source/src/m_Do/m_Do_graphic.cpp	block	#if !TARGET_PC | s16 y_orig = (int)param_1->y_orig & ~7;	replaced: the TARGET_PC scissor computation in the same function (compiled on 3DS)
+Source/src/m_Do/m_Do_graphic.cpp	block	#ifndef TARGET_PC | GXSetScissor(param_1->scissor.x_orig, param_1->scissor.y_orig, param_1->scissor.width,	replaced: the TARGET_PC scissor computation in the same function (compiled on 3DS)
+Source/src/m_Do/m_Do_graphic.cpp	block	#if !PLATFORM_WII && !TARGET_PC | void mDoGph_drawFilterQuad(s8 param_0, s8 param_1) {	definition only (no caller on TARGET_PC); a use would not compile
+Source/src/m_Do/m_Do_graphic.cpp	block	#if !TARGET_PC | if (m_buffer != NULL) {	the 3DS bloom keeps no archive-heap buffer (create sets m_buffer to null on DUSK_TARGET_3DS)
+Source/src/m_Do/m_Do_graphic.cpp	block	#ifndef TARGET_PC | j3dSys.setViewMtx(camera_p->view.viewMtx);	replaced: setViewMtx moved earlier under #ifdef TARGET_PC (m_Do_graphic.cpp, before draw_info; compiled on 3DS)
+Source/src/m_Do/m_Do_graphic.cpp	IF_NOT_DUSK	IF_NOT_DUSK(if (!isWideZoom())) {	GameCube: isWideZoom is false, so the original returns here too; the port returns unconditionally
+Source/src/m_Do/m_Do_graphic.cpp	IF_NOT_DUSK	IF_NOT_DUSK(if (!isWideZoom())) {	GameCube: isWideZoom is false, so the original returns here too; the port returns unconditionally
+Source/src/m_Do/m_Do_graphic.cpp	IF_NOT_DUSK	IF_NOT_DUSK(dComIfGp_particle_calcMenu());	replaced: dComIfGp_particle_calcMenu runs in f_ap_game.cpp under #if TARGET_PC (compiled on 3DS)
+Source/src/m_Do/m_Do_machine.cpp	block	#ifndef TARGET_PC | static void fault_callback_scroll(u16, OSContext* p_context, u32, u32) {	GameCube exception scroll callback; the port reports faults through its own fatal path
+Source/src/m_Do/m_Do_printf.cpp	block	#if !TARGET_PC | u8* stackPtr = (u8*)OSGetStackPointer();	interrupt-context printf check (PPC stack pointer); the port prints from threads only
+Source/src/m_Do/m_Do_printf.cpp	block	#if !TARGET_PC | }	interrupt-context printf check (PPC stack pointer); the port prints from threads only
+Source/src/d/d_meter2_draw.cpp	block	#if !TARGET_PC | if (field_0x738 == 18.0f) {	replaced: drawPikari case 3 (TARGET_PC branch, compiled on 3DS, d_meter2_draw.cpp ~1559) plays Z2SE_SY_HINT_BUTTON_BLINK and dMeter2Info_set2DVibration when field_0x738 passes 18; this original copy repeated them in every logic tick while the frame stayed at 18 (P37, 2026-12-04)

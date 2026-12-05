@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace dusk::native {
@@ -21,6 +22,18 @@ inline std::uint64_t itemRenderJoinTicks{};
 inline DisappearCost frameDisappearCost;
 inline bool measureTourLoads{};
 inline TourLoadCost tourLoadCost;
+// The automatic test's per-picture counters (play-frames.csv tex_decodes,
+// tex_decode_ms, sd_reads, sd_read_ms, creates; game_startup.cpp takes the
+// differences once per submitted picture). Monotonic, relaxed: a texture
+// decode can run on the thread that draws, an SD read on a loader thread.
+// Counted only while harnessCountersOn (the test build sets it at boot; the
+// public build never does).
+struct HarnessCounters {
+    std::atomic<std::uint32_t> texDecodes{}, sdReads{}, creates{};
+    std::atomic<std::uint64_t> texDecodeTicks{}, sdReadTicks{};
+};
+inline bool harnessCountersOn{};
+inline HarnessCounters harnessCounters;
 #if defined(__3DS__)
 std::uint64_t tourGameLoadStart();
 void finishTourDvdLock(std::uint64_t start,const char* operation);

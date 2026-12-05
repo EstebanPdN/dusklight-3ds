@@ -15,24 +15,22 @@
 namespace dusk::native::budget {
 inline constexpr std::uint32_t MiB = 1024 * 1024;
 
-// The game's own heaps (JKernel: system/Zelda, archive, J2D, game). 48 MiB
-// until Alpha 26, when 26.5 MiB of it had never been written after 102 zones:
-// the Zelda heap kept 19.3 MB free of 27.1 MB at its fullest sample and held
-// 17.9 MiB in one untouched run. The 8 MiB taken here all come out of the
-// Zelda heap; m_Do_machine.cpp needs 16 MiB left in the system heap after it
-// moves 8 MiB to the game heap, so 40 MiB is also the least this can be
-// without changing that split.
-inline constexpr std::uint32_t gameArenaBytes = 40 * MiB;
+// The 2026-12 console sweep's lowest sampled Zelda free was 10,620,332
+// bytes. The full 2 MiB reduction lands in this heap, leaving about 8 MiB
+// sampled free. The default split still leaves at least 16 MiB in System.
+inline constexpr std::uint32_t gameArenaBytes = 38 * MiB;
 
 // The libc heap: the game arena, the 16 MiB ARAM stand-in, and every native
 // allocation (8.5 MB at zone 102; the break peaked 28.7 MB above the arena).
 // libctru carves the main thread's stack (__stacksize__) from its start.
-inline constexpr std::uint32_t libcHeapBytes = 76 * MiB;
+// Shrink the reservation with the arena to preserve headroom for native
+// allocations outside it, including the fixed ARAM stand-in.
+inline constexpr std::uint32_t libcHeapBytes = 74 * MiB;
 
 // GPU-visible memory: textures, vertex pools, command lists, frame copies.
-// The tightest budget: 2.84 MB free at its lowest in the plan (read after
-// every picture), and world texture levels are refused under 1.5 MB free, so
-// nothing may be taken from it. 20 MiB until Alpha 26; the 2 MiB added are
+// The tightest budget: the sweep's info.txt recorded as little as 886,752
+// bytes free, and world texture levels are refused under 1.5 MB free.
+// 20 MiB until Alpha 26; the 2 MiB added are
 // the 2 MiB by which the static geometry pool below grew.
 inline constexpr std::uint32_t linearHeapBytes = 22 * MiB;
 

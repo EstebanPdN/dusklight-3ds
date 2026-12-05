@@ -81,7 +81,7 @@ inline bool computeIndirectImageStats(const Texture& t,IndirectImageStats& out){
         std::uint64_t start=entry::active()?gxProfileTick():0;
         ~Profile(){
             if(!start)return;
-            const unsigned thread=entry::gameThread?0:1;
+            const unsigned thread=entry::stack.gameThread?0:1;
             entry::add(entry::indirectStatsTicks[thread],std::uint32_t(gxProfileTick()-start));
             entry::add(entry::indirectStatsCalls[thread],1);
         }

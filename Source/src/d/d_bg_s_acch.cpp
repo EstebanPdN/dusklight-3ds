@@ -315,6 +315,7 @@ void dBgS_Acch::LineCheck(dBgS& bgs) {
 #include "d/d_native_logic.h"
 #include "f_pc/f_pc_name.h"
 #include "../../platforms/3ds/runtime/perf_features.hpp"
+#include "../../platforms/3ds/runtime/collision_reuse.hpp"
 #include <cstring>
 
 // Native New 3DS (logic.txt crrskip): a door (DOOR20), a carried object
@@ -331,7 +332,9 @@ void dBgS_Acch::LineCheck(dBgS& bgs) {
 // whose objects could reach its queries (an XZ column around the old, new and
 // corrected positions widened by twice the widest wall circle). A call whose
 // input is byte-identical, while no such slot has changed (d_bg_s.cpp slot
-// versions), gets the stored output instead of the queries. Not kept: calls
+// versions) and the wall scan would end on the same slot, object and actor id
+// (dBgS_NativeWallScanMark: it sets m_bg_index for every slot it visits, far
+// ones too; P34), gets the stored output instead of the queries. Not kept: calls
 // with an output poly-info pointer, with a horse in play (special walls ask
 // it), a ground/wall/roof object with its move flag set (the moving-BG
 // correction reads its live matrix), or a stored call that reached a ride
@@ -351,6 +354,9 @@ struct SkipSlot {
     u32 clock;
     int end;
     u32 mask[8];
+    // The wall scan's last SetNowActorInfo (m_bg_index, field_0x7c,
+    // field_0x80 of the output), which slots outside the column decide (P34).
+    dBgS_NativeScanMark scan;
     SkipImage in;
     SkipImage out;
 };
@@ -474,32 +480,11 @@ OtherProfile* otherProfile(s16 prof) {
     return NULL;  // table full: the original call
 }
 
+// Full: the home entry is taken over (exactness never depends on a hit).
+// (runtime/collision_reuse.hpp, tests/collision_reuse_property_test.cpp)
 SkipEntry* skipFind(const dBgS_Acch* acch, bool create) {
     const unsigned home = (unsigned)((uintptr_t)acch >> 4) % kSkipEntries;
-    for (unsigned k = 0; k < kSkipEntries; k++) {
-        SkipEntry& e = l_skip[(home + k) % kSkipEntries];
-        if (e.key == acch) {
-            return &e;
-        }
-        if (e.key == NULL) {
-            if (!create) {
-                return NULL;
-            }
-            e.key = acch;
-            e.newest = 0;
-            e.slot[0].valid = e.slot[1].valid = false;
-            return &e;
-        }
-    }
-    if (!create) {
-        return NULL;
-    }
-    // Full: the home entry is taken over (exactness never depends on a hit).
-    SkipEntry& e = l_skip[home];
-    e.key = acch;
-    e.newest = 0;
-    e.slot[0].valid = e.slot[1].valid = false;
-    return &e;
+    return dusk::native::collision_reuse::findEntry(l_skip, acch, home, create);
 }
 
 struct AcchField {
@@ -813,18 +798,15 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
 
     SkipImage now;  // on the stack: CrrPos may run inside another CrrPos (ride callbacks)
     duskAcchCapture(this, now);
+    // The wall scan's mark in the world as it is now (P34): the output's
+    // m_bg_index, field_0x7c and field_0x80 depend on it, not on the column.
+    const dBgS_NativeScanMark scanNow = dBgS_NativeWallScanMark(bgs, *this, !(m_flags & FLAG_WALL_NONE));
     SkipEntry* entry = skipFind(this, true);
-    SkipSlot* e = &entry->slot[entry->newest];
-    {
-        SkipSlot* older = &entry->slot[entry->newest ^ 1];
-        if (!(e->valid && std::memcmp(&e->in, &now, sizeof(SkipImage)) == 0) && older->valid &&
-            std::memcmp(&older->in, &now, sizeof(SkipImage)) == 0) {
-            e = older;
-        }
-    }
+    const auto sameInput = [&now](const SkipSlot& s) { return std::memcmp(&s.in, &now, sizeof(SkipImage)) == 0; };
+    SkipSlot* e = &entry->slot[dusk::native::collision_reuse::pickSlot(entry->slot, entry->newest, sameInput)];
     // A slot whose input is this call's: refreshed in place; otherwise the
     // call replaces the older slot.
-    const bool matched = e->valid && std::memcmp(&e->in, &now, sizeof(SkipImage)) == 0;
+    const bool matched = e->valid && sameInput(*e);
     bool hit = false;
     if (!e->valid) {
         skipCount(l_skipReasons, 8, "no stored call");
@@ -845,6 +827,10 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
             if (blocker >= 0 && blocker < 0x100) {
                 l_skipBlockers[blocker]++;
             }
+        } else if (e->scan.slot != scanNow.slot || e->scan.object != scanNow.object ||
+                   e->scan.actor != scanNow.actor) {
+            hit = false;
+            skipCount(l_skipReasons, 8, "wall scan mark changed");
         }
     }
     if (hit) {
@@ -897,12 +883,14 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     }
 
     // Keep this call (only when the world did not change during it).
-    SkipSlot* store = matched ? e : &entry->slot[entry->newest ^ 1];
+    SkipSlot* store =
+        &entry->slot[dusk::native::collision_reuse::storeSlot(matched, unsigned(e - entry->slot), entry->newest)];
     store->valid = dBgS_NativeClock() == clockBefore && !movingBefore;
     if (store->valid) {
         store->in = now;
         store->out = out;
         store->clock = clockBefore;
+        store->scan = scanNow;  // the clock did not move during the call: the scan saw this world
         dBgS_NativeTouchMask(bgs, duskAcchColumn(this, now, out), store->mask, &store->end);
         entry->newest = (u8)(store - entry->slot);
     }

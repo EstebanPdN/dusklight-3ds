@@ -309,7 +309,8 @@ bool CommandStream::call(std::span<const u8> list) {
     }
     if(!finish())return false;
     active=true;struct Guard{bool& flag;~Guard(){flag=false;}}guard{active};
-    if(!processor.executeList(list,features::on(features::Id::packetPaint),features::on(features::Id::paintCalls)))return reject(StreamError::processor);
+    if(!processor.executeList(list,features::on(features::Id::packetPaint),features::on(features::Id::paintCalls),
+                              features::on(features::More::packetSkip)))return reject(StreamError::processor);
     return failure==StreamError::none;
 }
 bool CommandStream::callHeld(std::span<const u8> list) {

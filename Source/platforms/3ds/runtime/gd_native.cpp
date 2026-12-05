@@ -9,6 +9,7 @@ extern "C" { thread_local GDLObj* __GDCurrentDL = nullptr; }
 // Written once by the game thread when logic.txt is read (d_native_logic.h:
 // gdwrite), before the drawing side starts; read by both after that.
 extern "C" { unsigned char dusk_native_gd_bytewise = 0; }
+extern "C" { unsigned char dusk_native_tls_cache = 0; }
 namespace {
 thread_local GDOverflowCb overflowCallback = nullptr;
 [[noreturn]] void fail(const char* message) { OSPanic(__FILE__, __LINE__, "%s", message); }
@@ -22,6 +23,16 @@ u32 available(const GDLObj* dl) {
         top != start + dl->length || ptr < start || ptr > top)
         fail("GD display-list bounds are invalid");
     return static_cast<u32>(top - ptr);
+}
+[[gnu::noinline]] GDLObj* check(GDLObj* const& current, u32 size) {
+    if (size <= available(current)) return current;
+    GDOverflowed();
+    // The callback may replace the current list, including during a write.
+    if (size > available(current)) fail("GD overflow callback did not provide enough storage");
+    return current;
+}
+[[gnu::noinline]] void writeBytewise(const u8* data, u32 count) {
+    for (u32 i = 0; i < count; ++i) __GDWrite(data[i]);
 }
 }
 extern "C" {
@@ -40,20 +51,38 @@ void GDSetCurrent(GDLObj* dl) {
     __GDCurrentDL = dl;
 }
 void GDOverflowed() {
-    if (!overflowCallback) fail("GD display list overflowed");
-    overflowCallback();
+    const auto callback = overflowCallback;
+    if (!callback) fail("GD display list overflowed");
+    callback();
 }
 void GDNativeCheck(u32 size) {
-    if (size <= available(__GDCurrentDL)) return;
-    GDOverflowed();
-    // A callback must actually supply sufficient valid storage. Never keep
-    // writing past the buffer merely because a callback returned.
-    if (size > available(__GDCurrentDL)) fail("GD overflow callback did not provide enough storage");
+    check(__GDCurrentDL, size);
+}
+void GDNativeWriteSlow(GDLObj** current, const u8* data, u32 count) {
+    if (!dusk_native_tls_cache || dusk_native_gd_bytewise) {
+        writeBytewise(data, count);
+        return;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        auto* dl = *current;
+        if (!dl || dl->ptr >= dl->top) dl = check(*current, 1);
+        *dl->ptr++ = data[i];
+    }
+}
+int GDNativeTryWrite(const u8* data, u32 count) {
+    auto* const dl = __GDCurrentDL;
+    if (!dl || dl->ptr > dl->top || u32(dl->top - dl->ptr) < count) return 0;
+    // The caller builds these fixed-size records on the stack.
+    __builtin_memcpy(dl->ptr, data, count);
+    dl->ptr += count;
+    return 1;
 }
 void GDPadCurr32() {
-    const u32 padding = (32 - (GDGetCurrOffset() & 31)) & 31;
-    GDNativeCheck(padding);
-    for (u32 i = 0; i < padding; ++i) *__GDCurrentDL->ptr++ = 0;
+    GDLObj*& current = __GDCurrentDL;
+    const u32 padding = (32 - (GDNativeGetOffset(current) & 31)) & 31;
+    auto* const dl = check(current, padding);
+    __builtin_memset(dl->ptr, 0, padding);
+    dl->ptr += padding;
 }
 void GDFlushCurrToMem() {
     (void)available(__GDCurrentDL);
@@ -66,8 +95,9 @@ u32 GDNativeGetOffset(const GDLObj* dl) {
     return dl->length - remaining;
 }
 void GDNativeSetOffset(u32 offset) {
-    (void)available(__GDCurrentDL);
-    if (offset > __GDCurrentDL->length) fail("GD patch offset exceeds display-list storage");
-    __GDCurrentDL->ptr = __GDCurrentDL->start + offset;
+    auto* const dl = __GDCurrentDL;
+    (void)available(dl);
+    if (offset > dl->length) fail("GD patch offset exceeds display-list storage");
+    dl->ptr = dl->start + offset;
 }
 }

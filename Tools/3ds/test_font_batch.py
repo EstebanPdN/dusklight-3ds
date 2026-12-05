@@ -12,7 +12,7 @@ def main():
     inputs=[ROOT/'Source/platforms/3ds/runtime/font_batch.cpp',ROOT/'Source/platforms/3ds/runtime/font_batch.hpp',ROOT/'Source/platforms/3ds/tests/font_batch_test.cpp',Path(__file__).resolve(),ROOT/'Source/libs/JSystem/include/JSystem/JUtility/JUTFont.h',ROOT/'Source/libs/JSystem/src/JUtility/JUTResFont.cpp',ROOT/'Source/libs/JSystem/src/JUtility/JUTCacheFont.cpp',ROOT/'Source/libs/JSystem/src/J2DGraph/J2DPrint.cpp']
     hashes={str(x.relative_to(ROOT)):hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}
     common=['-std=c++20','-O2','-g','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1','-I'+str(ROOT/'Source/extern/aurora/include'),'-Wall','-Wextra','-Werror']
-    commands=[['clang++',*common,'-fsanitize=address,undefined','-fno-omit-frame-pointer',str(inputs[0]),str(inputs[2]),'-o',str(out/'test')],['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++',*common,'-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(inputs[0]),'-o',str(out/'font-batch-arm.o')]]
+    commands=[['clang++',*common,'-fsanitize=address,undefined','-fno-omit-frame-pointer',str(inputs[0]),str(inputs[2]),'-o',str(out/'test')],[(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++',*common,'-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(inputs[0]),'-o',str(out/'font-batch-arm.o')]]
     report={'status':'running','origin':'host captured GX output plus ARM compilation; no raster/hardware acceptance','input_sha256':hashes,'commands':commands}
     try:
         with (out/'build.log').open('w') as log:

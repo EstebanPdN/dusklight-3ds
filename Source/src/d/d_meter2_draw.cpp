@@ -26,6 +26,9 @@
 #include "d/d_msg_object.h"
 #include "d/d_pane_class.h"
 #include <cstring>
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_meter2.h"
+#endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
 #include "dusk/game_clock.h"
@@ -73,6 +76,93 @@ void dAnchorHudScale(CPaneMgr* i_pane, HudCorner i_corner, f32* io_x, f32* io_y,
 }  // namespace
 
 #include "d_meter2_draw_vdt.inc"
+
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+// P37 (platforms/3ds/runtime/hud_tape.hpp): the HUD tape replays the 2D pass
+// in three pictures of four instead of drawing it, so a level sound the draw
+// starts (seStartLevel must be called in every frame to keep playing) was
+// called in one picture of four. The draw notes it here; m_Do_graphic.cpp
+// starts it again in the pictures the pass is replayed keyed (P56: a
+// periodic replay steps the draw, sound included: hudReplayStep).
+static u32 sHudLevelSound;
+#define DUSK_3DS_HUD_LEVEL_SOUND(id) (sHudLevelSound = (id))
+void dMeter2Draw_hudLevelSoundBegin() {
+    sHudLevelSound = 0;
+}
+// P56: only for the meter in the replayed pass's list (an entry), not for a
+// meter drawn in the 2D list of every picture, which starts it itself.
+void dMeter2Draw_hudLevelSoundReplay(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (sHudLevelSound != 0 && meter != NULL && static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry) {
+        Z2GetAudioMgr()->seStartLevel(JAISoundID(sHudLevelSound), NULL, 0, 0, 1.0f, 1.0f, -1.0f, -1.0f, 0);
+    }
+}
+// P56: counters the draw advances once per drawn pass with the original ++
+// (field_0x756, field_0x558, the talk screen's field_0x35c) moved one step in
+// one picture of four with the periodic tape. m_Do_graphic.cpp now steps them
+// in every picture the tape is replayed in (not in keyed replays: those skip
+// a pure draw, which steps nothing): the draw's own code runs with this flag
+// set, which leaves out the drawing, so every step, == test and sound falls
+// in the picture it falls in when the pass is drawn in every picture.
+static bool sHudReplayStep;
+bool dMeter2Draw_hudStepOnly() {
+    return sHudReplayStep;
+}
+void dMeter2Draw_setHudStepOnly(bool i_on) {
+    sHudReplayStep = i_on;
+}
+// m_Do_graphic.cpp, for each entry of the replayed pass's list.
+void dMeter2Draw_hudReplayStep(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (meter != NULL && meter->getMeterDrawPtr() != NULL &&
+        static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry)
+    {
+        meter->getMeterDrawPtr()->hudReplayStep();
+    }
+}
+// P60: the state above is advanced once per paint, and a picture slower than
+// a tick (game_startup.cpp) carries several logic ticks of which only the first
+// paints (f_pc_manager.cpp): k ticks moved it one step, slower than the logic
+// and than the GameCube, which paints at every tick. Now every tick whose
+// paint is skipped steps it as that paint would have (hudReplayStep: the
+// draw's code, nothing drawn) for the entries the last paint drew, before the
+// tick's logic as a paint is; a paint advances it by one tick (picture_frames()
+// is 1 in a paint). Its frame-scaled rest keeps the paint's ticks
+// (presentation_frames()). One tick a picture skips no paint: unchanged.
+static u32 sHudPaint;
+static u32 sHudMeterPaint;
+// f_pc_manager.cpp, at each paint.
+void dMeter2Draw_hudPaintBegin() {
+    ++sHudPaint;
+}
+u32 dMeter2Draw_hudPaint() {
+    return sHudPaint;
+}
+// m_Do_graphic.cpp, for each entry of the HUD pass, drawn or replayed (draw() marks the meter of the 2D list).
+void dMeter2Draw_hudPaintMark(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (meter != NULL && static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry) {
+        sHudMeterPaint = sHudPaint;
+    }
+}
+void dMsgScrnTalk_hudTickStep();
+// f_pc_manager.cpp, at each logic tick that skips its paint. The level sound
+// the HUD pass's draw noted stays that draw's (a tick's step starts its own).
+void dMeter2Draw_hudTickStep() {
+    dusk::game_clock::PresentationFramesScope oneTick(1.0f);
+    dusk::game_clock::set_picture_frames(1.0f);
+    const u32 level = sHudLevelSound;
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (sHudMeterPaint == sHudPaint && meter != NULL && meter->getMeterDrawPtr() != NULL) {
+        meter->getMeterDrawPtr()->hudReplayStep();
+    }
+    dMsgScrnTalk_hudTickStep();
+    sHudLevelSound = level;
+}
+#else
+#define DUSK_3DS_HUD_LEVEL_SOUND(id) ((void)0)
 #endif
 
 dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
@@ -724,6 +814,11 @@ void dMeter2Draw_c::draw() {
     }
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // P60: this paint drew the meter, so its skipped ticks step it (dMeter2Draw_hudTickStep).
+    sHudMeterPaint = sHudPaint;
+#endif
+
     J2DGrafContext* graf_ctx = dComIfGp_getCurrentGrafPort();
     graf_ctx->setup2D();
 
@@ -789,6 +884,33 @@ void dMeter2Draw_c::draw() {
     }
     DUSK_DESKTOP_BLOCK_END
 
+#if defined(DUSK_TARGET_3DS)
+    {
+        // P56: the light drops' sequence (field_0x756) and the sparkles it
+        // starts are stepped in every picture the HUD tape replays
+        // (hudReplayStep), so they advance here by this picture only, not by
+        // the P37 catch-up of the replayed pictures.
+        dusk::game_clock::PresentationFramesScope pictureOnly(dusk::game_clock::picture_frames());
+        drawLightDropPikari();
+    }
+#else
+    drawLightDropPikari();
+#endif
+
+#if TARGET_PC && !defined(DUSK_TARGET_3DS)
+    if (!touchControlsEnabled && field_0x738 > 0.0f) {
+#else
+    if (field_0x738 > 0.0f) {
+#endif
+        drawPikari(mpButtonMidona, &field_0x738, g_drawHIO.mMidnaIconPikariScale,
+                   g_drawHIO.mMidnaIconPikariFrontOuter, g_drawHIO.mMidnaIconPikariFrontInner,
+                   g_drawHIO.mMidnaIconPikariBackOuter, g_drawHIO.mMidnaIconPikariBackInner,
+                   g_drawHIO.mMidnaIconPikariAnimSpeed, 3);
+    }
+}
+
+// The light drops' sparkles, moved out of draw() (P56: hudReplayStep runs it too).
+void dMeter2Draw_c::drawLightDropPikari() {
     if (mpLightDropParent->getAlphaRate() != 0.0f) {
         f32 var_f28 = g_drawHIO.mLightDrop.mPikariScaleNormal;
         f32 var_f29 = g_drawHIO.mLightDrop.mDropPikariAnimSpeed;
@@ -862,18 +984,21 @@ void dMeter2Draw_c::draw() {
             }
         }
     }
-
-#if TARGET_PC && !defined(DUSK_TARGET_3DS)
-    if (!touchControlsEnabled && field_0x738 > 0.0f) {
-#else
-    if (field_0x738 > 0.0f) {
-#endif
-        drawPikari(mpButtonMidona, &field_0x738, g_drawHIO.mMidnaIconPikariScale,
-                   g_drawHIO.mMidnaIconPikariFrontOuter, g_drawHIO.mMidnaIconPikariFrontInner,
-                   g_drawHIO.mMidnaIconPikariBackOuter, g_drawHIO.mMidnaIconPikariBackInner,
-                   g_drawHIO.mMidnaIconPikariAnimSpeed, 3);
-    }
 }
+
+#if defined(DUSK_TARGET_3DS)
+// P56: one picture of what the draw advances with the original ++ (the oxygen
+// meter's blink field_0x558 and its level sound, the light drops' sequence
+// field_0x756 and the sparkles it starts), for a picture whose pass the HUD
+// tape replays: the draw's own code in the draw's order, nothing drawn.
+void dMeter2Draw_c::hudReplayStep() {
+    sHudReplayStep = true;
+    drawKanteraScreen(1);
+    drawKanteraScreen(2);
+    drawLightDropPikari();
+    sHudReplayStep = false;
+}
+#endif
 
 void dMeter2Draw_c::initLife() {
     if (dComIfGs_getLife() > dComIfGs_getMaxLifeGauge()) {
@@ -1487,6 +1612,14 @@ void dMeter2Draw_c::drawPikari(CPaneMgr* i_pane, f32* i_framep, f32 i_scale,
                                JUtility::TColor i_moyaBlack, JUtility::TColor i_moyaWhite,
                                JUtility::TColor i_moyabsBlack, JUtility::TColor i_moyabsWhite,
                                f32 param_7, u8 param_8) {
+#if defined(DUSK_TARGET_3DS)
+    if (sHudReplayStep) {
+        // P56: a replayed picture steps the frame only; no position needed.
+        drawPikari(0.0f, 0.0f, i_framep, i_scale, i_moyaBlack, i_moyaWhite, i_moyabsBlack,
+                   i_moyabsWhite, param_7, param_8);
+        return;
+    }
+#endif
     Vec pos = i_pane->getGlobalVtxCenter(false, 0);
     drawPikari(pos.x, pos.y, i_framep, i_scale, i_moyaBlack, i_moyaWhite, i_moyabsBlack,
                i_moyabsWhite, param_7, param_8);
@@ -1557,6 +1690,12 @@ void dMeter2Draw_c::drawPikari(f32 i_posX, f32 i_posY, f32* i_framep, f32 i_scal
             mDoAud_seStart(Z2SE_NAVI_BLINK, NULL, 0, 0);
         } else if (*i_framep == 18.0f && param_9 == 2) {
             mDoAud_seStart(Z2SE_SY_ITEM_COMBINE_ICON, NULL, 0, 0);
+        }
+#endif
+#if defined(DUSK_TARGET_3DS)
+        // P56: a picture the HUD tape replays steps the frame; the tape draws.
+        if (sHudReplayStep) {
+            return;
         }
 #endif
 
@@ -1802,6 +1941,7 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
             if (mMeterAlphaRate[i_meterType] > 0.0f) {
                 Z2GetAudioMgr()->seStartLevel(Z2SE_SWIM_TIMER_BLINK_2, NULL, 0, 0, 1.0f, 1.0f,
                                               -1.0f, -1.0f, 0);
+                DUSK_3DS_HUD_LEVEL_SOUND(Z2SE_SWIM_TIMER_BLINK_2);
             }
         } else if (oxygen_percent <= 0.5f) {
             mpMagicMeter->setBlackWhite(JUtility::TColor(200, 200, 255, 255),
@@ -1811,6 +1951,7 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
             if (mMeterAlphaRate[i_meterType] > 0.0f) {
                 Z2GetAudioMgr()->seStartLevel(Z2SE_SWIM_TIMER_BLINK_1, NULL, 0, 0, 1.0f, 1.0f,
                                               -1.0f, -1.0f, 0);
+                DUSK_3DS_HUD_LEVEL_SOUND(Z2SE_SWIM_TIMER_BLINK_1);
             }
         } else {
             mpMagicMeter->setBlackWhite(JUtility::TColor(200, 200, 255, 255),
@@ -1840,6 +1981,12 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
     mpMagicParent->paneTrans(field_0x5e4[i_meterType], field_0x5f0[i_meterType]);
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // P56: a picture the HUD tape replays steps the blink; the tape draws.
+    if (sHudReplayStep) {
+        return;
+    }
+#endif
     mpKanteraScreen->draw(0.0f, 0.0f, graf_ctx);
 }
 
@@ -3496,7 +3643,11 @@ void dMeter2Draw_c::setButtonIconMidonaAlpha(u32 param_0) {
                 field_0x738 = 18.0f;
             }
 
-#if !TARGET_PC || defined(DUSK_TARGET_3DS)
+// P37: on 3DS too the Midna icon's sparkle (drawPikari, case 3, built with
+// TARGET_PC) plays this sound and vibration when its frame passes 18. Here
+// it played again in every logic tick while the frame stayed at 18: with the
+// HUD tape the draw that moves it on runs in one picture of four.
+#if !TARGET_PC
             if (field_0x738 == 18.0f) {
                 mDoAud_seStart(Z2SE_SY_HINT_BUTTON_BLINK, NULL, 0, 0);
                 dMeter2Info_set2DVibration();

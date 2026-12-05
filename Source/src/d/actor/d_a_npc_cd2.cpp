@@ -1,4 +1,7 @@
 #include "d/dolzel.h" // IWYU pragma: keep
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_lod.h"
+#endif
 
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_native_actor_fade.h"
@@ -965,6 +968,11 @@ void daNpcCd2_c::setHitodamaParticle() {
                 alpha = 0;
             }
             pEmitter->setGlobalTranslation(local_28.x, local_28.y, local_28.z);
+#if defined(DUSK_TARGET_3DS)
+            // Rule "fade": the twilight citizen is this flame; it fades with the walker's
+            // opacity (set while its draw method runs) instead of staying whole until the cut.
+            alpha = u8(unsigned(alpha) * dNativeLod::drawOwnerFade / 255u);
+#endif
             pEmitter->setGlobalAlpha(alpha);
         }
     }

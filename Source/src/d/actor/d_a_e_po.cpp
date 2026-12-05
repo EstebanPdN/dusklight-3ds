@@ -1136,7 +1136,10 @@ static void e_po_dead(e_po_class* i_this) {
             camera_player->mCamera.Start();
             camera_player->mCamera.SetTrimSize(0);
             dComIfGp_event_reset();
-#if !TARGET_PC
+            // The desktop counts this soul in item_func_POU_SPIRIT, which the
+            // 3DS build leaves out (desktop item checks): the original counts
+            // it here (I-BUILD-3, check_original_only_sites.py).
+#if !TARGET_PC || defined(DUSK_TARGET_3DS)
             dComIfGs_addPohSpiritNum();
 #if !PLATFORM_SHIELD
             if (dComIfGs_getPohSpiritNum() == 0x14) {

@@ -78,10 +78,13 @@ void dInsect_c::CalcZBuffer(f32 param_0) {
 #if defined(DUSK_TARGET_3DS)
     // The grasshopper, walking stick and mayfly suppress their emitters
     // specifically in this room. Other placements still use the result.
-    if (!needsParticleDepth(fopAcM_GetParam(this) & 0xF) &&
-        dComIfGp_getStartStageRoomNo() == 3 && std::strcmp(dComIfGp_getStartStageName(), "R_SP160") == 0) {
-        return;
-    }
+    // Their peek keeps its queue slot without a depth read (I-LOGIC-19,
+    // d_insect.h particleDepthDst).
+    const bool skipDepth = !needsParticleDepth(fopAcM_GetParam(this) & 0xF) &&
+                           dComIfGp_getStartStageRoomNo() == 3 &&
+                           std::strcmp(dComIfGp_getStartStageName(), "R_SP160") == 0;
+#else
+    const bool skipDepth = false;
 #endif
 
     f32 camera_trim_height;
@@ -102,9 +105,12 @@ void dInsect_c::CalcZBuffer(f32 param_0) {
     if (pos_projected.x > 0.0f && pos_projected.x < FB_WIDTH &&
         pos_projected.y > camera_trim_height && pos_projected.y < FB_HEIGHT - camera_trim_height)
     {
-        dComIfGd_peekZ(pos_projected.x, pos_projected.y, &field_0x578);
+        dComIfGd_peekZ(pos_projected.x, pos_projected.y, skipDepth ? NULL : &field_0x578);
     } else {
         field_0x578 = 0;
+    }
+    if (skipDepth) {
+        return;
     }
 
     f32 view_near = dComIfGd_getView()->near_;

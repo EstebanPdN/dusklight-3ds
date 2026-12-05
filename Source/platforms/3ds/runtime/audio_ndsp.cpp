@@ -90,16 +90,24 @@ void restoreCpuLimit(){
 // runs it at the same time. svcGetProcessorID is no proof: Azahar answers 0
 // on every core (Alpha 14), and libctru documents core 3 as closed to
 // applications although the owner's console ran a probe thread there.
-std::atomic<bool> checkRan{};std::atomic<s32> checkSays{-1};
+// checkRelease: the thread ends only after the caller has taken its kernel
+// handle (I-THR-19): threadGetHandle answers ~0 once libctru's finished flag
+// is set, and the exiting thread still writes its Thread record after it
+// (threadExit stores the flag, then the return code), so a free that follows
+// the flag can land before that write.
+std::atomic<bool> checkRan{},checkRelease{};std::atomic<s32> checkSays{-1};
 struct CoreCheck {bool created{},ran{};s32 says{-1};double ms{};};
 CoreCheck checkCore(int core){
     CoreCheck result;
     s32 own=0x30;
     if(R_FAILED(svcGetThreadPriority(&own,CUR_THREAD_HANDLE)))own=0x30;
-    checkRan.store(false,std::memory_order_relaxed);checkSays.store(-1,std::memory_order_relaxed);
+    checkRan.store(false,std::memory_order_relaxed);checkRelease.store(false,std::memory_order_relaxed);checkSays.store(-1,std::memory_order_relaxed);
     const u64 started=svcGetSystemTick(),deadline=started+SYSCLOCK_ARM11/50; // 20 ms
     const Thread thread=threadCreate([](void*){
         checkSays.store(svcGetProcessorID(),std::memory_order_relaxed);checkRan.store(true,std::memory_order_release);
+        // Bounded: the caller releases it at most 20 ms (its spin) after the
+        // creation; it never waits for a caller that is gone.
+        for(unsigned n=0;n<100&&!checkRelease.load(std::memory_order_acquire);++n)svcSleepThread(1000000);
     },nullptr,4096,own+8<0x3f?own+8:0x3f,core,false);
     if(!thread)return result;
     result.created=true;
@@ -108,7 +116,10 @@ CoreCheck checkCore(int core){
     result.ms=double(svcGetSystemTick()-started)*1000.0/SYSCLOCK_ARM11;
     // On the caller's core it runs now that the caller waits. The kernel
     // handle, not threadJoin: libctru marks a thread finished before it exits.
-    if(svcWaitSynchronization(threadGetHandle(thread),100000000)==0)threadFree(thread);
+    // Taken before the release, while the thread cannot have ended.
+    const Handle kernel=threadGetHandle(thread);
+    checkRelease.store(true,std::memory_order_release);
+    if(svcWaitSynchronization(kernel,100000000)==0)threadFree(thread);
     else threadDetach(thread);
     result.says=checkSays.load(std::memory_order_relaxed);
     return result;

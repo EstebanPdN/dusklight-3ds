@@ -1079,9 +1079,9 @@ void updateApplicationDumpInput(std::uint32_t held) {
     // Public builds dump from the DUMP button on the lower screen. There
     // L+R+A stays with the game: holding L-targeting and the shield while
     // pressing A must not stop the game for a dump.
-    const std::uint32_t chordKeys=betaScreenEnabled()?0u:held;
+    const std::uint32_t chordKeys=dumpChordKeys(held,betaScreenEnabled());
     if(trigger.update(chordKeys,svcGetSystemTick()/(SYSCLOCK_ARM11/1000),active.load()))requestApplicationDump(true);
-    suppressed.store(trigger.suppress() || requested || active.load() || resumeBlocked);
+    suppressed.store(dumpInputSuppressed(trigger.suppress(),requested,active.load(),resumeBlocked));
 }
 bool applicationDumpInputSuppressed(){return suppressed.load();}
 bool applicationDumpActive(){return active.load();}

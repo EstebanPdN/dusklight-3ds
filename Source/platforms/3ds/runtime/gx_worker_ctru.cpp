@@ -307,6 +307,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
     return true;
 }
 bool gxWorkerDrawing(){return threadRunning;}
+bool gxWorkerDrawThread(){return OSGetCurrentThread()==&workerRecord;}
 void stopGxWorker(){
     auto& queue=gxworker::queue();
     if(queue.mode()==gxworker::Mode::off)return;

@@ -411,6 +411,14 @@ void sleepThreadWhile(OSThreadQueue* queue, const bool* paused) {
 }
 
 namespace dusk::native {
+#if !defined(__3DS__)
+// The host contract uses the real JKR constructors with a host thread backend.
+// APT placement exists only in the console backend.
+bool createLoaderThread(const char*,OSThread* record,void* (*entry)(void*),void* argument,
+                        void* stackTop,std::uint32_t size,int priority,std::uint16_t attr,int core){
+    return createThreadOnCore(record,entry,argument,stackTop,size,priority,attr,core);
+}
+#endif
 bool createThreadOnCore(OSThread* record, void* (*entry)(void*), void* argument,
                     void* stackTop, std::uint32_t size, int priority, std::uint16_t attr, int core) {
     // -2 the title's core; 0-3 a core of the New 3DS (the kernel decides: 1

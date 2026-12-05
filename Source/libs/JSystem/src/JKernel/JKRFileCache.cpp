@@ -152,6 +152,7 @@ JKRFileCache* JKRFileCache::mount(const char* path, JKRHeap* heap, const char* p
         return NULL;
     }
 
+    JKR_VOLUME_LIST_GUARD();
     for (JSUListIterator<JKRFileLoader> iterator = sVolumeList.getFirst(); iterator != sVolumeList.getEnd(); ++iterator) {
         if (iterator->getVolumeType() == 'CASH') {
             JKRFileCache* fileCache = (JKRFileCache*)iterator.operator->();
@@ -206,7 +207,7 @@ JKRFileCache::JKRFileCache(const char* path, const char* volume) {
         mVolumeName = mVolumePath;
     }
 
-    sVolumeList.prepend(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); sVolumeList.prepend(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
     mIsMounted = true;
 }
 
@@ -222,7 +223,7 @@ JKRFileCache::~JKRFileCache() {
     if (mVolumePath)
         JKRFreeToSysHeap(mVolumePath);
 
-    sVolumeList.remove(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); sVolumeList.remove(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
 }
 
 bool JKRFileCache::becomeCurrent(const char* path) {

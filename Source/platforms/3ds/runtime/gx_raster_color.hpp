@@ -24,6 +24,13 @@ bool planRasterColor(const CommandRegisters&,const PicaMaterialPlan&,RasterColor
 // Explicit channel/component API. Required bit 0=RGB, bit 1=alpha. Never
 // substitutes channel0 for channel1. Unused components remain zero.
 bool planRasterColorChannel(const CommandRegisters&,unsigned channel,std::uint8_t required,RasterColorPlan&,RasterColorError* = nullptr,bool strictFinite = true);
+// The strictFinite a carrier draw of drawGxCommand plans its two channels
+// with. The lookup carrier draws what the ordinary route (planRasterColor,
+// non-strict) draws: a light with all-zero distance coefficients (left on in
+// Hyrule Castle) gives n/0 = 1 and a vertex at a light keeps a zero direction,
+// where the strict evaluation refused the whole dual-raster draw (I-RASTER-1,
+// protocol P29). Only the diagnostic carrier stays strict.
+constexpr bool rasterCarrierStrictFinite(bool lookupCarrier){return !lookupCarrier;}
 bool evaluateRasterColor(const RasterColorPlan&,const DecodedVertex&,std::array<float,4>&,RasterColorError* = nullptr,const TransformedVertex* = nullptr);
 // The colour a lighting channel reads as its vertex source (GX_SRC_VTX). A
 // vertex format without it gets the colour Dolphin feeds (VertexShaderGen.cpp):

@@ -33,7 +33,7 @@ def main():
     (OUT / 'synthetic.log').write_text(result.stdout + result.stderr)
     print(result.stdout, end='')
     result.check_returncode()
-    arm = ['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++', '-std=gnu++20', '-O2', '-march=armv6k',
+    arm = [(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++', '-std=gnu++20', '-O2', '-march=armv6k',
            '-mtune=mpcore', '-mfloat-abi=hard', '-mfpu=vfp', '-mtp=soft', '-D__3DS__', '-Wall', '-Wextra',
            '-Werror', '-c', str(SOURCE / 'runtime/resource_archive.cpp'), '-o', str(BUILD / 'resource-archive-arm.obj')]
     (OUT / 'arm-build-command.json').write_text(json.dumps(arm, indent=2) + '\n')

@@ -7,6 +7,7 @@
 #include "gx_skin_palette.hpp"
 #include "gx_vertex_warp.hpp"
 #include "gx_compact_cache.hpp"
+#include "gx_compact_origin.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -179,16 +180,7 @@ bool readTexcoord(const Attribute& a,const u8* s,std::int16_t* o,unsigned bits=f
 }
 template<class Attribute>
 unsigned elementBytes(unsigned slot,const Attribute& a){return slot==2?colorBytes(a.type):a.scalarSize*a.components;}
-// Origin of the positions of one compact record set (RigidVertexPlan::origin):
-// the first vertex on a 256-unit grid, zero near the world origin so models,
-// 2D and effects keep their coordinates. The same source data always gives
-// the same origin, so cached and GPU-resident records stay valid. The
-// subtraction is exact or rounds far below the PICA's own 24-bit precision.
-inline std::array<float,3> compactOrigin(const float* first){
-    std::array<float,3> origin{};
-    for(unsigned c=0;c<3;++c)if(std::abs(first[c])>=512.f)origin[c]=256.f*std::round(first[c]/256.f);
-    return origin;
-}
+// compactOrigin (RigidVertexPlan::origin): runtime/gx_compact_origin.hpp.
 // Direct (immediate) attributes are big-endian packed bytes; convert one
 // element to the little-endian layout the readers above expect.
 template<class Attribute>
@@ -872,6 +864,13 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
             continue;
         }
         if(a.attribute==GX_VA_POS)slot=0;else if(a.attribute==GX_VA_NRM)slot=1;else if(a.attribute==GX_VA_CLR0)slot=2;
+        // Channel 0 reads CLR1 when the format has no CLR0 (rasterVertexColor,
+        // the colour the CPU route and the single-texture records draw): the
+        // records carry it when the plan reads the vertex colour. The plan
+        // lists attributes in GX order, so CLR0 came first if present.
+        // Until 2026-12-04 CLR1 was left unread here and the records white
+        // (I-PICA-15, Tools/3ds/test_missing_vertex_color.py).
+        else if(a.attribute==GX_VA_CLR1&&!fields[2]&&rigid.color.rasterChannel==0&&(rigid.color.vertex|rigid.color.ambientVertex))slot=2;
         else if(a.attribute==rigid.texcoordAttribute[0])slot=3;else if(a.attribute==rigid.texcoordAttribute[1])slot=4;
         else if(rigid.wideRecord&&a.attribute==rigid.texcoordAttribute[2])slot=5;
         else if(rigid.vertexWarp.enabled&&a.attribute==rigid.vertexWarp.sourceAttribute)slot=6;

@@ -12,6 +12,10 @@ const char* gxPicaFailure();
 bool alphaIntervalCopySafe();
 // Forget the last applied raster/TEV state (render target or external change).
 void invalidatePicaCommandState();
+void invalidatePicaTargetState();
+// P19: at the start of a command tape recording (screen_tape_ctru.cpp), the
+// blend constant only faded draws read gets a fixed value (gx_pica.cpp).
+void resetPicaBlendConstant();
 // A/B switch: triangle fog as two whole-mesh passes (default) or one pair of
 // draws per triangle.
 void setTriangleFogMeshPass(bool enabled);
@@ -61,7 +65,7 @@ struct NativeRigidLevels {
     const std::uint16_t* foliage{};unsigned foliageWords{}, vertexCount{};
 };
 bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RigidVertexPlan&,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained=false,
-                       const NativeRigidLevels* levels=nullptr);
+                       const NativeRigidLevels* levels=nullptr,bool verifyStableUniformRows=false);
 // Off-screen culling of resident rigid draws (Alpha 16): submitNativeRigid
 // leaves out the blocks of 64 triangles of a resident index list whose
 // bounding box lies wholly outside one plane of the clip volume, under the

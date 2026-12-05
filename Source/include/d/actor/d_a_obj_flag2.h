@@ -14,6 +14,9 @@ struct daObjFlag2_Attr_c {
 
 class FlagCloth_c : public J3DPacket {
 public:
+#if defined(DUSK_TARGET_3DS)
+    u8 mNativeFade = 255;  // rule "fade": the actor's opacity when it entered the cloth
+#endif
     void initFlagPos(cXyz*, fopAc_ac_c*);
     cXyz calcFlagFactor(cXyz*, cXyz*, cXyz*, int);
     void calcFlagFactorSub(cXyz*, cXyz*, cXyz*, f32);

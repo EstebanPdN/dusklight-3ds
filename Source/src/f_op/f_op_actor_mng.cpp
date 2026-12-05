@@ -1071,14 +1071,20 @@ u8 fopAcM_nativeLodOpacity(fopAc_ac_c const* i_actor) {
     const dNativeLod::Config& cfg = dNativeLod::config();
     if ((cfg.actorFade == 0.f && cfg.actorPixels <= 0.f && cfg.actorFar >= 1.e9f) ||
         i_actor == dComIfGp_getPlayer(0) ||
-        i_actor == (fopAc_ac_c*)dComIfGp_getHorseActor() || dComIfGp_event_runCheck() ||
-        (dComIfGp_getAttention() != NULL && dComIfGp_getAttention()->LockonTarget(0) == i_actor))
+        i_actor == (fopAc_ac_c*)dComIfGp_getHorseActor())
     {
         return 255;
     }
+    // During an event and for the locked-on actor the size and distance rules are off, but the
+    // clipper still cuts at its far plane: keep that band, or the actor is cut there in one picture.
+    const bool farOnly = dComIfGp_event_runCheck() ||
+        (dComIfGp_getAttention() != NULL && dComIfGp_getAttention()->LockonTarget(0) == i_actor);
     // Rule "farfade": where fopAcM_cullingCheck's far plane cuts this actor
     // (the clipper's, times the actor's own cull distance factor).
     f32 far = 1.0e9f;
+    if (farOnly && !dusk::native::features::on(dusk::native::features::Id::farFade)) {
+        return 255;
+    }
     if (dusk::native::features::on(dusk::native::features::Id::farFade)) {
         far = mDoLib_clipper::getFar();
         if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
@@ -1096,7 +1102,7 @@ u8 fopAcM_nativeLodOpacity(fopAc_ac_c const* i_actor) {
     if (fopAcM_CULLSIZE_IS_BOX(size)) {
         const cull_box* box = size == fopAc_CULLBOX_CUSTOM_e ?
             &i_actor->cull.box : &l_cullSizeBox[fopAcM_CULLSIZE_IDX(size)];
-        const unsigned sizeFade = dNativeLod::sphereOpacity(mtx_p, box->min, box->max, far);
+        const unsigned sizeFade = dNativeLod::sphereOpacity(mtx_p, box->min, box->max, far, farOnly);
         if (sizeFade == 0 || far >= 1.e9f) return u8(sizeFade);
         // If the box contains its origin, that point bounds the nearest distance.
         const float start = far * (1.f - dNativeLod::farBand(cfg));
@@ -1111,10 +1117,10 @@ u8 fopAcM_nativeLodOpacity(fopAc_ac_c const* i_actor) {
     }
     if (size == fopAc_CULLSPHERE_CUSTOM_e) {
         return u8(dNativeLod::sphereOpacity(mtx_p, fopAcM_getCullSizeSphereCenter(i_actor),
-                                            fopAcM_getCullSizeSphereR(i_actor), far));
+                                            fopAcM_getCullSizeSphereR(i_actor), far, true, farOnly));
     }
     const cull_sphere* sphere = &l_cullSizeSphere[fopAcM_CULLSIZE_Q_IDX(size)];
-    return u8(dNativeLod::sphereOpacity(mtx_p, sphere->center, sphere->radius, far));
+    return u8(dNativeLod::sphereOpacity(mtx_p, sphere->center, sphere->radius, far, true, farOnly));
 }
 #endif
 
@@ -1187,6 +1193,84 @@ s32 fopAcM_cullingCheck(fopAc_ac_c const* i_actor) {
 
     return mDoLib_clipper::clip(mtx_p, sphere->center, sphere->radius);
 }
+
+#if defined(DUSK_TARGET_3DS)
+// P63 (logic.txt nodrawtick): fopAcM_cullingCheck with the view matrix the
+// draw phase would have put in j3dSys (i_view) and a private copy of the
+// clipper (i_clipper), for the not-drawn test on a logic tick that enters no
+// draw lists (fopAc_LogicOnlyNotDrawn, f_op_actor.cpp). The same statements
+// in the same order; neither j3dSys nor mDoLib_clipper is read for the view
+// or written. Tools/3ds/test_not_drawn_ticks.py compares the two bodies.
+s32 fopAcM_cullingCheckView(fopAc_ac_c const* i_actor, MtxP i_view, mDoLib_logicClipper& i_clipper) {
+    MtxP mtx_p;
+#if AVOID_UB
+    Mtx concat_mtx;
+#endif
+    if (fopAcM_GetMtx(i_actor) == NULL) {
+        mtx_p = i_view;
+    } else {
+#if !AVOID_UB
+        Mtx concat_mtx;
+#endif
+        cMtx_concat(i_view, fopAcM_GetMtx(i_actor), concat_mtx);
+        mtx_p = concat_mtx;
+    }
+
+    f32 cullsize_far = fopAcM_getCullSizeFar(i_actor);
+    if (dComIfGp_event_runCheck()) {
+        cullsize_far *= dComIfGp_event_getCullRate();
+    }
+
+    if (fopAcM_CULLSIZE_IS_BOX(fopAcM_GetCullSize(i_actor))) {
+        if (fopAcM_GetCullSize(i_actor) == fopAc_CULLBOX_CUSTOM_e) {
+            if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
+                i_clipper.changeFar(cullsize_far * mDoLib_clipper::getFar());
+                u32 ret =
+                    i_clipper.clip(mtx_p, &i_actor->cull.box.max, &i_actor->cull.box.min);
+                i_clipper.resetFar();
+                return ret;
+            }
+
+            return i_clipper.clip(mtx_p, &i_actor->cull.box.max, &i_actor->cull.box.min);
+        }
+
+        cull_box* box = &l_cullSizeBox[fopAcM_CULLSIZE_IDX(fopAcM_GetCullSize(i_actor))];
+
+        if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
+            i_clipper.changeFar(cullsize_far * mDoLib_clipper::getFar());
+            u32 ret = i_clipper.clip(mtx_p, &box->max, &box->min);
+            i_clipper.resetFar();
+            return ret;
+        }
+
+        return i_clipper.clip(mtx_p, &box->max, &box->min);
+    }
+
+    if (fopAcM_GetCullSize(i_actor) == fopAc_CULLSPHERE_CUSTOM_e) {
+        if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
+            i_clipper.changeFar(cullsize_far * mDoLib_clipper::getFar());
+            u32 ret = i_clipper.clip(mtx_p, fopAcM_getCullSizeSphereCenter(i_actor),
+                                           fopAcM_getCullSizeSphereR(i_actor));
+            i_clipper.resetFar();
+            return ret;
+        }
+
+        return i_clipper.clip(mtx_p, fopAcM_getCullSizeSphereCenter(i_actor),
+                                    fopAcM_getCullSizeSphereR(i_actor));
+    }
+
+    cull_sphere* sphere = &l_cullSizeSphere[fopAcM_CULLSIZE_Q_IDX(fopAcM_GetCullSize(i_actor))];
+
+    if (fopAcM_getCullSizeFar(i_actor) > 0.0f) {
+        i_clipper.changeFar(cullsize_far * mDoLib_clipper::getFar());
+        u32 ret = i_clipper.clip(mtx_p, sphere->center, sphere->radius);
+        i_clipper.resetFar();
+        return ret;
+    }
+
+    return i_clipper.clip(mtx_p, sphere->center, sphere->radius);
+}
+#endif
 
 void* event_second_actor(u16 i_flag) {
     (void)i_flag;

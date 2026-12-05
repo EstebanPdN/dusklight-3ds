@@ -28,7 +28,7 @@ def main():
     commands = [['clang++', *common, '-Wno-switch', '-O1', '-g',
                  '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                  *map(str,sources), '-o', str(OUT/'test')],
-                ['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++', *common,
+                [(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++', *common,
                  '-O2', '-g', '-march=armv6k', '-mtune=mpcore', '-mfloat-abi=hard',
                  '-mfpu=vfp', '-mtp=soft', '-D__3DS__', '-fstack-usage', '-c',
                  str(native/'runtime/gx_material.cpp'), '-o', str(OUT/'commands-arm.o')]]

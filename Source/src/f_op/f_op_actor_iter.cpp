@@ -84,8 +84,15 @@ void* fopAcIt_Judge(fopAcIt_JudgeFunc i_judgeFunc, void* i_data) {
         return walked;
     }
     const unsigned before = census.nodesVisited;
+    const bool timed = dNativeLogic::g_timing;
+    const unsigned long long start = timed ? dNativeLogic::hotClock() : 0;
     void* walked = fopAcIt_JudgeWalk(i_judgeFunc, i_data);
-    dNativeLogic::countOtherJudge((void*)i_judgeFunc, census.nodesVisited - before);
+    const unsigned long long ticks = timed ? dNativeLogic::hotClock() - start : 0;
+    if (timed) {
+        dNativeLogic::sections.ticks[dNativeLogic::g_tickDraws][dNativeLogic::secActorSearch] += ticks;
+        dNativeLogic::sections.calls[dNativeLogic::g_tickDraws][dNativeLogic::secActorSearch]++;
+    }
+    dNativeLogic::countOtherJudge((void*)i_judgeFunc, census.nodesVisited - before, ticks);
     return walked;
 }
 #else

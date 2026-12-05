@@ -22,7 +22,9 @@
 #include "../../../../platforms/3ds/runtime/gx_state.hpp"
 #include "../../../../platforms/3ds/runtime/gx_stream.hpp"
 #include "../../../../platforms/3ds/runtime/screen_tape.hpp"
+#include "../../../../platforms/3ds/runtime/hud_tape.hpp"
 #include "../../../../platforms/3ds/runtime/perf_features.hpp"
+#include "../../../../platforms/3ds/runtime/screen_mix.hpp"
 
 // Retained 2D screens (platforms/3ds/runtime/screen_tape.hpp): the
 // fingerprint of a screen. Everything the draw of the pane tree reads goes
@@ -42,7 +44,7 @@
 namespace {
 namespace nativegx = dusk::native::gx;
 struct NativeScreenMeasure {
-    u32 a = 2166136261u, b = 0x9e3779b9u;
+    u32 a = dusk::native::screen_mix::startA, b = dusk::native::screen_mix::startB;
     bool recordable = true;
     // It holds an image the game can rewrite by its pixel sum: such a
     // recording is checked against this picture's measured images, which the
@@ -59,15 +61,16 @@ struct NativeScreenMeasure {
             why = cause;
         }
         recordable = false;
+        // hudchange (hud_tape.hpp): what was not mixed was not collected either.
+        dusk::native::hudchange::uncovered(dusk::native::hudchange::causeScreen);
     }
 };
-// Two running words, each one rotate and one add or exclusive-or per input
-// word (a single ARM instruction each): a menu mixes about 100,000 words a
-// picture, and the multiplying mix used first cost 13 ms of it. Both depend
-// on the position of every word; nativeFinish spreads them at the end.
+// Two running words coupled through carries, four ARM instructions per input
+// word (runtime/screen_mix.hpp, where the property test of item P36 explains
+// why two independent rotate lanes replayed stale screens). Both depend on the
+// position of every word; nativeFinish spreads them at the end.
 inline void nativeMix(NativeScreenMeasure& m, u32 word) {
-    m.a = ((m.a << 5) | (m.a >> 27)) + word;
-    m.b = ((m.b << 13) | (m.b >> 19)) ^ word;
+    dusk::native::screen_mix::word(m.a, m.b, word);
 }
 // Report counts (duskScreenTapeNoteDraw): words mixed by the screen being
 // measured, by what they came from (0 panes, 1 materials, 2 TEV blocks,
@@ -75,6 +78,11 @@ inline void nativeMix(NativeScreenMeasure& m, u32 word) {
 u32 nativeMixedWords, nativeWordsBy[5], nativeImageLookups, nativePixelSums;
 unsigned nativeWordKind;
 void nativeMixBytes(NativeScreenMeasure& m, const void* data, size_t size) {
+    // hudchange (hud_tape.hpp): inside a HUD pass being collected, what the
+    // fingerprint reads is what the pass draws from (locals are left out).
+    if (dusk::native::hudchange::collecting()) {
+        dusk::native::hudchange::collect(data, size);
+    }
     nativeMixedWords += u32(size / 4);
     nativeWordsBy[nativeWordKind] += u32(size / 4);
     const u8* bytes = static_cast<const u8*>(data);
@@ -87,16 +95,14 @@ void nativeMixBytes(NativeScreenMeasure& m, const void* data, size_t size) {
         #pragma GCC unroll 4
         for (size_t n = 0; n < count; n++) {
             const u32 word = words[n];
-            a = ((a << 5) | (a >> 27)) + word;
-            b = ((b << 13) | (b >> 19)) ^ word;
+            dusk::native::screen_mix::word(a, b, word);
         }
         i = count * 4;
     } else {
         for (; i + 4 <= size; i += 4) {
             u32 word;
             std::memcpy(&word, bytes + i, 4);
-            a = ((a << 5) | (a >> 27)) + word;
-            b = ((b << 13) | (b >> 19)) ^ word;
+            dusk::native::screen_mix::word(a, b, word);
         }
     }
     m.a = a;
@@ -176,6 +182,14 @@ void nativeMeasureTexture(NativeScreenMeasure& m, const JUTTexture* texture) {
         nativeMix(m, u32(sum));
         nativeMix(m, u32(sum >> 32));
         m.rewritable = true;
+        if (dusk::native::hudchange::collecting()) {
+            // The pixels themselves: their sum is not memory to hash again.
+            const u32 bytes = GXGetTexBufferSize(info->width, info->height, info->format,
+                                                 info->mipmapCount > 1 ? GX_TRUE : GX_FALSE, info->mipmapCount);
+            dusk::native::hudchange::source = dusk::native::hudchange::sourceImage;
+            dusk::native::hudchange::collect(image, bytes);
+            dusk::native::hudchange::source = dusk::native::hudchange::sourceMeasure;
+        }
     }
     nativeMix(m, u32(registered.handle));
     nativeMix(m, u32(u64(registered.handle) >> 32));
@@ -803,6 +817,8 @@ void nativeMeasureAmbient(NativeScreenMeasure& m, const nativegx::CommandRegiste
 // The screen about to be drawn. Returns 0: draw the tree; 1: draw it and end
 // the whole-screen recording; 2: the whole screen was replayed; 3: the screen
 // is split, draw the tree with `pass` as the hooks' context.
+// hudchange: whether the screen being drawn was measured (its reads collected).
+bool nativeHudMeasured = false;
 int nativeScreenTapeBegin(J2DScreen* screen, f32 x, f32 y, const J2DGrafContext* grafCtx, NativeScreenPass& pass,
                           J2DPane::NativeScreenHooks& hooks) {
     if (dusk::native::screenTapeMode() == dusk::native::ScreenTapeMode::off || J2DPane::sNativeHooks != NULL) {
@@ -849,6 +865,7 @@ int nativeScreenTapeBegin(J2DScreen* screen, f32 x, f32 y, const J2DGrafContext*
         screen->J2DPane::draw(x, y, grafCtx, screen->mScissor, true);
         J2DPane::sNativeHooks = NULL;
         nativeDriftOn = false;
+        nativeHudMeasured = true;
     }
     pass.measuredAt = dusk::native::gxSparseVertexProfiling ? dusk::native::gxProfileTick() : 0;
     if (dusk::native::gxSparseVertexProfiling && dusk::native::screenTapeWalkTiming()) {
@@ -963,6 +980,22 @@ int j2dNativePictureTapeBegin(J2DPicture& picture, f32 x, f32 y, f32 width, f32 
     u32 a, b;
     nativeFinish(m, a, b);
     return duskScreenTapeBegin(&picture, a, b, 1 | (m.rewritable ? 2 : 0));
+}
+// hudchange (hud_tape.hpp): a J2DPicture drawn directly inside a HUD pass
+// being collected: the picture object and its textures, as the picture tape
+// measures them. False: a class whose size is not known (not collected).
+bool j2dNativeHudCollectPicture(J2DPicture& picture) {
+    if (&typeid(picture) != &typeid(J2DPicture)) {
+        return false;
+    }
+    NativeScreenMeasure m;
+    dusk::native::hudchange::source = dusk::native::hudchange::sourcePicture;
+    nativeMixBytes(m, &picture, sizeof(J2DPicture));
+    for (u8 i = 0; i < picture.getTextureCount(); i++) {
+        nativeMeasureTexture(m, picture.getTexture(i));
+    }
+    dusk::native::hudchange::source = dusk::native::hudchange::sourceMeasure;
+    return m.recordable;
 }
 #endif
 
@@ -1208,7 +1241,17 @@ void J2DScreen::draw(f32 x, f32 y, J2DGrafContext const* grafCtx) {
     for (u32& words : nativeWordsBy) {
         words = 0;
     }
+    // hudchange: a screen of a HUD pass being collected is covered when its
+    // fingerprint was measured (what the measure mixes is collected).
+    const bool nativeHudCollecting = dusk::native::hudchange::collecting();
+    nativeHudMeasured = false;
+    if (nativeHudCollecting) {
+        dusk::native::hudchange::enterCovered();
+    }
     const int nativeTape = grafCtx != NULL ? nativeScreenTapeBegin(this, x, y, grafCtx, nativePass, nativeHooks) : 0;
+    if (nativeHudCollecting && !nativeHudMeasured) {
+        dusk::native::hudchange::uncovered(dusk::native::hudchange::causeScreen);
+    }
     // The walk the report adds in profiled pictures is not part of the draw.
     const u64 nativeMeasured = nativePass.measuredAt != 0 ? nativePass.measuredAt : nativeStart;
     const unsigned nativeSelfBefore = J2DPane::sNativeDrawSelfCalls;
@@ -1256,6 +1299,9 @@ void J2DScreen::draw(f32 x, f32 y, J2DGrafContext const* grafCtx) {
                                          nativeImageLookups, nativePixelSums, nativeTimed,
                                          J2DPane::sNativeDrawSelfCalls - nativeSelfBefore, nativePass.walkTicks};
         duskScreenTapeNoteDraw(&note);
+    }
+    if (nativeHudCollecting) {
+        dusk::native::hudchange::leaveCovered();
     }
 #endif
 

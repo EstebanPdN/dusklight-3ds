@@ -65,6 +65,9 @@ float actorBoxDistance(const float view[][4], const Point& lo, const Point& hi) 
 
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_com_inf_game.h"
+#include "JSystem/J3DGraphBase/J3DDrawBuffer.h"
+#include "JSystem/J3DGraphBase/J3DPacket.h"
+#include "JSystem/J3DGraphBase/J3DSys.h"
 
 namespace dNativeLod {
 inline bool actorTransitionEnabled(fopAc_ac_c* actor) {
@@ -72,6 +75,23 @@ inline bool actorTransitionEnabled(fopAc_ac_c* actor) {
            config().actorFade > 0.f && !fopAcM_CheckStatus(actor, fopAcStts_NOPAUSE_e) && !dComIfGp_event_runCheck() &&
            (!dComIfGp_getAttention() || dComIfGp_getAttention()->LockonTarget(0) != actor);
 }
+
+// Rule "fade" for a J3DPacket an actor draws itself (flag cloth): the actor's opacity is kept in
+// the packet when its draw method enters it; a faded packet goes to the translucent list, as a
+// faded model does (m_Do_ext.cpp mDoExt_entry), a hidden one is not entered, and its draw runs
+// with that opacity (gx_fade.hpp). Packets drawn whole keep the original path.
+extern "C" void duskNativeDrawFade(unsigned opacity);
+inline void entryFadedPacket(J3DPacket* packet, u8& packetFade, J3DDrawBuffer* opaque = nullptr) {
+    packetFade = drawOwnerFade;
+    if (packetFade == 0) return;
+    if (packetFade != 255) j3dSys.getDrawBuffer(1)->entryImm(packet, 0);
+    else (opaque ? opaque : j3dSys.getDrawBuffer(0))->entryImm(packet, 0);
+}
+struct PacketFadeScope {
+    const u8 fade;
+    explicit PacketFadeScope(u8 opacity) : fade(opacity) { if (fade != 255) duskNativeDrawFade(fade); }
+    ~PacketFadeScope() { if (fade != 255) duskNativeDrawFade(255); }
+};
 
 class ScopedActorOpacity {
     u8 previous;

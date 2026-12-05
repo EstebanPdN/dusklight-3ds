@@ -42,6 +42,8 @@
 #include "gx_vertex_transform.hpp"
 #include "gx_profile.hpp"
 #include "entry_window.hpp"
+#include "d/d_native_logic.h"
+#include "helpers/native_thread.h"
 #include "fused_color_config.hpp"
 #include "gx_compact_cache.hpp"
 #include "gx_rigid_vertex.hpp"
@@ -58,6 +60,7 @@
 #include "video_mode.hpp"
 #include "texture_resources.hpp"
 #include "texture_half_policy.hpp"
+#include "gx_world_mip_bias.hpp"
 #include "audio_control.hpp"
 #include "hud_tape.hpp"
 #include "screen_tape.hpp"
@@ -66,6 +69,8 @@
 #include "frame_telemetry.hpp"
 #include "tour_cadence.hpp"
 #include "tour_load_cost.hpp"
+#include "packet_tape.hpp"
+#include "d/d_native_logic.h"
 #include "scene_transition.hpp"
 #include "dev_console.hpp"
 #include "helpers/native_frame_wait.h"
@@ -119,6 +124,7 @@
 #include <malloc.h>
 #include "model_lod.hpp"
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstring>
 #include <cerrno>
 #include <bit>
@@ -133,7 +139,21 @@ extern "C" std::uint32_t duskNativeHeapEpoch;
 // Defined below; written by instrumented original scene-change requests.
 extern "C" int duskNativeSceneExit;
 extern "C" const void* duskNativeSceneCaller;
+extern "C" void ft_abort(const char* detail) __attribute__((weak)); // forge.test runs only (the port links it)
 namespace dusk::native {
+// A forge.test run: the port's ft_abort is linked and its output folder exists
+// (as freeze_guard_ctru.cpp tells). A test must measure the build as it was
+// built, so the strikes the worker and the second painter learn on the SD are
+// counted and reported there but not applied (2026-12-04: the release name is
+// the same for every protocol CIA, so two failed starts of an earlier gate
+// build, caused by an unrelated JKR list race, turned the worker off in 10 of
+// 13 default runs and halved their paint speed without anyone choosing it).
+// Outside forge.test runs the learned choice protects the player as before.
+bool forgeTestRun(){
+    static int known=-1;
+    if(known<0){struct stat info{};known=(ft_abort&&stat("sdmc:/3ds/forge.test/out",&info)==0)?1:0;}
+    return known==1;
+}
 namespace {
 // paintMemo diagnostics: proofs asked and heap walks made on the game
 // thread (the periodic report prints them).
@@ -215,7 +235,9 @@ WorkerChoice chooseGxWorker(){
             if(auto* file=std::fopen(learnedPath,"wb")){std::fputs(learned,file);std::fclose(file);}
         }
     }
-    const bool learnedOff=strikes>=workerStrikesOff;
+    const bool learnedOff=strikes>=workerStrikesOff&&!forgeTestRun();
+    if(strikes>=workerStrikesOff&&forgeTestRun())
+        OSReport("Native GX worker: learned off on this SD (%u strikes) but not applied in a forge.test run: the run measures the build as built\n",strikes);
     WorkerChoice choice;
     const bool forced=text[0]=='w'||text[0]=='d';
     if(text[0]=='0'){
@@ -578,6 +600,10 @@ bool gameSuspended{},gameSleeping{},resetTiming{},cpuModeCheck{};
 void onGameApt(APT_HookType type,void*){
     if(type==APTHOOK_ONSUSPEND)gameSuspended=true;
     if(type==APTHOOK_ONSLEEP)gameSleeping=true;
+    // aptMainLoop() returns false after this hook and the game loop ends with no
+    // other line: say so, or a closed run (HOME close, power button, the system)
+    // reads as a game that stopped by itself (case 143, 2026-12-04).
+    if(type==APTHOOK_ONEXIT)OSReport("Native APT: the system asked the application to close (HOME close, power button or the system); the game loop ends\n");
     if(type==APTHOOK_ONRESTORE)gameSuspended=false;
     if(type==APTHOOK_ONWAKEUP)gameSleeping=false;
     // The speedup is requested again; the next frame measures the clock.
@@ -874,7 +900,7 @@ void developerReport(std::FILE* file);
 // (r: a reference measurement, the improvements of perf_features.hpp off;
 // -name: without that improvement alone). Each is appended to
 // sdmc:/3ds/DuskLight/measure.txt when it is complete.
-struct MeasureTrigger {std::uint64_t frame;bool reference;unsigned without;bool taken;};
+struct MeasureTrigger {std::uint64_t frame;bool reference;features::Mask without;bool taken;};
 std::array<MeasureTrigger,16> measureTriggers{};
 unsigned measureTriggerCount{};
 // The game state written into a dump's info.txt: what would otherwise have to
@@ -1199,6 +1225,102 @@ void observeStory(DevGameStatus& status) {
     }, &scan);
 }
 
+#if defined(DUSK_GAME_DIAGNOSTICS)
+// ---- the automatic test's tick samples and per-picture counters ----
+// After every logic tick of a room case (dev_console.cpp TourTick): Link,
+// the camera's controlled yaw, the lock, and in the action and target phases
+// the nearest live enemy of the room. Memory only: no SD, no lock.
+void sampleTourTick(){
+    TourTick t;
+    t.stage=dComIfGp_getStartStageName();t.room=dComIfGp_roomControl_getStayNo();
+    t.point=dComIfGp_getStartStagePoint();t.nextStage=dComIfGp_isEnableNextStage();
+    t.logicTick=duskNativeLogicTick;
+    // The load and the settle (P64): arrival as the picture's status reads it,
+    // and Link only once a play scene runs.
+    const bool arrival=devConsoleWantsArrival();
+    if(arrival){
+        t.playerReady=dComIfGp_getPlayer(0)!=nullptr;
+        t.playScene=t.playerReady&&fpcM_SearchByName(fpcNm_PLAY_SCENE_e)!=nullptr;
+        t.transitionHeld=transitionHeld();
+    }
+    auto* link=static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
+    if(link&&!fpcM_IsCreating(fpcM_GetID(link))&&(!arrival||t.playScene)){
+        t.valid=true;
+        t.position[0]=link->current.pos.x;t.position[1]=link->current.pos.y;t.position[2]=link->current.pos.z;
+        t.linkYaw=link->shape_angle.y;
+        if(auto* camera=dComIfGp_getCamera(0))t.cameraYaw=dCam_getControledAngleY(camera);
+        t.proc=std::uint16_t(link->mProcID);t.equip=std::uint16_t(link->mEquipItem);
+        t.attacking=link->getCutType()!=daPy_py_c::CUT_TYPE_NONE;
+        switch(link->mProcID){
+        case daAlink_c::PROC_FRONT_ROLL:case daAlink_c::PROC_SIDE_ROLL:case daAlink_c::PROC_BACK_JUMP:case daAlink_c::PROC_SIDESTEP:
+        case daAlink_c::PROC_WOLF_SIDESTEP:case daAlink_c::PROC_WOLF_BACKJUMP:case daAlink_c::PROC_WOLF_DASH:
+        case daAlink_c::PROC_WOLF_JUMP_ATTACK:case daAlink_c::PROC_WOLF_ROLL_ATTACK:t.acting=true;break;
+        default:t.acting=t.attacking;break;
+        }
+        if(auto* attention=dComIfGp_getAttention())t.locked=attention->LockonTruth();
+        t.menuOpen=dComIfGp_isPauseFlag();
+        t.eventRunning=dComIfGp_event_runCheck();
+        t.dialogue=t.eventRunning&&dMsgObject_isTalkNowCheck();
+        t.wolf=link->checkWolf();
+        if(devConsoleWantsEnemy()){
+            struct Scan {TourTick& tick;int room;};
+            Scan scan{t,dComIfGp_roomControl_getStayNo()};
+            t.enemyDistance=3000.0f;
+            fopAcIt_Judge(+[](void* actor,void* data)->void*{
+                auto* enemy=static_cast<fopAc_ac_c*>(actor);
+                auto& [tick,room]=*static_cast<Scan*>(data);
+                if(fopAcM_GetGroup(enemy)!=fopAc_ENEMY_e||fopAcM_GetRoomNo(enemy)!=room||enemy->health<=0||
+                   fopAcM_CheckCondition(enemy,fopAcCnd_NODRAW_e))return nullptr;
+                const float dx=enemy->current.pos.x-tick.position[0],dz=enemy->current.pos.z-tick.position[2];
+                const float distance=std::hypot(dx,dz);
+                if(distance<tick.enemyDistance&&std::abs(enemy->current.pos.y-tick.position[1])<600){
+                    tick.enemy=true;tick.enemyDistance=distance;tick.enemyX=enemy->current.pos.x;tick.enemyZ=enemy->current.pos.z;
+                }
+                return nullptr;
+            },&scan);
+        }
+    }
+    devConsoleTourTick(t);
+}
+// The submitted picture's counters (play-frames.csv harness columns): the
+// differences of monotonic totals since the previous picture.
+void fillHarnessPicture(HarnessPicture& h){
+    static struct {
+        std::uint64_t recMiss,tapeMiss,hud,texTicks,sdTicks,syncs,syncMicros[unsigned(gxworker::SyncCause::count)];
+        std::uint32_t tex,sd,creates;
+        bool primed;
+    } before{};
+    const auto clamp16=[](std::uint64_t v){return std::uint16_t(v>65535?65535:v);};
+    const auto tenMicros=[](std::uint64_t ticks){return std::uint16_t(std::min<std::uint64_t>(ticks*100000/SYSCLOCK_ARM11,65535));};
+    std::uint64_t nh,nm,nr,nk;nativeShapeStatistics(nh,nm,nr,nk);
+    const auto& tape=tape::statistics();
+    std::uint64_t tapeMiss=0;
+    for(unsigned i=1;i<unsigned(tape::Miss::count);++i)tapeMiss+=tape.missBy[i];
+    const std::uint64_t hud=hudTapeStatistics().recorded;
+    auto& c=harnessCounters;
+    const std::uint32_t tex=c.texDecodes.load(std::memory_order_relaxed),sd=c.sdReads.load(std::memory_order_relaxed),
+        creates=c.creates.load(std::memory_order_relaxed);
+    const std::uint64_t texTicks=c.texDecodeTicks.load(std::memory_order_relaxed),sdTicks=c.sdReadTicks.load(std::memory_order_relaxed);
+    const auto& q=gxworker::queue().counters();
+    std::uint64_t syncs=0,micros[unsigned(gxworker::SyncCause::count)];
+    for(unsigned i=0;i<unsigned(gxworker::SyncCause::count);++i){syncs+=q.syncsBy[i];micros[i]=q.waitMicrosBy[i]+q.takeoverMicrosBy[i];}
+    if(before.primed){
+        h.recMiss=clamp16(nm-before.recMiss);h.tapeMiss=clamp16(tapeMiss-before.tapeMiss);h.hudRecords=std::uint8_t(std::min<std::uint64_t>(hud-before.hud,255));
+        h.texDecodes=clamp16(tex-before.tex);h.texDecode10us=tenMicros(texTicks-before.texTicks);
+        h.sdReads=clamp16(sd-before.sd);h.sdRead10us=tenMicros(sdTicks-before.sdTicks);
+        h.creates=clamp16(creates-before.creates);h.syncStalls=clamp16(syncs-before.syncs);
+        std::uint64_t waited=0,most=0;
+        for(unsigned i=0;i<unsigned(gxworker::SyncCause::count);++i){
+            const auto d=micros[i]-before.syncMicros[i];waited+=d;
+            if(d>most){most=d;h.syncCause=std::uint8_t(i);}
+        }
+        h.syncStall10us=clamp16(waited/10);
+    }
+    before={nm,tapeMiss,hud,texTicks,sdTicks,syncs,{},tex,sd,creates,true};
+    std::copy(std::begin(micros),std::end(micros),before.syncMicros);
+    devConsolePictureTags(h);
+}
+#endif
 // Once per picture after the game ran: a new next-stage request is logged
 // with where it leads, who asked (test travel, or the game in a cutscene, in
 // an event or in play), the exit number (from the instrumented request, else
@@ -1413,6 +1535,15 @@ int runOriginalGame(){
      };
      hooks.loadout=+[]()->const char*{return loadoutText;};
      hooks.refillLife=refillTestLife;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+     harnessCountersOn=true;
+     // A room case's random generators from its seed (cM_rnd's three seeds are 1..30000).
+     hooks.reseed=+[](std::uint32_t seed){
+         const auto part=[seed](unsigned n){return int(1+(seed*(2654435761u+n*40503u)>>(n*3))%30000u);};
+         cM_initRnd(part(0),part(1),part(2));cM_initRnd2(part(3),part(4),part(5));
+     };
+     hooks.logicSwitch=dNativeLogic::switchRule;
+#endif
      hooks.doorPrompt=+[]{
          const auto* link=static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
          return link && dComIfGp_getDoStatus()==BUTTON_STATUS_OPEN &&
@@ -1453,6 +1584,7 @@ int runOriginalGame(){
     reportCpuMode(true);
     const auto cpuReady = svcGetSystemTick();
     const BootOptions options;
+    (void)dNativeLogic::config(); // Freeze the TLS and logic modes before starting producer/consumer threads.
     logText("Original native startup: GX stream\n");
     bool rgb565Reference=false;
     if(auto* file=std::fopen("sdmc:/3ds/dusklight/rgb565-rgba8-reference.txt","rb")){
@@ -1471,11 +1603,12 @@ int runOriginalGame(){
     // (gx_texture_pica.cpp). What a setting saves the PICA only a console
     // shows, so it is a file a dump can be repeated with, not a new build:
     // texture-levels-bias.txt holds the bias in levels (-0.5 by default: near
-    // surfaces as without levels; 0 softer and fewer texels apart; -1 sharper).
-    {float bias=-0.5f;bool fromFile=false;
+    // surfaces as without levels; 0 softer and fewer texels apart; -1 sharper;
+    // runtime/gx_world_mip_bias.hpp, I-PICA-19).
+    {float bias=worldMipDefaultBias;bool fromFile=false;
      if(auto* file=options.open("texture-levels-bias.txt")){
          float value=0.0f;
-         if(std::fscanf(file,"%f",&value)==1&&value>=-2.0f&&value<=2.0f){bias=value;fromFile=true;}
+         if(std::fscanf(file,"%f",&value)==1&&worldMipBiasAccepted(value)){bias=value;fromFile=true;}
          std::fclose(file);
      }
      setGxWorldMipBias(bias);
@@ -1483,6 +1616,9 @@ int runOriginalGame(){
     // 12 MiB: the title shots need about 10 MiB of images at once (they
     // cycled through a 10 MiB cache); the linear heap grew by 4 MiB for it.
     if(!configureGxTextureCache(12*1024*1024,256,rgb565Reference,{halfPolicy.data(),halfCount},fusedColorCopy))fatal(gxTextureFailure());
+    // P53: the 256-byte service image a release needs to repoint a texture
+    // unit, taken now: a release in play can no longer fail on it.
+    if(!reserveGxTextureServiceImage())fatal(gxTextureFailure());
     OSReport("Native GX RGB565 storage: %s\n",rgb565Reference?"RGBA8 diagnostic reference":"packed GPU_RGB565");
     OSReport("Native texture half policy: %lu source fingerprints; authored mip1, original CPU assets retained\n",static_cast<unsigned long>(halfCount));
     static gx::CommandMemory memory;static gx::CommandProcessor processor(memory);
@@ -1672,6 +1808,7 @@ int runOriginalGame(){
     // The DVD thread (archive reads and decompression) goes to the second
     // core unless loader-core0.txt asks for the old place (mDoDvdThd::create).
     if(auto* file=options.open("loader-core0.txt")){std::fclose(file);duskNativeLoaderOnSecondCore=false;}
+    configureLoaderCore();
     {bool holdOff=false;if(auto* file=options.open("transition-hold-off.txt")){std::fclose(file);holdOff=true;}
      initializeSceneTransition(!holdOff);}
     OSReport("Original native startup: machine\n");
@@ -1696,6 +1833,14 @@ int runOriginalGame(){
     // Ordinary play keeps detailed profiling, the periodic report and SD writes
     // out of the frame loop; developer runs retain them (see developer_script).
     const bool detailedDiagnostics=developerDiagnosticsRequested();
+    // profile-owner.txt (gx_profile.hpp gxNamedProfileOwner): the J3D packet
+    // timers of a profiled picture for one owner's models only.
+    if(auto* file=std::fopen("sdmc:/3ds/DuskLight/profile-owner.txt","rb")){
+        unsigned owner=0;
+        if(std::fscanf(file,"%u",&owner)==1&&owner<gxProcessProfileCapacity)gxNamedProfileOwner=std::uint16_t(owner);
+        std::fclose(file);
+        OSReport("Native painter timers limited to the packets of owner %u (profile-owner.txt)\n",unsigned(gxNamedProfileOwner));
+    }
 
     // Console A/B switches. Azahar models neither CPU caches nor GPU time.
     // The whole-heap frame-end flush is Citro3D's default and the only one
@@ -1730,11 +1875,24 @@ int runOriginalGame(){
         firstPart&&firstPart<chunkDraws?firstPart:chunkDraws,firstPart!=8?" (SD switch)":"");
     // The performance improvements of this session (perf_features.hpp).
     if(auto* file=options.open("features.txt")){
-        char words[160]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
+        char words[features::textBytes]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
         const int refused=features::parse(words);
         if(refused)OSReport("Native features.txt: %d words not understood\n",refused);
     }
     OSReport("Native improvements: %s%s\n",features::text(),options.present("features.txt")?" (SD switch features.txt)":"");
+    // The second list (perf_features.hpp More), on a line of its own: the
+    // line above is longer than one report takes.
+    {
+        bool keptVerify=false;
+        if(auto* file=options.open("pktskip.txt")){
+            char letter[4]{};keptVerify=std::fscanf(file,"%3s",letter)==1&&letter[0]=='v';std::fclose(file);
+        }
+        processor.setKeptListVerify(keptVerify);
+        OSReport("Native improvements (more): pktskip=%d selskin=%d keytrim=%d recstore=%d%s\n",
+            int(features::moreChosen[unsigned(features::More::packetSkip)]),int(features::moreChosen[unsigned(features::More::selectorSkin)]),
+            int(features::moreChosen[unsigned(features::More::keyTrim)]),int(features::moreChosen[unsigned(features::More::recordStore)]),
+            keptVerify?"; pktskip verifies every kept answer against the list's run (pktskip.txt v)":"");
+    }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.
     if(auto* parts=options.open("paint-memo.txt")){
@@ -1773,14 +1931,14 @@ int runOriginalGame(){
         unsigned long long value=0;
         while(measureTriggerCount<measureTriggers.size()&&std::fscanf(file,"%llu",&value)==1){
             const int next=std::fgetc(file);
-            unsigned without=0;
+            features::Mask without=0;
             if(next=='-'){
                 // One name, or several joined by '+' ("1080-paint2+calls").
                 char names[64]{};
                 if(std::fscanf(file,"%63[a-z0-9+]",names)!=1)
                     fatal("Invalid measure-at.txt; after '-' comes the name of an improvement (perf_features.hpp)");
                 for(char* name=std::strtok(names,"+");name;name=std::strtok(nullptr,"+")){
-                    const unsigned mask=features::maskOf(name);
+                    const auto mask=features::maskOf(name);
                     if(!mask)fatal("Invalid measure-at.txt; after '-' comes the name of an improvement (perf_features.hpp)");
                     without|=mask;
                 }
@@ -1837,29 +1995,26 @@ int runOriginalGame(){
         char words[96]{};
         const std::size_t got=std::fread(words,1,sizeof(words)-1,file);std::fclose(file);words[got]=0;
         dusk::native::parseLogicPace(words,logicPace);
-        OSReport("Native logic pace (SD file tick-pace.txt): %s %u ticks per picture, owed ticks %s\n",
+        OSReport("Native logic pace (SD file tick-pace.txt): %s %u ticks per picture, owed ticks %s%s\n",
             logicPace.fixed?"exactly":"at most",logicPace.fixed?logicPace.fixed:logicPace.cap,
-            logicPace.fixed?"not counted":logicPace.debtPictures==~0u?"kept until stale":"dropped after the pictures of debt=");
+            logicPace.fixed?"not counted":logicPace.debtPictures==~0u?"kept until stale":"dropped after the pictures of debt=",
+            logicPace.waitForTick?"":"; a picture may start before its tick (wait=0)");
     }
-    // Picture rate lock, first step. The game speed does not depend on the
-    // picture rate (LogicPace). picture-rate.txt holds pictures per second:
-    // the start of a picture is held to that whole number of display
-    // refreshes after the previous start. Incomplete: a picture is presented
-    // when its painting ends, so the rate on screen still follows the load. A
-    // steady lock needs the wait before the presentation and a rate that is
-    // a whole number of logic ticks (30, 15, 10). Off without the file.
-    unsigned pictureRefreshes=0;
+    PicturePace picturePace;
+    const auto reportPicturePace=[&]{picturePace.report([](const char* format,auto... args){OSReport(format,args...);});};
     if(auto* file=options.open("picture-rate.txt")){
-        unsigned rate=0;
-        if(std::fscanf(file,"%u",&rate)==1&&rate>=5&&rate<=30)pictureRefreshes=(60+rate/2)/rate;
+        char words[24]{};
+        (void)std::fread(words,1,sizeof(words)-1,file);
+        const bool valid=std::feof(file)&&!std::ferror(file)&&parsePicturePace(words,picturePace);
         std::fclose(file);
+        if(!valid)OSReport("Native picture rate: expected 30, 20, 15 or auto in picture-rate.txt\n");
     }
-    if(pictureRefreshes>1)OSReport("Native picture rate: locked to one picture every %u display refreshes (%.1f per second; SD file picture-rate.txt)\n",
-        pictureRefreshes,59.834/pictureRefreshes);
-    else OSReport("Native picture rate: unlocked (as fast as the console paints, at most the game's 30 per second)\n");
-    // 59.834 refreshes per second on the top screen.
-    const std::uint64_t refreshTicks=std::uint64_t(nativeTickFrequency*1000ull/59834ull);
-    std::uint64_t picturePaced=0;
+    if(picturePace.enabled()&&(!realSpeed||logicPace.fixed||stackedWaits)){
+        picturePace.refreshes=0;
+        OSReport("Native picture rate: disabled by the existing tick or retrace override\n");
+    }
+    if(picturePace.enabled())OSReport("Native picture rate: %u refreshes per picture%s (picture-rate.txt)\n",
+        picturePace.refreshes,picturePace.automatic?" initially, automatic selection":"");
     OSReport("Native scene logic (collisions, moving backgrounds, particles, frame counter): %s\n",
         duskNativeTickLogic?"every logic tick":"once per picture (SD switch tick-logic-off.txt, as Alpha 7)");
     OSReport("Native GX syncs: %s\n",nativeGxSyncWaits()?"wait for the whole GPU (SD switch gx-sync-wait.txt)":
@@ -2149,23 +2304,31 @@ int runOriginalGame(){
             // The game's display wait (JFWDisplay::beginRender) is the single
             // pacing point of a frame. Wait here only if the previous iteration
             // never reached it, so an unpaced state cannot spin.
-            if(stackedWaits||!consumeFramePaced())VIWaitForRetrace();
-            // Picture rate lock: this picture starts no sooner than
-            // pictureRefreshes refreshes after the one before (half a refresh
-            // of tolerance, so a picture that is on time never waits one more).
-            if(pictureRefreshes>1){
-                for(unsigned waited=0;waited<pictureRefreshes&&picturePaced&&
-                    gxProfileTick()-picturePaced+refreshTicks/2<pictureRefreshes*refreshTicks;++waited)gspWaitForVBlank();
-                picturePaced=gxProfileTick();
-            }
+            const bool lockPicture=picturePace.enabled()&&daPy_getPlayerActorClass()&&!transitionHeld()&&!transitionWarming();
+            setFramePresentationPaced(lockPicture);
+            if(lockPicture)(void)consumeFramePaced();
+            else if(stackedWaits||!consumeFramePaced())VIWaitForRetrace();
             // After HOME or sleep the speedup was requested again: prove it held.
             if(cpuModeCheck){cpuModeCheck=false;reportCpuMode(false);}
-            if(resetTiming){dusk::game_clock::reset();logicPace.reset();resetTiming=false;}
+            if(resetTiming){dusk::game_clock::reset();logicPace.reset();reportPicturePace();picturePace.reset();resetTiming=false;}
+            if(!lockPicture&&picturePace.anchored){reportPicturePace();picturePace.reset();logicPace.reset();}
             // Logic ticks this picture carries; the first paints the previous
             // picture's lists, the last enters this picture's lists.
             // Behind the curtain (scene_transition.hpp) one tick per picture:
             // the hidden pictures warm what the first visible ones draw.
-            const unsigned ticks=transitionWarming()?1:realSpeed?logicPace.due(loopStart):1;
+            // A picture never starts before its tick (logic_pace.hpp, I-PACE-1):
+            // after a picture shorter than one tick, wait for the tick boundary.
+            const auto pacedAt=[&]{
+                std::uint64_t now=gxProfileTick();
+                if(const auto wait=logicPace.ahead(now)){
+                    svcSleepThread(s64(wait*1000000000ull/logicPace.frequency));
+                    logicPace.countWait(wait);
+                    now=gxProfileTick();
+                }
+                return now;
+            };
+            const unsigned ticks=lockPicture?logicPace.locked(picturePace.begin(C3D_FrameCounter(0),gxProfileTick())):
+                transitionWarming()?1:realSpeed?logicPace.due(pacedAt()):1;
             duskNativePaintTicks=float(previousTicks);duskNativeDrawTicks=drawEveryTick?1.0f:float(ticks);
             const auto timing=dusk::game_clock::advance();
             entry::entryMark(entry::segPace);
@@ -2237,8 +2400,12 @@ int runOriginalGame(){
                 if(mDoCPd_c::getTrig(PAD_1))OSReport("Original native PAD trigger=%04lx frame=%llu\n",
                     static_cast<unsigned long>(mDoCPd_c::getTrig(PAD_1)),static_cast<unsigned long long>(frame));
                 freezeGuardStage(FreezeLoopStage::execute);
+                freezeGuardStallPoint(FreezeStallSite::game); // stall-test.txt (P65); off: one compare
                 fapGm_Execute();
                 freezeGuardStage(FreezeLoopStage::afterExecute);
+#if defined(DUSK_GAME_DIAGNOSTICS)
+                if(devConsoleWantsTourTicks())sampleTourTick();
+#endif
                 if (chapterStep && chapterWatch.observe(*chapterStep,traceDuel ? frame+1 : 0)) ++observedAbilityTicks;
                 if (tickChapterPad && tick + 1 < ticks) {
                     chapterPadStatus = {};
@@ -2296,17 +2463,20 @@ int runOriginalGame(){
             if(devConsoleTourVisualActive())noteTourVisualTarget();
 #if defined(DUSK_PICA_GAME_DRAW)
             if(!dusk::pica::game::endFrame())fatal(dusk::pica::game::failure());
-            if(!platformEndGpuFrame(GX_CMDLIST_FLUSH))fatal("Native GPU frame completion unavailable");
+            const u8 endFlags=GX_CMDLIST_FLUSH;
 #else
             // Every CPU-written GPU input (geometry arena, resident caches,
             // textures) is flushed where it is written; the whole-heap flush
             // stays the default until a console run confirms the cheaper path.
-            if(!platformEndGpuFrame(flushAllLinear?0:GX_CMDLIST_FLUSH))fatal("Native GPU frame completion unavailable");
+            const u8 endFlags=flushAllLinear?0:GX_CMDLIST_FLUSH;
 #endif
+            if(!(lockPicture?platformEndGpuFramePaced(endFlags,picturePace):platformEndGpuFrame(endFlags)))
+                fatal("Native GPU frame completion unavailable");
             observeDeveloperRetainedDepth(RetainedDepthStage::afterFrameEnd);
             entry::entryMark(entry::segGpuEnd);
             reportGxWorker(false);reportGxFront(false);gxFrontPictureEnd();reportGxCulling();reportGxFade();reportVertexPlans();
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
+            if((frame+1)%300==0)reportPicturePace();
             if((frame+1)%300==0)memory_peaks::log();
             ++frame;
             {
@@ -2347,6 +2517,9 @@ int runOriginalGame(){
                 sample.stage=dComIfGp_getStartStageName();sample.room=dComIfGp_roomControl_getStayNo();
                 sample.ticks=ticks;
                 closeGpuListCapture(frame,sample.submitTick,sample.stage,sample.room);
+#if defined(DUSK_GAME_DIAGNOSTICS)
+                fillHarnessPicture(sample.harness);
+#endif
                 labelDevConsoleFrameTelemetry();
                 recordFrameTelemetry(sample);
                 if(traceRoomJoin&&!transitionHeld()&&sample.loopTicks>nativeTickFrequency*8/100){
@@ -2620,6 +2793,12 @@ int runOriginalGame(){
                  OSReport("Native GX texture objects used=%u/%u reclaimed=%u\n",tu,tc,tr);}
                 {std::uint64_t ch,cc,ci,cm;gx::compiledListStatistics(ch,cc,ci,cm);
                  OSReport("Native compiled lists: replayed=%llu compiled=%llu interpreted=%llu mismatches=%llu\n",ch,cc,ci,cm);
+                 {const auto kc=processor.keptListCounts();
+                  OSReport("Native kept lists (pktskip): calls=%llu hits=%llu recorded=%llu other-bytes=%llu other-bank=%llu rested=%llu refused=%llu too-long=%llu no-log=%llu\n",
+                      kc.calls,kc.hits,kc.recorded,kc.otherBytes,kc.otherBank,kc.rested,kc.refused,kc.tooLong,kc.noLog);
+                  OSReport("Native kept lists (pktskip): bodies=%lu of %lu bytes, table=%lu bytes, full=%llu replaced=%llu stolen=%llu outside-footprint=%llu verified=%llu mismatches=%llu (parts %lx, first list %p %lu bytes)\n",
+                      static_cast<unsigned long>(kc.bodies),static_cast<unsigned long>(kc.bodyBytes),static_cast<unsigned long>(kc.tableBytes),kc.full,kc.replaced,kc.stolen,kc.outside,kc.verified,kc.mismatches,
+                      static_cast<unsigned long>(kc.mismatchParts),kc.mismatchList,static_cast<unsigned long>(kc.mismatchSize));}
                  std::uint64_t pf,ph,pm;gx::paintListStatistics(pf,ph,pm);
                  OSReport("Native paint lists (packetPaint): fast replays=%llu held vertex setups=%llu held mismatches=%llu\n",pf,ph,pm);
                  std::uint64_t kd,kt,km;gx::paintCallStatistics(kd,kt,km);
@@ -2723,6 +2902,8 @@ int runOriginalGame(){
                 status.loopMs=float((gxProfileTick()-loopStart)*scale);status.execMs=float(executionTicks*scale);
                 status.paintMs=float(consolePaintTicks*scale);status.updateMs=float(consoleUpdateTicks*scale);status.gpuWaitMs=float(consoleGpuWaitTicks*scale);
                 status.ticks=ticks;
+                status.drawMs=float(completedPicture.drawTicks*scale);
+                status.gpuMs=float((completedPicture.gpu.gpuListTicks+completedPicture.gpu.gpuCopyTicks+completedPicture.gpu.gpuFillTicks)*scale);
                 status.draws=consoleDraws;status.rejected=drawContext.rejected;status.degraded=drawContext.simplifiedDraws;
                 status.textureBytes=std::uint32_t(gxTextureBytes());status.geometryBytes=std::uint32_t(gxGeometryBytes());
                 if(frame%30==0){auto* heap=mDoExt_getGameHeap();consoleGameFree=heap?std::uint32_t(heap->getTotalFreeSize()):0;consoleLinearFree=linearSpaceFree();}
@@ -2738,6 +2919,9 @@ int runOriginalGame(){
             }
         }
     }catch(const ResetSignal& signal){OSReport("Original reset requested mode=%d code=%lu\n",signal.mode,static_cast<unsigned long>(signal.code));}
+    // The exit begins. In a forge.test run the freeze guard's last resort ends the
+    // process for the receiver if the shutdown below has not within 50 s (P65).
+    freezeGuardExitBegin();
 #if defined(DUSK_PICA_GAME_DRAW)
     // A reset can leave fapGm_Execute before the ordinary shared FrameEnd.
     // Close both owners before normal GPU/worker/service shutdown; incomplete
@@ -2805,6 +2989,8 @@ int runOriginalGame(){
             static_cast<unsigned long>(stopped.remaining.stackBytes),stopped.remaining.waitingQueues,stopped.joining);
     }
     OSReport("Native shutdown phase=APT unhook\n");
+    reportPicturePace();
+    restoreLoaderCore();
     aptUnhook(&hook);
     // Main owns the remaining graphics/GSP teardown. Keep original arenas and
     // resources alive until that teardown completes and the process returns.

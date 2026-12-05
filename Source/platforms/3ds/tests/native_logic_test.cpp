@@ -522,6 +522,13 @@ void testConfig() {
         assert(h.rdJoints == 1);
         assert(dNativeLogic::parseConfig("rdjoints=2", h) == 0 && h.rdJoints == 2 && h.calcWait == 1);
         assert(dNativeLogic::parseConfig("none", h) == 0 && h.rdJoints == 0);
+        // nodrawtick (P63): off by default, its own word, count only with verify.
+        dNativeLogic::Config k;
+        assert(k.noDrawTick == 0);
+        assert(dNativeLogic::parseConfig("nodrawtick=1", k) == 0 && k.noDrawTick == 1 && k.rdJoints == 1);
+        assert(dNativeLogic::parseConfig("none", k) == 0 && k.noDrawTick == 0);
+        assert(dNativeLogic::parseConfig("verify", k) == 0 && k.noDrawTick == 2);
+        assert(dNativeLogic::parseConfig("nodrawtick=3", k) == 1 && k.noDrawTick == 2);
     }
     std::printf("logic.txt parser ok\n");
 }

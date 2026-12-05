@@ -1,0 +1,27 @@
+# file	line regex	category	reason (judged 2026-12-03 by reading; check_sd_writer_sites.py)
+Source/platforms/3ds/main.cpp	if\(!n\|\|!durableLogAppend\(sdLog	inner	the body of flushNativeLog: each caller of flushNativeLog is judged below (judged 2026-12-03)
+Source/platforms/3ds/main.cpp	sdWriterLogDue\.exchange\(false	writer	sdWriterMain: the SD writer thread (priority +8) when flushNativeLogPeriodic marked the log due
+Source/platforms/3ds/main.cpp	^gpuCanaryWriteSessionRecord\(\);$	writer	sdWriterMain: the heartbeat that gpuCanaryFrameEnd left pending (kickNativeSdWriter)
+Source/platforms/3ds/main.cpp	void kickNativeSdWriter\(\)	refused-writer	inline only when kickNativeSdWriterAsync is false: sdWriterReady() refused the thread (logged once), or after stopNativeSdWriter at shutdown
+Source/platforms/3ds/main.cpp	if\(!sdWriterReady\(\)\)\{flushNativeLog\(\);return;\}	refused-writer	flushNativeLogPeriodic: inline only when the writer thread was refused or stopped (shutdown)
+Source/platforms/3ds/main.cpp	if\(!durableLogAppend\(sdLog,chunk,n\)\)break;$	fatal	logException: the CPU exception handler, svcExitProcess follows
+Source/platforms/3ds/main.cpp	logText\("Native fatal: "\)	fatal	fatal(): [[noreturn]], the process ends
+Source/platforms/3ds/main.cpp	Native fatal on a worker thread	fatal	fatal() on a worker thread: svcExitProcess next
+Source/platforms/3ds/main.cpp	^logText\(line\);flushNativeLog\(\);$	fatal	reportProcessEnd: from the abort/exit/_exit wrappers, the process ends next
+Source/platforms/3ds/main.cpp	logText\("Native GPU guard: "\)	fatal	restartAfterGpuHang: [[noreturn]] after a GPU stop
+Source/platforms/3ds/runtime/application_dump_ctru.cpp	^flushNativeLog\(\);$	dump	serviceApplicationDump: before and after the full dump the player asked for (L+R+A); the dump writes megabytes anyway
+Source/platforms/3ds/runtime/dev_console.cpp	writeState\(\);flushNativeLog\(\);dirty=true;	test	beginZone: the automatic test, between two zones (the log is current if the next zone hangs)
+Source/platforms/3ds/runtime/dev_console.cpp	^flushNativeLog\(\);$	test	endTour (core probe and finished screen) and serviceDevConsoleHold (power-off of the finished test screen): the automatic test only
+Source/platforms/3ds/runtime/dev_console.cpp	writeState\(nextUntested\);flushNativeLog\(\);	test	restartAfterStuckZone: the automatic test restarts the title next
+Source/platforms/3ds/runtime/dev_console.cpp	requestPtmPowerOff\(\);flushNativeLog\(\);	test	serviceDevConsoleHold: the finished test screen powers the console off
+Source/platforms/3ds/runtime/dev_console.cpp	notifyPowerOff\(\);flushNativeLog\(\);	test	serviceDevConsoleHold: the finished test screen powers the console off
+Source/platforms/3ds/runtime/game_startup.cpp	dusk::native::flushNativeLog\(\);	diagnostics	duskNativeZeroNormalize: a DUSK_GAME_DIAGNOSTICS block during the test cadence, fatal() follows
+Source/platforms/3ds/runtime/game_startup.cpp	^flushNativeLog\(\);$ @after observeDeveloperRetainedDepth	diagnostics	the picture loop under detailedDiagnostics (diagnostics.txt) every 30 pictures; ordinary play takes flushNativeLogPeriodic instead
+Source/platforms/3ds/runtime/game_startup.cpp	^flushNativeLog\(\);$ @after Native frame telemetry	shutdown	after the game loop, the GPU completed and the workers stopped (shutdown sequence)
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	void write\(const char\* text\)const\{durableSlotWrite\(sessionSlot,text\);\}	inner	SessionIo::write, the only session-slot write of runtime/session_record.hpp (I-THR-20): called by finalSessionWrite (its callers are judged below) and by gpuCanaryWriteSessionRecord (its callers, writer and refused-writer, are judged in main.cpp)
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	running frame=0 stage=boot	boot	initializeGpuCanary from the game start (game_startup), before the picture loop
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	Native GPU guard: %s",note\);flushNativeLog\(\);	fatal	gpuHang: [[noreturn]], the PICA is still stopped from the last start
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	^flushNativeLog\(\);$ @after Native GPU hang	fatal	gpuHang: [[noreturn]], the evidence of a GPU stop before restartAfterGpuHang
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	GPU hang recorded	fatal	gpuHang: the final session record of a GPU stop
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	void gpuCanarySessionEnd\(\)	shutdown	main.cpp shutdown, after gfxExit: "ended"
+Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	^if\(!finalSessionWrite\(record\)\)return;$	fatal	gpuCanarySessionFatal: from fatal(), the exception handler, abort/exit and containShutdownFailure

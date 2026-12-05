@@ -23,7 +23,7 @@ JKRAramArchive::JKRAramArchive(s32 entryNumber, JKRArchive::EMountDirection moun
 
     mVolumeType = 'RARC';
     mVolumeName = mStringTable + mNodes->name_offset;
-    JKRFileLoader::sVolumeList.prepend(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); JKRFileLoader::sVolumeList.prepend(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
     mIsMounted = true;
 }
 
@@ -55,7 +55,7 @@ JKRAramArchive::~JKRAramArchive() {
             JKR_DELETE(mBlock);
         }
 
-        JKRFileLoader::sVolumeList.remove(&mFileLoaderLink);
+        { JKR_VOLUME_LIST_GUARD(); JKRFileLoader::sVolumeList.remove(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
         mIsMounted = false;
     }
 }
@@ -87,7 +87,7 @@ BOOL JKRAramArchive::mountFixed(s32 entryNumber, JKRArchive::EMountDirection mou
     }
     mVolumeType = 'RARC';
     mVolumeName = mStringTable + mNodes->name_offset;
-    sVolumeList.prepend(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); sVolumeList.prepend(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
     mIsMounted = true;
     return TRUE;
 }

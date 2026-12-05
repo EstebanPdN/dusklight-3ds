@@ -89,6 +89,9 @@ static void publishNativeSceneCamera(const Mtx44 projection, const view_port_cla
 #include "helpers/native_effects.h"
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../platforms/3ds/runtime/hud_tape.hpp"
+#include "JSystem/JKernel/JKRHeap.h"
+#include "d/d_meter_HIO.h"
+#include "d/d_msg_object.h"
 #include "../../platforms/3ds/runtime/gpu_sync.hpp"
 #include "../../platforms/3ds/runtime/scene_transition.hpp"
 #undef GX_DEBUG_GROUP
@@ -2307,6 +2310,143 @@ static void drawItem3D() {
     j3dSys.reinitGX();
 }
 
+#if defined(DUSK_TARGET_3DS)
+// P37 (d_meter2_draw.cpp): the level sound the HUD pass's draw keeps playing.
+void dMeter2Draw_hudLevelSoundBegin();
+void dMeter2Draw_hudLevelSoundReplay(const void* entry);
+// P56 (d_meter2_draw.cpp, d_msg_scrn_talk.cpp): the draw-time counters of an
+// entry of the pass, stepped in a picture whose pass the tape replays.
+void dMeter2Draw_hudReplayStep(const void* entry);
+void dMsgScrnTalk_hudReplayStep(const void* entry);
+// P60 (d_meter2_draw.cpp dMeter2Draw_hudTickStep): the entries a paint drew.
+void dMeter2Draw_hudPaintMark(const void* entry);
+void dMsgScrnTalk_hudPaintMark(const void* entry);
+// hudchange (platforms/3ds/runtime/hud_tape.hpp): what the HUD pass draws
+// from besides the J2D objects its draws collect. Words: the 2D list's
+// entries (address and class) and the play flags their draws read that are
+// not in a hashed object. Objects hashed in every picture: the graf port, the
+// HUD's item info (life, rupees, keys, magic, oil, oxygen, arrows, bombs,
+// button statuses and flags), the meter's info and its tuning table (the
+// sparkles of the light drops keep a frame there).
+namespace {
+// P56: every entry of the pass, in the order the pass draws them. P60: by
+// one logic tick (picture_frames() in a paint); the paint's skipped ticks step
+// the others.
+void nativeHudReplayStep() {
+    dusk::game_clock::PresentationFramesScope oneTick(dusk::game_clock::picture_frames());
+    dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
+    for (dDlst_base_c** at = list.mp2DOpaTopDrawLists; at < list.mp2DOpaTopStart; ++at) {
+        dMeter2Draw_hudReplayStep(*at);
+        dMsgScrnTalk_hudReplayStep(*at);
+    }
+}
+// P60: every entry of the pass was painted, whether drawn or replayed.
+void nativeHudPaintMark() {
+    dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
+    for (dDlst_base_c** at = list.mp2DOpaTopDrawLists; at < list.mp2DOpaTopStart; ++at) {
+        dMeter2Draw_hudPaintMark(*at);
+        dMsgScrnTalk_hudPaintMark(*at);
+    }
+}
+// P37: a keyed replay starts the level sound its pure draw started.
+void nativeHudReplaySound() {
+    dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
+    for (dDlst_base_c** at = list.mp2DOpaTopDrawLists; at < list.mp2DOpaTopStart; ++at) {
+        dMeter2Draw_hudLevelSoundReplay(*at);
+    }
+}
+u32 nativeHudWords[64];
+dusk::native::HudChangeRegion nativeHudObjects[6];
+bool nativeHudChangeBegin() {
+    dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
+    unsigned n = 0;
+    const unsigned entries = unsigned(list.mp2DOpaTopStart - list.mp2DOpaTopDrawLists);
+    nativeHudWords[n++] = entries;
+    for (unsigned i = 0; i < entries && i < 16; i++) {
+        dDlst_base_c* const entry = list.mp2DOpaTopDrawLists[i];
+        nativeHudWords[n++] = u32(uintptr_t(entry));
+        nativeHudWords[n++] = entry != NULL ? *reinterpret_cast<const u32*>(entry) : 0;
+    }
+    nativeHudWords[n++] = dComIfGp_getAdvanceDirection();
+    nativeHudWords[n++] = dComIfGp_checkPlayerStatus0(0, 0x1000);
+    nativeHudWords[n++] = dComIfGp_getNeedLightDropNum();
+    // Read by the meter's draw itself (d_meter2_draw.cpp: the sparkles, the
+    // oxygen meter's colour and animation).
+    nativeHudWords[n++] = dComIfGp_isPauseFlag();
+    nativeHudWords[n++] = dMsgObject_isTalkNowCheck();
+    nativeHudWords[n++] = u32(dComIfGp_getOxygen());
+    nativeHudWords[n++] = u32(dComIfGp_getMaxOxygen());
+    J2DGrafContext* const graf = dComIfGp_getCurrentGrafPort();
+    nativeHudWords[n++] = u32(uintptr_t(graf));
+    // C5 (protocol J29, I-HUD-17): what the entries' draws read besides.
+    // The frame clock: a draw-time animation advances by original_frames()
+    // times its speed, so a pure draw (nothing advanced) at frames above 0 is
+    // pure at any frames above 0; a picture whose clock stood still (0) would
+    // key a draw that only stood still with it.
+    nativeHudWords[n++] = dusk::game_clock::original_frames() > 0.0f && dusk::game_clock::presentation_frames() > 0.0f;
+    // The message window's kind and state (d_msg_scrn_talk.cpp drawSelf takes
+    // the spirit's letters or the glyph glow by the kind).
+    dMsgObject_c* const message = dMsgObject_getMsgObjectClass();
+    nativeHudWords[n++] = message != NULL ? (u32(message->getFukiKind()) << 16) | u32(message->getStatus() & 0xffff) : 0xffffffffu;
+    // The screen's extent (d_scope.cpp draw, the widescreen layout).
+    const f32 extent[6] = {mDoGph_gInf_c::getMinXF(), mDoGph_gInf_c::getMinYF(), mDoGph_gInf_c::getMaxXF(),
+                           mDoGph_gInf_c::getMaxYF(), mDoGph_gInf_c::getWidthF(), mDoGph_gInf_c::getHeightF()};
+    for (const f32 value : extent) {
+        u32 bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        nativeHudWords[n++] = bits;
+    }
+    unsigned objects = 0;
+    if (graf != NULL) {
+        nativeHudObjects[objects++] = {graf, u32(sizeof(J2DOrthoGraph))};
+    }
+    // C5: the whole list in draw order (the words above name its first 16
+    // entries only; an entry after them replaced by another object kept the key).
+    if (entries != 0) {
+        nativeHudObjects[objects++] = {list.mp2DOpaTopDrawLists, u32(entries * sizeof(dDlst_base_c*))};
+    }
+    // C5: the message tuning table the talk window and the sparkles read.
+    nativeHudObjects[objects++] = {&g_MsgObject_HIO_c, u32(sizeof(g_MsgObject_HIO_c))};
+    nativeHudObjects[objects++] = {&g_dComIfG_gameInfo.play.mItemInfo, u32(sizeof(g_dComIfG_gameInfo.play.mItemInfo))};
+    nativeHudObjects[objects++] = {&g_meter2_info, u32(sizeof(g_meter2_info))};
+    nativeHudObjects[objects++] = {&g_drawHIO, u32(sizeof(g_drawHIO))};
+    return dusk::native::hudchange::begin(nativeHudWords, n, nativeHudObjects, objects);
+}
+// Each entry (a heap block: its size is the block's) and every heap block of
+// up to 16 KiB its words point to: the pane managers, screens, pictures,
+// animation objects and helpers the entry's draw reads.
+void nativeHudChangeCollectEntries() {
+    dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
+    JKRHeap* const root = JKRHeap::getRootHeap();
+    if (root == NULL) {
+        dusk::native::hudchange::uncovered(dusk::native::hudchange::causeEntry);
+        return;
+    }
+    const uintptr_t low = uintptr_t(root->getStartAddr()), high = uintptr_t(root->getEndAddr());
+    for (dDlst_base_c** at = list.mp2DOpaTopDrawLists; at < list.mp2DOpaTopStart; ++at) {
+        void* const entry = *at;
+        const s32 size = entry != NULL && uintptr_t(entry) >= low && uintptr_t(entry) < high ? JKRHeap::getSize(entry, NULL) : -1;
+        if (size <= 0) {
+            dusk::native::hudchange::uncovered(dusk::native::hudchange::causeEntry);
+            continue;
+        }
+        dusk::native::hudchange::collect(entry, size_t(size));
+        const u32* const words = static_cast<const u32*>(entry);
+        for (s32 i = 0; i < size / 4; i++) {
+            const uintptr_t pointee = words[i];
+            if (pointee < low || pointee >= high || (pointee & 3) != 0 || pointee == uintptr_t(entry)) {
+                continue;
+            }
+            const s32 bytes = JKRHeap::getSize(reinterpret_cast<void*>(pointee), NULL);
+            if (bytes > 0 && bytes <= 16384) {
+                dusk::native::hudchange::collect(reinterpret_cast<const void*>(pointee), size_t(bytes));
+            }
+        }
+    }
+}
+}
+#endif
+
 int mDoGph_Painter() {
     DUSK_DESKTOP_ONLY(ZoneScoped;)
 
@@ -2972,13 +3112,63 @@ int mDoGph_Painter() {
 #if defined(DUSK_TARGET_3DS)
         // HUD tape (platforms/3ds/runtime/hud_tape.hpp): in the pictures
         // between two recordings the PICA commands of the last recorded pass
-        // are run again and the list is not walked.
+        // are run again and the list is not walked. hudchange: a recording
+        // when what the pass draws from changed (nativeHudChangeBegin).
         {
             static const unsigned tapeProfile=dusk::native::registerGxNamedProfile("hud.tape");
+            const bool keyed=nativeHudChangeBegin();
             int hudTape;
             {dusk::native::GxNamedProfileScope profile(tapeProfile);hudTape=duskHudTapeBegin();}
-            if(hudTape!=2){GX_DEBUG_GROUP(dComIfGd_draw2DOpaTop);}
+            // P37: what the pass's draw advances (sparkle and blink frames,
+            // the minigame string and its end, the button timers: written
+            // with game_clock::original_frames) moved one picture's worth in
+            // one picture of four with the periodic tape: four times too
+            // slowly. The draw now advances by every picture since it last
+            // ran; a level sound it keeps playing is started again in the
+            // replayed pictures. Keyed replays (hudchange) skip only pure
+            // draws, which advance nothing.
+            // P56: what the draw advances once per drawn pass with the
+            // original ++ (light drops field_0x756, oxygen blink field_0x558,
+            // the paused talk's halo delay field_0x35c) is stepped in the
+            // replayed picture itself, with that picture's state: its steps,
+            // == tests and sounds fall where they fall when the pass is drawn
+            // in every picture (that state then advances by picture_frames()
+            // in the drawn pass, not by the catch-up). A periodic replay under
+            // hudchange (an incomplete collection) skips a draw too: only
+            // the keyed replays are left out.
+            // P60: the state stepped by P56 advances by one logic tick in a
+            // paint (picture_frames(), f_pc_manager.cpp), and the ticks whose
+            // paint was skipped stepped the entries this paint marks.
+            static float hudSkippedFrames=0.0f;
+            const float hudFrames=dusk::game_clock::presentation_frames();
+            const float tickFrames=dusk::game_clock::picture_frames();
+            nativeHudPaintMark();
+            if(hudTape==2){
+                if(!dusk::native::hudchange::replayKeyed()){
+                    hudSkippedFrames+=hudFrames;
+                    nativeHudReplayStep();
+                }else{
+                    nativeHudReplaySound();
+                }
+            }
+            if(hudTape!=2){
+                if(keyed)dusk::native::hudchange::startCollecting(hudTape);
+                dusk::game_clock::set_presentation_frames(hudFrames+hudSkippedFrames);
+                dusk::game_clock::set_picture_frames(tickFrames);
+                hudSkippedFrames=0.0f;
+                dMeter2Draw_hudLevelSoundBegin();
+                GX_DEBUG_GROUP(dComIfGd_draw2DOpaTop);
+                dusk::game_clock::set_presentation_frames(hudFrames);
+                dusk::game_clock::set_picture_frames(tickFrames);
+                if(keyed&&dusk::native::hudchange::collecting()){
+                    dusk::native::hudchange::source=dusk::native::hudchange::sourceEntry;
+                    nativeHudChangeCollectEntries();
+                    dusk::native::hudchange::source=dusk::native::hudchange::sourceMeasure;
+                }
+                dusk::native::hudchange::stopCollecting();
+            }
             if(hudTape==1){dusk::native::GxNamedProfileScope profile(tapeProfile);duskHudTapeEnd();}
+            if(keyed)dusk::native::hudchange::end(hudTape);
         }
 #else
         GX_DEBUG_GROUP(dComIfGd_draw2DOpaTop);

@@ -37,6 +37,8 @@ void holdGxWorkerTrials(bool hold);
 // by the SD switch or by what the build learned). Every measurement records
 // it: figures of a start without it are of another kind.
 bool gxWorkerDrawing();
+// For profiled draws, distinguish core 2 from game-thread queue takeovers.
+bool gxWorkerDrawThread();
 // The automatic test's zone report: "mode:... queued:... " (counters since the start).
 void describeGxWorker(char* text,std::size_t size);
 // gxOverlapSyncHook's target (gx_worker_sync.hpp), installed with gx-overlap.txt 2.

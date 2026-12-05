@@ -1,0 +1,18 @@
+# Verdicts of check_feature_switch_sites.py (I-THR-18): file, tab, regex of the code line, tab, why the write is safe.
+# Safe means: game thread, and either at boot before the first picture (the worker and the second painter have no shape
+# yet) or between two pictures (after game_startup.cpp's frame-end gxworker::sync and front::endRun, before the next
+# picture's first logic tick), so the worker and the front thread are idle and the next sync publishes the value.
+# A write that appears without a line here is new: read its call chain before adding one.
+Source/platforms/3ds/runtime/game_startup.cpp	features::parse\(words\)	boot: features.txt is read before startGxWorker and startGxFront (same function, before the first picture)
+Source/platforms/3ds/runtime/game_startup.cpp	features::setStage\(	between pictures: after the frame-end gxworker::sync and front::endRun of the picture just closed, game thread
+Source/platforms/3ds/runtime/gx_front_ctru.cpp	features::manualReferenceTaker=&takeAbButton	boot: startImprovementAb from startGxFront, before the first picture
+Source/platforms/3ds/runtime/gx_front_ctru.cpp	features::manualReferenceTaker=&takeButton	boot: startGxFront, before the first picture
+Source/platforms/3ds/runtime/gx_front_ctru.cpp	auto& chosen=features::chosen\[unsigned\(features::Id::secondPainter\)\]	boot: choose() from startGxFront (gx-front.txt), before the first picture
+Source/platforms/3ds/runtime/gx_front_ctru.cpp	features::setWithout\(features::without\^abMask\)	between pictures: gxFrontPictureEnd runs after the frame-end sync and platformEndGpuFrame, game thread
+Source/platforms/3ds/runtime/dev_console.cpp	features::setManualReference\(!features::manualReference\)	between pictures: touch() from updateDevConsoleInput at the top of the game loop, after the previous picture's frame-end sync and before this picture's logic and painter
+Source/platforms/3ds/runtime/measured_dump.hpp	features::setReference\(true\)	between pictures: measured::begin from request (game_startup trigger loop, dev_console measureZone in the between-pictures status block) or beginDumpStep (advance), all after the frame-end sync
+Source/platforms/3ds/runtime/measured_dump.hpp	features::setWithout\(plan\.without\)	between pictures: measured::begin, as above
+Source/platforms/3ds/runtime/measured_dump.hpp	features::setReference\(false\);features::setWithout\(0\)	between pictures: beginDumpStep, advance, finish (game_startup after measured::advance), all after the frame-end sync
+Source/platforms/3ds/runtime/measured_dump.hpp	features::setReference\(false\);$	between pictures: advance and abandon (abandon from dev_console endTour/finishZone/stepTour at the loop top or in the between-pictures status block)
+Source/platforms/3ds/runtime/measured_dump.hpp	^\s*features::setWithout\(0\);$	between pictures: advance and abandon, as above
+Source/platforms/3ds/runtime/dev_console.cpp	features::setWithout\(flipped\?\(caseRun\.abSavedWithout\|mask\):caseRun\.abSavedWithout\)	between pictures: abApply runs only from stepTour (stillProgram -> abStep, abBeginSwitch, abFinishBlock), beginZone and endTour (abRestore; P64 took it out of beginCaseRun, which may run between two logic ticks), all in the per-frame status block after the frame-end sync, as measureZone; game thread (harness ab= blocks)

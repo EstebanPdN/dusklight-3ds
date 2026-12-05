@@ -3,6 +3,7 @@
 //   clang++ -std=c++20 -Wall -Wextra -fsanitize=address,undefined -I Source/include \
 //       Source/platforms/3ds/tests/native_lod_test.cpp -o native_lod_test && ./native_lod_test
 #include "d/d_native_actor_fade.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -64,8 +65,74 @@ static void actorTransitions() {
     assert(tuftVisualOpacity(cfg, 1165.5f, 200, 1.e9f) == 200);
 }
 
+// Rule "fade" in time (timedOpacity): random actors, pictures and rule values. Invariants:
+//   1. the opacity shown never moves more than fadeStepPerPicture per picture elapsed;
+//   2. a target the rules hold for long enough is reached (within 255 / step + 1 pictures);
+//   3. a target that moves no faster than the step is followed exactly (walking, turning);
+//   4. a jump (event start or end, lock-on) is never shown in one picture;
+//   5. a new actor, or one unseen for more than staleFadePictures, shows the rules' value at once.
+// Negative control: the plain value (the step before 2026-12-05) breaks 4.
+static void timedFadeProperty() {
+    static TimedFade table[fadeSlots];
+    unsigned rng = 12345;
+    const auto next = [&rng] { rng = rng * 1103515245u + 12345u; return rng >> 8; };
+    bool jumps = false;
+    for (unsigned round = 0; round < 200; ++round) {
+        for (auto& slot : table) slot = TimedFade{};
+        const unsigned id = next();
+        unsigned phase = 1000 + next() % 1000, target = next() % 256;
+        unsigned shown = timedOpacity(id, target, phase, table);
+        assert(shown == target);                                     // 5: new actor
+        unsigned held = 0;
+        for (unsigned picture = 0; picture < 400; ++picture) {
+            const unsigned gap = next() % 50 == 0 ? 1 + next() % 40 : 1;  // pictures not drawn
+            phase += gap;
+            const unsigned roll = next() % 100;
+            const unsigned old = target;
+            if (roll < 4) { target = next() % 2 ? 255 : 0; jumps = true; }  // event or lock-on
+            else if (roll < 60) { const int d = int(next() % 25) - 12; target = unsigned(std::max(0, std::min(255, int(target) + d))); }
+            held = target == old ? held + 1 : 0;
+            const unsigned now = timedOpacity(id, target, phase, table);
+            const unsigned moved = now > shown ? now - shown : shown - now;
+            if (gap > staleFadePictures) assert(now == target);          // 5: unseen for long
+            else {
+                assert(moved <= fadeStepPerPicture * gap);                // 1
+                if (roll < 4 && gap == 1 && (old > target ? old - target : target - old) > fadeStepPerPicture &&
+                    shown == old) assert(now != target);                  // 4
+                if (shown == old && (old > target ? old - target : target - old) <= fadeStepPerPicture)
+                    assert(now == target);                                // 3
+            }
+            if (held > 255 / fadeStepPerPicture + 1) assert(now == target); // 2
+            shown = now;
+        }
+    }
+    assert(jumps);
+    // The same picture twice (two draws of one actor) does not step twice.
+    for (auto& slot : table) slot = TimedFade{};
+    assert(timedOpacity(7, 0, 50, table) == 0);
+    assert(timedOpacity(7, 255, 51, table) == fadeStepPerPicture);
+    assert(timedOpacity(7, 255, 51, table) == fadeStepPerPicture);
+    // Eight actors on one home slot: a ninth gets the rules' value (no slot), never a stale one.
+    for (auto& slot : table) slot = TimedFade{};
+    unsigned crowd[9], found = 0;
+    for (unsigned id = 1; found < 9; ++id)
+        if (((id * 2654435761u) >> 23) == 3) crowd[found++] = id;
+    for (unsigned i = 0; i < 8; ++i) timedOpacity(crowd[i], 0, 10, table);
+    assert(timedOpacity(crowd[8], 200, 10, table) == 200);
+    // Negative control: the plain value jumps in one picture.
+    const auto plain = [](unsigned, unsigned target, unsigned, TimedFade*) { return target; };
+    assert(plain(1, 255, 2, table) - plain(1, 0, 1, table) > fadeStepPerPicture);
+    // The far-only rules during an event: size and hard distance off, the far band kept.
+    const Config c;
+    const Config only = farOnlyConfig(c);
+    assert(actorOpacity(50.0f, 4000.0f, c) == 0 && actorOpacity(50.0f, 4000.0f, only) == 255);
+    assert(actorOpacity(50.0f, 5900.0f, only, 6000.0f) < 255 && actorOpacity(50.0f, 6000.0f, only, 6000.0f) == 0);
+    std::printf("timed fade: 200 random actors x 400 pictures, 0 counterexamples\n");
+}
+
 int main() {
     actorTransitions();
+    timedFadeProperty();
     // Defaults and presets.
     Config c;
     // Rule "reach" (behind `fade`): an actor's size limit ends at 1.15 of

@@ -523,10 +523,6 @@ static u8 const l_kuw_itemno[2] = {
 static f32 dummyFloat() { return -9.0f; }
 
 void daObjKUW_c::Z_BufferChk() {
-    if (!needsParticleDepth(field_0x9c0)) {
-        return;
-    }
-
     cXyz local_5c;
     cXyz cStack_68;
 
@@ -543,7 +539,11 @@ void daObjKUW_c::Z_BufferChk() {
 
     if (local_5c.x > 0.0f && local_5c.x < FB_WIDTH &&
         local_5c.y > trimHeight && local_5c.y < FB_HEIGHT - trimHeight) {
-        dComIfGd_peekZ(local_5c.x, local_5c.y, &field_0x9bc);
+        dComIfGd_peekZ(local_5c.x, local_5c.y, particleDepthDst(field_0x9c0, &field_0x9bc));
+    }
+    // I-LOGIC-19: the skipped peek above kept its queue slot (d_insect.h particleDepthDst).
+    if (!needsParticleDepth(field_0x9c0)) {
+        return;
     }
 
     view_class* view = dComIfGd_getView();

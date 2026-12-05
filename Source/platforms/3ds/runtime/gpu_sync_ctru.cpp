@@ -1,4 +1,5 @@
 #include "gpu_sync.hpp"
+#include "logic_pace.hpp"
 #include "gx_front.hpp"
 #include "gpu_list_capture.hpp"
 #include "clock.hpp"
@@ -7,6 +8,7 @@
 #include "disc.hpp"
 #include "../gx_texture_pica.hpp"
 #include "../gx_geometry_pica.hpp"
+#include "gpu_command_arena.hpp"
 #include <3ds.h>
 #include <3ds/gpu/registers.h>
 #include <citro3d.h>
@@ -70,6 +72,12 @@ u32 idleRetrace{};bool idleRetraceValid{};
 // The GSP event thread calls the original queue handler and C3D callback
 // inside this gate. An idle flag alone precedes callback completion in libctru.
 LightLock lifecycleGate=1;
+// Citro3D calls gfxScreenSwapBuffers from its queue completion callback.
+// Both the callback and the paced producer hold lifecycleGate. The wrapper
+// hands the requests back after GPU/LCD work drains, before VBlank waiting.
+std::atomic_bool deferLcdSwaps{};
+std::atomic<unsigned> deferredLcdSwaps{};
+constexpr unsigned swapTop=1,swapTopStereo=2,swapBottom=4;
 bool validQueue(const gxCmdQueue_s* input) {
     return input && input->maxEntries && input->numEntries <= input->maxEntries &&
         input->curEntry <= input->numEntries && input->lastEntry <= input->curEntry;
@@ -350,6 +358,15 @@ std::uint64_t queueTicks(std::uint64_t ns){
 // queue, IRQ handler and completion callback; do not read a private C3D context
 // or replace its callbacks. Linker wrapping supplies the actual binding call.
 extern "C" void __real_GX_BindQueue(gxCmdQueue_s*);
+extern "C" void __real_gfxScreenSwapBuffers(gfxScreen_t,bool);
+extern "C" void __wrap_gfxScreenSwapBuffers(gfxScreen_t screen,bool stereo){
+    if(deferLcdSwaps.load(std::memory_order_relaxed)){
+        const unsigned request=screen==GFX_TOP?swapTop|(stereo?swapTopStereo:0):swapBottom;
+        deferredLcdSwaps.fetch_or(request,std::memory_order_relaxed);
+        return;
+    }
+    __real_gfxScreenSwapBuffers(screen,stereo);
+}
 extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
     if(input)queueFailure.store(false,std::memory_order_release);
     if(input&&!probeList){
@@ -380,7 +397,10 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
 // The draws in such a list read the geometry arena, so publish it first too.
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
-    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread())(void)dusk::native::flushGxGeometry();
+    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
+        const unsigned n=dusk::native::unflushedGxLists();
+        if(n<=8||n%1000==0)OSReport("Native GPU: list %u sent with geometry the cache flush refused (K-CACHE-1)\n",n);
+    }
     dusk::native::gpuCanaryListSubmitted(list,bytes);
     dusk::native::recordSubmittedGpuList(list,bytes);
     return __real_GX_ProcessCommandList(list,bytes,flags|GX_CMDLIST_FLUSH);
@@ -460,15 +480,33 @@ bool platformPrepareGpuDraw(){
     if(platformReserveGpuEntries(1,500000000)!=GpuCompletion::complete)return false;
     // A full program/state/uniform update is smaller than this32 KiB reserve.
     // Leave room for C3D's flush/invalidate/end commands before recycling.
-    if(size-offset>=8192)return true;
-    ++telemetry.reclaims;++spanSerial;
-    if(platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)!=GpuCompletion::complete)return false;
     // GPUCMD_Split normally advances through the frame's fixed command arena.
     // With every queued read complete, reusing its initial public span is safe;
     // Citro3D's render targets and hardware state remain part of the same frame.
-    GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
-    if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
-    return true;
+    // The rule: runtime/gpu_command_arena.hpp (P52; offset<=size holds here).
+    return command_arena::ensureRoom(size,offset,8192,[]{
+        ++telemetry.reclaims;++spanSerial;
+        return platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)==GpuCompletion::complete;
+    },[]{
+        GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
+        if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
+    });
+}
+// P38: room for a raw replay (hud_tape_ctru.cpp runTape, a queued replay the
+// game thread skipped the pass for). The same reclaim as above when the rest
+// of the arena is shorter; nothing when it is long enough (the usual case).
+bool platformEnsureGpuWords(std::uint32_t words){
+    if(!frameCommands||platformGpuOwner()!=OSGetCurrentThread())return false;
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(offset<=size&&size-offset>=words)return true;
+    if(words>frameCommandWords)return false;
+    return command_arena::ensureRoom(size,offset,words,[]{
+        ++telemetry.reclaims;++spanSerial;
+        return platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)==GpuCompletion::complete;
+    },[]{
+        GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
+        if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed for a replay (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
+    });
 }
 
 void platformSetGpuChunkDraws(unsigned draws){chunkDraws=draws;drawsSinceSubmit=0;partDraws=firstPart&&firstPart<chunkDraws?firstPart:0;}
@@ -666,7 +704,7 @@ bool platformBeginGpuFrame(std::uint8_t flags){
     return begun;
 }
 void platformMarkGpuRawDraws(){rawFrameDraws=true;}
-bool platformEndGpuFrame(std::uint8_t flags){
+static bool endGpuFrame(std::uint8_t flags,PicturePace* pace){
     auto* input=queue.load(std::memory_order_acquire);
     if(!input||platformGpuOwner()!=OSGetCurrentThread()){queueFailure.store(true,std::memory_order_release);return false;}
     // Without a per-frame FrameSync, a very short frame after a late one could
@@ -698,9 +736,34 @@ bool platformEndGpuFrame(std::uint8_t flags){
     gxCmdQueueStop(input);gxCmdQueueClear(input);
     // Queue all final work while stopped. C3D sets all LCD swap flags, then
     // runs the queue. No finish callback can observe partially assembled state.
+    if(pace)deferLcdSwaps.store(true,std::memory_order_relaxed);
     C3D_FrameEnd(flags);
-    LightLock_Unlock(&lifecycleGate);return true;
+    LightLock_Unlock(&lifecycleGate);
+    if(!pace)return true;
+
+    const auto began=std::uint64_t(svcGetSystemTick());
+    const auto completed=idleAndLock(input,began,queueTicks(queueTimeout));
+    deferLcdSwaps.store(false,std::memory_order_relaxed);
+    const unsigned swaps=deferredLcdSwaps.exchange(0,std::memory_order_relaxed);
+    const auto ready=std::uint64_t(svcGetSystemTick());
+    telemetry.endWaitTicks+=ready-began;
+    if(completed!=GpuCompletion::complete){noteFailure(completed);return false;}
+    LightLock_Unlock(&lifecycleGate);
+    auto retrace=C3D_FrameCounter(0);
+    const auto target=pace->target(retrace);
+    while(std::bit_cast<std::int32_t>(retrace-target)<0){
+        gspWaitForVBlank0();
+        retrace=C3D_FrameCounter(0);
+    }
+    if(swaps&swapTop)__real_gfxScreenSwapBuffers(GFX_TOP,(swaps&swapTopStereo)!=0);
+    if(swaps&swapBottom)__real_gfxScreenSwapBuffers(GFX_BOTTOM,false);
+    const auto displayed=std::uint64_t(svcGetSystemTick());
+    telemetry.presentWaitTicks+=displayed-ready;
+    pace->presented(retrace,displayed,ready,nativeTickFrequency*1000ull/59834ull);
+    return true;
 }
+bool platformEndGpuFrame(std::uint8_t flags){return endGpuFrame(flags,nullptr);}
+bool platformEndGpuFramePaced(std::uint8_t flags,PicturePace& pace){return endGpuFrame(flags,&pace);}
 bool platformInvalidateGpuTextures() {
     if (!queue.load(std::memory_order_acquire) || platformGpuOwner() != OSGetCurrentThread())
         return false;

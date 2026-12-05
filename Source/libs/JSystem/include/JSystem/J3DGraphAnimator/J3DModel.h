@@ -125,7 +125,14 @@ public:
         mMtxBuffer->setAnmMtx(jointNo, m);
     }
 #endif
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt jointmask (m_Do_ext.cpp): a read of a joint is watched while
+    // the rule learns or verifies the model, and makes the whole calc first
+    // when a partial calc left the joint out.
+    MtxP getAnmMtx(int jointNo);
+#else
     MtxP getAnmMtx(int jointNo) { return mMtxBuffer->getAnmMtx(jointNo); }
+#endif
     MtxP getWeightAnmMtx(int i) { return mMtxBuffer->getWeightAnmMtx(i); }
     J3DSkinDeform* getSkinDeform() { return mSkinDeform; }
 
@@ -165,6 +172,12 @@ public:
     u32 mNativeFadePhase;
     u8 mNativeFade;
     bool mNativeFarSheen;  // Material LOD chosen at entry for this view.
+    // logic.txt jointmask (m_Do_ext.cpp; in the padding before
+    // mNativeCalcSerial): 0 nothing, 1 the reads of the joints are watched
+    // (learning or verify calc), 2 a partial calc is pending; with the rule's
+    // slot (1) or record (2) index + 1.
+    u8 mNativeJointState;
+    u8 mNativeJointIndex;
     // logic.txt calcwait (include/d/d_native_logic.h): sNativePaintSerial when
     // calc() last ran; the painter of every picture advances the serial.
     u32 mNativeCalcSerial;

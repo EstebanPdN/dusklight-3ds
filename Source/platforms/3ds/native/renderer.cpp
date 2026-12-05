@@ -203,11 +203,10 @@ bool Renderer::emit(const Vertex* v,const std::uint16_t* ix,const GeometryInfo& 
         if((u.samplerMask&(1u<<n))&&!validateSampler(u.samplers[n],bound[n]->maxLevel+1))return fail(Error::invalidAsset);
     }}
     auto* attr=C3D_GetAttrInfo();AttrInfo_Init(attr);
-    AttrInfo_AddLoader(attr,0,GPU_FLOAT,3);AttrInfo_AddLoader(attr,1,GPU_FLOAT,3);
-    for(unsigned n=2;n<5;++n)AttrInfo_AddLoader(attr,n,GPU_FLOAT,2);
-    for(unsigned n=5;n<8;++n)AttrInfo_AddLoader(attr,n,GPU_UNSIGNED_BYTE,4);
+    // contracts.hpp vertexLoaders: the stride below is their sum (asserted there).
+    for(const auto& l:vertexLoaders)AttrInfo_AddLoader(attr,l.input,GPU_FORMATS(l.format),l.components);
     auto* buffers=C3D_GetBufInfo();BufInfo_Init(buffers);
-    if(BufInfo_Add(buffers,v,sizeof(Vertex),8,0x76543210)<0)return fail(Error::backend);
+    if(BufInfo_Add(buffers,v,sizeof(Vertex),int(vertexLoaders.size()),0x76543210)<0)return fail(Error::backend);
     Row uvEnabled{};bool uvNeeded=false;
     for(unsigned n=0;n<3;++n)if((p.state.textureMask&(1u<<n))&&!u.uvTransforms[n].passthrough(n)){uvEnabled[n]=1;uvNeeded=true;}
     const unsigned variant=(info.rigidFirst?1:0)+(projected?4:uvNeeded?2:0);C3D_BindProgram(&programs[variant]);

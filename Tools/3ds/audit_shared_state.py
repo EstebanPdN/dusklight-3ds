@@ -47,6 +47,7 @@ import pathlib
 import re
 import struct
 import subprocess
+import tempfile
 import sys
 
 SHT_SYMTAB, SHT_REL, SHT_NOBITS = 2, 9, 8
@@ -171,7 +172,13 @@ def load(build, wrapped=frozenset()):
 def demangle(names, tool):
     names = list(names)
     try:
-        out = subprocess.run([tool], input="\n".join(names), capture_output=True, text=True, check=True).stdout.split("\n")
+        # The names go in through a file, not a pipe: with both directions on
+        # pipes, Python and c++filt can each block in write() with the other's
+        # pipe full (seen on macOS 2026-12-03, every audit of the batch hung).
+        with tempfile.TemporaryFile("w+") as source:
+            source.write("\n".join(names))
+            source.seek(0)
+            out = subprocess.run([tool], stdin=source, capture_output=True, text=True, check=True).stdout.split("\n")
     except (OSError, subprocess.CalledProcessError) as error:
         # The roots and the verdicts are written against demangled names.
         sys.exit(f"cannot demangle with {tool!r}: {error} (pass --cxxfilt)")

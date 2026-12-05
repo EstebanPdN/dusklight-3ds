@@ -122,7 +122,7 @@ FramebufferHandle platformCreateFramebuffer(unsigned width,unsigned height){
 }
 bool platformBindFramebuffer(FramebufferHandle handle){
     if(!alphaIntervalCopySafe()||!handle||!trackedTarget(handle)||!C3D_FrameDrawOn(static_cast<C3D_RenderTarget*>(handle)))return false;
-    invalidatePicaCommandState();
+    invalidatePicaTargetState();
     if(alphaIntervalTargets.enabled){
         // Outside the synchronous interval backend this is the sole canonical
         // stencil state: disabled, no writes, KEEP for every outcome.

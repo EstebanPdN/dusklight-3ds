@@ -16,6 +16,32 @@ namespace dusk::native {
 // The close receipt reports pictures observed and lost. Without it the file
 // is a recoverable prefix. Tools/3ds/report_frame_seconds.py reads either.
 // All inputs are native system ticks measured by the render owner.
+// The automatic test's record of one picture: forge.test writes it as the
+// trailing columns of play-frames.csv (DUSK_HARNESS_COLUMNS below; names in
+// harnessColumnNames). Counters are this picture's share of running totals
+// that already exist (no SD write, no lock); times are in 10 us units (655 ms
+// at most). Diagnostic builds only fill it (game_startup.cpp, dev_console.cpp).
+struct HarnessPicture {
+    std::uint16_t recMiss{},tapeMiss{},texDecodes{},sdReads{},creates{},syncStalls{};
+    std::uint16_t texDecode10us{},sdRead10us{},syncStall10us{};
+    std::uint16_t routeTick{};                 // logic ticks since the room case's phases began
+    std::uint8_t hudRecords{},syncCause{0xff}; // gxworker::SyncCause with the most wait (0xff none)
+    std::uint8_t flags{};                      // 1 target locked, 2 message window, 4 game paused (menu)
+    std::int8_t abBlock{-1},abState{-1},view{-1};
+};
+#define DUSK_HARNESS_COLUMNS 1
+inline constexpr const char* harnessColumnNames=
+    "ab_block,ab_state,target_locked,rec_miss,tape_miss,tex_decodes,tex_decode_ms,sd_reads,sd_read_ms,creates,"
+    "sync_stalls,sync_stall_ms,sync_cause,hud_records,route_tick,view,talk,paused";
+// The values of harnessColumnNames for one picture, comma first (",1,0,...").
+inline int formatHarnessColumns(char* out,std::size_t capacity,const HarnessPicture& h){
+    static constexpr const char* causes[]{"draw","gpu","painterEnd","ringFull","other","frameEnd","heap","deletion","creation","vertex"};
+    return std::snprintf(out,capacity,",%d,%d,%u,%u,%u,%u,%.2f,%u,%.2f,%u,%u,%.2f,%s,%u,%u,%d,%u,%u",
+        int(h.abBlock),int(h.abState),unsigned(h.flags&1u),unsigned(h.recMiss),unsigned(h.tapeMiss),unsigned(h.texDecodes),
+        h.texDecode10us/100.0,unsigned(h.sdReads),h.sdRead10us/100.0,unsigned(h.creates),unsigned(h.syncStalls),
+        h.syncStall10us/100.0,h.syncCause<sizeof(causes)/sizeof(*causes)?causes[h.syncCause]:"-",unsigned(h.hudRecords),
+        unsigned(h.routeTick),int(h.view),unsigned(h.flags>>1&1u),unsigned(h.flags>>2&1u));
+}
 struct FrameTelemetryInput {
     std::uint64_t frame{},submitTick{};
     // Actor-driven demos record the submitted picture number here.
@@ -33,6 +59,7 @@ struct FrameTelemetryInput {
     std::uint32_t ticks{1};
     std::uint16_t playerProc{0xffff}, equippedItem{0xffff};
     std::uint32_t abilityTicks{}; // confirmed during simulation ticks leading to this picture
+    HarnessPicture harness{};
 };
 // Legacy diagnostics are excluded from the legacy zone statistics. Capture
 // flags annotate measured intervals without excluding samples.

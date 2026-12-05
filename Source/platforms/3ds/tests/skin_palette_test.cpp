@@ -12,7 +12,9 @@
 //   rows and below the texture units' rows (the uniform budget);
 // - the normal bound: for blends of rotations (envelopes), scaled and
 //   mirrored ones, the angle between A n and A^-T n never exceeds the angle
-//   whose sine normalSineSquared bounds.
+//   whose sine normalSineSquared bounds;
+// - levels of detail (I-PICA-23): a shape that takes a level this picture is
+//   never merged (lodMergeGate, exhaustive).
 // Run by Tools/3ds/test_skin_palette.py.
 #include "../runtime/gx_skin_palette.hpp"
 #include <bit>
@@ -339,11 +341,67 @@ void normalBound(){
                  cases,bounded,tightest,worstExcess);
     CHECK(bounded>cases/4);
 }
+// Levels of detail and merged runs (I-PICA-23): J3DShape::drawMtxGroups
+// decides with skin::lodReducesShape, mayMergeGroups and lodReducesGroup.
+// Exhaustive over every scene and caster level byte, both stages, recorded
+// and unrecorded arrays, the first group or a later one, loaded or not, and
+// shapes of 2 and 96 groups with levels for none, one or all of them: when
+// the merged runs are tried, no group of the shape takes a scene level, and
+// in D_MN05A no caster level either. Two mutants must fail (negative
+// control): no level check (the code before the Alpha 21 rule) and a check
+// of the caster level alone. The merged caster outside D_MN05A, which then
+// casts at full detail, is counted as KNOWN (a choice, not a wrong picture).
+template<class Merge>
+unsigned long long lodGate(Merge&& mayMerge,unsigned long long& cases,unsigned long long& known,bool print){
+    unsigned long long found=0;
+    for(unsigned levels=0;levels<2;++levels)for(unsigned scene=0;scene<256;++scene)for(unsigned shadow=0;shadow<256;++shadow)
+    for(unsigned diababa=0;diababa<2;++diababa)for(const std::uint32_t generation:{0u,1u})
+    for(const unsigned first:{0u,1u})for(unsigned loaded=0;loaded<2;++loaded)
+    for(const unsigned groups:{2u,96u})for(const unsigned levelGroups:{0u,1u,96u}){
+        ++cases;
+        if(!mayMerge(levels,scene,shadow,diababa,first,loaded,generation))continue;
+        bool sceneLevel=false,shadowLevel=false;
+        for(unsigned i=first;i<groups&&!sceneLevel;++i)
+            if(skin::lodReducesGroup(levels,generation,i,levelGroups,std::uint8_t(scene),std::uint8_t(shadow))){
+                sceneLevel|=scene!=0;shadowLevel|=shadow!=0;
+            }
+        if(sceneLevel||(diababa&&shadowLevel)){
+            if(print&&++found<=10)
+                std::fprintf(stderr,"COUNTEREXAMPLE lod gate: levels=%u scene=%u shadow=%u diababa=%u generation=%u first=%u loaded=%u groups=%u levelGroups=%u merged\n",
+                             levels,scene,shadow,diababa,unsigned(generation),first,loaded,groups,levelGroups);
+            else if(!print)++found;
+        }else if(shadowLevel)++known;
+    }
+    return found;
+}
+void lodMergeGate(){
+    auto real=[](unsigned levels,unsigned scene,unsigned shadow,unsigned diababa,unsigned first,unsigned loaded,std::uint32_t generation){
+        return skin::mayMergeGroups(first,loaded,generation,skin::lodReducesShape(levels,std::uint8_t(scene),std::uint8_t(shadow),diababa));
+    };
+    auto noCheck=[](unsigned,unsigned,unsigned,unsigned,unsigned first,unsigned loaded,std::uint32_t generation){
+        return skin::mayMergeGroups(first,loaded,generation,false);
+    };
+    auto shadowOnly=[](unsigned levels,unsigned,unsigned shadow,unsigned,unsigned first,unsigned loaded,std::uint32_t generation){
+        return skin::mayMergeGroups(first,loaded,generation,levels&&shadow!=0);
+    };
+    unsigned long long cases=0,known=0,controlCases=0,controlKnown=0;
+    const auto found=lodGate(real,cases,known,true);
+    const auto before=lodGate(noCheck,controlCases,controlKnown,false);
+    const auto shadow=lodGate(shadowOnly,controlCases,controlKnown,false);
+    CHECK(found==0);
+    if(!before||!shadow)std::fprintf(stderr,"COUNTEREXAMPLE negative control: a mutant gate merged no shape with a level\n");
+    CHECK(before>0&&shadow>0);
+    std::fprintf(stderr,"KNOWN I-PICA-23 caster: %llu cases merge a shape whose only reduced level is its caster's "
+                 "(outside D_MN05A; the caster draws at full detail)\n",known);
+    std::fprintf(stderr,"skin lod gate: %llu cases (exhaustive), merged with a level=%llu, mutants merged with a level: "
+                 "no check=%llu, caster only=%llu\n",cases,found,before,shadow);
+}
 int main(){
     handMade();
     normalBound();
     randomShapes();
     palettePlacement();
+    lodMergeGate();
     if(failures){std::fprintf(stderr,"%d failures\n",failures);return 1;}
     std::fprintf(stderr,"PASS skin palette\n");
     return 0;

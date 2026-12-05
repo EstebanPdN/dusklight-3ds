@@ -146,19 +146,13 @@ void write(std::FILE* file) {
 
 void log() {
     using ul = unsigned long;
-    const auto find = [](const char* name) -> Watched& {
-        for (auto& entry : watched)
-            if (!__builtin_strcmp(entry.name, name)) return entry;
-        return watched[0];
-    };
-    const auto& zelda = find("zelda");
-    const auto& game = find("game");
-    const auto& archive = find("archive");
-    OSReport("Native memory peaks: libc claimed %lu of %lu; lowest free: linear %lu, zelda %lu (block %lu), game %lu (block %lu), "
-             "archive %lu (block %lu); region free %lu; %s\n",
-        ul(__malloc_max_sbrked_mem), ul(libcBytes()), ul(linearFree.value()), ul(zelda.free.value()), ul(zelda.largest.value()),
-        ul(game.free.value()), ul(game.largest.value()), ul(archive.free.value()), ul(archive.largest.value()),
+    OSReport("Native memory peaks: samples=%u libc never claimed=%lu linear free=%lu VRAM free=%lu region free=%lu; %s\n",
+        samples, ul(libcBytes()) - ul(__malloc_max_sbrked_mem), ul(linearFree.value()), ul(vramFree.value()),
         ul(osGetMemRegionSize(MEMREGION_APPLICATION) - osGetMemRegionUsed(MEMREGION_APPLICATION)),
         eachPicture ? "read every picture" : "read every 30 pictures");
+    for (const auto& entry : watched)
+        if (entry.free.value() != UINT32_MAX)
+            OSReport("Native heap low: %s free=%lu largest=%lu bytes\n",
+                entry.name, ul(entry.free.value()), ul(entry.largest.value()));
 }
 }

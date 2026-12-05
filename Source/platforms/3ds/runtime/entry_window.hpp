@@ -52,6 +52,7 @@ inline constexpr const char* partName[partCount]={"cmd","tex","dec","vtx","sub",
 struct Stack {
     std::array<std::uint32_t,maxDepth+1> child{};
     unsigned depth{};
+    bool gameThread{};
     bool push(){if(depth>=maxDepth)return false;child[++depth]=0;return true;}
     // The scope's exclusive ticks; the whole of it counts as a child of its parent.
     std::uint32_t pop(std::uint32_t elapsed){
@@ -65,7 +66,6 @@ struct Table {
 };
 inline std::atomic_bool windowOn{};
 inline bool active(){return windowOn.load(std::memory_order_relaxed);}
-inline thread_local bool gameThread{};
 inline thread_local Stack stack{};
 inline Table table{};
 inline void add(std::uint32_t& dst,std::uint32_t value){
@@ -86,23 +86,27 @@ inline std::uint32_t decodedBytes{},evictions{},workerDraws{},otherDraws{},syncs
 inline std::array<std::uint32_t,2> indirectStatsTicks{},indirectStatsCalls{};
 
 // Ticks are 32 bit: a picture is far below 16 s, and the reader takes deltas.
-inline void scopeEnd(unsigned part,std::uint64_t elapsed){
-    const unsigned cls=gameThread?0:1;
-    add(table.ticks[cls][part],stack.pop(std::uint32_t(elapsed)));add(table.calls[cls][part],1);
+inline void scopeEnd(Stack& local,unsigned part,std::uint64_t elapsed){
+    const unsigned cls=local.gameThread?0:1;
+    add(table.ticks[cls][part],local.pop(std::uint32_t(elapsed)));add(table.calls[cls][part],1);
 }
+inline void scopeEnd(unsigned part,std::uint64_t elapsed){scopeEnd(stack,part,elapsed);}
 // A span that is not a scope but ended with a known length on the game thread
 // (the worker's sync): open before it, close after it. What scopes charged
 // inside the span stays theirs; the rest is the span's own and is charged to
 // `part`, then counted as the parent's child.
 struct SpanMark {std::uint32_t child{};bool on{};};
 inline SpanMark spanOpen(){
-    if(!active()||!gameThread)return {};
-    return {stack.child[stack.depth],true};
+    if(!active())return {};
+    const auto& local=stack;
+    if(!local.gameThread)return {};
+    return {local.child[local.depth],true};
 }
 inline void spanClose(const SpanMark& mark,unsigned part,std::uint64_t elapsed){
     if(!mark.on)return;
-    const std::uint32_t whole=std::uint32_t(elapsed),inner=std::min(whole,stack.child[stack.depth]-mark.child),own=whole-inner;
-    add(table.ticks[0][part],own);add(table.calls[0][part],1);stack.child[stack.depth]+=own;
+    auto& local=stack;
+    const std::uint32_t whole=std::uint32_t(elapsed),inner=std::min(whole,local.child[local.depth]-mark.child),own=whole-inner;
+    add(table.ticks[0][part],own);add(table.calls[0][part],1);local.child[local.depth]+=own;
 }
 
 // ---- One picture ----
@@ -329,7 +333,7 @@ template<class Emit> void formatSummary(const Window& w,unsigned printed,const c
 // ---- Console side (entry_window.cpp) ----
 // The game thread marks itself once, before its loop: the exclusive table
 // splits its scopes from the other threads' by this.
-inline void markGameThread(){gameThread=true;}
+inline void markGameThread(){stack.gameThread=true;}
 // Opens a window now (the zone was released, or the room changed). A window
 // still open is closed first. `curtain`: a fade hides the first pictures.
 void finishEntryOnShutdown();

@@ -18,11 +18,15 @@
 
 #if defined(DUSK_TARGET_3DS)
 // The DVD thread runs on another core (mDoDvdThd::create): everything a
-// command wrote must be visible before the game sees mIsDone (sync()).
-#define DUSK_DVD_COMPLETE() (__atomic_thread_fence(__ATOMIC_RELEASE), mIsDone = true)
+// command wrote must be visible before the game sees mIsDone (sync()). An
+// atomic release store pairs with sync()'s acquire load (I-THR-17).
+#define DUSK_DVD_COMPLETE() __atomic_store_n(&mIsDone, true, __ATOMIC_RELEASE)
 #else
 #define DUSK_DVD_COMPLETE() (mIsDone = true)
 #endif
+// Once mIsDone is seen, the game thread may destroy the command (destroy()):
+// its result is read before completion is published, never after.
+#define DUSK_DVD_COMPLETE_RETURN(value) do { const s32 duskResult = (value); DUSK_DVD_COMPLETE(); return duskResult; } while (0)
 
 s32 mDoDvdThd::main(void* param_0) {
     JKRThread(OSGetCurrentThread(), 0);
@@ -63,10 +67,7 @@ static u8 padding[0x18];
 #pragma pop
 
 #if defined(DUSK_TARGET_3DS)
-#include <cstdint>
-namespace dusk::native {
-bool createThreadOnCore(OSThread*, void* (*)(void*), void*, void*, std::uint32_t, int, std::uint16_t, int core);
-}
+#include "helpers/native_thread.h"
 extern "C" bool duskNativeLoaderOnSecondCore;
 #endif
 
@@ -80,18 +81,14 @@ void mDoDvdThd::create(s32 param_0) {
     // audio mixer and the GX worker, in their idle time, while the game keeps
     // drawing. Commands still complete through mIsDone (release/acquire).
     // SD switch loader-core0.txt keeps it on the game's core.
-    if (duskNativeLoaderOnSecondCore &&
-        dusk::native::createThreadOnCore(&l_thread, (void*(*)(void*))mDoDvdThd::main, &l_param,
+    if (!dusk::native::createLoaderThread("dvd", &l_thread, (void*(*)(void*))mDoDvdThd::main, &l_param,
                                          l_threadStack.stack + sizeof(l_threadStack), sizeof(l_threadStack),
-                                         param_0, 1, 2)) {
-        OSReport("Native DVD thread: second core, priority %d\n", int(param_0));
-        OSResumeThread(&l_thread);
-        return;
-    }
-    OSReport("Native DVD thread: game core, priority %d\n", int(param_0));
-#endif
+                                         param_0, 1, duskNativeLoaderOnSecondCore ? 2 : -2))
+        OSPanic(__FILE__, __LINE__, "Native DVD thread creation failed");
+#else
     OSCreateThread(&l_thread, (void*(*)(void*))mDoDvdThd::main, &l_param,
                    l_threadStack.stack + sizeof(l_threadStack), sizeof(l_threadStack), param_0, 1);
+#endif
     OSResumeThread(&l_thread);
 }
 
@@ -262,8 +259,7 @@ mDoDvdThd_callback_c* mDoDvdThd_callback_c::create(mDoDvdThd_callback_func pFunc
 
 s32 mDoDvdThd_callback_c::execute() {
     mResult = mFunction(mData);
-    DUSK_DVD_COMPLETE();
-    return mResult != NULL;
+    DUSK_DVD_COMPLETE_RETURN(mResult != NULL);
 }
 
 mDoDvdThd_mountArchive_c::~mDoDvdThd_mountArchive_c() {}
@@ -374,8 +370,7 @@ s32 mDoDvdThd_mountArchive_c::execute() {
         }
 #endif
     }
-    DUSK_DVD_COMPLETE();
-    return mArchive != NULL;
+    DUSK_DVD_COMPLETE_RETURN(mArchive != NULL);
 }
 
 mDoDvdThd_mountAramArchive_c::~mDoDvdThd_mountAramArchive_c() {}
@@ -414,8 +409,7 @@ s32 mDoDvdThd_mountAramArchive_c::execute() {
         }
 #endif
     }
-    DUSK_DVD_COMPLETE();
-    return result;
+    DUSK_DVD_COMPLETE_RETURN(result);
 }
 
 mDoDvdThd_mountXArchive_c::~mDoDvdThd_mountXArchive_c() {}
@@ -477,8 +471,7 @@ s32 mDoDvdThd_mountXArchive_c::execute() {
         }
     }
 #endif
-    DUSK_DVD_COMPLETE();
-    return result;
+    DUSK_DVD_COMPLETE_RETURN(result);
 }
 
 mDoDvdThd_getResource_c::~mDoDvdThd_getResource_c() {}
@@ -505,8 +498,7 @@ s32 mDoDvdThd_getResource_c::execute() {
     if (!mResource) {
         OSReport_Error("mDoDvdThd_getResource_c::execute() リソース取得に失敗\n");
     }
-    DUSK_DVD_COMPLETE();
-    return mResource != NULL;
+    DUSK_DVD_COMPLETE_RETURN(mResource != NULL);
 }
 
 static void dummy2() {
@@ -569,6 +561,5 @@ s32 mDoDvdThd_toMainRam_c::execute() {
         OS_REPORT("mDoDvdThd_toMainRam_c::execute: mMemAddress=%08x mMemSize=%08x %s\n", mData, mDataSize, mDoDvdHack::ConvertEntrynumToName(mEntryNum));
     }
 #endif
-    DUSK_DVD_COMPLETE();
-    return mData != NULL;
+    DUSK_DVD_COMPLETE_RETURN(mData != NULL);
 }

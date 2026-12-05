@@ -40,7 +40,7 @@ void testDepthLimit() {
 void testThreadTable() {
     table = {};
     windowOn = true;
-    gameThread = true;
+    markGameThread();
     // command (100) { texture (60) { decode (45) }, sync wait span 20, takeover 30 with a command inside (12) }
     assert(stack.push());                                        // command
     assert(stack.push()); assert(stack.push());                  // texture, decode
@@ -59,7 +59,7 @@ void testThreadTable() {
     // The outer is 100 - 60 (texture) - 20 (wait) - 30 (takeover with its draw) = -10 ?
     // The spans lay outside texture here: 60 + 20 + 30 = 110 > 100, so the outer clamps at zero.
     assert(t[0] == 12 + 0);
-    gameThread = false;
+    stack.gameThread = false;
     assert(stack.push());
     scopeEnd(0, 7);
     assert(table.ticks[1][0] == 7 && table.ticks[0][0] == 12);   // other threads keep their own row

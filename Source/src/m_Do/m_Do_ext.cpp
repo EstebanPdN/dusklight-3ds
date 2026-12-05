@@ -31,6 +31,8 @@
 #include "../../platforms/3ds/runtime/gx_stream.hpp"
 #include "JSystem/J3DGraphBase/J3DShapeMtx.h"
 #include "d/d_native_lod.h"
+#include "d/d_native_logic.h"
+#include "f_pc/f_pc_base.h"
 #include "helpers/native_paint_label.h"
 #include "../../platforms/3ds/runtime/model_lod.hpp"
 #include "../../platforms/3ds/runtime/perf_features.hpp"
@@ -2501,6 +2503,13 @@ void mDoExt_McaMorfSO::entryDL() {
 
 void mDoExt_McaMorfSO::modelCalc() {
     if (mpModel != NULL) {
+#if defined(DUSK_TARGET_3DS)
+        // logic.txt jointmask (below): the rule made, verified or learned the
+        // calc of this tick.
+        if (nativeJointRule()) {
+            return;
+        }
+#endif
         if (mpAnm != NULL) {
             mpAnm->setFrame(mFrameCtrl.getFrame());
         }
@@ -2577,6 +2586,482 @@ void mDoExt_McaMorfSO::nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned 
         }
     }
     mpAnm = anmNow;
+}
+
+// ---- logic.txt jointmask (include/d/d_native_logic.h), package logic 2026-12-03 ----
+extern "C" {
+extern unsigned duskNativeLogicTick __attribute__((weak));
+}
+//
+// On a logic tick whose picture is not drawn, a morph's model makes only the
+// joints the game reads before the model's next calc (and their parents, and
+// the root, whose matrix moving collision may hold by pointer). Learned per
+// slot (model data and the profile whose execute calcs it); every read goes
+// through J3DModel::getAnmMtx/setAnmMtx, which ask dNativeJoints_Access while
+// the model is watched (state 1) or a partial calc is pending (state 2).
+namespace {
+enum { kJointSlots = 64, kJointRecords = 96, kJointLearn = 8, kJointWarm = 8, kJointSample = 16 };
+struct JointSlot {
+    // Key: model data, executing profile and joint count. A model data freed
+    // with its archive and another loaded at the same address with another
+    // joint count takes the slot again; the report never reads the data.
+    J3DModelData* data;
+    s16 prof;
+    u16 jointNum;
+    bool banned, noGain, ready;
+    u8 learned;              // whole calcs whose reads were recorded
+    u32 served, verified;    // partial calcs served, verify calcs
+    unsigned long long read; // joints read (learning), then the set made
+    unsigned long long visit;
+    u32 checks, mismatches;  // since start (report)
+    u8 banReason;            // 1 joints differ, 2 read outside, 3 late read, 4 draw calc differs, 5 pose differs
+};
+JointSlot l_jointSlots[kJointSlots];
+struct JointRecord {
+    J3DModel* model;
+    mDoExt_McaMorfSO* morf;
+    J3DAnmTransform* anm;
+    f32 frame;
+    Vec scale;
+    Mtx base;
+    unsigned long long visit;
+    u32 tick;
+    u8 slot;
+    bool deferEnvelope;
+};
+JointRecord l_jointRecords[kJointRecords];
+unsigned l_jointRecordNext;
+bool l_jointInRule;  // the rule's own whole calcs go the original way
+u32 jointTick() { return &duskNativeLogicTick ? duskNativeLogicTick : 0; }
+
+unsigned long long allJoints(J3DModelData* data) {
+    const u16 joints = data->getJointNum();
+    return joints >= 64 ? ~0ull : (1ull << joints) - 1;
+}
+int popCount(unsigned long long v) {
+    int n = 0;
+    for (; v != 0; v &= v - 1) n++;
+    return n;
+}
+
+unsigned l_jointSlotResets;
+
+JointSlot* jointSlot(J3DModelData* data, s16 prof, int* index) {
+    const u16 jointNum = data->getJointNum();
+    for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < kJointSlots; i++) {
+        JointSlot& e = l_jointSlots[i];
+        const bool same = e.data == data && e.prof == prof;
+        if (same && e.jointNum == jointNum) {
+            *index = i;
+            return &e;
+        }
+        if (e.data == NULL || same) {
+            e = JointSlot();
+            e.data = data;
+            e.prof = prof;
+            e.jointNum = jointNum;
+            // Joint callbacks run inside the calc and may keep what they read:
+            // such a model data is never taken (its calc stays whole).
+            for (u16 j = 0; j < data->getJointNum(); j++) {
+                if (data->getJointNodePointer(j)->getCallBack() != NULL) e.banned = true;
+            }
+            *index = i;
+            return &e;
+        }
+    }
+    // Full: first take back the slots that never learned (banned for their
+    // joint callbacks; a crowd of NPCs has one model data each),
+    // else start the table again. A pending partial calc keeps its inputs in
+    // its record, so it is still made whole exactly.
+    if (pass == 0) {
+        bool freed = false;
+        for (int i = 0; i < kJointSlots; i++) {
+            JointSlot& e = l_jointSlots[i];
+            // (Such a slot never set a model's state: nothing points to it.)
+            if (e.served == 0 && e.verified == 0 && e.learned == 0 && e.banReason == 0) {
+                e = JointSlot();
+                freed = true;
+            }
+        }
+        if (!freed) {
+            for (int i = 0; i < kJointSlots; i++) l_jointSlots[i] = JointSlot();
+            l_jointSlotResets++;
+        }
+    }
+    }
+    return NULL;
+}
+
+void banSlot(int slot, u8 reason) {
+    JointSlot& e = l_jointSlots[slot];
+    if (!e.banned) {
+        e.banned = true;
+        e.banReason = reason;
+        if (dNativeLogic::census.jmMismatches < 8) {
+            OSReport("Native logic jointmask: profile %d model data %p banned (reason %u)\n", int(e.prof),
+                     (void*)e.data, unsigned(reason));
+        }
+    }
+}
+
+// The morph's original modelCalc, past the rule.
+void wholeCalc(mDoExt_McaMorfSO* morf) {
+    const bool outer = l_jointInRule;
+    l_jointInRule = true;
+    morf->modelCalc();
+    l_jointInRule = outer;
+}
+
+// The whole calc of a recorded partial tick: its animation, frame, base matrix
+// and scale; the joints the partial calc made keep what they hold now (the
+// game may have written them), the others get the recorded tick's values.
+void catchUp(J3DModel* model, JointRecord& r) {
+    model->mNativeJointState = 0;
+    model->mNativeJointIndex = 0;
+    J3DModelData* data = model->getModelData();
+    const u16 joints = data->getJointNum();
+    Mtx kept[64];
+    J3DMtxBuffer* buffer = model->getMtxBuffer();
+    for (u16 j = 0; j < joints; j++) {
+        if ((r.visit >> j) & 1) MTXCopy(buffer->getAnmMtx(j), kept[j]);
+    }
+    Mtx baseNow;
+    MTXCopy(model->getBaseTRMtx(), baseNow);
+    const Vec scaleNow = *model->getBaseScale();
+    const f32 anmFrameNow = r.anm->getFrame();
+    J3DAnmTransform* const morfAnm = r.morf->getAnm();
+    const f32 morfAnmFrameNow = morfAnm != NULL ? morfAnm->getFrame() : 0.0f;
+    model->setBaseTRMtx(r.base);
+    model->setBaseScale(r.scale);
+    const bool outer = l_jointInRule;
+    l_jointInRule = true;
+    r.morf->nativeCalcAs(r.anm, r.frame);
+    l_jointInRule = outer;
+    model->setBaseTRMtx(baseNow);
+    model->setBaseScale(scaleNow);
+    r.anm->setFrame(anmFrameNow);
+    if (morfAnm != NULL) morfAnm->setFrame(morfAnmFrameNow);
+    for (u16 j = 0; j < joints; j++) {
+        if ((r.visit >> j) & 1) MTXCopy(kept[j], buffer->getAnmMtx(j));
+    }
+    // Skin matrices: made by that calc from the joints as the calc left them
+    // (as the original's calc did), or by viewCalc from the final joints when
+    // the recorded tick deferred them (rule "skin").
+    if (r.deferEnvelope && data->getWEvlpMtxNum() != 0) model->mNativeEnvelopePending = 1;
+    r.model = NULL;
+}
+
+JointRecord* recordOf(J3DModel* model) {
+    const unsigned index = model->mNativeJointIndex;
+    if (index == 0 || index > kJointRecords) return NULL;
+    JointRecord& r = l_jointRecords[index - 1];
+    return r.model == model ? &r : NULL;
+}
+
+// A pending partial calc is settled before the model's next calc: a blend that
+// starts reads the pose the last calc kept, which the partial calc did not
+// keep for the joints it left out.
+void settle(J3DModel* model) {
+    if (model->mNativeJointState == 2) {
+        JointRecord* r = recordOf(model);
+        if (r == NULL) {
+            dNativeLogic::census.jmLost++;
+        } else {
+            if (r->morf->getMorfRatio() < 1.0f) {
+                r->morf->nativeKeepPose(r->anm, r->frame, allJoints(model->getModelData()) & ~r->visit);
+                dNativeLogic::census.jmPoseKept++;
+            }
+            r->model = NULL;
+        }
+    }
+    model->mNativeJointState = 0;
+    model->mNativeJointIndex = 0;
+}
+
+JointRecord* newRecord() {
+    // A record still pending after 64 ticks is given up (its model was not
+    // calculated or drawn again; a later catch-up counts as lost).
+    for (unsigned n = 0; n < kJointRecords; n++) {
+        const unsigned i = (l_jointRecordNext + n) % kJointRecords;
+        JointRecord& r = l_jointRecords[i];
+        if (r.model == NULL || jointTick() - r.tick > 64) {
+            l_jointRecordNext = (i + 1) % kJointRecords;
+            return &r;
+        }
+    }
+    return NULL;
+}
+}  // namespace
+
+bool mDoExt_McaMorfSO::nativeJointRule() {
+    J3DModel* model = mpModel;
+    if (l_jointInRule) {
+        return false;
+    }
+    if (model->mNativeJointState != 0) {
+        settle(model);
+    }
+    const unsigned mode = dNativeLogic::config().jointMask;
+    if (mode == dNativeLogic::Off || !J3DModel::sNativeTickNoDraw || dNativeLogic::g_execProcess == NULL) {
+        return false;
+    }
+    dNativeLogic::Census& census = dNativeLogic::census;
+    census.jmAsked++;
+    const s16 prof = ((base_process_class*)dNativeLogic::g_execProcess)->profname;
+    if ((prof == fpcNm_E_RD_e && dNativeLogic::config().rdJoints != dNativeLogic::Off) || prof == fpcNm_MIDNA_e ||
+        prof == fpcNm_ALINK_e)
+    {
+        census.jmOff++;
+        return false;
+    }
+    if (mpAnm == NULL || mCurMorf < 1.0f || nativeHasCallbacks()) {
+        census.jmBlend++;
+        return false;
+    }
+    J3DModelData* data = model->getModelData();
+    if (model->mDeformData || model->mSkinDeform || model->mVtxColorCalc || model->mUnkCalc1 || model->mUnkCalc2 ||
+        model->mCalcCallBack != NULL || model->checkFlag(J3DMdlFlag_SkinPosCpu | J3DMdlFlag_SkinNrmCpu))
+    {
+        census.jmShape++;
+        return false;
+    }
+    int slotIndex = -1;
+    JointSlot* slot = data->getJointNum() <= 64 ? jointSlot(data, prof, &slotIndex) : NULL;
+    if (slot == NULL) {
+        census.jmSize++;
+        return false;
+    }
+    if (dComIfGp_event_runCheck()) {
+        census.jmEvent++;
+        return false;
+    }
+    if (slot->banned || slot->noGain) {
+        census.jmBanned++;
+        return false;
+    }
+    if (slot->learned < kJointLearn) {
+        // Learning: the whole calc, then its reads are recorded.
+        wholeCalc(this);
+        slot->learned++;
+        model->mNativeJointState = 1;
+        model->mNativeJointIndex = u8(slotIndex + 1);
+        census.jmLearn++;
+        return true;
+    }
+    if (!slot->ready) {
+        // The joints read after the learning calcs, their parents and the root.
+        J3DJoint* root = data->getJointTree().getRootNode();
+        slot->visit = root != NULL ? root->nativeRequiredJoints(slot->read | 1ull) : allJoints(data);
+        slot->ready = true;
+        // Fewer than a quarter of the joints left out: not worth it.
+        if (popCount(allJoints(data) & ~slot->visit) * 4 < int(data->getJointNum())) {
+            slot->noGain = true;
+            census.jmBanned++;
+            return false;
+        }
+    }
+    const unsigned long long visit = slot->visit;
+    const bool verify = mode == dNativeLogic::Verify || slot->verified < kJointWarm ||
+                        (slot->served + slot->verified) % kJointSample == 0;
+    JointRecord* record = verify ? NULL : newRecord();
+    if (!verify && record == NULL) {
+        census.jmSize++;
+        wholeCalc(this);
+        return true;
+    }
+    const u32 deferEnvelope = J3DModel::sNativeDeferEnvelope;
+    if (verify) {
+        // The partial calc, then the original's whole calc, which stays:
+        // the joints made must be the same bit for bit; then the whole calc a
+        // catch-up would make from the record, and the pose a blend start
+        // would keep, against the original's.
+        slot->verified++;
+        census.jmVerify++;
+        const u16 joints = data->getJointNum();
+        Mtx made[64];
+        if (!nativeModelCalcPartial(visit)) {
+            wholeCalc(this);
+            return true;
+        }
+        for (u16 j = 0; j < joints; j++) {
+            if ((visit >> j) & 1) MTXCopy(model->getMtxBuffer()->getAnmMtx(j), made[j]);
+        }
+        JointRecord check;
+        check.model = model;
+        check.morf = this;
+        check.anm = mpAnm;
+        check.frame = mFrameCtrl.getFrame();
+        check.scale = *model->getBaseScale();
+        MTXCopy(model->getBaseTRMtx(), check.base);
+        check.visit = visit;
+        check.deferEnvelope = deferEnvelope;
+        wholeCalc(this);
+        census.jmChecks++;
+        slot->checks++;
+        bool same = true;
+        for (u16 j = 0; j < joints; j++) {
+            if (((visit >> j) & 1) && std::memcmp(made[j], model->getMtxBuffer()->getAnmMtx(j), sizeof(Mtx)) != 0) {
+                same = false;
+            }
+        }
+        if (!same) {
+            census.jmMismatches++;
+            slot->mismatches++;
+            banSlot(slotIndex, 1);
+        }
+        // The pose kept for the joints left out.
+        if (mpTransformInfo != NULL && mpQuat != NULL) {
+            J3DTransformInfo infoNow[64];
+            Quaternion quatNow[64];
+            std::memcpy(infoNow, mpTransformInfo, joints * sizeof(J3DTransformInfo));
+            std::memcpy(quatNow, mpQuat, joints * sizeof(Quaternion));
+            nativeKeepPose(check.anm, check.frame, allJoints(data) & ~visit);
+            mpAnm->setFrame(mFrameCtrl.getFrame());
+            if (std::memcmp(infoNow, mpTransformInfo, joints * sizeof(J3DTransformInfo)) != 0 ||
+                std::memcmp(quatNow, mpQuat, joints * sizeof(Quaternion)) != 0)
+            {
+                census.jmMismatches++;
+                slot->mismatches++;
+                banSlot(slotIndex, 5);
+            }
+            std::memcpy(mpTransformInfo, infoNow, joints * sizeof(J3DTransformInfo));
+            std::memcpy(mpQuat, quatNow, joints * sizeof(Quaternion));
+        }
+        // The catch-up's whole calc against the original's.
+        {
+            Mtx all[64];
+            for (u16 j = 0; j < joints; j++) MTXCopy(model->getMtxBuffer()->getAnmMtx(j), all[j]);
+            J3DTransformInfo infoKept[64];
+            Quaternion quatKept[64];
+            if (mpTransformInfo != NULL && mpQuat != NULL) {
+                std::memcpy(infoKept, mpTransformInfo, joints * sizeof(J3DTransformInfo));
+                std::memcpy(quatKept, mpQuat, joints * sizeof(Quaternion));
+            }
+            // Joints the game would not have written yet: start from stale
+            // matrices so a catch-up that does not make them shows.
+            for (u16 j = 0; j < joints; j++) {
+                if (!((visit >> j) & 1)) std::memset(model->getMtxBuffer()->getAnmMtx(j), 0, sizeof(Mtx));
+            }
+            const u8 envelopeBefore = model->mNativeEnvelopePending;
+            catchUp(model, check);
+            model->mNativeEnvelopePending = envelopeBefore;
+            if (mpTransformInfo != NULL && mpQuat != NULL) {
+                std::memcpy(mpTransformInfo, infoKept, joints * sizeof(J3DTransformInfo));
+                std::memcpy(mpQuat, quatKept, joints * sizeof(Quaternion));
+            }
+            census.jmCatchChecks++;
+            bool sameAll = true;
+            for (u16 j = 0; j < joints; j++) {
+                if (std::memcmp(all[j], model->getMtxBuffer()->getAnmMtx(j), sizeof(Mtx)) != 0) sameAll = false;
+                MTXCopy(all[j], model->getMtxBuffer()->getAnmMtx(j));
+            }
+            if (!sameAll) {
+                census.jmCatchMismatches++;
+                slot->mismatches++;
+                banSlot(slotIndex, 4);
+            }
+        }
+        // Reads after this calc of a joint the partial calc leaves out.
+        model->mNativeJointState = 1;
+        model->mNativeJointIndex = u8(slotIndex + 1);
+        return true;
+    }
+    if (!nativeModelCalcPartial(visit)) {
+        wholeCalc(this);
+        return true;
+    }
+    slot->served++;
+    census.jmServed++;
+    const int made = popCount(visit & allJoints(data));
+    census.jmJointsMade += made;
+    census.jmJointsLeft += data->getJointNum() - made;
+    record->model = model;
+    record->morf = this;
+    record->anm = mpAnm;
+    record->frame = mFrameCtrl.getFrame();
+    record->scale = *model->getBaseScale();
+    MTXCopy(model->getBaseTRMtx(), record->base);
+    record->visit = visit;
+    record->tick = jointTick();
+    record->slot = u8(slotIndex);
+    record->deferEnvelope = deferEnvelope;
+    model->mNativeJointState = 2;
+    model->mNativeJointIndex = u8(record - l_jointRecords + 1);
+    return true;
+}
+
+// J3DModel::getAnmMtx / setAnmMtx of a watched or pending model.
+void dNativeJoints_Access(J3DModel* model, int joint, bool write) {
+    const unsigned long long bit = joint >= 0 && joint < 64 ? 1ull << joint : ~0ull;
+    (void)write;
+    if (model->mNativeJointState == 1) {
+        const unsigned index = model->mNativeJointIndex;
+        if (index == 0 || index > kJointSlots) return;
+        JointSlot& slot = l_jointSlots[index - 1];
+        if (!slot.ready) {
+            slot.read |= bit;
+        } else if (!(slot.visit & bit)) {
+            dNativeLogic::census.jmReadMismatches++;
+            slot.mismatches++;
+            banSlot(int(index - 1), 2);
+        }
+        return;
+    }
+    if (model->mNativeJointState == 2) {
+        JointRecord* r = recordOf(model);
+        if (r == NULL) {
+            dNativeLogic::census.jmLost++;
+            model->mNativeJointState = 0;
+            model->mNativeJointIndex = 0;
+            return;
+        }
+        if (!(r->visit & bit)) {
+            // A joint the partial calc left out: the whole calc first; the
+            // slot's reads were not all learned.
+            dNativeLogic::census.jmLateRead++;
+            banSlot(r->slot, 3);
+            catchUp(model, *r);
+        }
+    }
+}
+
+void dNativeJoints_BeforeCalc(J3DModel* model) {
+    settle(model);
+}
+
+// A draw (calcMaterial, entry, viewCalc) of a model whose last calc was
+// partial gets the whole calc of that tick; reads in the draw are not learned.
+void dNativeJoints_BeforeDraw(J3DModel* model) {
+    if (model->mNativeJointState == 2) {
+        JointRecord* r = recordOf(model);
+        if (r != NULL) {
+            catchUp(model, *r);
+            dNativeLogic::census.jmCatchDraw++;
+            return;
+        }
+        dNativeLogic::census.jmLost++;
+    }
+    model->mNativeJointState = 0;
+    model->mNativeJointIndex = 0;
+}
+
+// Census: the slots, banned ones first.
+void dNativeJoints_Report() {
+    char line[480];
+    int at = std::snprintf(line, sizeof(line),
+                           "Native logic jointmask slots (table restarts %u; profile:joints made/all served verified checks/mismatches flags):",
+                           l_jointSlotResets);
+    for (int i = 0; i < kJointSlots && at < int(sizeof(line)) - 48; i++) {
+        const JointSlot& e = l_jointSlots[i];
+        if (e.data == NULL || (e.served == 0 && e.verified == 0 && !e.banned)) continue;
+        at += std::snprintf(line + at, sizeof(line) - at, " %d:%d/%d %u %u %u/%u%s%s", int(e.prof),
+                            popCount(e.visit & (e.jointNum >= 64 ? ~0ull : (1ull << e.jointNum) - 1)), int(e.jointNum), unsigned(e.served),
+                            unsigned(e.verified), unsigned(e.checks), unsigned(e.mismatches),
+                            e.banned ? (e.banReason ? "B" : "c") : "", e.noGain ? "n" : "");
+        if (e.banReason) at += std::snprintf(line + at, sizeof(line) - at, "%u", unsigned(e.banReason));
+    }
+    dNativeLogic::reportLine(line);
 }
 #endif
 
@@ -3260,6 +3745,13 @@ void mDoExt_3DlineMat0_c::draw() {
 
 void mDoExt_3DlineMat0_c::update(int param_0, f32 param_1, GXColor& param_2, u16 param_3,
                                      dKy_tevstr_c* param_4) {
+#if defined(DUSK_TARGET_3DS)
+    // Rule "fade": the strand narrows with its actor's opacity, as material 1 does (Skulltula
+    // threads, hair, fishing line): it no longer stays whole while the body fades.
+    const float widthScale = dNativeLod::drawOwnerFade / 255.f;
+#else
+    constexpr float widthScale = 1.f;
+#endif
     field_0x8 = param_2;
     field_0xc = param_4;
 
@@ -3323,7 +3815,7 @@ void mDoExt_3DlineMat0_c::update(int param_0, f32 param_1, GXColor& param_2, u16
         local_r29->y = -local_r30->y;
         local_r29->z = -local_r30->z;
 
-        sp_120 *= local_f31;
+        sp_120 *= local_f31 * widthScale;
         *local_r26++ = *local_r27 + sp_120;
         *local_r26++ = *local_r27 - sp_120;
         local_r27++;
@@ -3350,7 +3842,7 @@ void mDoExt_3DlineMat0_c::update(int param_0, f32 param_1, GXColor& param_2, u16
             local_r29->y = -local_r30->y;
             local_r29->z = -local_r30->z;
 
-            sp_120 *= local_f31;
+            sp_120 *= local_f31 * widthScale;
             sp_114 += *local_r27 + sp_120;
             sp_108 += *local_r27 - sp_120;
             *local_r26++ = sp_114 * 0.5f;
@@ -3384,6 +3876,13 @@ void mDoExt_3DlineMat0_c::update(int param_0, f32 param_1, GXColor& param_2, u16
 }
 
 void mDoExt_3DlineMat0_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* param_4) {
+#if defined(DUSK_TARGET_3DS)
+    // Rule "fade": the strand narrows with its actor's opacity, as material 1 does (Skulltula
+    // threads, hair, fishing line): it no longer stays whole while the body fades.
+    const float widthScale = dNativeLod::drawOwnerFade / 255.f;
+#else
+    constexpr float widthScale = 1.f;
+#endif
     field_0x8 = param_2;
     field_0xc = param_4;
 
@@ -3444,7 +3943,7 @@ void mDoExt_3DlineMat0_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* pa
         local_r29->y = -local_r30->y;
         local_r29->z = -local_r30->z;
 
-        sp_120 *= *size_p;
+        sp_120 *= *size_p * widthScale;
         *sp_24++ = *local_r27 + sp_120;
         *sp_24++ = *local_r27 - sp_120;
         local_r27++;
@@ -3468,7 +3967,7 @@ void mDoExt_3DlineMat0_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* pa
             local_r29->y = -local_r30->y;
             local_r29->z = -local_r30->z;
 
-            sp_120 *= *size_p;
+            sp_120 *= *size_p * widthScale;
             sp_114 += *local_r27 + sp_120;
             sp_108 += *local_r27 - sp_120;
             *sp_24++ = sp_114 * 0.5f;

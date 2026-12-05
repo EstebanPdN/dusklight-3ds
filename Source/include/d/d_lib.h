@@ -69,7 +69,13 @@ public:
     /* 0x28 */ s16 mFirstWaitTime;
     /* 0x2A */ s16 field_0x2a;
     /* 0x2C */ s16 field_0x2c;
-};  // Size = 0x30
+#if TARGET_PC
+    // Port only: the D-pad hold also steers checkTrigger while the stick rests (TARGET_PC). A screen whose
+    // original reads the D-pad as its own buttons sets this to read the stick alone, as the GameCube did
+    // (3DS name entry: D-pad left/right move the name cursor, P43).
+    bool mStickOnly = false;
+#endif
+};  // Size = 0x30 (GameCube)
 
 struct CSTControl : public STControl {
     CSTControl(s16 param_0, s16 param_1, s16 param_2, s16 param_3, f32 param_4, f32 param_5,

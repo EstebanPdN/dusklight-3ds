@@ -168,6 +168,8 @@ u8 STControl::checkTrigger() {
         Yinit();
 #endif
 #if TARGET_PC
+        // mStickOnly: the GameCube rule (no D-pad here) for a screen that reads the D-pad itself.
+        if (!mStickOnly) {
         if (mDoCPd_c::getHoldLeft(PAD_1)) {
             mDirectionTrig |= TRIG_LEFT;
         }
@@ -179,6 +181,7 @@ u8 STControl::checkTrigger() {
         }
         if (mDoCPd_c::getHoldDown(PAD_1)) {
             mDirectionTrig |= TRIG_DOWN;
+        }
         }
     }
 

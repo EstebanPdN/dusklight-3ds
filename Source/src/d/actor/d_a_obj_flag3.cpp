@@ -4,6 +4,9 @@
 */
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 
 #include "d/actor/d_a_obj_flag3.h"
 #include "JSystem/J3DGraphBase/J3DDrawBuffer.h"
@@ -222,6 +225,8 @@ void FlagCloth2_c::initCcSphere(fopAc_ac_c*) {
 inline void FlagCloth2_c::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
+#else
+    const dNativeLod::PacketFadeScope nativeFade(mNativeFade);
 #endif
     j3dSys.reinitGX();
     GXSetNumIndStages(0);
@@ -336,7 +341,11 @@ inline int daObjFlag3_c::draw() {
     g_env_light.setLightTevColorType_MAJI(mModel, &tevStr);
     mDoExt_modelUpdateDL(mModel);
     if (mFlagValid) {
+#if defined(DUSK_TARGET_3DS)
+        dNativeLod::entryFadedPacket(&mFlagCloth, mFlagCloth.mNativeFade);
+#else
         j3dSys.getDrawBuffer(0)->entryImm(&mFlagCloth, 0);
+#endif
     }
     dComIfGd_setList();
     return 1;

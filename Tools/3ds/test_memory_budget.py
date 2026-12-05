@@ -61,6 +61,11 @@ class MemoryBudgetTests(unittest.TestCase):
         self.assertEqual(after['image_room'] - before['image_room'], 4 * MIB)
         self.assertEqual(mb.budget(elf32(PHASE1, HEAPS), stack=0x8000)['used'], before['used'] - 0x38000)
 
+    def test_current_arena_reduction_releases_two_mib(self):
+        old = dict(HEAPS, __ctru_heap_size=76 * MIB, __ctru_linear_heap_size=22 * MIB)
+        reduced = dict(old, __ctru_heap_size=74 * MIB)
+        self.assertEqual(mb.budget(elf32(PHASE1, reduced))['free'] - mb.budget(elf32(PHASE1, old))['free'], 2 * MIB)
+
     def test_whole_pages(self):
         one = mb.budget(elf32([(0x100000, 1), (0x200000, mb.PAGE), (0x300000, mb.PAGE + 1)], HEAPS))
         self.assertEqual(one['image_pages'], 4 * mb.PAGE)

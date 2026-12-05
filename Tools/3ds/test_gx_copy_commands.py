@@ -54,7 +54,7 @@ flags = ['-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I' + str(src / 
          '-Wall', '-Wextra', '-Werror', '-Wno-switch', '-Wno-unused-value', '-Wno-unused-parameter']
 commands = [['clang++', *flags, '-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
              *[str(src / p) for p in units], str(reference), '-o', str(out / 'test')]]
-arm = ['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++', *flags, '-O2', '-g', '-march=armv6k', '-mtune=mpcore',
+arm = [(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++', *flags, '-O2', '-g', '-march=armv6k', '-mtune=mpcore',
        '-mfloat-abi=hard', '-mfpu=vfp', '-mtp=soft', '-D__3DS__', '-fstack-usage']
 for path in units[:3]:
     commands.append([*arm, '-c', str(src / path), '-o', str(out / (Path(path).stem + '-arm.o'))])
