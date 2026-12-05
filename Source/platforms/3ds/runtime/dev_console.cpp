@@ -224,7 +224,8 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //                         then the slowest heading held as a fifth view ("worst")
 //   sweep_ticks=          longest sweep (600 ticks)
 //   ab=NAME[,NAME...]     in-run A/B of up to four switches at the end of the still
-//                         phase: a features.txt name, logic:NAME (logic.txt), or effects
+//                         phase: a features.txt name, logic:NAME (logic.txt), pace:capN or
+//                         pace:debtN (tick-pace.txt, needs real speed on), or effects
 //   ab_pictures= ab_blocks=3|5 ab_settle=  pictures per block (60), blocks, pictures
 //                         left out of each block after a toggle (2)
 //   target_ticks=         the target phase's length before the tour's scale (300 ticks at the
@@ -1160,6 +1161,7 @@ bool abApply(unsigned sw,bool flipped){
     caseRun.abFlipped=flipped;
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
     if(!std::strncmp(name,"logic:",6))return hooks.logicSwitch&&hooks.logicSwitch(name+6,flipped);
+    if(!std::strncmp(name,"pace:",5))return hooks.paceSwitch&&hooks.paceSwitch(name+5,flipped);
     // A paint switch of `More` (pktskip, selskin, keytrim, recstore): held off
     // through moreWithout, as paint-ab.txt's STATS button does.
     if(const unsigned more=features::moreMaskOf(name)){

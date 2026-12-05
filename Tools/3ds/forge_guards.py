@@ -28,7 +28,7 @@ import forge_common as fc  # noqa: E402
 
 MIN_PICTURES = 150
 DIAGNOSTIC_NAME = re.compile(r'verify|probe|capture|census|detail|trace|camera-log|route-log', re.I)
-DIAGNOSTIC_TEXT = re.compile(r'\bverify\b|\bcensus\b|(^|[\s=,])v(\b|$)|=\s*2\b', re.I | re.M)
+DIAGNOSTIC_TEXT = re.compile(r'\bverify\b|\bp?census\b|(^|[\s=,])v(\b|$)|=\s*2\b', re.I | re.M)
 # One-word switch files (gx-worker.txt `wv`, pica-blocks.txt `v`, native-packets.txt `c`): v verify, c capture/census.
 SHORT_DIAGNOSTIC = re.compile(r'\w{0,3}[vc]\w{0,3}', re.I)
 DIAGNOSTIC_WORD = re.compile(r'verify|probe|capture|census|route_log=1', re.I)

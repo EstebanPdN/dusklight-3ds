@@ -171,6 +171,10 @@ struct DevGameHooks {
     // for an in-run A/B block (dNativeLogic::applyWords). Returns false for
     // a name that is no rule.
     bool (*logicSwitch)(const char* name,bool flipped){};
+    // Beta 03 B3: flips the logic pace for an in-run A/B block: `capN` holds
+    // at most N ticks a picture, `debtN` drops owed ticks after N pictures
+    // (tick-pace.txt words; logic_pace.hpp). false: the session value again.
+    bool (*paceSwitch)(const char* name,bool flipped){};
 };
 // One logic tick of a room case, sampled right after the tick ran
 // (game_startup.cpp). The test's steering reads it for the next tick's

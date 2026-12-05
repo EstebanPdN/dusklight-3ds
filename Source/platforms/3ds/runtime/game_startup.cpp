@@ -1545,6 +1545,17 @@ int runOriginalGame(){
          cM_initRnd(part(0),part(1),part(2));cM_initRnd2(part(3),part(4),part(5));
      };
      hooks.logicSwitch=dNativeLogic::switchRule;
+     hooks.paceSwitch=+[](const char* name,bool flipped){
+         static dusk::native::LogicPace session{};static bool saved=false;
+         unsigned value=0;
+         const bool cap=std::sscanf(name,"cap%u",&value)==1&&value>=1&&value<=dusk::native::LogicPace::maxTicks;
+         const bool debt=!cap&&std::sscanf(name,"debt%u",&value)==1;
+         if(!cap&&!debt)return false;
+         if(!saved){session=logicPace;saved=true;}
+         if(cap)logicPace.cap=flipped?value:session.cap;
+         else logicPace.debtPictures=flipped?value:session.debtPictures;
+         return true;
+     };
 #endif
      hooks.doorPrompt=+[]{
          const auto* link=static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
