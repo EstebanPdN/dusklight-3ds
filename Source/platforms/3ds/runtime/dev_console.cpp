@@ -318,7 +318,9 @@ struct CaseRun {
     route::AbBlock block;
     AbResult ab[20];
     bool abFlipped{};
-    unsigned abSavedWithout{};
+    // features::Mask: 37 improvements; a 32-bit copy lost hudchange, glowend and the
+    // other ids from 32 on, and ab= left them out as "no switch" (Beta 03 A1).
+    features::Mask abSavedWithout{};unsigned abSavedMoreWithout{};
     std::uint64_t lastSubmit{};
 } caseRun;
 RouteSample* routeSamples;unsigned routeSampleCount;
@@ -1158,7 +1160,14 @@ bool abApply(unsigned sw,bool flipped){
     caseRun.abFlipped=flipped;
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
     if(!std::strncmp(name,"logic:",6))return hooks.logicSwitch&&hooks.logicSwitch(name+6,flipped);
-    const unsigned mask=features::maskOf(name);
+    // A paint switch of `More` (pktskip, selskin, keytrim, recstore): held off
+    // through moreWithout, as paint-ab.txt's STATS button does.
+    if(const unsigned more=features::moreMaskOf(name)){
+        if(!abWasChosen)return false;
+        features::setMoreWithout(flipped?(caseRun.abSavedMoreWithout|more):caseRun.abSavedMoreWithout);
+        return true;
+    }
+    const features::Mask mask=features::maskOf(name);
     if(!mask)return false;
     // An improvement the session has on is held off through the same mask the
     // measurements use. One it has off is not switched on in the middle of a
@@ -1173,10 +1182,12 @@ bool abApply(unsigned sw,bool flipped){
 void abBeginSwitch(unsigned sw){
     for(;sw<harness.abCount;++sw){
         caseRun.abSwitch=sw;caseRun.abBlock=caseRun.abPicture=0;caseRun.block={};
-        const unsigned mask=features::maskOf(harness.ab[sw]);
+        const features::Mask mask=features::maskOf(harness.ab[sw]);
+        const unsigned more=features::moreMaskOf(harness.ab[sw]);
         unsigned id=0;while(mask&&!(mask>>id&1u))++id;
-        abWasChosen=mask&&features::chosen[id];
-        caseRun.abSavedWithout=features::without;
+        unsigned moreId=0;while(more&&!(more>>moreId&1u))++moreId;
+        abWasChosen=mask?features::chosen[id]:more?features::moreChosen[moreId]:false;
+        caseRun.abSavedWithout=features::without;caseRun.abSavedMoreWithout=features::moreWithout;
         if(abApply(sw,false))return;
         OSReport("Native test A/B: %s is no switch or is off in this session; left out\n",harness.ab[sw]);
     }
