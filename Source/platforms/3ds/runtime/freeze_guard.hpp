@@ -5,6 +5,21 @@ namespace dusk::native {
 void freezeGuardStart();
 void freezeGuardStop();
 // The frame loop's stage, read with the process and section crumbs.
-enum class FreezeLoopStage : unsigned { outside, loopStart, input, execute, afterExecute };
+// `exiting`: the shutdown after the frame loop (freezeGuardExitBegin).
+enum class FreezeLoopStage : unsigned { outside, loopStart, input, execute, afterExecute, exiting };
 void freezeGuardStage(FreezeLoopStage stage);
+// The game's exit begins (game thread, first thing after the frame loop). In
+// a forge.test run it arms the last resort: if the process has not ended
+// 50 s later, it goes back to the receiver with kernel calls only (P65).
+void freezeGuardExitBegin();
+// A shutdown that cannot finish (containShutdownFailure): in a forge.test
+// run the last resort leaves for the receiver now; returns (after at most
+// 15 s) only when there is no last resort, so the caller ends as before.
+void freezeGuardLeaveNow(const char* reason);
+// forge.test heartbeat close order: arm the reboot, then the port returns to the receiver.
+void freezeGuardCloseOrder(const char* reason);
+// Planted stall for the console check of P65 (SD switch stall-test.txt,
+// docs/DIAGNOSTICS.md); off by default, one load and compare per call.
+enum class FreezeStallSite : unsigned { none, game, loader, exit };
+void freezeGuardStallPoint(FreezeStallSite site);
 }

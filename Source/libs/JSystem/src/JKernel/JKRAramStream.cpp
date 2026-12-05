@@ -32,7 +32,11 @@ DUSK_GAME_DATA void* JKRAramStream::sMessageBuffer[4] = {
 
 DUSK_GAME_DATA OSMessageQueue JKRAramStream::sMessageQueue = {0};
 
-JKRAramStream::JKRAramStream(s32 priority) : JKRThread(stack_size, 0x10, priority) {
+JKRAramStream::JKRAramStream(s32 priority) : JKRThread(stack_size, 0x10, priority
+#if defined(DUSK_TARGET_3DS)
+    , "aram"
+#endif
+) {
     resume();
 }
 

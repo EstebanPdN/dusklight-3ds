@@ -19,6 +19,13 @@ inline void invalidatePicaCommandState(){++nativePacketFixture::invalidations;}
 }
 namespace nativePacketFixture {
 [[noreturn]] inline void OSPanic(const char*,int,const char* reason,...){throw std::runtime_error(reason);}
+// gx_command_draw.cpp's boundary (it syncs the GX worker, then hands over the
+// framebuffer; the end call resets the PICA state caches).
+inline bool duskNativeGameDrawBegin(void** target){
+    if(!copySafe)return false;
+    *target=surface;return true;
+}
+inline void duskNativeGameDrawEnd(){++invalidations;}
 constexpr unsigned J3DShpFlag_Hidden=1;
 struct J3DShape {unsigned index;unsigned getIndex()const{return index;}};
 struct J3DModel {

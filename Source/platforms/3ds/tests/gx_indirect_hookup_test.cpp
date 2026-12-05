@@ -60,7 +60,7 @@ void runGxShadowArmJob(){}
 void invalidateGxTextures(){}
 const std::uint16_t* allocateResidentIndices(const std::uint16_t*,unsigned){assert(false&&"resident replay is outside this fixture");return nullptr;}
 bool submitNativeRigid(const RasterPlan&,const PicaMaterialPlan&,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned,bool,
-                       const NativeRigidLevels*){
+                       const NativeRigidLevels*,bool){
     assert(false&&"resident replay is outside this fixture");return false;}
 // As in gx_command_draw_test.cpp: the game draw dispatch and the native PICA
 // blocks are never used by this fixture.

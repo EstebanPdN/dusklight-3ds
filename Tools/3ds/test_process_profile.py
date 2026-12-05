@@ -41,7 +41,7 @@ def main():
         ['clang++', *common, '-O1', '-g', '-fsanitize=address,undefined',
          '-fno-omit-frame-pointer', str(inputs[0]), str(inputs[4]),
          '-o', str(out / 'test')],
-        ['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++', *common, '-O2',
+        [(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++', *common, '-O2',
          '-march=armv6k', '-mtune=mpcore', '-mfloat-abi=hard', '-mfpu=vfp',
          '-mtp=soft', '-D__3DS__', '-c', str(inputs[0]),
          '-o', str(out / 'profile-arm.o')],
@@ -70,7 +70,7 @@ def main():
             assert 'unsupported process 1' in stopped.stderr
             receipt['unsupported_profile_aborts'] = True
         nm = subprocess.check_output([
-            '/opt/devkitpro/devkitARM/bin/arm-none-eabi-nm', '-u', '-C',
+            (os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-nm', '-u', '-C',
             str(out / 'profile-arm.o')], text=True)
         (out / 'undefined.txt').write_text(nm)
         assert 'dusk::mods' not in nm

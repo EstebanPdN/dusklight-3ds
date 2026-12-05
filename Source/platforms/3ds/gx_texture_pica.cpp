@@ -12,6 +12,9 @@
 #include "runtime/gx_texture_commands.hpp"
 #include "runtime/clock.hpp"
 #include "runtime/perf_features.hpp"
+#include "runtime/gx_world_mip_bias.hpp"
+#include "runtime/world_mip_budget.hpp"
+#include "runtime/tour_load_cost.hpp" // harnessCounters (host builds too)
 #if defined(__3DS__)
 #include "runtime/tape_context.hpp"
 #endif
@@ -121,6 +124,10 @@ struct DecodeEvent{std::uint64_t handle;unsigned w,h,fmt,bytes;bool dirty;std::u
 std::array<DecodeEvent,8> recentDecodes{};unsigned recentDecodeNext;
 void noteDecode(const gx::Texture& input,const NativeTexturePlan& e,bool dirty,std::uint64_t ticks,RedecodePath path=RedecodePath::none){
     recentDecodes[recentDecodeNext++&7]={input.handle,input.width,input.height,input.format,unsigned(e.outputBytes),dirty,ticks,path};
+    if(harnessCountersOn){
+        harnessCounters.texDecodes.fetch_add(1,std::memory_order_relaxed);
+        harnessCounters.texDecodeTicks.fetch_add(ticks,std::memory_order_relaxed);
+    }
 }
 std::uint64_t dirtyUnchanged;
 // Set by every image invalidation. Draws queued before it may still read an
@@ -166,7 +173,8 @@ std::uint64_t linearEvictions; // images released because the linear heap refuse
 // which the village never has (2.2 MB): 1.5 MB keeps more than the largest
 // allocation the game makes later (a full-screen copy, 1.1 MB) and lets the
 // village's world images have their levels too.
-constexpr std::size_t mipByteCap=2*1024*1024,mipLinearFloor=3*512*1024;
+// mipByteCap and mipLinearFloor are world_mip_budget::byteCap (2 MiB) and
+// world_mip_budget::linearFloor (1.5 MB), runtime/world_mip_budget.hpp.
 // Sampled as the game samples its own chains (1,082 of the disc's 1,112
 // authored chains use GX_LIN_MIP_LIN): trilinear, which has no visible line
 // where one level gives way to the next. Half a level sharper than the
@@ -175,37 +183,44 @@ constexpr std::size_t mipByteCap=2*1024*1024,mipLinearFloor=3*512*1024;
 // and foliage, where neighbouring pixels fetch texels far apart) only reduced
 // levels are read.
 // (setGxWorldMipBias: the SD file texture-levels-bias.txt holds another value
-// for a session, written once at startup before the first bind.)
-float worldMipLodBias=-0.5f;
+// for a session, written once at startup before the first bind.) The bias a
+// bind programs: runtime/gx_world_mip_bias.hpp (I-PICA-19).
+float worldMipLodBias=worldMipDefaultBias;
 // With `mipsharp` (perf_features.hpp) half a level more: fine detail of the
 // size of a texel or two (the carved lettering of a sign) stays readable at
 // the distances where -0.5 averaged it into the background.
 // 2026-12-02: 0 (was -0.5). On the New 3DS the extra half level cost GPU
 // fill in the heaviest views (Forest Temple: 44 -> 39.5, 45 -> 40, 46 -> 40.8 ms
 // with it off) and the console screenshots look the same.
-constexpr float worldMipSharpBias=0.0f;
+// (worldMipSharpBias: runtime/gx_world_mip_bias.hpp.)
 GxWorldMipStatistics mipStats{};
 unsigned springTerrainMinified{};
 // Header, palette and texels: exactly the bytes the decoder reads. Two sums,
 // each over every other word: any one changed word changes its sum for
-// certain (xor, then a multiplication by an odd number), and a word costs
-// half of what it did when both sums took every word (the images an
-// invalidation marks are summed again in every picture: 1.1 ms of the
-// Alpha 9 profile of Ordon Village). The value never leaves the session.
+// certain (a rotation, an xor, then a multiplication by an odd number: each
+// step a bijection), and a word costs half of what it did when both sums took
+// every word (the images an invalidation marks are summed again in every
+// picture: 1.1 ms of the Alpha 9 profile of Ordon Village). The rotation
+// (free on ARM: an operand of the eor) brings the top bits down: with only
+// xor and multiply, a change reaches no lower bit, and the same top bit
+// changed in two words of one sum cancelled, so the image was not decoded
+// again (P23, tests/texture_cache_lifetime_property_test.cpp). The value
+// never leaves the session.
 std::uint64_t sourceChecksum(const gx::Texture& input,const NativeTexturePlan& plan){
     std::uint32_t a=2166136261u,b=0x9e3779b9u;
+    auto mix=[](std::uint32_t sum,std::uint32_t w,std::uint32_t odd){return (((sum<<13)|(sum>>19))^w)*odd;};
     auto run=[&](std::span<const std::uint8_t> bytes){
         std::size_t i=0;const auto* at=bytes.data();
         auto word=[&](std::size_t offset){std::uint32_t w;std::memcpy(&w,at+offset,4);return w;};
         for(;i+16<=bytes.size();i+=16){
-            a=(a^word(i))*16777619u;b=(b^word(i+4))*0x9e3779b1u;
-            a=(a^word(i+8))*16777619u;b=(b^word(i+12))*0x9e3779b1u;
+            a=mix(a,word(i),16777619u);b=mix(b,word(i+4),0x9e3779b1u);
+            a=mix(a,word(i+8),16777619u);b=mix(b,word(i+12),0x9e3779b1u);
         }
-        for(;i+4<=bytes.size();i+=4){a=(a^word(i))*16777619u;std::swap(a,b);}
-        for(;i<bytes.size();++i){a=(a^at[i])*16777619u;std::swap(a,b);}
+        for(;i+4<=bytes.size();i+=4){a=mix(a,word(i),16777619u);std::swap(a,b);}
+        for(;i<bytes.size();++i){a=mix(a,at[i],16777619u);std::swap(a,b);}
         // The tail above swaps the sums: mix its length so that an odd and
         // an even number of swaps cannot stand for each other.
-        a=(a^std::uint32_t(bytes.size()))*16777619u;
+        a=mix(a,std::uint32_t(bytes.size()),16777619u);
     };
     run(input.bti.first(std::min<std::size_t>(32,input.bti.size())));
     if(plan.paletteEntries&&plan.paletteOffset<=input.bti.size()&&std::size_t(plan.paletteEntries)*2<=input.bti.size()-plan.paletteOffset)
@@ -314,17 +329,20 @@ bool protectedImage(gx::TextureHandle handle){
 // Alpha 26: an image a 2D recording to be replayed reads (pinned) goes
 // only when nothing else can, oldest first (retire counts it).
 CachedTexture* evictionCandidate(std::span<CachedTexture* const> taken={}){
-    CachedTexture* stale=nullptr;CachedTexture* recent=nullptr;CachedTexture* pinned=nullptr;
+    CachedTexture* stale=nullptr;CachedTexture* recent=nullptr;CachedTexture* pinned=nullptr;CachedTexture* held=nullptr;
+    const auto heldHook=gxTexturePinHeldHook;
     for(auto& item:activeCache()){
         // A VRAM image frees no linear memory and is redrawn every frame.
         if(!item.handle||item.vram||item.captureAttachment||protectedImage(item.handle))continue;
         bool skip=false;for(auto* value:taken)skip|=value==&item;
         if(skip)continue;
+        // P38: a storage a queued HUD replay reads goes last (gx_texture_pica.hpp).
+        if(item.pins&&heldHook&&(heldHook(item.texture.data)||heldHook(item.spare.data))){if(!held||item.used<held->used)held=&item;continue;}
         if(item.pins){if(!pinned||item.used<pinned->used)pinned=&item;continue;}
         if(item.frame!=gx::textureFrameCounter){if(!stale||item.used<stale->used)stale=&item;}
         else if(!recent||item.used>recent->used)recent=&item;
     }
-    return stale?stale:recent?recent:pinned;
+    return stale?stale:recent?recent:pinned?pinned:held;
 }
 bool prepareIdleTexture(){
     if(idleTexture.data)return true;
@@ -457,7 +475,10 @@ void countRedecode(RedecodePath path){
     }
 }
 bool retire(CachedTexture& entry,copyprobe::Reason reason=copyprobe::Reason::evict){
-    if(entry.pins)++(reason==copyprobe::Reason::release?pinStats.released:pinStats.forced);
+    if(entry.pins){
+        ++(reason==copyprobe::Reason::release?pinStats.released:pinStats.forced);
+        if(const auto hook=gxTexturePinGiveUpHook)hook(entry.texture.data,entry.spare.data); // P38
+    }
     if(entry::active())entry::add(entry::evictions,1);
     ++gxProfileTotals.evictions;++gxPicaStateSerial;++gxTextureStorageSerial;
     noteRetired(entry.texture.data);noteRetired(entry.spare.data);
@@ -483,8 +504,12 @@ bool planWorldMips(const gx::Texture& input,const NativeTexturePlan& plain,GxWor
     // authored down to 8x8 has nothing to add and is not a refusal.
     // The levels after the last one this bind reads are made from it.
     if(!planGeneratedMips(levels,use.thresholdKnown?use.reference:0,gxLastLevelRead(input.minFilter,input.maxLod)+1u)){if(plain.mipCount==1)++mipStats.refusedShape;return false;}
-    if(mipStats.bytes+nativeTextureGeneratedBytes(levels)>mipByteCap||levels.outputBytes>budget-allocated){++mipStats.refusedCap;return false;}
-    if(linearSpaceFree()<levels.outputBytes+mipLinearFloor){++mipStats.refusedLinear;return false;}
+    // world_mip_budget.hpp (I-MEM-12): the cap first, then the linear floor.
+    switch(world_mip_budget::judge<std::size_t>(mipStats.bytes,nativeTextureGeneratedBytes(levels),levels.outputBytes,budget,allocated,linearSpaceFree())){
+    case world_mip_budget::Verdict::cap:++mipStats.refusedCap;return false;
+    case world_mip_budget::Verdict::linear:++mipStats.refusedLinear;return false;
+    case world_mip_budget::Verdict::fits:break;
+    }
     return true;
 }
 bool makeRoom(std::size_t bytes){
@@ -520,7 +545,7 @@ bool makeRoom(std::size_t bytes){
 }
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
-void setGxWorldMipBias(float levels){worldMipLodBias=std::clamp(levels,-2.0f,2.0f);}
+void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist,bool enableFusedColorCopy){
     if(!bytes||bytes>12*1024*1024||!images||images>cache.size()||allocated||drawScope||idleTexture.data||halfResolutionAllowlist.size()>halfAllowlist.size())
@@ -798,17 +823,15 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         C3D_TexSetFilter(&sampler,input.magFilter?GPU_LINEAR:GPU_NEAREST,minLinear?GPU_LINEAR:GPU_NEAREST);
         // worldMips is asked here, at every bind: off (or a reference picture),
         // the same storage is sampled at its base level exactly as before.
-        float lodBias=input.lodBias;
+        // A chain the game authored and samples through its levels keeps the
+        // game's own filter, bias and first level: the levels it reads are
+        // read exactly as before and only the end of the chain moves down.
+        const bool authoredChain=entry->extent.originalMipCount>1&&input.minFilter>=2;
         if(sampleLevels){
-            // A chain the game authored and samples through its levels keeps the
-            // game's own filter, bias and first level: the levels it reads are
-            // read exactly as before and only the end of the chain moves down.
-            const bool authoredChain=entry->extent.originalMipCount>1&&input.minFilter>=2;
             const unsigned last=entry->extent.mipCount-1u;
             C3D_TexSetFilterMipmap(&sampler,diababaDiffuseMip||(authoredChain&&input.minFilter<4)?GPU_NEAREST:GPU_LINEAR);
             sampler.minLevel=authoredChain?std::uint8_t(std::min<unsigned>(input.minLod,last)):std::uint8_t(0);
             sampler.maxLevel=std::uint8_t(last);
-            if(!authoredChain)lodBias+=worldMipLodBias+(sharp?worldMipSharpBias:0.0f);
         }else{
             C3D_TexSetFilterMipmap(&sampler,input.minFilter>=4?GPU_LINEAR:GPU_NEAREST);
             const auto base=entry->extent.sourceMip;
@@ -817,7 +840,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
             // Halving the GPU dimensions already changes derivative-based lambda by
             // -1. Keep bias unchanged; rebase only explicit min/max LOD by sourceMip.
         }
-        C3D_TexSetLodBias(&sampler,lodBias+(springMinify?0.5f:0.0f));
+        C3D_TexSetLodBias(&sampler,worldMipSamplerBias(input.lodBias,sampleLevels,authoredChain,sharp,springMinify,worldMipLodBias));
         const GPU_TEXTURE_WRAP_PARAM wraps[]{GPU_CLAMP_TO_EDGE,GPU_REPEAT,GPU_MIRRORED_REPEAT};
         C3D_TexSetWrap(&sampler,wraps[input.wrapS],wraps[input.wrapT]);
         scaleU=float(entry->extent.width)/entry->extent.paddedWidth;
@@ -1122,6 +1145,9 @@ bool releaseLeastNeededTexture(bool& fenced){
     ++linearEvictions;return true;
 }
 std::size_t gxTextureIdleBytes(){return idleTexture.data?256:0;}
+// P53: the service image exists from start-up on; prepareIdleTexture then
+// never allocates again before destroyGxTextures.
+bool reserveGxTextureServiceImage(){return prepareIdleTexture();}
 GxTextureHalfStatus gxTextureHalfStatus(){
     GxTextureHalfStatus result{halfAllowlistSize+sceneryCount};
     for(const auto& item:activeCache())if(item.handle&&item.extent.sourceMip){

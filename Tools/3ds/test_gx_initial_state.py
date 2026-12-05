@@ -18,7 +18,7 @@ inputs=[Path(__file__).resolve(),*sources,*native.glob('runtime/gx_*.hpp')]
 hashes={str(x.relative_to(root)):hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}
 common=['-std=c++20','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1','-I'+str(aurora/'include'),'-Wall','-Wextra','-Werror','-Wno-switch']
 commands=[['clang++',*common,'-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',*map(str,sources),'-o',str(out/'test')]]
-commands.append(['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-g','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(native/names[0]),'-o',str(out/'gx_initial_state-arm.o')])
+commands.append([(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-g','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(native/names[0]),'-o',str(out/'gx_initial_state-arm.o')])
 receipt={'status':'running','commands':commands,'input_sha256':hashes,'origin':'Host ASan/UBSan actual command planners and ARM compile','limitations':['No GPU, original scene process or physical New3DS execution','Resource bindings remain explicit; no default texture is invented']}
 try:
     with (out/'build.log').open('w') as log:

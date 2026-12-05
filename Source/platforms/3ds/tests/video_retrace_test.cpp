@@ -48,6 +48,14 @@ int main(){
     waitVideoRetrace();auto queueCalls=postCalls;assert(waitForFrameRetraces(&queue,1,d)==14&&postCalls==queueCalls);
     count=UINT32_MAX-1;d.next=UINT32_MAX-1;assert(waitForFrameRetraces(&queue,2,d)==UINT32_MAX-1&&d.next==0);
     assert(waitForFrameRetraces(&queue,2,d)==0&&d.next==2);assert(waitForFrameRetraces(&queue,2,d)==2);
+    // The previous unpaced retrace may have left a full one-message queue.
+    waitVideoRetrace();count=6;
+    const auto pacedWaits=waits,pacedCallbacks=postCalls;
+    setFramePresentationPaced(true);
+    assert(waitForFrameRetraces(&queue,2,d)==6&&!d.initialized&&waits==pacedWaits&&postCalls==pacedCallbacks+1);
+    assert(waitForFrameRetraces(&queue,2,d)==6&&postCalls==pacedCallbacks+1);
+    setFramePresentationPaced(false);
+    assert(waitForFrameRetraces(&queue,2,d)==7&&waits==pacedWaits+1&&postCalls==pacedCallbacks+2);
     assert(VISetPreRetraceCallback(nullptr)==pre);assert(VISetPostRetraceCallback(nullptr)==post);
     rejected([&]{waitForFrameRetraces(&queue,2,d);}); // no success without original queue producer
     rejected([&]{waitForFrameRetraces(nullptr,1,d);});rejected([&]{waitForFrameRetraces(&queue,65536,d);});

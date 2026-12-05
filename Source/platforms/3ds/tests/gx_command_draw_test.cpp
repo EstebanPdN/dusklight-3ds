@@ -72,14 +72,19 @@ std::array<TextureHandle,3> protectedTextures{};
 // Immediate record parity (end of main): what each rigid submission sent,
 // as the multi-texture upload sees it (rows below the palette end and from
 // paletteLimit up, light loop, matrices) plus the 32-byte vertex records.
+// `order`: submission order across both capture kinds; `resident`: the
+// plan's static (pool) vertex records (record_store_property_test.cpp).
 struct RigidCapture {
     std::vector<std::array<float,4>> rows;unsigned lights{},matrices{};
     std::vector<std::byte> records;std::vector<u16> indices;
     RasterPlan raster;PicaMaterialPlan material;
+    unsigned order{};const void* resident{};unsigned recordBytes{};
 };
 std::vector<RigidCapture>* rigidCaptures;
+unsigned captureOrder;
 RigidCapture captureRows(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p){
     RigidCapture c;const unsigned count=p.uniformCount();
+    c.order=captureOrder++;c.resident=p.staticVertices;c.recordBytes=unsigned(p.recordBytes());
     for(unsigned n=0;n<count;++n)c.rows.push_back(p.uniforms[n]);
     for(unsigned n=std::max(count,p.paletteLimit());n<94;++n)c.rows.push_back(p.uniforms[n]);
     c.lights=p.lights;c.matrices=p.matrices;c.raster=r;c.material=m;
@@ -132,7 +137,7 @@ static unsigned refuseResidentAt{};
 static const uint16_t* expectedRecipe;
 static unsigned receivedRecipes;
 bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p,const void* vertices,const std::uint16_t* indices,unsigned count,unsigned,bool chained,
-                       const NativeRigidLevels* levels){
+                       const NativeRigidLevels* levels,bool){
     assert(nativeReplayFixture&&nativeCaptures&&"resident replay is outside this adapter fixture");
     if (levels) {
         assert(expectedRecipe && levels->foliage==expectedRecipe && levels->foliageWords==3);
@@ -1912,6 +1917,21 @@ int main(){
             assert(sameRows(rebuilt[n].rows,fromCache[n].rows,"retained base vs live planner",n));
             assert(sameMaterialPlan(rebuilt[n].rows.material,fromCache[n].rows.material));
         }
+        using namespace dusk::native::features;
+        assert(parse("lightonce=1 recordprobe=1")==0);
+        const auto workerMask=maskOf("lightonce")|maskOf("recordprobe");
+        assert(workerMask&&(chosenMask()&workerMask)==workerMask);
+        setWithout(workerMask);
+        assert(!on(Id::replayLighting)&&!on(Id::recordProbe));
+        setWithout(0);
+        const auto sharedLights=run(true);
+        const auto warmLights=run(true);
+        for(unsigned n=0;n<fromCache.size();++n){
+            assert(sameRows(fromCache[n].rows,sharedLights[n].rows,"shared replay lighting",n));
+            assert(sameRows(fromCache[n].rows,warmLights[n].rows,"warm replay lighting",n));
+            assert(sameMaterialPlan(fromCache[n].rows.material,warmLights[n].rows.material));
+        }
+        std::puts("PASS worker replay switches: cached combiner dependencies preserve live light rows");
         {
             rigidCaptures=&referenceDraws;
             auto archive=textures[0];TextureHandle handle{};GXTexObj obj;
@@ -1932,6 +1952,7 @@ int main(){
             rigidCaptures=nullptr;
             std::puts("PASS retained texture lifetime: retiring the CPU token invalidates a warm continuation before another submit");
         }
+        assert(parse("lightonce=0 recordprobe=0")==0);
         {
             // An unread BP change misses Alpha26's stock key. The cached
             // translation must submit through the original geometry route,
@@ -2159,6 +2180,61 @@ int main(){
         for(unsigned i=0;i<3;++i)assert(cpu[0][i].position==cpu[1][i].position&&cpu[0][i].color==cpu[1][i].color&&cpu[0][i].texcoord==cpu[1][i].texcoord);
         processor.setSink(nullptr);setImmediateDrawRecords(true);
         std::puts("PASS missing vertex colour: no CLR0 reads opaque white; GPU rows and records equal a white CLR0 draw, CPU route equal too");
+    }
+    // Clip-disabled draws (I-PICA-8, CL Alpha 7): a perspective draw with GX
+    // clipping off takes the multi-texture route (the single-texture one
+    // refuses it) with the depth clamp switch u[10].w = 1, which keeps the
+    // general program's z in [-w, 0] (Tools/3ds/test_depth_clamp.py); the same
+    // draw with clipping on has 0, and nothing else differs. Immediate records
+    // and their replays keep the switch of the draw they serve.
+    {
+        const float perspective[16]{.5f,0,.05f,0,0,.7f,-.1f,0,0,0,-1.01f,-10,0,0,-1,0};GXSetProjection(perspective,GX_PERSPECTIVE);
+        GXSetBlendMode(GX_BM_NONE,GX_BL_ONE,GX_BL_ZERO,GX_LO_COPY);GXSetAlphaCompare(GX_ALWAYS,0,GX_AOP_AND,GX_ALWAYS,0);
+        GXSetChanCtrl(GX_COLOR0A0,GX_FALSE,GX_SRC_REG,GX_SRC_VTX,GX_LIGHT_NULL,GX_DF_NONE,GX_AF_NONE);
+        GXSetNumTexGens(1);GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2x4,GX_TG_TEX0,GX_IDENTITY,GX_FALSE,GX_PTIDENTITY);
+        GXSetNumTevStages(1);GXSetTevOrder(GX_TEVSTAGE0,GX_TEXCOORD0,GX_TEXMAP0,GX_COLOR0A0);GXSetTevOp(GX_TEVSTAGE0,GX_MODULATE);
+        const float shape[12]{1,.2f,0,-20,0,1,.3f,7,.1f,0,1,-100};GXLoadPosMtxImm(shape,GX_PNMTX0);GXSetCurrentMtx(GX_PNMTX0);
+        GXClearVtxDesc();GXSetVtxDesc(GX_VA_POS,GX_DIRECT);GXSetVtxDesc(GX_VA_CLR0,GX_DIRECT);GXSetVtxDesc(GX_VA_TEX0,GX_DIRECT);
+        GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_POS,GX_POS_XYZ,GX_F32,0);GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_CLR0,GX_CLR_RGBA,GX_RGBA8,0);
+        GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_TEX0,GX_TEX_ST,GX_F32,0);assert(stream.writeBp(0xf1,0)&&stream.finish());
+        list={u8(GX_TRIANGLES),0,3};
+        for(unsigned i=0;i<3;++i){scalar(10.f+i*40);scalar(15.f+i*20);scalar(-float(i));list.insert(list.end(),{200,150,100,255});scalar(.1f*i);scalar(.2f*i);}
+        CommandDrawContext clip;clip.allowRigidGpu=true;
+        processor.setSink([](const CommandDraw& draw,void* data){return drawGxCommand(draw,data);},&clip);
+        const bool clipOrder[]{false,true,true,false,true,true,false};
+        std::uint64_t clipHits=0;
+        for(const bool records:{false,true}){
+            setImmediateDrawRecords(records);
+            std::uint64_t hits0,misses0,stores0,fallbacks0;immediateDrawStatistics(hits0,misses0,stores0,fallbacks0);
+            std::vector<RigidCapture> gpu;rigidCaptures=&gpu;
+            for(const bool disabled:clipOrder){
+                const u32 mode=disabled;assert(stream.writeXf(0x1005,{&mode,1})&&stream.finish());
+                assert(arena.end()&&arena.begin());assert(processor.execute(list));
+            }
+            rigidCaptures=nullptr;
+            std::uint64_t hits1,misses1,stores1,fallbacks1;immediateDrawStatistics(hits1,misses1,stores1,fallbacks1);
+            if(records)clipHits=hits1-hits0;
+            assert(gpu.size()==std::size(clipOrder)&&!clip.rejected&&clip.submitted==gpu.size()*(records?2:1));
+            for(unsigned n=0;n<gpu.size();++n){
+                const auto& g=gpu[n];
+                if(g.rows[10][3]!=(clipOrder[n]?1.f:0.f)){
+                    std::fprintf(stderr,"COUNTEREXAMPLE I-PICA-8 records=%u draw=%u clip disabled=%u: u[10].w=%g\n",unsigned(records),n,
+                                 unsigned(clipOrder[n]),double(g.rows[10][3]));
+                    assert(false);
+                }
+                assert(g.rows.size()>=17&&g.rows[13][2]==1); // the multi-texture program's unit 0
+                // Everything but the switch equals the clip-enabled draw.
+                auto rows=g.rows;rows[10][3]=0;
+                assert(rows.size()==gpu[0].rows.size()&&!std::memcmp(rows.data(),gpu[0].rows.data(),rows.size()*sizeof(rows[0])));
+                assert(g.records==gpu[0].records&&g.indices==gpu[0].indices);
+            }
+        }
+        const u32 enabled=0;assert(stream.writeXf(0x1005,{&enabled,1})&&stream.finish());
+        processor.setSink(nullptr);setImmediateDrawRecords(true);
+        assert(clipHits>0); // the replays were exercised
+        std::printf("PASS clip-disabled draws: multi-texture route with the depth clamp switch on (u[10].w = 1), clip-enabled 0, "
+                    "all else equal; with immediate records %llu replays of %zu draws keep it\n",
+                    static_cast<unsigned long long>(clipHits),std::size(clipOrder));
     }
     // One-attribute formats (2026-11-16, compact reject 58 before): a
     // position-only unlit draw takes the multi-texture GPU route. Its records

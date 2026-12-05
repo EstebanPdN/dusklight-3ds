@@ -367,6 +367,7 @@ extern "C" void duskNativeStaticGeometry(u32 generation, const void* list);
 extern "C" bool duskNativeDrawShape(u32 generation, const void* list, u32 size);
 u32 duskNativeDynamicReasons[4];
 #include "../../../../platforms/3ds/runtime/model_lod.hpp"
+#include "../../../../platforms/3ds/runtime/skin_palette.hpp"
 J3DShape::NativeLod J3DShape::sNativeLod;
 #endif
 
@@ -401,11 +402,13 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation);  // J3DNativeSkinPalett
 // (features::Id::skinPalette) draws them as runs instead, unless it takes a
 // level of detail this picture: the levels were cut for the shape's own
 // groups and a merged run has none. So a far shape sends fewer indices and a
-// near one (drawn whole anyway) fewer draws.
+// near one (drawn whole anyway) fewer draws. The rule is
+// runtime/skin_palette.hpp lodReducesShape (I-PICA-23, Tools/3ds/test_skin_palette.py).
 void J3DShape::drawMtxGroups(u16 first, bool firstLoaded, u32 generation) const {
-    const bool reduced = sNativeLod.shape != NULL &&
-        (sNativeLod.scene != 0 || (dusk::native::features::diababaStage && sNativeLod.shadow != 0));
-    if (first == 0 && !firstLoaded && generation != 0 && !reduced &&
+    namespace skin = dusk::native::skin;
+    const bool reduced = skin::lodReducesShape(sNativeLod.shape != NULL, sNativeLod.scene, sNativeLod.shadow,
+                                               dusk::native::features::diababaStage);
+    if (skin::mayMergeGroups(first, firstLoaded, generation, reduced) &&
         J3DNativeSkinDraw(const_cast<J3DShape*>(this), generation))
         return;
     for (u16 n = mMtxGroupNum, i = first; i < n; i++) {
@@ -420,7 +423,8 @@ void J3DShape::drawMtxGroups(u16 first, bool firstLoaded, u32 generation) const 
             // Levels of detail replace the index lists of a recorded list's
             // batches (generation 0 lists are never recorded).
             const auto* lod = static_cast<const dusk::native::model_lod::Shape*>(sNativeLod.shape);
-            const bool reduced = lod != NULL && generation != 0 && i < lod->groups && (sNativeLod.scene | sNativeLod.shadow) != 0;
+            const bool reduced = skin::lodReducesGroup(lod != NULL, generation, i, lod != NULL ? lod->groups : 0,
+                                                       sNativeLod.scene, sNativeLod.shadow);
             if (reduced) {
                 duskNativeLodSelect(&lod->group[i], sNativeLod.scene, sNativeLod.shadow);
             }

@@ -469,6 +469,27 @@ void J3DMatPacket::draw() {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
 #endif
+#if defined(DUSK_TARGET_3DS)
+    // profile-owner.txt (gx_profile.hpp): the named timers of this packet
+    // run only for the chosen owner's models.
+    struct NativeProfileOwnerFilter {
+        bool masked;
+        explicit NativeProfileOwnerFilter(const J3DMatPacket& packet) : masked(false) {
+            if (dusk::native::gxNamedProfileOwner == 0 || !dusk::native::gxSparseVertexProfiling)
+                return;
+            const J3DShapePacket* shape = packet.getShapePacket();
+            const unsigned owner = shape != NULL && shape->mpModel != NULL ? shape->mpModel->mNativeOwner : 0;
+            if (owner != dusk::native::gxNamedProfileOwner) {
+                masked = true;
+                dusk::native::gxSparseVertexProfiling = false;
+            }
+        }
+        ~NativeProfileOwnerFilter() {
+            if (masked)
+                dusk::native::gxSparseVertexProfiling = true;
+        }
+    } nativeProfileOwnerFilter(*this);
+#endif
     NATIVE_J3D_PROFILE("j3d.matPacket");
 #if defined(DUSK_TARGET_3DS)
     {

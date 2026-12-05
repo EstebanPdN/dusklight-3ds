@@ -25,7 +25,7 @@ JKRMemArchive::JKRMemArchive(s32 entryNum, JKRArchive::EMountDirection mountDire
     mVolumeType = 'RARC';
     mVolumeName = mStringTable + mNodes->name_offset;
 
-    sVolumeList.prepend(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); sVolumeList.prepend(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
     mIsMounted = true;
 }
 
@@ -39,7 +39,7 @@ JKRMemArchive::JKRMemArchive(void* buffer, u32 bufferSize, JKRMemBreakFlag param
     mVolumeType = 'RARC';
     mVolumeName = mStringTable + mNodes->name_offset;
 
-    sVolumeList.prepend(&mFileLoaderLink);
+    { JKR_VOLUME_LIST_GUARD(); sVolumeList.prepend(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
     mIsMounted = true;
 }
 
@@ -53,7 +53,7 @@ JKRMemArchive::~JKRMemArchive() {
                 JKRFreeToHeap(mHeap, mArcHeader);
         }
 
-        sVolumeList.remove(&mFileLoaderLink);
+        { JKR_VOLUME_LIST_GUARD(); sVolumeList.remove(&mFileLoaderLink); JKR_NOTE_VOLUME_LIST_CHANGE(); }
         mIsMounted = false;
     }
 }

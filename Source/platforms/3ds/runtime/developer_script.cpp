@@ -190,6 +190,11 @@ void loadDeveloperScripts(){
         const int c=std::fgetc(file);std::fclose(file);
         if(c>='1'&&c<='8')setHudTapePictures(unsigned(c-'0'));
     }
+    // hudchange (hud_tape.hpp, features.txt hudchange): `refresh=N`, `verify`, `log`.
+    if(auto* file=options.open("hud-change.txt")){
+        char text[64]{};(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);
+        hudchange::configure(text);
+    }
     // Retained 2D screens (screen_tape.hpp): '0' draws every screen in every
     // picture (Alpha 7), '1' (no file) replays unchanged screens, 'v' draws
     // them as well and compares the two command runs.

@@ -25,6 +25,7 @@ bool s_previousSeparatePresentation = false;
 bool s_previousInterpolating = false;
 bool s_previousTimeStopped = false;
 float s_presentationFrames = 1.0f;
+float s_pictureFrames = 1.0f;
 
 constexpr game_clock::duration kSimPeriodDuration =
     std::chrono::duration_cast<game_clock::duration>(std::chrono::duration<float>(kSimPeriod));
@@ -73,6 +74,19 @@ float get_sim_rate() {
 
 void set_presentation_frames(float frames) {
     s_presentationFrames = frames > 0.0f ? frames : 1.0f;
+    s_pictureFrames = s_presentationFrames;
+}
+
+float presentation_frames() {
+    return s_presentationFrames;
+}
+
+void set_picture_frames(float frames) {
+    s_pictureFrames = frames > 0.0f ? frames : 1.0f;
+}
+
+float picture_frames() {
+    return s_pictureFrames;
 }
 
 const FrameTiming& advance() {

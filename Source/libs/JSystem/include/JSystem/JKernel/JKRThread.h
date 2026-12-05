@@ -60,15 +60,24 @@ public:
         /* 0x10 */ s32 mThreadId;
     };
 
+#if defined(DUSK_TARGET_3DS)
+    JKRThread(u32 stack_size, int message_count, int param_3, const char* loaderRole = nullptr);
+    JKRThread(JKRHeap* heap, u32 stack_size, int message_count, int param_4, const char* loaderRole = nullptr);
+#else
     JKRThread(u32 stack_size, int message_count, int param_3);
     JKRThread(JKRHeap* heap, u32 stack_size, int message_count, int param_4);
+#endif
     JKRThread(OSThread* thread, int message_count);
     virtual ~JKRThread();
 
     /* vt[03] */ virtual void* run() { return NULL; }
 
     void setCommon_mesgQueue(JKRHeap* heap, int message_count);
+#if defined(DUSK_TARGET_3DS)
+    void setCommon_heapSpecified(JKRHeap* heap, u32 stack_size, int param_3, const char* loaderRole);
+#else
     void setCommon_heapSpecified(JKRHeap* heap, u32 stack_size, int param_3);
+#endif
 
     OSThread* getThreadRecord() const { return mThreadRecord; }
     void* getStack() const { return mStackMemory; }

@@ -457,6 +457,17 @@ void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
 }
 }
 void setPicaTextureUnitPruning(bool enabled){pruneCommandTextureUnits=enabled;}
+// P19 (I-HUD-16): a command tape's first draw sends Citro3D's whole effect
+// group, the blend constant (register 0x103) with it. Only a faded draw reads
+// the constant (applyPicaFadeBlend, which sets it in the same call), so a 2D
+// recording carried the fade of the last actor drawn before it: other words
+// than a fresh draw under the same key. The constant starts every recording
+// at zero; a faded state that is still recorded as applied is forgotten, so
+// that the next faded draw sets its own constant again.
+void resetPicaBlendConstant(){
+    C3D_BlendingColor(0);
+    if(appliedState.valid&&appliedState.fade<255)invalidateAppliedState();
+}
 namespace {
 bool intervalTarget(gx::AlphaIntervalTarget& target){
     const auto* fb=C3D_GetFrameBuf();
@@ -595,17 +606,24 @@ static void reportNormalTexgen(const gx::RigidVertexPlan& rigid){
         double(gx::multiRole(rigid,0)),double(gx::multiRole(rigid,1)),double(gx::multiRole(rigid,2)),rigid.lights,rigid.matrices,
         static_cast<unsigned long>(refused.gen),static_cast<unsigned long>(refused.post),static_cast<unsigned long>(refused.code));
 }
-static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,int loop,unsigned count,bool mt,bool fresh){
+static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,int loop,unsigned count,bool mt,bool fresh,bool stableRows=false){
     multiProjectedDraw=mt&&rigid.multiProjected;
     if(mt&&(gx::multiRole(rigid,0)<0||gx::multiRole(rigid,1)<0||gx::multiRole(rigid,2)<0))reportNormalTexgen(rigid);
-    for(unsigned n=0;n<count;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);
+    unsigned n=0;
+    if(stableRows){
+        for(;n<6;++n)setUniformRow(uniforms+n,rigid.uniforms[n],false);
+        for(n=10;n<19;++n)setUniformRow(uniforms+n,rigid.uniforms[n],false);
+        n=rigid.projectionBase();
+        uniformRowsSkipped+=4+n-19;
+    }
+    for(;n<count;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);
     // Multi-texture: the unit rows and the material above the palette. The
     // shader reads the rows of a unit only when its role is 1, -1 or 2, so
     // the rows below (palette or unused) need not be sent.
     if(mt){for(unsigned n=std::max(count,rigid.paletteLimit());n<94;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);}
     else if(rigid.compact||rigid.color.ambientVertex)setUniformRow(uniforms+93,rigid.uniforms[93],fresh);
     const C3D_IVec want=IVec_Pack(rigid.lights-1,0,4,0);
-    if(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]!=want)*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop)=want;
+    if(!stableRows&&(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]!=want))*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop)=want;
 }
 // The program a rigid draw runs (the one place it is chosen). A multi-texture
 // plan whose key a variant accepts runs that variant while
@@ -729,6 +747,17 @@ void reportVertexPlans(){
 }
 bool alphaIntervalCopySafe(){return !intervalPoisoned&&!intervalActive;}
 void invalidatePicaCommandState(){invalidateAppliedState();uniformOwner=nullptr;boundProgram=nullptr;invalidateGxTextureBindings();invalidateGxGeometryBindings();}
+void invalidatePicaTargetState(){
+    if(!features::on(features::Id::targetState)){
+        invalidatePicaCommandState();
+        return;
+    }
+    // FrameDrawOn changes the framebuffer and sets its default viewport.
+    // The next raster plan applies the viewport and scissor. Rebind textures
+    // so the target's previous GPU writes cannot leave a stale texture cache.
+    invalidateAppliedState();
+    invalidateGxTextureBindings();
+}
 void picaUniformStatistics(std::uint64_t& skipped,std::uint64_t& written){skipped=uniformRowsSkipped;written=uniformRowsWritten;}
 void picaStateFilterStatistics(std::uint64_t& skips,std::uint64_t& applies){skips=appliedSkips;applies=appliedApplies;}
 void setTriangleFogMeshPass(bool enabled){triangleFogMeshPass=enabled;}
@@ -1330,7 +1359,7 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
         for (auto& selection : springSelections) selection = {};
         springScratch.reset();
         cullVertexEpoch=vertexEpoch;
-        std::memset(cullEntries,0,cullEntryCapacity*sizeof(CullEntry));cullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
+        std::memset(static_cast<void*>(cullEntries),0,cullEntryCapacity*sizeof(CullEntry));  // all-zero is the empty entrycullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
         if(orderedCull){
             std::memset(orderedCull->entries,0,sizeof(orderedCull->entries));
             orderedCullUsed=0;
@@ -1564,7 +1593,7 @@ void reportGxCulling(){
         static_cast<unsigned long>(misses),static_cast<unsigned long>(full));
 }
 bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,const gx::RigidVertexPlan& rigid,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained,
-                       const NativeRigidLevels* levels){
+                       const NativeRigidLevels* levels,bool verifyStableUniformRows){
     const unsigned fullCount=indexCount;
     GxProfileScope profile(GxProfilePart::submit);
     // An alpha union leaves its second alpha test behind (state invalidated):
@@ -1698,8 +1727,26 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     if(capturing)beginBlockCapture(bound,material);
     const bool fresh=uniformOwner!=chosen.layout;
     {static const auto i=registerGxNamedProfile("submit.uniforms");GxNamedProfileScope scope(i);
+    // A continuation keeps its predecessor's projection and light rows.
+    // Require a real uniform upload under its serial: a wholly culled draw
+    // can leave a replay plan available without placing its rows on the PICA.
+    // A different bound program could reload constants into the same layout.
+    static std::uint32_t lastNativeUniformSerial;
+    bool stableRows=chained&&!capturing&&!fresh&&boundProgram==bound&&lastNativeUniformSerial==gxPicaStateSerial&&
+        features::on(features::Id::replayLighting);
+    if(stableRows&&verifyStableUniformRows){
+        const auto matches=[&](unsigned first,unsigned end){
+            for(unsigned n=first;n<end;++n)
+                if(!sameUniformRow(C3D_FVUnif[GPU_VERTEX_SHADER][uniforms+n],rigid.uniforms[n]))return false;
+            return true;
+        };
+        stableRows=matches(6,10)&&matches(19,rigid.projectionBase())&&
+            C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]==IVec_Pack(rigid.lights-1,0,4,0);
+        if(!stableRows)OSReport("Native replay lighting verify mismatch in stable uniform rows\n");
+    }
     bindProgram(bound);uniformOwner=chosen.layout;
-    uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh);}
+    uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh,stableRows);
+    lastNativeUniformSerial=gxPicaStateSerial;}
     {static const auto i=registerGxNamedProfile("submit.state");GxNamedProfileScope scope(i);
     // A continuation runs under the state its predecessor applied (see above).
     if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}

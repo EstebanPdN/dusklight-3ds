@@ -246,6 +246,17 @@ void skinReplan(J3DShape* shape, u32 generation, u8 capacity, unsigned selectors
         e->runs = 0;
         sSkinCounts.planRefusals++;
         sSkinCounts.lastRefusal = e->refused;
+        // Diagnostic (diagnostics.txt profiling pictures or not: a plan is made
+        // once per shape): who was refused and what its selectors are.
+        static u32 reported;
+        if (reported < 32) {
+            reported++;
+            J3DMaterial* material = shape->getMaterial();
+            OSReport("Native skin palette refusal: owner=%u shape=%u groups=%u selectors=%02x texgens=%u texmtx load=%04x capacity=%u reason=%s\n",
+                     unsigned(j3dSys.getModel()->mNativeOwner), unsigned(shape->getIndex()), unsigned(shape->getMtxGroupNum()), selectors,
+                     material != NULL ? unsigned(material->getTexGenNum()) : 99u, unsigned(J3DShapeMtx::sTexMtxLoadType),
+                     unsigned(capacity), e->refused);
+        }
     }
 }
 
@@ -357,7 +368,12 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
     J3DShapeDraw* first = shape->getShapeDraw(0);
     if (first == NULL)
         return false;
-    const bool allowUnusedSelectors = dusk::native::features::diababaStage;
+    // selskin (perf_features.hpp More::selectorSkin): the merge of a shape
+    // whose vertices carry texture matrix selectors no texgen reads, in every
+    // stage and not only Diababa's. Link's five skinned shapes and the wolf's
+    // body are such shapes (a TEX1 selector, one texgen).
+    const bool allowUnusedSelectors = dusk::native::features::diababaStage ||
+                                      dusk::native::features::on(dusk::native::features::More::selectorSkin);
     const bool newPlan = e->firstList != first->getDisplayList() || e->vertexGeneration != generation ||
                          e->allowUnusedSelectors != allowUnusedSelectors;
     const unsigned selectors = newPlan ? skinTextureSelectors(shape) : e->textureSelectors;

@@ -158,6 +158,7 @@ static int l_SetCounter;
 
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_native_logic.h"
+#include "../../platforms/3ds/runtime/collision_reuse.hpp"
 // Logic census: slots each walk visits (one add per walk, no cost per slot).
 #define DUSK_BG_CENSUS(kind) (dNativeLogic::census.bgScanned[kind] += DUSK_BG_SCAN_END, dNativeLogic::census.bgWalks[kind]++)
 #else
@@ -317,7 +318,7 @@ struct DuskBgSite {
 static DuskBgSite l_bgSites[32];
 
 static void duskBgBump(int slot, const char* site) {
-    l_bgSlotVersion[slot] = ++l_bgClock;
+    l_bgSlotVersion[slot] = dusk::native::collision_reuse::nextVersion(l_bgClock, l_bgSlotVersion, 0x100);
     dNativeLogic::census.bgChanges++;
     l_bgSlotChanges[slot]++;
     for (DuskBgSite& s : l_bgSites) {
@@ -392,43 +393,58 @@ static bool duskBgTouchesColumn(int i, const dBgS_NativeColumn& c) {
 }
 
 void dBgS_NativeTouchMask(const cBgS& bgs, const dBgS_NativeColumn& c, u32 o_mask[8], int* o_end) {
-    for (int k = 0; k < 8; k++) {
-        o_mask[k] = 0;
-    }
-    for (int i = 0; i < l_ChkEnd; i++) {
-        if (bgs.m_chk_element[i].ChkUsed() && duskBgTouchesColumn(i, c)) {
-            o_mask[i >> 5] |= 1u << (i & 31);
-        }
-    }
+    dusk::native::collision_reuse::columnMask(
+        l_ChkEnd, [&](int i) { return bgs.m_chk_element[i].ChkUsed() && duskBgTouchesColumn(i, c); }, o_mask);
     *o_end = l_ChkEnd;
 }
 
 // True when no slot that touched the column at the stored call (mask) and no
 // slot that touches it now has changed since the stored clock; otherwise the
 // first such slot in o_slot.
+// (runtime/collision_reuse.hpp, tests/collision_reuse_property_test.cpp)
 bool dBgS_NativeUnchanged(const cBgS& bgs, u32 i_clock, const u32 i_mask[8], int i_end,
                           const dBgS_NativeColumn& c, int* o_slot) {
-    *o_slot = -1;
-    if (l_bgClock == i_clock) {
-        return true;
-    }
-    const int end = i_end > l_ChkEnd ? i_end : l_ChkEnd;
-    for (int i = 0; i < end; i++) {
-        if (l_bgSlotVersion[i] <= i_clock) {
-            continue;
-        }
-        if ((i_mask[i >> 5] & (1u << (i & 31))) ||
-            (bgs.m_chk_element[i].ChkUsed() && duskBgTouchesColumn(i, c)))
-        {
-            *o_slot = i;
-            return false;
-        }
-    }
-    return true;
+    return dusk::native::collision_reuse::columnUnchanged(
+        l_bgClock, i_clock, i_mask, i_end, l_ChkEnd, l_bgSlotVersion,
+        [&](int i) { return bgs.m_chk_element[i].ChkUsed() && duskBgTouchesColumn(i, c); }, o_slot);
 }
 
 #define DUSK_BG_NOT_READY(i, pbgw) duskBgNotReady(i, pbgw)
 #define DUSK_BG_MAY(kind, i, chk) duskBgMay##kind(i, chk)
+
+// The last slot dBgS::WallCorrect / WallCorrectSort below would pass to
+// SetNowActorInfo for this acch in the world as it is now (P34). The three
+// conditions are the loops' own, word for word (Tools/3ds/test_reuse_properties.py
+// checks the text); they only read, and every change they can see bumps a slot
+// version, so a stored call (made with an unchanged clock) left this mark.
+// (runtime/collision_reuse.hpp lastVisited, tests/collision_reuse_property_test.cpp)
+dBgS_NativeScanMark dBgS_NativeWallScanMark(const cBgS& bgs, const dBgS_Acch& acch, bool wallScan) {
+    dBgS_NativeScanMark mark = {-1, NULL, 0};
+    if (!wallScan) {
+        return mark;
+    }
+    const dBgS_Acch* pacch = &acch;
+    const int last = dusk::native::collision_reuse::lastVisited(l_wallRange, [&](int i, int j) {
+        const cBgS_ChkElm* elm = &bgs.m_chk_element[j];
+        if (elm->ChkUsed() && elm->m_bgw_base_ptr->ChkPriority(i) &&
+            !DUSK_BG_NOT_READY(j, elm->m_bgw_base_ptr)) {
+            dBgW_Base* pbgw = elm->m_bgw_base_ptr;
+            if (!pacch->ChkSameActorPid(elm->m_actor_id)) {
+                if (!pacch->ChkMoveBGOnly() || (pbgw->ChkMoveBg() && !pbgw->ChkLock())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    if (last >= 0) {
+        mark.slot = last;
+        mark.object = bgs.m_chk_element[last].m_bgw_base_ptr;
+        mark.actor = bgs.m_chk_element[last].m_actor_id;
+    }
+    return mark;
+}
+
 #else
 #define DUSK_BG_SCAN_END 0x100
 #define DUSK_BG_NOT_READY(i, pbgw) (pbgw)->ChkNotReady()

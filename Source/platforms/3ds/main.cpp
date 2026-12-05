@@ -297,6 +297,10 @@ void containShutdownFailure(const char* format,...){
     svcOutputDebugString(line,std::strlen(line));
     durableAppendText("/3ds/DuskLight/shutdown-errors.txt",line);
     gpuCanarySessionFatal(reason);
+    // forge.test runs: back to the receiver with kernel calls only (P65); a
+    // worker that never joined may hold any C library lock.
+    std::snprintf(line,sizeof(line),"Shutdown failure (guard last resort): %s",reason);
+    freezeGuardLeaveNow(line);
     svcExitProcess();
 }
 bool kickNativeSdWriterAsync(){

@@ -10,7 +10,9 @@
 #include <gx.h>
 #if defined(DUSK_TARGET_3DS)
 #include "../../../../platforms/3ds/runtime/screen_tape.hpp"
+#include "../../../../platforms/3ds/runtime/hud_tape.hpp"
 int j2dNativePictureTapeBegin(J2DPicture& picture, f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mirrorY, bool rotate90);
+bool j2dNativeHudCollectPicture(J2DPicture& picture);
 #endif
 
 J2DPicture::J2DPicture() : mPalette(NULL) {
@@ -533,6 +535,28 @@ void J2DPicture::drawFullSet(f32 param_0, f32 param_1, f32 param_2, f32 param_3,
 void J2DPicture::draw(f32 x, f32 y, f32 width, f32 height, bool mirrorX, bool mirrorY,
                       bool rotate90) {
     GX_AND_TRACY_SCOPED("J2DPicture::draw")
+#if defined(DUSK_TARGET_3DS)
+    // hudchange (hud_tape.hpp): inside a HUD pass being collected, the
+    // picture and its textures are what this draw reads besides its arguments
+    // (the caller computes those from what is collected or hashed).
+    struct HudCover {
+        bool on;
+        explicit HudCover(J2DPicture& picture) : on(dusk::native::hudchange::collecting()) {
+            if (!on) {
+                return;
+            }
+            if (!j2dNativeHudCollectPicture(picture)) {
+                dusk::native::hudchange::uncovered(dusk::native::hudchange::causeScreen);
+            }
+            dusk::native::hudchange::enterCovered();
+        }
+        ~HudCover() {
+            if (on) {
+                dusk::native::hudchange::leaveCovered();
+            }
+        }
+    } hudCover(*this);
+#endif
     if (isVisible() && mTextureNum != 0 && mTexture[0] != NULL) {
 #if defined(DUSK_TARGET_3DS)
         // Retained like a screen (J2DScreen.cpp j2dNativePictureTapeBegin).

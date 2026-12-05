@@ -443,6 +443,7 @@ bool CommandProcessor::applyCp(u8 reg,u32 value,size_t offset) {
     return true;
 }
 void CommandProcessor::updateMatrixIndices(u32 address,u32 count) {
+    noteXfWrites(address,count); // P42: every XF run but writeXf's first two branches and indexed loads ends here
     if(address<=0x1008&&address+count>0x1008)normalAliasesValid=false;
     for(unsigned slot=0;slot<2;++slot)if(address<=0x1018+slot&&address+count>0x1018+slot){
         regs.matrixIndex[slot]=regs.xf[0x1018+slot];regs.matrixIndexValid.set(slot);}
@@ -613,6 +614,7 @@ bool CommandProcessor::applyIndexed(u8 code,u16 index,u16 packed,size_t offset) 
 // The bank side of an indexed load: `count` words at `source` in the array's
 // byte order (native packets replay it from the bytes read at capture).
 void CommandProcessor::applyIndexedWords(u32 address,u32 count,const u8* source,bool little){
+    noteXfWrites(address,count);
     // Geometry matrices (the common case) skip the change comparison.
     const bool geometry=address+count<=0x78||(address>=0x400&&address+count<=0x45a);
     bool changed=false;
@@ -663,6 +665,7 @@ bool CommandProcessor::writeXf(u16 address,std::span<const u32> values) {
     if(failure!=CommandError::none)return false;
     if(values.empty()||address>=regs.xf.size()||values.size()>regs.xf.size()-address)return reject(CommandError::unsupported,0);
     if(materialRecording)[[unlikely]]recordMaterialXf(*this,address,values);
+    noteXfWrites(address,u32(values.size()));
     if(address+values.size()<=0x78||(address>=0x400&&address+values.size()<=0x45a)||
        dusk::native::skin::inPaletteXf(address,std::uint32_t(values.size()))){
         // Per-shape position/normal matrices (and the skin palette of a merged
@@ -703,7 +706,8 @@ bool CommandProcessor::writeXf(u16 address,std::span<const u32> values) {
     if(changed){++regs.stateEpoch;if(address<=0x1008&&address+values.size()>0x1008)++regs.vertexSetupEpoch;}
     updateMatrixIndices(address,values.size());++stats.commands;return true;
 }
-unsigned CommandProcessor::collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok)const{
+unsigned CommandProcessor::collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok,
+                                          const std::bitset<0x1058>* written)const{
     ok=false;
     const auto& after=regs;
     if(active||failure!=CommandError::none||materialRecording||after.bpMask!=0xffffff)return 0;
@@ -737,7 +741,9 @@ unsigned CommandProcessor::collectChanges(const CommandRegisters& before,std::sp
     }
     for(unsigned at=0;at<after.xf.size();++at){
         if(before.xfValid[at]&&!after.xfValid[at])return 0;
-        if(after.xfValid[at]&&!(before.xfValid[at]&&before.xf[at]==after.xf[at]))add(BankWord::xf,at,after.xf[at]);
+        // P42: a tracked word is listed even with the value it had (whole
+        // XF writes: the replay then leaves what the draw would).
+        if(after.xfValid[at]&&(!(before.xfValid[at]&&before.xf[at]==after.xf[at])||(written&&(*written)[at])))add(BankWord::xf,at,after.xf[at]);
     }
     // CP 0x30/0x40 and XF 0x1018/0x1019 share the matrix index: the family
     // written last at the recording wins, so the index itself is kept.
@@ -1441,7 +1447,8 @@ bool CommandProcessor::tapeRunCached(TapeTransition& t,const u32* entries,unsign
     reused=false;
     // This path belongs to the game side of a published tape. A caller
     // collecting individual stores must see them in their original order.
-    if(active||failure!=CommandError::none||!bankLog.lost||materialRecording)
+    // P42: while XF writes are tracked, the words are stored one run at a time.
+    if(active||failure!=CommandError::none||!bankLog.lost||materialRecording||xfWritten)
         return tapeRun(entries,count,commands,bytes,resolved);
     auto address=[&](TapeTransition::Range range)->u32*{
         if(range.first<bank_layout::words)return bankWordsOf(regs)+range.first;
@@ -1585,6 +1592,7 @@ bool CommandProcessor::listHeldCheck(std::span<const u8> bytes,unsigned& command
 }
 bool CommandProcessor::listHeld(std::span<const u8> bytes){
     unsigned commands;bool normals;
+    if(xfWritten)return false; // P42: a tracking recording runs the list (its XF loads are noted)
     if(!listHeldCheck(bytes,commands,normals))return false;
     if(compiledVerify){
         // Run it after all: the bank and the bindings must come out unchanged.
@@ -1738,6 +1746,8 @@ int CommandProcessor::runSetupMemo(std::span<const u8> bytes){
     }
     noteForeignCommand(*this,MaterialMemoRefusal::list);
     if(held){
+        // P42: the XF words a held list would have written, for a recording that tracks them.
+        if(xfWritten)[[unlikely]]for(unsigned i=0;i<memo.ops;++i)if(memo.op[i].kind!=1&&memo.op[i].kind!=2)noteXfWrites(memo.op[i].value&0xffff,memo.op[i].reg);
         if(memo.normals)normalAliasesValid=false;
         stats.commands+=memo.commands;++setupMemoCounts.held;
         return 0;
@@ -1950,7 +1960,236 @@ bool CommandProcessor::runListDirect(std::span<const u8> bytes){
     }
     return true;
 }
-bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast,bool direct) {
+// ---- pktskip: kept register lists (gx_commands.hpp, perf_features.hpp) ----
+// Emulator attribution of this batch (Ordon village, every actor): 100 list
+// calls a picture cost the game thread 3.0 ms in runListDirect, a material
+// list 42 us and a differential list 38 us, and in a standing scene every
+// one of them finds the bank it found the picture before and leaves the bank
+// it left. The kept values are the answer of that last run; what is compared
+// before they are used is everything the run can read (TapeTransition's
+// footprint: the registers of the list's commands, their valid bits, the
+// pending BP mask, the TEV colour latches, the matrix index mirror) and the
+// list's own bytes.
+// Taken: BP loads (but 0x65, the palette trigger, and 0x52, the copy), XF
+// loads, the vertex cache command and padding. Not taken: a list with a CP
+// load (vertex setup: the format plans and their own memo, paintMemo) or an
+// array base (bindings live outside the bank), a list over maxBytes, a
+// footprint over TapeTransition's room, a run that logs over maxLog words.
+struct CommandProcessor::KeptLists {
+    static constexpr unsigned slots=512,probe=4,bodies=112,maxBytes=1024,maxLog=160;
+    static constexpr u16 forLong=0xffff; // calls a list that cannot be kept rests
+    struct Body {
+        TapeTransition t;
+        u32 commands{};
+        u16 logCount{};
+        bool logKept{},grewValid{};
+        u8 proved{}; // runs whose whole bank was compared outside the footprint
+        std::array<u32,maxLog> log;
+        std::array<u8,maxBytes> bytes;
+    };
+    struct Slot {
+        const u8* data{};u32 size{};
+        Body* body{};
+        u32 used{};  // the call that asked for this list last
+        u16 rest{};  // calls left to the list's run without a look
+        u8 taken{},streak{},level{};
+    };
+    std::array<Slot,slots> table{};
+    std::array<Body*,bodies> spare{};
+    unsigned spareCount{},bodyCount{};
+    std::array<u32,2*maxBytes> scratch; // the template of a list being judged
+    CommandRegisters saved,walked;      // verify mode; the whole-bank check
+    std::array<u32,maxLog> words;
+    KeptListCounts counts{};
+    u32 clock{};
+};
+CommandProcessor::KeptListCounts CommandProcessor::keptListCounts()const{
+    if(!keptLists)return {};
+    auto counts=keptLists->counts;
+    counts.bodies=keptLists->bodyCount;counts.bodyBytes=std::uint32_t(sizeof(KeptLists::Body));counts.tableBytes=std::uint32_t(sizeof(KeptLists));
+    return counts;
+}
+bool CommandProcessor::runKeptList(std::span<const u8> bytes,bool& result){
+    using K=KeptLists;
+    if(materialRecording||xfWritten)return false; // P42: tracked XF writes go through the runs
+    if(!keptLists){
+        if(keptDenied)return false;
+        keptLists=new(std::nothrow)K;
+        if(!keptLists){keptDenied=true;return false;}
+    }
+    K& k=*keptLists;
+    ++k.counts.calls;
+    if(bytes.size()>K::maxBytes){++k.counts.tooLong;return false;}
+    const u32 now=++k.clock;
+    // The slot of this list: its address and size.
+    const u32 hash=(u32(reinterpret_cast<std::uintptr_t>(bytes.data())>>2)*0x9e3779b1u)>>16;
+    K::Slot* slot=nullptr;K::Slot* oldest=nullptr;
+    for(unsigned i=0;i<K::probe;++i){
+        K::Slot& s=k.table[(hash+i)&(K::slots-1)];
+        if(s.taken&&s.data==bytes.data()&&s.size==bytes.size()){slot=&s;break;}
+        if(!s.taken){if(!oldest||oldest->taken)oldest=&s;}
+        else if(!oldest||(oldest->taken&&now-s.used>now-oldest->used))oldest=&s;
+    }
+    if(!slot){
+        slot=oldest;
+        if(slot->taken)++k.counts.replaced;
+        K::Body* const body=slot->body;
+        *slot={};slot->data=bytes.data();slot->size=u32(bytes.size());slot->taken=1;slot->body=body;
+        if(body)body->t.ready=false;
+    }
+    slot->used=now;
+    if(slot->rest){--slot->rest;++k.counts.rested;return false;}
+    auto giveBack=[&]{
+        if(slot->body){slot->body->t.ready=false;k.spare[k.spareCount++]=slot->body;slot->body=nullptr;}
+    };
+    auto address=[&](TapeTransition::Range range)->u32*{return bankWordsOf(regs)+range.first;};
+    auto apply=[&](const K::Body& kept){
+        const auto& t=kept.t;unsigned at=0;
+        for(unsigned i=0;i<t.rangeCount;++i){
+            const auto r=t.ranges[i];
+            if((t.writeRanges>>i)&1)std::memcpy(address(r),t.after.data()+at,r.count*sizeof(u32));
+            at+=r.count;
+        }
+        regs.stateEpoch+=t.stateDelta;regs.vertexSetupEpoch+=t.setupDelta;regs.vertexCacheEpoch+=t.vertexCacheDelta;
+        regs.stateHash.bp^=t.hashDelta.bp;regs.stateHash.texture^=t.hashDelta.texture;
+        regs.stateHash.cp^=t.hashDelta.cp;regs.stateHash.xf^=t.hashDelta.xf;
+        if(t.forgetNormal)normalAliasesValid=false;
+        stats.commands+=kept.commands;
+        if(!bankLog.lost&&kept.logCount){
+            std::memcpy(bankLog.words+bankLog.used,kept.log.data(),kept.logCount*sizeof(u32));bankLog.used+=kept.logCount;
+        }
+        if(kept.grewValid)bankLog.grewValid=true;
+    };
+    K::Body* b=slot->body;
+    if(b&&b->t.ready&&!std::memcmp(b->bytes.data(),bytes.data(),bytes.size())){
+        const auto& t=b->t;
+        bool matches=true;unsigned at=0;
+        for(unsigned i=0;matches&&i<t.rangeCount;++i){
+            const auto r=t.ranges[i];
+            matches=!std::memcmp(address(r),t.before.data()+at,r.count*sizeof(u32));at+=r.count;
+        }
+        // The log takes the kept words whole or the list runs.
+        const bool logFits=bankLog.lost||(b->logKept&&bankLog.used+b->logCount<=bankLog.capacity);
+        if(matches&&!logFits)++k.counts.noLog;
+        if(matches&&logFits){
+            slot->streak=0;slot->level=0;
+            if(!keptVerify){apply(*b);++k.counts.hits;result=true;return true;}
+            // Verify: the kept answer, everything back, the list's run; the
+            // run's result stays.
+            k.saved=regs;const auto savedStats=stats;const BankLog savedLog=bankLog;const bool savedAliases=normalAliasesValid;
+            const auto savedBindings=bindings;
+            std::array<bool,8> savedReady;for(unsigned i=0;i<cache.size();++i)savedReady[i]=cache[i].ready;
+            apply(*b);
+            k.walked=regs;const auto walkedCommands=stats.commands;const BankLog walkedLog=bankLog;const bool walkedAliases=normalAliasesValid;
+            const u32 logged=!walkedLog.lost?walkedLog.used-savedLog.used:0;
+            if(logged)std::memcpy(k.words.data(),walkedLog.words+savedLog.used,logged*sizeof(u32));
+            regs=k.saved;stats=savedStats;bankLog=savedLog;normalAliasesValid=savedAliases;
+            const bool ran=runListDirect(bytes);
+            unsigned parts=0;
+            if(!ran||failure!=CommandError::none)parts|=1;
+            if(std::memcmp(&k.walked,&regs,sizeof(regs)))parts|=2;
+            if(walkedCommands!=stats.commands||savedStats.draws!=stats.draws)parts|=4;
+            if(walkedAliases!=normalAliasesValid)parts|=8;
+            if(walkedLog.used!=bankLog.used||walkedLog.lost!=bankLog.lost)parts|=16;
+            if(walkedLog.grewValid!=bankLog.grewValid||walkedLog.tlutsChanged!=bankLog.tlutsChanged||walkedLog.dirtySlots!=bankLog.dirtySlots)parts|=32;
+            if(logged&&!(parts&16)&&std::memcmp(k.words.data(),bankLog.words+savedLog.used,logged*sizeof(u32)))parts|=64;
+            if(std::memcmp(static_cast<const void*>(savedBindings.data()),static_cast<const void*>(bindings.data()),sizeof(bindings)))parts|=128;
+            for(unsigned i=0;i<cache.size();++i)if(savedReady[i]!=cache[i].ready)parts|=256;
+            ++k.counts.verified;
+            if(parts){
+                if(!k.counts.mismatches){k.counts.mismatchList=bytes.data();k.counts.mismatchSize=u32(bytes.size());}
+                ++k.counts.mismatches;k.counts.mismatchParts|=parts;
+                b->t.ready=false; // kept from the run below the next time
+            }
+            result=ran;return true;
+        }
+        if(!matches)++k.counts.otherBank;
+    }else{
+        // First sight, or other bytes at this address: is it a list to keep?
+        if(b)b->t.ready=false;
+        unsigned bindingCount=0,commands=0;
+        const int n=tapeTemplate(bytes,k.scratch,{},bindingCount,commands);
+        bool takes=n>0;
+        for(int i=0;takes&&i<n;++i){const u32 kind=k.scratch[2*i]&0xff;takes=kind!=tCp&&kind!=tBase;}
+        if(takes&&!b){
+            if(k.spareCount)b=k.spare[--k.spareCount];
+            else if(k.bodyCount<K::bodies){b=new(std::nothrow)K::Body;if(b)++k.bodyCount;}
+            if(!b){
+                // The body of the list asked for longest ago, if that is long.
+                K::Slot* victim=nullptr;
+                for(auto& s:k.table)if(s.body&&&s!=slot&&now-s.used>4096&&(!victim||now-s.used>now-victim->used))victim=&s;
+                if(victim){b=victim->body;victim->body=nullptr;++k.counts.stolen;}
+            }
+            if(!b){++k.counts.full;slot->rest=64;return false;}
+            b->t.ready=false;slot->body=b;
+        }
+        if(takes)takes=b->t.prepare(k.scratch.data(),unsigned(n));
+        if(!takes){++k.counts.refused;giveBack();slot->rest=K::forLong;return false;}
+        std::memcpy(b->bytes.data(),bytes.data(),bytes.size());
+        b->proved=0;
+        ++k.counts.otherBytes;
+    }
+    // The list runs and its run is kept.
+    TapeTransition& t=b->t;
+    unsigned at=0;
+    for(unsigned i=0;i<t.rangeCount;++i){
+        const auto r=t.ranges[i];
+        std::memcpy(t.before.data()+at,address(r),r.count*sizeof(u32));at+=r.count;
+    }
+    const bool whole=b->proved<2;
+    if(whole)k.saved=regs;
+    const auto state=regs.stateEpoch,setup=regs.vertexSetupEpoch;const auto cacheEpoch=regs.vertexCacheEpoch;
+    const auto hash0=regs.stateHash;const auto commandsBefore=stats.commands;
+    const BankLog logBefore=bankLog;const bool aliasesBefore=normalAliasesValid;
+    bankLog.grewValid=false;
+    t.ready=false;
+    const bool ran=runListDirect(bytes);
+    const bool grew=bankLog.grewValid;
+    bankLog.grewValid=logBefore.grewValid||grew;
+    result=ran;
+    if(!ran){++k.counts.refused;giveBack();slot->rest=K::forLong;return true;}
+    t.stateDelta=regs.stateEpoch-state;t.setupDelta=regs.vertexSetupEpoch-setup;t.vertexCacheDelta=regs.vertexCacheEpoch-cacheEpoch;
+    t.hashDelta={hash0.bp^regs.stateHash.bp,hash0.texture^regs.stateHash.texture,hash0.cp^regs.stateHash.cp,hash0.xf^regs.stateHash.xf,0};
+    at=0;t.writeRanges=0;
+    for(unsigned i=0;i<t.rangeCount;++i){
+        const auto r=t.ranges[i];const auto size=r.count*sizeof(u32);
+        if(std::memcmp(t.before.data()+at,address(r),size)){
+            t.writeRanges|=std::uint64_t{1}<<i;
+            std::memcpy(t.after.data()+at,address(r),size);
+        }
+        at+=r.count;
+    }
+    b->commands=u32(stats.commands-commandsBefore);
+    b->grewValid=grew;b->logKept=false;b->logCount=0;
+    bool keep=true;
+    if(!logBefore.lost&&!bankLog.lost){
+        const u32 logged=bankLog.used-logBefore.used;
+        if(logged<=K::maxLog){
+            if(logged)std::memcpy(b->log.data(),bankLog.words+logBefore.used,logged*sizeof(u32));
+            b->logCount=u16(logged);b->logKept=true;
+        }else keep=false;
+    }
+    if(keep&&whole){
+        // Nothing but the footprint, the epochs and the hashes moved: the
+        // bank before with those as they are now is the bank now. A list
+        // that fails this once is never kept.
+        for(unsigned i=0;i<t.rangeCount;++i){
+            const auto r=t.ranges[i];
+            std::memcpy(bankWordsOf(k.saved)+r.first,address(r),r.count*sizeof(u32));
+        }
+        k.saved.stateEpoch=regs.stateEpoch;k.saved.vertexSetupEpoch=regs.vertexSetupEpoch;k.saved.vertexCacheEpoch=regs.vertexCacheEpoch;
+        k.saved.stateHash=regs.stateHash;
+        if(std::memcmp(&k.saved,&regs,sizeof(regs))||normalAliasesValid!=(aliasesBefore&&!t.forgetNormal)){keep=false;++k.counts.outside;}
+        else ++b->proved;
+    }
+    if(!keep){++k.counts.refused;giveBack();slot->rest=K::forLong;return true;}
+    t.ready=true;++k.counts.recorded;
+    // A list that keeps missing (a differential list while the camera moves)
+    // rests: its run, without the look and the copy.
+    if(++slot->streak>=3){slot->streak=0;slot->rest=u16(8u<<slot->level);if(slot->level<5)++slot->level;}
+    return true;
+}
+bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast,bool direct,bool kept) {
     if(!direct)return executeList(bytes,fast);
     noteForeignCommand(*this,MaterialMemoRefusal::list);
     // executeList's own conditions for a template run (the rest goes to the
@@ -1992,6 +2231,7 @@ bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast,bool dire
     }
     dusk::native::GxProfileScope profile(dusk::native::GxProfilePart::stream);
     static const auto runIndex=dusk::native::registerGxNamedProfile("list.run");dusk::native::GxNamedProfileScope runScope(runIndex);
+    if(kept){bool result=false;if(runKeptList(bytes,result))return result;}
     return runListDirect(bytes);
 }
 bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast) {
@@ -2119,6 +2359,26 @@ CommandRegisters::StateHash computeStateHash(const CommandRegisters& r){
     for(unsigned reg=0;reg<256;++reg)if(cpHashed(reg))term(h.cp,hashSeed(laneCp,reg),r.cp[reg]);
     for(unsigned at=0x1000;at<0x1058;++at)if(xfHashed(at))term(h.xf,hashSeed(laneXf,at),r.xf[at]);
     return h;
+}
+std::uint64_t screenBankKey(const CommandRegisters& r){
+    // The state key's words: the running hash (a bank no processor keeps, or
+    // the switch off: from the words). Invalid words read 0 there; a word
+    // only ever goes from invalid to valid, and an invalid word holds 0, so a
+    // valid 0 and an invalid word give the same replay (tests/hud_rows_bank_test.cpp).
+    const auto h=stateHashOn&&r.stateHash.tracked?r.stateHash:computeStateHash(r);
+    u32 a=0x811c9dc5u^h.bp,b=0x9e3779b9u^h.texture;
+    const auto mix=[&](u32 w){a=(a^w)*0x01000193u;b=((b<<7)|(b>>25))^(w*0x85ebca6bu);};
+    mix(h.cp);mix(h.xf);
+    // Everything else but the XF words, each with its valid state.
+    for(unsigned reg=0;reg<256;++reg)if(!cpHashed(reg))mix(r.cpValid[reg]?r.cp[reg]:0xc5000000u|reg);
+    for(unsigned reg=0xe0;reg<=0xf2;++reg)mix(r.bpValid[reg]?r.bp[reg]:0xa5000000u|reg);
+    for(unsigned at=0x1000;at<0x1058;++at)if(!xfHashed(at))mix(r.xfValid[at]?r.xf[at]:0x5a000000u|at);
+    for(unsigned bit=0;bit<16;++bit)mix(r.tevColorValid[bit]?r.tevColor[bit/8][bit%8]:0x7e000000u|bit);
+    for(unsigned slot=0;slot<2;++slot)mix(r.matrixIndexValid[slot]?r.matrixIndex[slot]:0x3d000000u|slot);
+    mix(r.bpMask);
+    a^=a>>15;a*=0x2c1b3c6du;a^=a>>12;
+    b^=b>>16;b*=0x297a2d39u;b^=b>>15;
+    return (std::uint64_t(a)<<32)|b;
 }
 bool stateHashComponents(const CommandRegisters& r,std::uint32_t& bp,std::uint32_t& texture,std::uint32_t& cp,std::uint32_t& xf){
     if(!stateHashOn||!r.stateHash.tracked)return false;

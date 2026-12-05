@@ -1,5 +1,8 @@
 #include "gx_command_draw.hpp"
 #include "runtime/gx_worker.hpp"
+#if defined(__3DS__)
+#include "runtime/gx_worker_runtime.hpp"
+#endif
 #include "runtime/gx_front.hpp"
 #include "runtime/gx_worker_sync.hpp"
 #include "runtime/hud_tape.hpp"
@@ -34,6 +37,7 @@
 #include "runtime/gx_camera_clip.hpp"
 #include "runtime/gx_i4_bake_cache68.hpp"
 #include "runtime/gx_compact_cache.hpp"
+#include "runtime/gx_record_key.hpp"
 #include "native/color_lookup.hpp"
 #include "runtime/gx_stream.hpp"
 #if defined(__3DS__)
@@ -615,6 +619,7 @@ struct NativeShapeRecord {
     std::array<float,3> origin{}; // of the resident positions (RigidVertexPlan::origin)
     const std::byte* vertices{};const std::uint16_t* indices{};unsigned indexCount{},vertexCount{};
     std::uint8_t originalTextureCount{};
+    std::uint8_t replayColorRequired{0xff};
     bool valid{},multiTexture{},fogEnabled{},fogPrimaryAlpha{},fogPrimaryRed{};
     // Values baked into `material` as PICA constants (TEV colour/konst banks,
     // fog colour). They are not part of the lookup key: the game animates them
@@ -641,7 +646,15 @@ struct NativeShapeRecord {
     // Bounds of the resident positions of a projected record: one test of the
     // box replaces the per-vertex divisor proof while the whole box is in
     // front of the projector.
-    bool boxValid{};std::array<float,3> boxLow{},boxHigh{};
+    bool boxValid{};
+    // recstore (features.txt; C3b of batch 1203), in what was padding:
+    // - a palette split batch (drawPaletteSplit) keeps one record per run:
+    //   splitRuns runs, this one `splitRun`; run 0 is the batch's record
+    //   (found by the list's lookup), run k > 0 sits at batch + 16 k;
+    // - `partial`: kept although another batch of its list has no record
+    //   (drawRecordedShape then replays the list batch by batch).
+    std::uint8_t splitRuns{};std::uint8_t splitRun:4{},partial:1{};
+    std::array<float,3> boxLow{},boxHigh{};
     std::array<std::uint32_t,6> parts{}; // key components, for miss attribution
     // A merged skin list (runtime/gx_skin_palette.hpp): its palette entries,
     // placed from the bank at every replay; `first` names slot 0.
@@ -652,9 +665,17 @@ struct NativeShapeRecord {
     // stand-in decision resolved and, on new colours, repeats that decision
     // (replanStandIn). The projected-divisor clamp is never recorded.
     RecordedStandIn standIn{};
+    // recstore, a split run: the matrices any vertex of the draw names (those
+    // the run did not place read the first matrix's rows); bit 15: some run
+    // places each of them (no vertex outside the triangles names another).
+    std::uint16_t splitUsed{};
 };
+static_assert(sizeof(void*)!=4||sizeof(NativeShapeRecord)==880,"recstore's fields fill padding: 1024 records stay in the measured BSS");
 constexpr unsigned nativeMaxBatches=12;
-constexpr unsigned nativeShapeCapacity=1024,nativeShapeProbe=8;
+constexpr unsigned nativeShapeCapacity=1024;
+unsigned nativeShapeProbe(){
+    return features::on(features::Id::recordProbe)?16:8;
+}
 // Merged skin lists, drawing side (whichever thread has the GPU: the worker,
 // or the game thread at a sync). `refused`: drawGxCommand refused a batch of
 // the merged list being executed, `batches`: those it drew; drawQueuedShape
@@ -666,6 +687,11 @@ struct SkinDrawState {
 };
 SkinDrawState skinDrawState;
 std::array<NativeShapeRecord,nativeShapeCapacity> nativeShapes{};
+// recstore (NativeShapeRecord::splitRuns, ::partial), drawing side: split
+// batches recorded, replayed, refused by the live split and lost after
+// their first run; records kept in lists with a batch left unrecorded, and
+// lists replayed batch by batch for that. Printed with the replay census.
+struct RecStoreStats {std::uint64_t splitRecorded{},splitReplayed{},splitRefused{},splitLost{},partialKept{},partialLists{};} recStore;
 // Retained shapes, verify mode (SD file retained-verify.txt). What a replay
 // hands to the submit, kept instead of drawn: the plan with every uniform
 // row, the raster and material plans, the geometry and the bound textures.
@@ -742,6 +768,10 @@ std::array<std::uint64_t,7> nativeMissParts{};
 struct NativeKeyCache {const gx::CommandRegisters* bank{};bool valid{};std::uint32_t epoch{},bp{},texture{},cp{},xf{};};
 NativeKeyCache nativeKeyCache;
 std::uint64_t nativeKeyCacheHits{};
+// keytrim (runtime/gx_record_key.hpp): the trimmed bp and texture parts of a
+// recorded shape's key, valid while the bank's state epoch stands.
+struct NativeTrimCache {const gx::CommandRegisters* bank{};bool valid{};std::uint32_t epoch{};gx::TrimmedKey key{};};
+NativeTrimCache nativeTrimCache;
 // Same-state continuation: consecutive replayed shapes of one material differ
 // only in geometry and matrices. While the GX state epoch and the PICA state
 // serial stand, the plans, bound textures and uniform block of the previous
@@ -888,6 +918,29 @@ std::array<std::uint64_t,13> nativeRecordOutcome{};
 constexpr unsigned linkShapeOwner=0xfd+1; // fpcNm_ALINK_e (f_pc_name.h) plus one
 std::array<unsigned,2> linkShapeReplacements{};
 std::array<unsigned,7> linkShapeMissParts{};
+// link-miss-detail.txt N (diagnostic, read at start): lines left of the per-miss detail below.
+unsigned linkMissDetail{};
+// key-miss-detail.txt N (diagnostic, read at start; C3 of batch 1203): the
+// record-key misses of every owner (room, Link, actors). Per list (a table of
+// 32 on the heap, only with the switch): the last record outcome of its draw
+// and the key words of its last recording. A miss prints one line per list
+// (at most N): owner, key, closest record, which parts differ, why the list
+// has no record, whether the trimmed key (keytrim) would have found the last
+// recording, and the first differing key words. Counts in the census report.
+unsigned keyMissDetail{};
+struct MissDetail {
+    const void* list{};std::uint32_t generation{};
+    std::uint8_t outcome{0xff},outcomeBatch{};bool words{},reported{},palette{};
+    unsigned vertices{};
+    gx::TrimmedKey trimmed{};std::uint32_t tluts{},matrix0{},matrix1{},target{};
+    std::array<std::uint32_t,256> bp{},cp{};std::array<std::uint32_t,0x58> xf{};
+};
+constexpr unsigned missDetailSlots=32;
+MissDetail* missDetails{};
+// Misses since the last census line: no record for the list, the record of
+// batch 1 found but not a later batch's, a key part differs; of those, the
+// trimmed key equals the last recording's.
+std::array<unsigned,4> missDetailKinds{};
 // Records made by the display-list call in progress.
 const void* nativePendingList{};unsigned nativePendingCount{};
 unsigned nativeHome(const void* list,unsigned batch){
@@ -897,24 +950,138 @@ unsigned nativeHome(const void* list,unsigned batch){
 // a list but differ in material/lighting state, so each keeps its own record.
 NativeShapeRecord* nativeFind(const void* list,PreparedKey key,unsigned batch){
     const unsigned home=nativeHome(list,batch);
-    for(unsigned n=0;n<nativeShapeProbe;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];
+    for(unsigned n=0,end=nativeShapeProbe();n<end;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];
         if(rec.valid&&rec.list==list&&rec.batch==batch&&rec.keyA==key.a&&rec.keyB==key.b)return &rec;}
     return nullptr;
 }
 NativeShapeRecord& nativeClaim(const void* list,PreparedKey key,unsigned batch){
     if(auto* rec=nativeFind(list,key,batch))return *rec;
     const unsigned home=nativeHome(list,batch);
-    for(unsigned n=0;n<nativeShapeProbe;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];if(!rec.valid)return rec;}
+    const unsigned probes=nativeShapeProbe();
+    for(unsigned n=0;n<probes;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];if(!rec.valid)return rec;}
     // Never evict a record of the call in progress: its list would stay incomplete.
     static unsigned victim{};
-    for(unsigned n=0;n<nativeShapeProbe;++n){
-        auto& rec=nativeShapes[(home+(victim++%nativeShapeProbe))%nativeShapeCapacity];
+    for(unsigned n=0;n<probes;++n){
+        auto& rec=nativeShapes[(home+(victim++&(probes-1)))%nativeShapeCapacity];
         if(rec.pending)continue;
         if(gxSparseVertexProfiling&&gxReplaying&&gxReplayOwner==linkShapeOwner)
             ++linkShapeReplacements[rec.list==list&&rec.batch==batch?0:1];
         return rec;
     }
     return nativeShapes[home];
+}
+// keytrim's parts (gx_record_key.hpp), one copy for the key and the miss detail.
+[[gnu::noinline]] gx::TrimmedKey trimmedKey(const gx::CommandRegisters& r){return gx::trimmedKeyParts(r);}
+// key-miss-detail.txt (MissDetail): the entry of a list, and what a miss
+// compares beside the key parts (the TLUT loads, the target as the key mixes it).
+MissDetail* missDetailOf(const void* list){
+    return missDetails&&list?&missDetails[unsigned(reinterpret_cast<std::uintptr_t>(list)>>4)%missDetailSlots]:nullptr;
+}
+// The entry of `list`, taken over from another list (a shared slot) when needed.
+MissDetail* missDetailTake(const void* list){
+    auto* e=missDetailOf(list);
+    if(e&&e->list!=list){e->list=list;e->outcome=0xff;e->outcomeBatch=0;e->words=e->reported=e->palette=false;e->vertices=0;}
+    return e;
+}
+std::uint32_t missDetailTluts(const gx::CommandRegisters& r){
+    std::uint32_t h=2166136261u;
+    for(const auto& t:r.tluts){h=(h^t.token)*16777619u;h=(h^(t.offset^(t.entries<<16)))*16777619u;}
+    return (h^r.tlutOverflow)*16777619u;
+}
+std::uint32_t missDetailTarget(const gx::CommandRegisters& r){
+    return (gx::currentTargetExtent.logicalWidth|(gx::currentTargetExtent.logicalHeight<<16))^(r.bpMask*0x85ebca6bu);
+}
+// drawGxCommand, for a batch of a static list: why it was not recorded (the
+// nativeRecordOutcome index; 13 palette split), and the key words of a
+// recording. Other routes (triangle fog) leave the outcome unknown.
+[[gnu::cold,gnu::noinline]] void noteMissOutcome(unsigned outcome,unsigned vertices,bool palette,const gx::CommandRegisters* recorded=nullptr){
+    const auto& hint=gx::staticGeometryHint;
+    auto* e=missDetailTake(hint.list);
+    if(!e)return;
+    e->generation=hint.generation;
+    if(hint.batch<=1||(outcome&&!e->outcome)){
+        e->outcome=std::uint8_t(outcome);e->outcomeBatch=std::uint8_t(hint.batch);e->vertices=vertices;e->palette=palette;
+    }
+    if(!recorded||hint.batch>1)return;
+    const auto& r=*recorded;
+    e->words=true;e->trimmed=trimmedKey(r);e->tluts=missDetailTluts(r);
+    e->matrix0=r.matrixIndex[0];e->matrix1=r.matrixIndex[1];e->target=missDetailTarget(r);
+    e->bp=r.bp;e->cp=r.cp;std::memcpy(e->xf.data(),r.xf.data()+0x1000,sizeof(e->xf));
+}
+// The key words of `r` as a list of (bank, index, value), in the order the
+// full key reads them: BP (0xf1 as its fog type), CP, XF, the matrix
+// indices, the target and the TLUT loads. False past the end.
+bool missDetailWord(const gx::CommandRegisters& r,const MissDetail* e,unsigned n,char& bank,unsigned& index,std::uint32_t& value){
+    if(n<256){
+        bank='b';index=n;if(n>=0xe0&&n<=0xf2&&n!=0xf1){value=0;return true;}
+        value=e?e->bp[n]:r.bp[n];if(n==0xf1)value>>=20;return true;
+    }
+    if((n-=256)<256){
+        bank='c';index=n;
+        const bool keyed=n==0x50||n==0x60||(n>=0x70&&n<0x78)||(n>=0x80&&n<0x88)||(n>=0x90&&n<0x98)||(n>=0xb0&&n<0xc0);
+        value=keyed?(e?e->cp[n]:r.cp[n]):0;return true;
+    }
+    if((n-=256)<0x58){
+        bank='x';index=0x1000+n;
+        const bool keyed=!(n>=0xa&&n<0xe)&&!(n>=0x18&&n<0x26);
+        value=keyed?(e?e->xf[n]:r.xf[0x1000+n]):0;return true;
+    }
+    n-=0x58;bank='o';index=n;
+    if(n==0){value=e?e->matrix0:r.matrixIndex[0];return true;}
+    if(n==1){value=e?e->matrix1:r.matrixIndex[1];return true;}
+    if(n==2){value=e?e->target:missDetailTarget(r);return true;}
+    if(n==3){value=e?e->tluts:missDetailTluts(r);return true;}
+    return false;
+}
+// drawRecordedShape, on a key miss (counts always; one line per list while lines are left).
+[[gnu::cold,gnu::noinline]] void reportKeyMiss(const void* list,std::uint32_t generation,const gx::CommandRegisters& r,
+                                               const std::array<std::uint32_t,6>& parts,const NativeShapeRecord* closest,bool batchMissing){
+    const unsigned kind=batchMissing?1:closest?2:0;
+    ++missDetailKinds[kind];
+    auto* e=missDetailOf(list);
+    const bool known=e&&e->list==list,words=known&&e->words;
+    // Would the trimmed key (keytrim) find the list's last recording? The
+    // trimmed parts and every other key word as they were.
+    bool trimSame=false;
+    if(words){
+        const auto t=trimmedKey(r);
+        trimSame=t.bp==e->trimmed.bp&&t.texture==e->trimmed.texture;
+        char bank;unsigned index;std::uint32_t was,now;
+        // CP, XF, matrix indices, target (not the TLUT loads: the trimmed texture part has the selected ones).
+        for(unsigned n=256;trimSame&&n<256+256+0x58+3&&missDetailWord(r,e,n,bank,index,was);++n){missDetailWord(r,nullptr,n,bank,index,now);trimSame=was==now;}
+    }
+    missDetailKinds[3]+=trimSame;
+    if(!keyMissDetail||(known&&e->reported)||!(e=missDetailTake(list)))return;
+    --keyMissDetail;e->reported=true;
+#if defined(__3DS__)
+    static constexpr const char* outcomes[14]{"recorded","batch-limit","not-compact","not-resident","projected","carrier-fallback","indirect",
+        "special-route","clip-disabled","fog-substituted","expanded","pool","cpu-vertex","palette-split"};
+    constexpr unsigned room=0x2dc+1; // fpcNm_BG_e (f_pc_name.h) plus one
+    const unsigned owner=gxReplaying?gxReplayOwner:0;
+    const auto* cache=gx::staticCompactCache();
+    // Differing parts against the closest record: b bp, t texture, c cp, x xf, m matrix indices, s target.
+    char differ[7]{};
+    for(unsigned c=0,at=0;c<6;++c)if(closest&&closest->parts[c]!=parts[c])differ[at++]="btcxms"[c];
+    OSReport("Native key miss: owner=%u %s list=%p gen=%lu kind=%s parts=%s outcome=%s batch=%u vertices=%u palette=%d pool=%lu/%lu KiB trim=%s\n",
+        owner,owner==room?"room":owner==linkShapeOwner?"Link":owner?"actor":"nobody",list,static_cast<unsigned long>(generation),
+        kind==0?"unrecorded":kind==1?"batch":"key",differ[0]?differ:"-",
+        !known||e->outcome>13?"unknown":outcomes[e->outcome],known?unsigned(e->outcomeBatch):0u,known?e->vertices:0u,known&&e->palette,
+        static_cast<unsigned long>(cache?cache->bytesUsed()/1024:0),static_cast<unsigned long>(cache?cache->capacity()/1024:0),
+        !words?"no-recording":trimSame?"would-hit":"differs");
+    if(!words)return;
+    // The first key words that differ from the list's last recording
+    // (b BP, c CP, x XF; o0/o1 matrix indices, o2 target and BP mask, o3 TLUT loads).
+    char line[240];int at=std::snprintf(line,sizeof(line),"Native key miss words:");
+    char bank;unsigned index,shown=0;std::uint32_t was,now;
+    for(unsigned n=0;shown<8&&missDetailWord(r,e,n,bank,index,was);++n){
+        missDetailWord(r,nullptr,n,bank,index,now);
+        if(was!=now){++shown;at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," %c%x=%lx>%lx",bank,index,static_cast<unsigned long>(was),static_cast<unsigned long>(now));}
+    }
+    if(!shown)std::snprintf(line+at,sizeof(line)-std::size_t(at)," none (other record inputs: cache or index epoch, extent)");
+    OSReport("%s\n",line);
+#else
+    (void)generation;(void)parts;
+#endif
 }
 // Intern the BP state actually read by the raster/material decoders. A hash
 // selects a bucket, but only equal words get the same id. Eviction changes
@@ -1000,8 +1167,10 @@ std::uint32_t nativeTranslationId(const gx::CommandRegisters& r){
 // see nativeDynamic), fog curve parameters, projection and viewport. Keeping
 // them in the key made every lit actor miss whenever its environment colours
 // moved, i.e. every frame.
+// `shape`: the key of a recorded J3D shape, whose bp and texture parts are
+// the trimmed ones while keytrim is on (gx_record_key.hpp).
 PreparedKey nativeStateKey(const gx::CommandRegisters& r,std::uint32_t generation,const void* list,
-                           std::array<std::uint32_t,6>* parts=nullptr){
+                           std::array<std::uint32_t,6>* parts=nullptr,bool shape=false){
     // Raw register words, no per-register validity branches: a stale invalid
     // word can only produce a miss. FNV-1a per component.
     // The four large components only change with the bank's state epoch
@@ -1035,7 +1204,12 @@ PreparedKey nativeStateKey(const gx::CommandRegisters& r,std::uint32_t generatio
         for(unsigned i=0x1026;i<0x1058;++i)mix(xf,r.xf[i]);
         kc={&r,true,r.stateEpoch,bp,texture,cp,xf};
     }else ++nativeKeyCacheHits;
-    const std::uint32_t bp=kc.bp,texture=kc.texture,cp=kc.cp,xf=kc.xf;
+    std::uint32_t bp=kc.bp,texture=kc.texture;const std::uint32_t cp=kc.cp,xf=kc.xf;
+    if(shape&&features::on(features::More::keyTrim)){
+        auto& t=nativeTrimCache;
+        if(!t.valid||t.bank!=&r||t.epoch!=r.stateEpoch)t={&r,true,r.stateEpoch,trimmedKey(r)};
+        bp=t.key.bp;texture=t.key.texture;
+    }
     const std::uint32_t matrix=r.matrixIndex[0]*0x9e3779b1u^r.matrixIndex[1];
     const std::uint32_t target=(gx::currentTargetExtent.logicalWidth|(gx::currentTargetExtent.logicalHeight<<16))^(r.bpMask*0x85ebca6bu);
     if(parts)*parts={bp,texture,cp,xf,matrix,target};
@@ -1505,12 +1679,16 @@ void nativeListEnded(const void* list,std::uint32_t batches){
     // normal path.
     if(nativePendingList==list&&nativePendingCount){
         const bool complete=nativePendingCount==batches&&batches<=nativeMaxBatches;
+        // recstore: the batches recorded stay (partial), and the list is
+        // replayed batch by batch, its other batches drawn by the list.
+        const bool keep=!complete&&batches<=nativeMaxBatches&&features::on(features::More::recordStore);
+        if(keep)recStore.partialKept+=nativePendingCount;
         for(unsigned batch=1;batch<=batches&&batch<=nativeMaxBatches;++batch){
             const unsigned home=nativeHome(list,batch);
-            for(unsigned n=0;n<nativeShapeProbe;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];
+            for(unsigned n=0,end=nativeShapeProbe();n<end;++n){auto& rec=nativeShapes[(home+n)%nativeShapeCapacity];
                 if(!rec.pending||rec.list!=list||rec.batch!=batch)continue;
                 rec.pending=false;
-                if(complete)rec.batchCount=std::uint8_t(batches);else rec.valid=false;
+                if(complete||keep){rec.batchCount=std::uint8_t(batches);rec.partial=keep;}else rec.valid=false;
             }
         }
     }
@@ -1613,16 +1791,142 @@ unsigned placePaletteRun(const gx::CommandDraw& draw,const gx::RigidVertexPlan& 
     }
     return t;
 }
+// Cold recstore code is built for size on the console (the app region);
+// the host tests' clang has no per-function optimize attribute.
+#if defined(__clang__)
+#define DUSK_SIZE_FIRST
+#else
+#define DUSK_SIZE_FIRST gnu::optimize("Os")
+#endif
 // Every matrix slot the draw's vertices use that the run left unplaced reads
 // the first matrix's rows, so the decoder accepts every vertex.
-bool aliasUnplacedMatrices(gx::RigidVertexPlan& plan,unsigned used){
+[[DUSK_SIZE_FIRST]] bool aliasOffsets(std::array<std::int8_t,10>& offsets,std::array<std::int8_t,10>& normals,unsigned used){
     int first=-1;
-    for(unsigned m=0;m<10;++m)if(plan.matrixOffsets[m]==0)first=int(m);
+    for(unsigned m=0;m<10;++m)if(offsets[m]==0)first=int(m);
     if(first<0)return false;
-    for(unsigned m=0;m<10;++m)if((used&(1u<<m))&&plan.matrixOffsets[m]<0){
-        plan.matrixOffsets[m]=plan.matrixOffsets[first];plan.normalOffsets[m]=plan.normalOffsets[first];
-    }
+    for(unsigned m=0;m<10;++m)if((used&(1u<<m))&&offsets[m]<0){offsets[m]=offsets[first];normals[m]=normals[first];}
     return true;
+}
+bool aliasUnplacedMatrices(gx::RigidVertexPlan& plan,unsigned used){return aliasOffsets(plan.matrixOffsets,plan.normalOffsets,used);}
+[[DUSK_SIZE_FIRST]] unsigned placedMatrices(const gx::RigidVertexPlan& plan){
+    unsigned placed=0;for(unsigned m=0;m<10;++m)if(plan.matrixOffsets[m]>=0)placed|=1u<<m;
+    return placed;
+}
+// recstore (features.txt; C3b of batch 1203): palette split records. A split
+// batch keeps one record per run (NativeShapeRecord::splitRuns): its palette
+// placement, its vertex records (resident, in the static pool) and its part
+// of the resident topology. The split follows the live matrices (a matrix
+// whose normal rows equal its position rows takes 3 rows, not 6), so a
+// replay places each run's palette afresh and keeps the records only while
+// the live split is the recorded one (splitRunHolds): every matrix of the
+// draw together does not fit one palette, and every run places its matrices
+// at the recorded rows. planPaletteSplit is greedy over fixed selectors, so
+// equal row counts for every placed matrix give the same runs. Rows are
+// patched from the live bank, never keyed (the Alpha 14 lesson).
+// The console averages 3.3 runs a split (13436 runs, 4058 splits): a
+// split of more than splitRecordRuns runs is drawn, not recorded.
+constexpr unsigned splitRecordRuns=8;
+// tests/record_store_property_test.cpp builds 1 (run 0 checks no later run)
+// as its negative control; 0 everywhere else.
+#ifndef DUSK_RECSTORE_CONTROL
+#define DUSK_RECSTORE_CONTROL 0
+#endif
+struct SplitCapture {
+    bool failed{};unsigned runs{},used{};std::size_t bytes{};
+    std::array<std::uint32_t,splitRecordRuns+1> start{};
+    std::array<std::array<std::int8_t,10>,splitRecordRuns> offsets{},normals{};
+    std::array<std::uint16_t,splitRecordRuns> placed{};
+    std::array<const std::byte*,splitRecordRuns> vertices{};
+    std::array<const std::uint16_t*,splitRecordRuns> indices{};
+    std::array<float,3> origin{};float normalScale{},tex0Scale{},tex1Scale{};
+};
+SplitCapture splitCapture; // what the last drawPaletteSplit drew (command render owner)
+// retained-verify.txt: the split batch whose next drawing compares its
+// records instead of storing them (armSplitVerify).
+struct SplitVerify {const void* list{};unsigned batch{};PreparedKey key{};} splitVerify;
+bool sameRaster(const gx::RasterPlan&,const gx::RasterPlan&);
+void verifyDifference(const char*);
+std::array<NativeShapeRecord*,splitRecordRuns> splitRunRecords{}; // the runs of the split being replayed
+// Run `run` as drawn: its placement, its vertex records (in the static pool)
+// and its triangles (resident indices), before it is submitted.
+[[gnu::cold,gnu::noinline,DUSK_SIZE_FIRST]] bool captureSplitRun(unsigned run,const gx::RigidVertexPlan& plan,unsigned placed,
+                                                                    std::span<const std::byte> records,std::span<const u16> indices){
+    auto& c=splitCapture;auto* cache=gx::staticCompactCache();const auto& hint=gx::staticGeometryHint;
+    if(!cache||!cache->resident())return false;
+    // Keyed by the records' own bytes, compared on a hit: equal records share one entry.
+    gx::StaticCompactCache::Key key{};
+    key.generation=hint.generation;key.batch=hint.batch|((run+1)<<8);key.list=reinterpret_cast<std::uintptr_t>(hint.list);
+    key.count=std::uint32_t(records.size());key.stride=0x5d1;key.offsets=plan.matrixOffsets;key.sharedNormals=0xffff;
+    std::uint32_t h=2166136261u;for(const auto b:records)h=(h^std::uint32_t(b))*16777619u;
+    for(const auto n:plan.normalOffsets)h=(h^std::uint8_t(n))*16777619u;
+    key.layout=h;
+    const std::byte* saved=cache->find(key,records.size());
+    if(!saved&&cache->store(key,records))saved=cache->find(key,records.size());
+    if(!saved||std::memcmp(saved,records.data(),records.size()))return false;
+    if(!(c.indices[run]=allocateResidentIndices(indices.data(),unsigned(indices.size()))))return false;
+    c.offsets[run]=plan.matrixOffsets;c.normals[run]=plan.normalOffsets;c.placed[run]=std::uint16_t(placed);
+    c.vertices[run]=saved;c.bytes=records.size();
+    if(!run){c.origin=plan.origin;c.normalScale=plan.decodedNormalScale;c.tex0Scale=plan.decodedTex0Scale;c.tex1Scale=plan.decodedTex1Scale;}
+    return true;
+}
+// A split run's palette, placed in `rigid` (its recorded matrices, before
+// the aliases): true when the live split is the recorded one, `rigid` then
+// with the aliases. Run 0 also checks the other runs (splitRunRecords) and
+// that the whole draw does not fit one palette, before anything is drawn.
+[[gnu::noinline,DUSK_SIZE_FIRST]] bool splitRunHolds(const NativeShapeRecord& rec,const gx::CommandRegisters& r,gx::RigidVertexPlan& rigid){
+    if(!rec.splitRun){
+        if(splitRunRecords[0]!=&rec)return false;
+        auto& s=paletteSplitPlan();s=rigid;
+        // A later run that would not place as recorded is refused here,
+        // before run 0 draws: a list is never left drawn in part.
+        for(unsigned k=1;DUSK_RECSTORE_CONTROL!=1&&k<rec.splitRuns;++k){
+            const auto& run=*splitRunRecords[k];
+            gx::restartCompactPalette(s);
+            for(unsigned n=0;n<run.matrixCount;++n)if(!gx::addRigidMatrix(r,run.matrixOrder[n]*3u,s))return false;
+            auto offsets=s.matrixOffsets,normals=s.normalOffsets;
+            if(!aliasOffsets(offsets,normals,run.splitUsed)||offsets!=run.matrixOffsets||normals!=run.normalOffsets)return false;
+        }
+        // The draw's compact palette (drawGxCommand's retry, every matrix a
+        // vertex names) would hold them all: no split. Implied by the
+        // placements above when the runs place every one (bit 15).
+        if(!(rec.splitUsed>>15)){
+            gx::restartCompactPalette(s);
+            bool fits=true;
+            for(unsigned m=0;m<10&&fits;++m)if(rec.splitUsed>>m&1u)fits=gx::addRigidMatrix(r,3*m,s);
+            if(fits)return false;
+        }
+    }
+    return aliasUnplacedMatrices(rigid,rec.splitUsed);
+}
+// retained-verify.txt: the split the list drew again (splitCapture)
+// against the records it would have replayed: the same runs, placements,
+// triangles, vertex records and plans. The palette rows are
+// placed from the live bank by the same code on both sides.
+[[gnu::cold,gnu::noinline,DUSK_SIZE_FIRST]] void compareSplitRecords(const gx::RasterPlan& raster,const gx::PicaMaterialPlan& material,PreparedKey key){
+    auto& v=retainedVerify;const auto& c=splitCapture;const auto& hint=gx::staticGeometryHint;
+    splitVerify.list=nullptr;
+    if(c.failed){++v.refused;return;}
+    const char* why=nullptr;
+    for(unsigned k=0;!why&&k<c.runs;++k){
+        const auto* rec=nativeFind(hint.list,key,hint.batch+16*k);
+        const unsigned count=3*(c.start[k+1]-c.start[k]);
+        if(!rec||rec->splitRuns!=c.runs||rec->splitRun!=k)why="palette split runs";
+        else if(rec->matrixOffsets!=c.offsets[k]||rec->normalOffsets!=c.normals[k]||(rec->splitUsed&1023u)!=c.used)
+            why="palette split placement";
+        else if(rec->indexCount!=count||std::memcmp(rec->indices,c.indices[k],count*sizeof(u16))||
+                std::memcmp(rec->vertices,c.vertices[k],c.bytes))why="palette split geometry";
+        else if(!sameRaster(rec->raster,raster)||!sameMaterial(rec->material,material))why="palette split plans";
+    }
+    if(why)verifyDifference(why);else ++v.same;
+}
+// recstore: run 0 of a split as drawn (its part of the topology is read
+// here, before the first submission can recycle it).
+[[gnu::cold,gnu::noinline,DUSK_SIZE_FIRST]] bool beginSplitCapture(std::span<const u16> topology,const PaletteSplit& split,
+                                                                      unsigned used,const gx::RigidVertexPlan& plan,unsigned placed0,std::span<const std::byte> records){
+    auto& c=splitCapture;
+    if(split.runs>splitRecordRuns)return false;
+    c.runs=split.runs;c.used=used;std::copy_n(split.start.begin(),split.runs+1,c.start.begin());
+    return captureSplitRun(0,plan,placed0,records,topology.first(std::size_t(split.start[1])*3));
 }
 [[gnu::noinline]] bool planPaletteSplit(const gx::CommandDraw& draw,const gx::RigidVertexPlan& base,std::span<const u16> indices,PaletteSplit& split){
     const unsigned triangles=unsigned(indices.size()/3);
@@ -1641,8 +1945,10 @@ bool aliasUnplacedMatrices(gx::RigidVertexPlan& plan,unsigned used){
 // 1: every run submitted; 0: nothing submitted, `reservation` holds the
 // complete topology still (the CPU route takes the draw); -1: a later run
 // failed after the first was drawn (`why` set).
+// `capture` (recstore): keep each run's placement and vertex records in
+// splitCapture (failed set when one could not be kept).
 [[gnu::noinline]] int drawPaletteSplit(const gx::CommandDraw& draw,const gx::RasterPlan& raster,const gx::PicaMaterialPlan& material,
-                                       const gx::RigidVertexPlan& base,gx::GpuGeometryBatch& reservation,const char*& why){
+                                       const gx::RigidVertexPlan& base,gx::GpuGeometryBatch& reservation,const char*& why,bool capture){
     static const auto profileIndex=registerGxNamedProfile("draw.paletteSplit");
     GxNamedProfileScope profile(profileIndex);
     const unsigned count=draw.vertexCount,stride=draw.plan.packedStride();
@@ -1669,8 +1975,13 @@ bool aliasUnplacedMatrices(gx::RigidVertexPlan& plan,unsigned used){
     const bool reuse=split.runs>1&&(!base.vertexWarp.enabled||base.vertexWarp.constantMap)&&
                      count<=splitRecords.size()/recordBytes;
     // Run 0: the triangles are the reservation's first ones.
-    if(placePaletteRun(draw,base,topology,0,split.start[1],plan)!=split.start[1]||!aliasUnplacedMatrices(plan,used)||
-       !decode(reservation)){++paletteSplitRefusals;return 0;}
+    if(placePaletteRun(draw,base,topology,0,split.start[1],plan)!=split.start[1]){++paletteSplitRefusals;return 0;}
+    const unsigned placed0=placedMatrices(plan);
+    if(!aliasUnplacedMatrices(plan,used)||!decode(reservation)){++paletteSplitRefusals;return 0;}
+    // recstore: the whole topology only (a scene level splits its own).
+    auto& c=splitCapture;
+    c.failed=!capture||!reduced.empty()||
+             !beginSplitCapture(topology,split,used,plan,placed0,std::as_bytes(reservation.vertices).first(std::size_t(count)*recordBytes));
     const auto origin=plan.origin;
     const auto normalScale=plan.decodedNormalScale;
     const std::array texScales{plan.decodedTex0Scale,plan.decodedTex1Scale,plan.decodedTex2Scale};
@@ -1719,10 +2030,12 @@ bool aliasUnplacedMatrices(gx::RigidVertexPlan& plan,unsigned used){
                 *out++=a;*out++=b;*out++=c;
             });
         }
-        if(!built||placePaletteRun(draw,base,batch.indices,0,to-from,plan)!=to-from||
-           !aliasUnplacedMatrices(plan,used)||!repack(batch)){
+        const bool fits=built&&placePaletteRun(draw,base,batch.indices,0,to-from,plan)==to-from;
+        const unsigned placed=placedMatrices(plan);
+        if(!fits||!aliasUnplacedMatrices(plan,used)||!repack(batch)){
             cancelGxGeometry(batch);why="GX palette split run invalid";return -1;
         }
+        if(!c.failed)c.failed=!captureSplitRun(run,plan,placed,std::as_bytes(batch.vertices).first(std::size_t(count)*recordBytes),batch.indices);
         if(!submitGxRigidGeometry(raster,material,batch,plan)){why=gxPicaFailure();cancelGxGeometry(batch);return -1;}
     }
     ++paletteSplitDraws;paletteSplitRuns+=split.runs;
@@ -2220,8 +2533,8 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     { static const auto index=registerGxNamedProfile("adapter.lightingPlan");GxNamedProfileScope detail(index);
     if(carrier){
         secondColorPlan.emplace();
-        if(!gx::planRasterColorChannel(draw.registers,0,lookupCarrier?material.rasterReadMask[0]:1,colorPlan,&colorError)||
-           !gx::planRasterColorChannel(draw.registers,1,lookupCarrier?material.rasterReadMask[1]:1,*secondColorPlan,&colorError))return fail(gx::rasterColorErrorText(colorError));
+        if(!gx::planRasterColorChannel(draw.registers,0,lookupCarrier?material.rasterReadMask[0]:1,colorPlan,&colorError,gx::rasterCarrierStrictFinite(lookupCarrier))||
+           !gx::planRasterColorChannel(draw.registers,1,lookupCarrier?material.rasterReadMask[1]:1,*secondColorPlan,&colorError,gx::rasterCarrierStrictFinite(lookupCarrier)))return fail(gx::rasterColorErrorText(colorError));
     }else if(!gx::planRasterColor(draw.registers,material,colorPlan,&colorError))return fail(gx::rasterColorErrorText(colorError));
     }
     // Warps that the SD switch indirect-constant.txt admits become constant
@@ -2510,7 +2823,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     // caller draws its groups (skinRefuse).
     const bool skinDraw=skin::mergedGeneration(gx::staticGeometryHint.generation)&&gx::staticGeometryHint.list;
     gx::SkinRefusal skinWhy{};
-    bool paletteSplit=false,paletteSplitDone=false; // see drawPaletteSplit
+    bool paletteSplit=false,paletteSplitDone=false,splitRecord=false; // see drawPaletteSplit
     bool signedQPositiveRigidAttempt=false;
     auto recordSignedQPositiveRigid=[&](SignedQPositiveRigidCounts::Total& total){++total.draws;total.vertices+=count;};
     const bool rigidProjected=originalTextureCount==2&&material.projectiveTexture0&&
@@ -3074,7 +3387,20 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     }else {
         if(paletteSplit){
             const char* why=nullptr;
-            const int split=drawPaletteSplit(draw,raster,material,rigid,reservation,why);
+            // recstore: the runs of a batch a record may hold (the refusals
+            // of the record below that can meet a split draw).
+            const auto& hint=gx::staticGeometryHint;
+            if(features::on(features::More::recordStore)&&hint.generation&&hint.list&&hint.batch>=1&&hint.batch<=nativeMaxBatches&&
+               !skinDraw&&!rigid.projectedTexture&&!rigid.vertexWarp.enabled&&!carrier&&!exactI4Pending&&!indirect.enabled&&
+               !originalMaterial.indirectCount&&!signedQDiagnostic&&!raster.clipDisabled&&!fogSubstituted&&!expanded&&
+               reservation.indices.size()==indexCount&&draw.plan.indexedData()){
+                bool any=false,recordable=nativeFallbackRecords&&!context.allowVisualFallback&&!context.diagnosticRasterCarrier&&
+                    (!simplified[unsigned(DrawVisualFallback::tevMaterial)]||standIn.kind);
+                for(unsigned i=0;i<simplified.size();++i)if(simplified[i]){any=true;
+                    if(i!=unsigned(DrawVisualFallback::tevMaterial)&&i!=unsigned(DrawVisualFallback::alphaCompare))recordable=false;}
+                splitRecord=!any||recordable;
+            }
+            const int split=drawPaletteSplit(draw,raster,material,rigid,reservation,why,splitRecord);
             // A later run failed after the first was drawn: never redrawn.
             if(split<0)return fail(why,DrawFailureKind::submission);
             paletteSplitDone=split>0;
@@ -3490,11 +3816,84 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         }
     }
     postSpan.stop();
+    // A record of this draw: the single batch's (`rigid`), or one run of a
+    // palette split (recstore). Run once per recording, not inlined.
+    struct RecordGeometry {
+        const std::byte* vertices;const std::uint16_t* indices;unsigned indexCount,placed;
+        const std::array<std::int8_t,10>& offsets;const std::array<std::int8_t,10>& normals;
+        bool compactPalette;float normalScale,tex0Scale,tex1Scale;const std::array<float,3>& origin;
+    };
+    auto fillRecord=[&](NativeShapeRecord& rec,PreparedKey key,const std::array<std::uint32_t,6>& keyParts,const gx::DecodedVertex& first,
+                        const RecordGeometry& g,unsigned slot,const gx::StaticCompactCache& cache) __attribute__((noinline)) {
+        rec={};rec.generation=gx::staticGeometryHint.generation;rec.list=gx::staticGeometryHint.list;
+        rec.keyA=key.a;rec.keyB=key.b;
+        rec.proof=features::on(features::Id::retainedShapes)?nativeTranslationId(draw.registers):0;
+        rec.packedStride=draw.plan.packedStride();rec.pureList=0;
+        rec.cacheEpoch=cache.epoch;rec.indexEpoch=residentIndexEpoch();rec.extent=gx::currentTargetExtent;
+        rec.raster=raster;rec.material=material;rec.colorMaterial=colorMaterial;rec.first=first;
+        rec.matrixOffsets=g.offsets;rec.normalOffsets=g.normals;rec.compactPalette=g.compactPalette;
+        rec.litAlpha=rigid.litAlpha;
+        for(unsigned m=0;m<10;++m)if(g.placed>>m&1u)rec.matrixOrder[rec.matrixCount++]=std::uint8_t(m);
+        std::sort(rec.matrixOrder.begin(),rec.matrixOrder.begin()+rec.matrixCount,
+            [&](std::uint8_t x,std::uint8_t y){return g.offsets[x]<g.offsets[y];});
+        rec.normalScale=g.normalScale;rec.tex0Scale=g.tex0Scale;rec.tex1Scale=g.tex1Scale;
+        rec.vertices=g.vertices;rec.indices=g.indices;rec.indexCount=g.indexCount;rec.vertexCount=count;
+        rec.originalTextureCount=std::uint8_t(originalTextureCount);rec.multiTexture=rigid.multiTexture;
+        rec.fogEnabled=fog.enabled;rec.fogPrimaryAlpha=fogPrimaryAlpha;rec.fogPrimaryRed=fogPrimaryRed;
+        rec.dynamic=nativeDynamic(draw.registers);
+        if(rec.proof){rememberConstants(rec,draw.registers);std::copy_n(draw.registers.xf.begin()+0x100a,4,rec.vertexColors.begin());rec.matrixIndex=draw.registers.matrixIndex;rec.selectorValid=draw.registers.matrixIndexValid;}
+        rec.constantEarlyDepth=constantEarlyDepth;rec.parts=keyParts;
+        rec.batch=std::uint8_t(slot);rec.batchCount=0;rec.pending=true;rec.rigidProjected=rigid.projectedTexture||rigid.multiProjected;
+        rec.origin=g.origin;rec.skinEntries=rigid.skinEntries;
+        if(rigid.skinEntries)++skinDrawState.recorded;
+        rec.standIn=simplified[unsigned(DrawVisualFallback::tevMaterial)]?standIn:RecordedStandIn{};
+        for(bool v:simplified)if(v){++nativeFallbackStored;break;}
+        if(rec.rigidProjected&&count){
+            bool finite=true;
+            for(unsigned i=0;i<count;++i){
+                gx::CompactRigidVertex v;std::memcpy(&v,g.vertices+i*sizeof(v),sizeof(v));
+                for(unsigned c=0;c<3;++c){
+                    finite&=std::isfinite(v.position[c]);
+                    if(!i||v.position[c]<rec.boxLow[c])rec.boxLow[c]=v.position[c];
+                    if(!i||v.position[c]>rec.boxHigh[c])rec.boxHigh[c]=v.position[c];
+                }
+            }
+            rec.boxValid=finite;
+        }
+        rec.valid=true;nativeContext=&context;++nativeRecords;
+    };
     if(paletteSplitDone){
-        // Submitted run by run (drawPaletteSplit). A record cannot hold the
-        // runs: counted with the batches whose vertices stay in the arena.
+        // Submitted run by run (drawPaletteSplit). Without recstore no record
+        // holds the runs: counted with the batches whose vertices stay in the arena.
         gxProfileTotals.rigidVertices+=count;gxProfileTotals.compactVertices+=count;gxProfileTotals.rigidDecodedVertices+=count;
-        if(gx::staticGeometryHint.generation&&gx::staticGeometryHint.list)++nativeRecordOutcome[3];
+        const auto& hint=gx::staticGeometryHint;
+        if(hint.generation&&hint.list){
+            // recstore: one record per run (splitCapture), the first one the
+            // batch's, found by the list; the rest at batch + 16 k.
+            bool recorded=false;
+            auto* cache=gx::staticCompactCache();const auto& c=splitCapture;
+            std::array<std::uint32_t,6> keyParts;gx::DecodedVertex first;
+            if(splitRecord&&cache&&draw.vertex(0,first)){
+                const auto key=nativeStateKey(draw.registers,hint.generation,hint.list,&keyParts,true);
+                if(splitVerify.list==hint.list&&splitVerify.batch==hint.batch)compareSplitRecords(raster,material,key);
+                else if(!c.failed&&!retainedVerify.pending){
+                    unsigned placed=0;for(unsigned k=0;k<c.runs;++k)placed|=c.placed[k];
+                    const auto used=std::uint16_t(c.used|((placed&c.used)==c.used?0x8000u:0u));
+                    for(unsigned k=0;k<c.runs;++k){
+                        auto& rec=nativeClaim(hint.list,key,hint.batch+16*k);
+                        fillRecord(rec,key,keyParts,first,{c.vertices[k],c.indices[k],3*(c.start[k+1]-c.start[k]),c.placed[k],c.offsets[k],c.normals[k],
+                            true,c.normalScale,c.tex0Scale,c.tex1Scale,c.origin},hint.batch+16*k,*cache);
+                        rec.splitRuns=std::uint8_t(c.runs);rec.splitRun=k&15;rec.splitUsed=used;
+                    }
+                    // Only run 0 stays pending (its list's completeness); the
+                    // others were pending so that no claim above took them.
+                    for(unsigned k=1;k<c.runs;++k)if(auto* run=nativeFind(hint.list,key,hint.batch+16*k))run->pending=false;
+                    if(nativePendingList!=hint.list){nativePendingList=hint.list;nativePendingCount=0;}
+                    ++nativePendingCount;++recStore.splitRecorded;recorded=true;
+                }
+            }
+            ++nativeRecordOutcome[recorded?0:3];if(missDetails)noteMissOutcome(recorded?0:13,count,false,recorded?&draw.registers:nullptr);
+        }
     }
     else if(rigidTriangleFog){
         if(rigid.staticVertices&&batch.vertices.size()>3){
@@ -3628,18 +4027,18 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             (carrier||exactI4Pending||(anyFallback&&!recordableFallback))?5:(indirect.enabled||originalMaterial.indirectCount)?6:
             (signedQDiagnostic||cameraCpuClip||cameraAlignedProved||depthlessOrthoNormalized||positiveQDepthFallback)?7:
             raster.clipDisabled?8:fogSubstituted?9:(expanded||batch.indices.size()!=indexCount)?10:0;
-        if(staticList&&refusal)++nativeRecordOutcome[refusal];
+        if(staticList&&refusal){++nativeRecordOutcome[refusal];if(missDetails)noteMissOutcome(refusal,count,rigid.compactPalette);}
         if(staticList&&!refusal&&(!retainedVerify.pending||retainedVerify.recordReference)){
             auto* cache=gx::staticCompactCache();
             std::array<std::uint32_t,6> keyParts;
-            const auto key=nativeStateKey(draw.registers,gx::staticGeometryHint.generation,gx::staticGeometryHint.list,&keyParts);
+            const auto key=nativeStateKey(draw.registers,gx::staticGeometryHint.generation,gx::staticGeometryHint.list,&keyParts,true);
             auto& rec=nativeClaim(gx::staticGeometryHint.list,key,listBatch);
             bool recorded=false;
             if(cache&&cache->resident()){
                 // Reuse persistent indices recorded for this batch (any instance).
                 const std::uint16_t* reuse=nullptr;
                 {const unsigned home=nativeHome(gx::staticGeometryHint.list,listBatch);
-                 for(unsigned n=0;n<nativeShapeProbe&&!reuse;++n){const auto& other=nativeShapes[(home+n)%nativeShapeCapacity];
+                 for(unsigned n=0,end=nativeShapeProbe();n<end&&!reuse;++n){const auto& other=nativeShapes[(home+n)%nativeShapeCapacity];
                     if(other.list==gx::staticGeometryHint.list&&other.batch==listBatch&&other.indices&&other.indexCount==batch.indices.size()&&other.indexEpoch==residentIndexEpoch()&&
                        !std::memcmp(other.indices,batch.indices.data(),batch.indices.size()*sizeof(u16)))reuse=other.indices;}}
                 const auto* indices=reuse?reuse:allocateResidentIndices(batch.indices.data(),unsigned(batch.indices.size()));
@@ -3647,47 +4046,16 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
                 if(indices&&draw.vertex(0,first)){
                     // As the planner took it (see the multi-texture plan above).
                     if(rigid.skinEntries)first.matrix[0]=0;
-                    rec={};rec.generation=gx::staticGeometryHint.generation;rec.list=gx::staticGeometryHint.list;
-                    rec.keyA=key.a;rec.keyB=key.b;
-                    rec.proof=features::on(features::Id::retainedShapes)?nativeTranslationId(draw.registers):0;
-                    rec.packedStride=draw.plan.packedStride();rec.pureList=0;
-                    rec.cacheEpoch=cache->epoch;rec.indexEpoch=residentIndexEpoch();rec.extent=gx::currentTargetExtent;
-                    rec.raster=raster;rec.material=material;rec.colorMaterial=colorMaterial;rec.first=first;
-                    rec.matrixOffsets=rigid.matrixOffsets;rec.normalOffsets=rigid.normalOffsets;rec.compactPalette=rigid.compactPalette;
-                    rec.litAlpha=rigid.litAlpha;
-                    for(unsigned m=0;m<10;++m)if(rigid.matrixOffsets[m]>=0)rec.matrixOrder[rec.matrixCount++]=std::uint8_t(m);
-                    std::sort(rec.matrixOrder.begin(),rec.matrixOrder.begin()+rec.matrixCount,
-                        [&](std::uint8_t x,std::uint8_t y){return rigid.matrixOffsets[x]<rigid.matrixOffsets[y];});
-                    rec.normalScale=rigid.decodedNormalScale;rec.tex0Scale=rigid.decodedTex0Scale;rec.tex1Scale=rigid.decodedTex1Scale;
-                    rec.vertices=rigid.staticVertices;rec.indices=indices;rec.indexCount=unsigned(batch.indices.size());rec.vertexCount=count;
-                    rec.originalTextureCount=std::uint8_t(originalTextureCount);rec.multiTexture=rigid.multiTexture;
-                    rec.fogEnabled=fog.enabled;rec.fogPrimaryAlpha=fogPrimaryAlpha;rec.fogPrimaryRed=fogPrimaryRed;
-                    rec.dynamic=nativeDynamic(draw.registers);
-                    if(rec.proof){rememberConstants(rec,draw.registers);std::copy_n(draw.registers.xf.begin()+0x100a,4,rec.vertexColors.begin());rec.matrixIndex=draw.registers.matrixIndex;rec.selectorValid=draw.registers.matrixIndexValid;}
-                    rec.constantEarlyDepth=constantEarlyDepth;rec.parts=keyParts;
-                    rec.batch=std::uint8_t(listBatch);rec.batchCount=0;rec.pending=true;rec.rigidProjected=rigid.projectedTexture||rigid.multiProjected;
-                    rec.origin=rigid.origin;rec.skinEntries=rigid.skinEntries;
-                    if(rigid.skinEntries)++skinDrawState.recorded;
-                    rec.standIn=simplified[unsigned(DrawVisualFallback::tevMaterial)]?standIn:RecordedStandIn{};
-                    if(anyFallback)++nativeFallbackStored;
-                    if(rec.rigidProjected&&count){
-                        bool finite=true;
-                        for(unsigned i=0;i<count;++i){
-                            gx::CompactRigidVertex v;std::memcpy(&v,rigid.staticVertices+i*sizeof(v),sizeof(v));
-                            for(unsigned c=0;c<3;++c){
-                                finite&=std::isfinite(v.position[c]);
-                                if(!i||v.position[c]<rec.boxLow[c])rec.boxLow[c]=v.position[c];
-                                if(!i||v.position[c]>rec.boxHigh[c])rec.boxHigh[c]=v.position[c];
-                            }
-                        }
-                        rec.boxValid=finite;
-                    }
-                    rec.valid=true;nativeContext=&context;++nativeRecords;recorded=true;
+                    fillRecord(rec,key,keyParts,first,{rigid.staticVertices,indices,unsigned(batch.indices.size()),placedMatrices(rigid),
+                        rigid.matrixOffsets,rigid.normalOffsets,rigid.compactPalette,rigid.decodedNormalScale,rigid.decodedTex0Scale,
+                        rigid.decodedTex1Scale,rigid.origin},listBatch,*cache);
+                    recorded=true;
                     if(nativePendingList!=gx::staticGeometryHint.list){nativePendingList=gx::staticGeometryHint.list;nativePendingCount=0;}
                     ++nativePendingCount;
                 }
             }
             ++nativeRecordOutcome[recorded?0:11];
+            if(missDetails)noteMissOutcome(recorded?0:11,count,rigid.compactPalette,recorded?&draw.registers:nullptr);
         }
         if(preparedArmed&&rigid.compact&&!carrier&&!exactI4Pending&&!anyFallback&&!indirect.enabled&&!originalMaterial.indirectCount&&
            !signedQDiagnostic&&!cameraCpuClip&&!cameraAlignedProved&&!depthlessOrthoNormalized&&!positiveQDepthFallback&&
@@ -3700,7 +4068,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         }
     }
     else{
-        if(gx::staticGeometryHint.generation&&gx::staticGeometryHint.list)++nativeRecordOutcome[12];
+        if(gx::staticGeometryHint.generation&&gx::staticGeometryHint.list){++nativeRecordOutcome[12];if(missDetails)noteMissOutcome(12,count,false);}
         if(!submitGxCommandGeometry(raster,material,batch))return cancel(gxPicaFailure(),DrawFailureKind::submission);
     }
     if(positiveQDepthFallback){++context.positiveQDepthFallbackDraws;context.positiveQDepthFallbackVertices+=batch.vertices.size();}
@@ -4058,6 +4426,20 @@ void finishBlockCapture(const NativeShapeRecord& rec,const gx::CommandRegisters&
     }
 #endif
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/replay-census.txt","rb")){std::fclose(file);replayCensusAlways=true;}
+    if(auto* file=std::fopen("sdmc:/3ds/DuskLight/link-miss-detail.txt","rb")){
+        if(std::fscanf(file,"%u",&linkMissDetail)!=1)linkMissDetail=48;
+        std::fclose(file);
+    }
+    if(auto* file=std::fopen("sdmc:/3ds/DuskLight/key-miss-detail.txt","rb")){
+        if(std::fscanf(file,"%u",&keyMissDetail)!=1)keyMissDetail=48;
+        std::fclose(file);
+        // An aggregate: zeroed storage is a valid table (missDetailTake fills an entry for its list).
+        if(!missDetails)missDetails=static_cast<MissDetail*>(std::calloc(missDetailSlots,sizeof(MissDetail)));
+        if(!missDetails)keyMissDetail=0;
+#if defined(__3DS__)
+        OSReport("Native key miss detail: %s, %u lines (SD file key-miss-detail.txt)\n",missDetails?"on":"no memory",keyMissDetail);
+#endif
+    }
     readIndirectCpuMode();
     // Verify mode of the retained shapes (RetainedVerify): its storage first.
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/retained-verify.txt","rb")){
@@ -4236,6 +4618,7 @@ struct RetainedBase {
 std::array<std::optional<RetainedBase>,128> retainedBases;
 using retainedDraw::baseHits;
 using retainedDraw::baseBuilds;
+
 unsigned baseOptions(){
     return unsigned(gx::multiTextureWidePalette)|(unsigned(gx::multiTextureNormalTexgen)<<1)|
         (unsigned(features::on(features::Id::litAlpha))<<2)|(unsigned(gx::rigidConstantFogRamp)<<3);
@@ -4351,7 +4734,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     // A PICA block replays the state words it was captured with in later
     // pictures. Keep level selection, fixed spring thinning and fades on the normal draw path.
     const unsigned fade=gxDrawFade();
-    const bool blocks=!levels&&fade==255&&!probe&&constantsOkay&&
+    const bool blocks=!levels&&fade==255&&!probe&&constantsOkay&&!rec.splitRuns&&
         !springFoliageCandidate(rec.raster,rec.vertices,rec.indexCount);
     if(blocks&&nativeBlockReplay(rec,r,context,caster))return true;
     auto& chain=nativeChain;
@@ -4379,6 +4762,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         if(okay&&rec.compactPalette)gx::restartCompactPalette(rigid);
         for(unsigned n=0;okay&&n<rec.matrixCount;++n)okay=gx::addRigidMatrix(r,rec.matrixOrder[n]*3u,rigid);
         if(okay&&rec.skinEntries)okay=gx::placeReusedSkinPalette(r,rec.generation,rigid,skinHeader)&&rigid.skinEntries==rec.skinEntries;
+        if(okay&&rec.splitRuns)okay=splitRunHolds(rec,r,rigid);
         if(okay&&rigid.matrixOffsets==rec.matrixOffsets&&rigid.normalOffsets==rec.normalOffsets){
             rigid.decodedNormalScale=rec.normalScale;rigid.decodedTex0Scale=rec.tex0Scale;rigid.decodedTex1Scale=rec.tex1Scale;
             rigid.origin=rec.origin;
@@ -4392,7 +4776,8 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
                 static const auto chainSubmit=registerGxNamedProfile("native.chained.submit");GxNamedProfileScope chainSubmitScope(chainSubmit);
                 const bool byBlock=blocks&&submitBlockRows(rec,r,chain.scales,rigid,caster);
                 if(!byBlock){
-                    if(!submitNativeRigid(rec.raster,rec.material,rigid,rec.vertices,rec.indices,rec.indexCount,caster,!chain.afterBlock,levels)){
+                    if(!submitNativeRigid(rec.raster,rec.material,rigid,rec.vertices,rec.indices,rec.indexCount,caster,!chain.afterBlock,levels,
+                                          retainedVerify.on)){
                         rec.valid=false;chain.valid=false;return false;
                     }
                     if(blocks)finishBlockCapture(rec,r,context,chain.scales,rigid);
@@ -4415,7 +4800,15 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     const bool lean=nativeLeanReplay&&rec.multiTexture;
     static const auto planIndex=registerGxNamedProfile("native.plans");GxNamedProfileSpan planSpan(planIndex);
     gx::RasterColorPlan colorPlan;
-    if(!gx::planRasterColor(r,rec.colorMaterial,colorPlan,nullptr))return false;
+    const bool keepColorReadMask=features::on(features::Id::replayLighting);
+    if(keepColorReadMask&&rec.replayColorRequired!=0xff){
+        // The combiner structure is fixed for this record, including when
+        // refreshNativeConstants replaces only its animated constants.
+        if(!gx::planRasterColorChannel(r,0,rec.replayColorRequired,colorPlan,nullptr,false))return false;
+    }else{
+        if(!gx::planRasterColor(r,rec.colorMaterial,colorPlan,nullptr))return false;
+        if(keepColorReadMask)rec.replayColorRequired=colorPlan.required;
+    }
     std::uint8_t coordinates=0;
     for(unsigned unit=0;unit<rec.colorMaterial.textureCount;++unit)coordinates|=1u<<rec.colorMaterial.textures[unit].coordinate;
     // planVertexTransform succeeds when both its projection part (cached)
@@ -4510,6 +4903,8 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     if(placed&&rec.skinEntries&&!(gx::placeReusedSkinPalette(r,rec.generation,rigid,skinHeader)&&rigid.skinEntries==rec.skinEntries)){
         ++skinDrawState.replayRefusals;return false;
     }
+    // recstore: a split run, while the live split is the recorded one.
+    if(placed&&rec.splitRuns&&!splitRunHolds(rec,r,rigid))return false;
     if(!placed||rigid.matrixOffsets!=rec.matrixOffsets||rigid.normalOffsets!=rec.normalOffsets){
         if(rec.compactPalette)if(auto* sc=gx::staticCompactCache())++sc->paletteRefusals;
         return false;
@@ -4532,7 +4927,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     static const auto submitIndex=registerGxNamedProfile("native.submit");GxNamedProfileScope submitScope(submitIndex);
     const bool byBlock=blocks&&submitBlockRows(rec,r,scales,rigid,caster);
     if(!byBlock){
-        if(!submitNativeRigid(rec.raster,rec.material,rigid,rec.vertices,rec.indices,rec.indexCount,caster,false,levels)){
+        if(!submitNativeRigid(rec.raster,rec.material,rigid,rec.vertices,rec.indices,rec.indexCount,caster,false,levels,retainedVerify.on)){
             rec.valid=false;return false;
         }
         if(blocks)finishBlockCapture(rec,r,context,scales,rigid);
@@ -4664,12 +5059,12 @@ int translateResidentMiss(const gx::CommandDraw& draw,CommandDrawContext& contex
     const auto& r=draw.registers;
     const unsigned home=nativeHome(hint.list,1);
     NativeShapeRecord* source=nullptr;
-    for(unsigned i=0;i<nativeShapeProbe;++i){
+    for(unsigned i=0,end=nativeShapeProbe();i<end;++i){
         auto& rec=nativeShapes[(home+i)%nativeShapeCapacity];
         if(!rec.valid||rec.pending||rec.list!=hint.list||rec.batch!=1||rec.batchCount!=1||
            rec.generation!=hint.generation||rec.cacheEpoch!=cache->epoch||rec.indexEpoch!=residentIndexEpoch()||
            rec.vertexCount!=draw.vertexCount||!rec.proof||rec.standIn.kind||rec.raster.alphaRelaxed||rec.raster.alphaUnion||
-           rec.skinEntries||rec.rigidProjected||rec.constantEarlyDepth||!rec.multiTexture||
+           rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.constantEarlyDepth||!rec.multiTexture||
            rec.matrixIndex!=r.matrixIndex||rec.selectorValid!=r.matrixIndexValid||
            std::memcmp(&rec.extent,&gx::currentTargetExtent,sizeof(rec.extent))||
            !std::equal(rec.vertexColors.begin(),rec.vertexColors.end(),r.xf.begin()+0x100a)||
@@ -4698,7 +5093,7 @@ int translateResidentMiss(const gx::CommandDraw& draw,CommandDrawContext& contex
     std::copy_n(rec.indices,rec.indexCount,batch.indices.begin());
     if(!submitGxRigidGeometry(plan->raster,plan->material,batch,plan->plan)){cancelGxGeometry(batch);return -1;}
     std::array<std::uint32_t,6> parts;
-    const auto key=nativeStateKey(r,hint.generation,hint.list,&parts);
+    const auto key=nativeStateKey(r,hint.generation,hint.list,&parts,true);
     auto& stored=nativeClaim(hint.list,key,1);
     if(&stored!=&rec)stored=rec;
     stored.keyA=key.a;stored.keyB=key.b;stored.parts=parts;stored.keptBase=false;
@@ -4711,6 +5106,53 @@ int translateResidentMiss(const gx::CommandDraw& draw,CommandDrawContext& contex
 // Run each batch once under the registers reached by its original list.
 // The slow draw is also the reference for a verification sample. Keeping
 // this hook out of nested draws allows the original fallback to recurse.
+// recstore: the other runs of split run 0 `rec` (splitRunRecords), under
+// the same key and record inputs; false when one is missing or the switch,
+// the split or a scene level (drawPaletteSplit splits that one's own
+// topology) rules the records out.
+[[gnu::noinline,DUSK_SIZE_FIRST]] bool gatherSplitRuns(NativeShapeRecord& rec,PreparedKey key,unsigned lodLevels){
+    auto* cache=gx::staticCompactCache();
+    if(!features::on(features::More::recordStore)||!paletteSplitEnabled||(lodLevels&15)||!cache||rec.splitRun||rec.splitRuns>splitRecordRuns)return false;
+    splitRunRecords[0]=&rec;
+    for(unsigned k=1;k<rec.splitRuns;++k){
+        auto* run=nativeFind(rec.list,key,rec.batch+16*k);
+        if(!run||run->splitRun!=k||run->splitRuns!=rec.splitRuns||!sameRecordInputs(*run,rec.parts,rec.generation,*cache))return false;
+        splitRunRecords[k]=run;
+    }
+    return true;
+}
+// A split batch's runs in order. Run 0 checks every run before it is
+// drawn (splitRunHolds): false means nothing was drawn. A later run that
+// fails after run 0 (a submission) leaves the rest undrawn for this picture,
+// as drawPaletteSplit does, and retires the records.
+[[gnu::noinline,DUSK_SIZE_FIRST]] bool replaySplit(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDrawContext& context,unsigned caster,PreparedKey key,unsigned lodLevels){
+    if(!gatherSplitRuns(rec,key,lodLevels)||!nativeReplay(rec,r,context,caster,nullptr,nullptr)){++recStore.splitRefused;return false;}
+    for(unsigned k=1;k<rec.splitRuns;++k)if(!nativeReplay(*splitRunRecords[k],r,context,caster,nullptr,nullptr)){
+        for(unsigned m=0;m<rec.splitRuns;++m)splitRunRecords[m]->valid=false;
+        ++recStore.splitLost;return true;
+    }
+    ++recStore.splitReplayed;return true;
+}
+// retained-verify.txt, a sampled split hit: when its runs hold, the list
+// draws the split again and the recording compares it with them
+// (compareSplitRecords) instead of storing it.
+[[gnu::cold,gnu::noinline]] void armSplitVerify(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDrawContext& context,unsigned caster,
+                                                PreparedKey key,unsigned lodLevels){
+    auto& v=retainedVerify;
+    if(gatherSplitRuns(rec,key,lodLevels)&&nativeReplay(rec,r,context,caster,nullptr,v.kept)&&v.kept->drawn)splitVerify={rec.list,rec.batch,key};
+    else ++v.refused;
+}
+[[gnu::cold,gnu::noinline,DUSK_SIZE_FIRST]] void splitVerifyLost(){
+    verifyDifference("palette split reference took another draw path");splitVerify.list=nullptr;
+}
+inline void splitVerifyMissed(){if(splitVerify.list)[[unlikely]]splitVerifyLost();}
+// drawQueuedBatch's verify sample of a split batch: armed, drawn by the list.
+[[gnu::cold,gnu::noinline,DUSK_SIZE_FIRST]] bool verifySplitBatch(const gx::CommandDraw& draw,CommandDrawContext& context,NativeShapeRecord& rec,
+                                                                     const gxworker::QueuedShape& shape,PreparedKey key){
+    armSplitVerify(rec,draw.registers,context,shape.casterSlot,key,shape.lodLevels);nativeChain.valid=false;
+    const bool drawn=drawGxCommand(draw,&context);
+    splitVerifyMissed();return drawn;
+}
 bool drawQueuedBatch(const gx::CommandDraw& draw,CommandDrawContext& context,QueuedBatchList& list){
     struct Restore {QueuedBatchList& list;~Restore(){queuedBatchList=&list;}} restore{list};
     queuedBatchList=nullptr;
@@ -4720,12 +5162,14 @@ bool drawQueuedBatch(const gx::CommandDraw& draw,CommandDrawContext& context,Que
     if(!cache||gx::staticGeometryHint.list!=shape.list||!batch||batch>list.count)return drawGxCommand(draw,&context);
     const auto& r=draw.registers;
     std::array<std::uint32_t,6> parts;
-    const auto key=nativeStateKey(r,shape.generation,shape.list,&parts);
+    const auto key=nativeStateKey(r,shape.generation,shape.list,&parts,true);
     auto* rec=nativeFind(shape.list,key,batch);
-    if(!rec||rec->batchCount!=list.count||!sameRecordInputs(*rec,parts,shape.generation,*cache))return drawGxCommand(draw,&context);
+    if(!rec||rec->batchCount!=list.count||(rec->partial&&!features::on(features::More::recordStore))||
+       !sameRecordInputs(*rec,parts,shape.generation,*cache))return drawGxCommand(draw,&context);
     auto& v=retainedVerify;
     if(v.on&&++v.seen%31==1){
         ++v.forced;v.list=shape.list;v.submitted=false;v.sampleChained=false;
+        if(rec->splitRuns)return verifySplitBatch(draw,context,*rec,shape,key);
         v.pending=nativeReplay(*rec,r,context,shape.casterSlot,nullptr,v.kept);
         if(!v.pending)++v.refused;
         nativeChain.valid=false;
@@ -4733,6 +5177,7 @@ bool drawQueuedBatch(const gx::CommandDraw& draw,CommandDrawContext& context,Que
         if(v.pending&&!v.submitted)verifyDifference("reference took another draw path");
         v.pending=false;return drawn;
     }
+    if(rec->splitRuns)return replaySplit(*rec,r,context,shape.casterSlot,key,shape.lodLevels)||drawGxCommand(draw,&context);
     const auto levels=recordLevels(shape.lodGroup,shape.lodLevels,shape.casterSlot,*rec,list.lod);
     if(nativeReplay(*rec,r,context,shape.casterSlot,levels.scene||levels.caster||levels.foliage?&levels:nullptr,nullptr))return true;
     return drawGxCommand(draw,&context);
@@ -4757,6 +5202,12 @@ bool pureBatches(const NativeShapeRecord& first,const gxworker::QueuedShape& sha
     }
     return vat!=8;
 }
+// recstore: the batch count a partly kept list stored in any batch record
+// for this state (batch 1 may be the one that was never recorded).
+[[gnu::noinline,DUSK_SIZE_FIRST]] unsigned partialBatches(const void* list,PreparedKey key){
+    for(unsigned b=2;b<=nativeMaxBatches;++b)if(const auto* rec=nativeFind(list,key,b);rec&&rec->partial)return rec->batchCount;
+    return 0;
+}
 // `consumer`: called for a queued shape, whose display list this thread
 // runs itself when the answer is false (the verify mode of the retained
 // shapes checks only there).
@@ -4766,19 +5217,27 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
     if(!nativeContext||!cache){++nativeMisses;return false;}
     static const auto keyIndex=registerGxNamedProfile("native.key");GxNamedProfileSpan keySpan(keyIndex);
     std::array<std::uint32_t,6> keyParts;
-    const auto key=nativeStateKey(r,generation,list,&keyParts);
+    const auto key=nativeStateKey(r,generation,list,&keyParts,true);
     keySpan.stop();
     // Every batch of the list must be recorded for this state before anything
     // is submitted: a list is replayed completely or not at all.
     std::array<NativeShapeRecord*,nativeMaxBatches> records{};
     auto* found=nativeFind(list,key,1);
+    // recstore: a list kept partly (NativeShapeRecord::partial) is replayed
+    // batch by batch, also when its first batch has no record (a later
+    // batch's record holds the count); without the switch, as before.
+    const bool store=features::on(features::More::recordStore);
+    if(found&&found->partial&&!store)found=nullptr;
     unsigned batches=found?found->batchCount:0;
+    if(!found&&store&&queued)batches=partialBatches(list,key);
     if(missing)*missing=!found;
     if(batches>nativeMaxBatches)return false;
+    if(!found&&batches){if(missing)*missing=false;*queuedBatches=batches;++recStore.partialLists;return false;}
     if(batches>1){
         if(!queued)return false;
         if(!found->pureList)found->pureList=pureBatches(*found,*queued)?1:2;
-        if(found->pureList!=1||retainedVerify.on){
+        if(found->pureList!=1||found->partial||retainedVerify.on){
+            if(found->partial)++recStore.partialLists;
             *queuedBatches=batches;
             return false;
         }
@@ -4789,13 +5248,15 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
     }
     if(!batches||batches>nativeMaxBatches){
         ++nativeKeyMisses;
-        if(gxSparseVertexProfiling){
+        if(gxSparseVertexProfiling||missDetails){
             // Which component differs from the closest record of this list?
             const unsigned home=nativeHome(list,1);int best=-1;unsigned bestEqual=0;
-            for(unsigned n=0;n<nativeShapeProbe;++n){const auto& other=nativeShapes[(home+n)%nativeShapeCapacity];
+            for(unsigned n=0,end=nativeShapeProbe();n<end;++n){const auto& other=nativeShapes[(home+n)%nativeShapeCapacity];
                 if(!other.valid||other.list!=list||other.batch!=1)continue;
                 unsigned equal=0;for(unsigned c=0;c<6;++c)equal+=other.parts[c]==keyParts[c];
                 if(best<0||equal>bestEqual){best=int((home+n)%nativeShapeCapacity);bestEqual=equal;}}
+            if(missDetails)reportKeyMiss(list,generation,r,keyParts,best<0?nullptr:&nativeShapes[best],found!=nullptr);
+            if(!gxSparseVertexProfiling)return false;
             const bool link=gxReplaying&&gxReplayOwner==linkShapeOwner;
             const auto countMiss=[&](unsigned c){
                 ++nativeMissParts[c];
@@ -4804,6 +5265,35 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
             if(best<0)countMiss(6);
             else for(unsigned c=0;c<keyParts.size();++c)
                 if(nativeShapes[best].parts[c]!=keyParts[c])countMiss(c);
+            // link-miss-detail.txt (diagnostic): the key of a missed shape of
+            // Link beside the closest record of its list, component by
+            // component (bp, texture, cp, xf, matrix index, target).
+            if(link&&linkMissDetail){
+                --linkMissDetail;
+                const auto* o=best<0?nullptr:&nativeShapes[best];
+                OSReport("Native Link miss detail: list=%p generation=%lu caster=%u key %08lx %08lx %08lx %08lx %08lx %08lx closest %08lx %08lx %08lx %08lx %08lx %08lx equal=%u\n",
+                    list,static_cast<unsigned long>(generation),caster,
+                    static_cast<unsigned long>(keyParts[0]),static_cast<unsigned long>(keyParts[1]),static_cast<unsigned long>(keyParts[2]),
+                    static_cast<unsigned long>(keyParts[3]),static_cast<unsigned long>(keyParts[4]),static_cast<unsigned long>(keyParts[5]),
+                    static_cast<unsigned long>(o?o->parts[0]:0),static_cast<unsigned long>(o?o->parts[1]:0),static_cast<unsigned long>(o?o->parts[2]:0),
+                    static_cast<unsigned long>(o?o->parts[3]:0),static_cast<unsigned long>(o?o->parts[4]:0),static_cast<unsigned long>(o?o->parts[5]:0),bestEqual);
+                // The bank words the differing components hash, for the next step.
+                if(o&&o->parts[3]!=keyParts[3]){
+                    OSReport("Native Link miss xf: 1008=%08lx 1009=%08lx 100e=%08lx 100f=%08lx 1010=%08lx 1011=%08lx 1012=%08lx 1013=%08lx 103f=%08lx 1040=%08lx 1041=%08lx 1042=%08lx 1050=%08lx 1051=%08lx 1052=%08lx\n",
+                        static_cast<unsigned long>(r.xf[0x1008]),static_cast<unsigned long>(r.xf[0x1009]),static_cast<unsigned long>(r.xf[0x100e]),static_cast<unsigned long>(r.xf[0x100f]),
+                        static_cast<unsigned long>(r.xf[0x1010]),static_cast<unsigned long>(r.xf[0x1011]),static_cast<unsigned long>(r.xf[0x1012]),static_cast<unsigned long>(r.xf[0x1013]),
+                        static_cast<unsigned long>(r.xf[0x103f]),static_cast<unsigned long>(r.xf[0x1040]),static_cast<unsigned long>(r.xf[0x1041]),static_cast<unsigned long>(r.xf[0x1042]),
+                        static_cast<unsigned long>(r.xf[0x1050]),static_cast<unsigned long>(r.xf[0x1051]),static_cast<unsigned long>(r.xf[0x1052]));
+                }
+                if(o&&o->parts[1]!=keyParts[1]){
+                    OSReport("Native Link miss texture: 80=%06lx 84=%06lx 88=%06lx 8c=%06lx 90=%06lx 94=%06lx 98=%06lx 81=%06lx 85=%06lx 89=%06lx 8d=%06lx 91=%06lx 95=%06lx tlut0=%08lx tlut1=%08lx overflow=%lu\n",
+                        static_cast<unsigned long>(r.bp[0x80]),static_cast<unsigned long>(r.bp[0x84]),static_cast<unsigned long>(r.bp[0x88]),static_cast<unsigned long>(r.bp[0x8c]),
+                        static_cast<unsigned long>(r.bp[0x90]),static_cast<unsigned long>(r.bp[0x94]),static_cast<unsigned long>(r.bp[0x98]),
+                        static_cast<unsigned long>(r.bp[0x81]),static_cast<unsigned long>(r.bp[0x85]),static_cast<unsigned long>(r.bp[0x89]),static_cast<unsigned long>(r.bp[0x8d]),
+                        static_cast<unsigned long>(r.bp[0x91]),static_cast<unsigned long>(r.bp[0x95]),
+                        static_cast<unsigned long>(r.tluts[0].token),static_cast<unsigned long>(r.tluts[1].token),static_cast<unsigned long>(r.tlutOverflow));
+                }
+            }
         }
         return false;
     }
@@ -4819,6 +5309,7 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
     if(auto& v=retainedVerify;v.on&&batches==1&&queuedBatches&&features::on(features::Id::retainedShapes)&&++v.seen%31==1){
         ++v.forced;
         v.list=list;
+        if(found->splitRuns){armSplitVerify(*found,r,context,caster,key,lodLevels);nativeChain.valid=false;return false;}
         // On a refusal production executes this same list. On a successful
         // plan compare exactly what it would send with the reference submit.
         v.submitted=false;v.sampleChained=false;v.pending=nativeReplay(*found,r,context,caster,nullptr,v.kept);
@@ -4828,8 +5319,11 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
     }
     model_lod::DrawCounters counted;
     for(unsigned n=0;n<batches;++n){
-        const auto levels=recordLevels(lodGroup,lodLevels,caster,*records[n],counted);
-        if(nativeReplay(*records[n],r,context,caster,levels.scene||levels.caster||levels.foliage?&levels:nullptr,nullptr))continue;
+        if(records[n]->splitRuns){if(replaySplit(*records[n],r,context,caster,key,lodLevels))continue;}
+        else{
+            const auto levels=recordLevels(lodGroup,lodLevels,caster,*records[n],counted);
+            if(nativeReplay(*records[n],r,context,caster,levels.scene||levels.caster||levels.foliage?&levels:nullptr,nullptr))continue;
+        }
         // Retire a partially reusable list. The original cursor then draws
         // precisely the remaining batches under their live registers.
         for(unsigned m=0;m<batches;++m)records[m]->valid=false;
@@ -4922,10 +5416,20 @@ void reportReplayCensus(){
             count/n,double(all)/ticksPerMicrosecond/1000/n,line);
     }
     OSReport("Native replay census jobs: %.1f, %.2f ms a picture\n",c.jobs/n,double(c.jobTicks)/ticksPerMicrosecond/1000/n);
-    if(c.sections&&c.shapes[censusLink][censusKeyMiss]){
+    if((c.sections||replayCensusAlways)&&c.shapes[censusLink][censusKeyMiss]){
         const auto& m=linkShapeMissParts;
         OSReport("Native Link shape misses: bp=%u texture=%u cp=%u xf=%u matrix=%u target=%u unrecorded=%u replaced same=%u other=%u\n",
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],linkShapeReplacements[0],linkShapeReplacements[1]);
+    }
+    if(missDetails){
+        const auto& k=missDetailKinds;
+        OSReport("Native key misses (key-miss-detail.txt, %u pictures): unrecorded=%u batch=%u key=%u trimmed-key-would-hit=%u keytrim=%d\n",
+            c.pictures,k[0],k[1],k[2],k[3],int(features::on(features::More::keyTrim)));
+    }
+    if(features::on(features::More::recordStore)){
+        const auto& s=recStore;
+        OSReport("Native recstore: split recorded=%llu replayed=%llu refused=%llu lost=%llu partial kept=%llu lists=%llu\n",
+                 s.splitRecorded,s.splitReplayed,s.splitRefused,s.splitLost,s.partialKept,s.partialLists);
     }
     if(c.indirectShapes[0]||c.indirectShapes[1]){
         OSReport("Native indirect census to=%lu pictures=%u rigid=%u/%llu cpu=%u/%llu\n",
@@ -4938,11 +5442,13 @@ void reportReplayCensus(){
     c={};
     linkShapeReplacements={};
     linkShapeMissParts={};
+    missDetailKinds={};
 }
 void forgetQueuedScratchBank(const gx::CommandRegisters* scratch) {
     if (nativeChain.bank == scratch) nativeChain.valid = false;
     if (translationIdCache.bank == scratch) translationIdCache.valid = false;
     if (nativeKeyCache.bank == scratch) nativeKeyCache.valid = false;
+    if (nativeTrimCache.bank == scratch) nativeTrimCache.valid = false;
     // The exact word comparisons remain available after adoption.
     if (nativeProjectionCache.bank == scratch) nativeProjectionCache.bank = nullptr;
     if (nativeFogCache.bank == scratch) nativeFogCache.bank = nullptr;
@@ -5078,6 +5584,13 @@ void drawQueuedShape(const gxworker::QueuedShape& shape,const gx::CommandRegiste
     if(gxSparseVertexProfiling){reportNativeReplay();reportDrawGaps(true);}
     reportPicaBlocks();reportRetainedVerify();
     static const auto index=registerGxNamedProfile("native.replay");GxNamedProfileScope profile(index);
+#if defined(__3DS__)
+    std::optional<GxNamedProfileScope> core2;
+    if(gxSparseVertexProfiling&&gxWorkerDrawThread()){
+        static const auto core2Index=registerGxNamedProfile("native.replay.core2");
+        core2.emplace(core2Index);
+    }
+#endif
     // Each thread has its own current target, static geometry hint and
     // shadow caster (gx_target_extent.hpp, gx_compact_cache.hpp, gx_pica.cpp).
     const auto savedExtent=gx::currentTargetExtent;gx::currentTargetExtent=extent;
@@ -5130,6 +5643,7 @@ void drawQueuedShape(const gxworker::QueuedShape& shape,const gx::CommandRegiste
             if(!retainedVerify.submitted)verifyDifference("reference took another draw path");
             retainedVerify.pending=false;retainedVerify.recordReference=false;
         }
+        splitVerifyMissed();
         gx::staticGeometryHint=savedHint;setGxShadowCasterSlot(savedCaster);
         if(!drawn){
             ++nativeQueuedListFailures;

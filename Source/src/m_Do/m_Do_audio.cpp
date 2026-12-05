@@ -12,6 +12,9 @@
 #include "d/d_debug_viewer.h"
 #include "m_Do/m_Do_Reset.h"
 #include "m_Do/m_Do_dvd_thread.h"
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#endif
 
 #if TARGET_PC
 #if !defined(DUSK_TARGET_3DS)
@@ -179,7 +182,36 @@ static void mDoAud_Create() {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+extern thread_local bool duskAudioLockTimed;
+extern unsigned long long duskAudioLockWaitTicks;
+extern unsigned duskAudioLockWaits;
+static void mDoAud_ExecuteOriginal();
+// The game side of the sound, timed on the timed pictures (d_native_logic.h
+// secAudio), with the time it waited for the audio lock (secAudioLock).
 void mDoAud_Execute() {
+    if (!dNativeLogic::g_timing) {
+        mDoAud_ExecuteOriginal();
+        return;
+    }
+    const unsigned long long waitBefore = duskAudioLockWaitTicks;
+    const unsigned waitsBefore = duskAudioLockWaits;
+    {
+        dNativeLogic::SectionScope section(dNativeLogic::secAudio);
+        duskAudioLockTimed = true;
+        mDoAud_ExecuteOriginal();
+        duskAudioLockTimed = false;
+    }
+    dNativeLogic::sections.ticks[dNativeLogic::g_tickDraws][dNativeLogic::secAudioLock] +=
+        duskAudioLockWaitTicks - waitBefore;
+    dNativeLogic::sections.calls[dNativeLogic::g_tickDraws][dNativeLogic::secAudioLock] +=
+        duskAudioLockWaits - waitsBefore;
+}
+
+static void mDoAud_ExecuteOriginal() {
+#else
+void mDoAud_Execute() {
+#endif
     DUSK_AUDIO_SKIP()
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;

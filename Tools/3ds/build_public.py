@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,6 +45,12 @@ def main():
     subprocess.run(command, cwd=ROOT, check=True)
     if not args.configure_only:
         subprocess.run(['cmake', '--build', str(build), '--parallel', str(args.jobs)], cwd=ROOT, check=True)
+        # A build whose application region does not fit dies at boot with an empty log on the console
+        # (docs/INVARIANTS.md): refuse it here, as the forge.test packager does.
+        elf = build / 'dusklight-native.elf'
+        if elf.is_file():
+            subprocess.run([sys.executable, '-I', str(ROOT / 'Tools/3ds/memory_budget.py'), str(elf),
+                            '--rsf', str(source / 'dusklight-startup.rsf')], cwd=ROOT, check=True)
     print('Local output: ' + str(build), flush=True)
     return 0
 

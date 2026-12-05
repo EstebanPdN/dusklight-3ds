@@ -1,6 +1,7 @@
 #include "disc.hpp"
 #include "tour_load_cost.hpp"
 #if defined(__3DS__)
+#include "freeze_guard.hpp"
 #include <3ds.h>
 #include <cstdio>
 extern "C" void OSReport(const char*,...);
@@ -147,6 +148,10 @@ extern "C" Result __wrap_FSFILE_Read(Handle handle,u32* bytesRead,u64 offset,voi
     counter.ticks.fetch_add(ticks,std::memory_order_relaxed);
     auto& longest=dusk::native::sdLongest;
     for(auto seen=longest.load(std::memory_order_relaxed);ticks>seen&&!longest.compare_exchange_weak(seen,ticks););
+    if(dusk::native::harnessCountersOn){
+        auto& harness=dusk::native::harnessCounters;
+        harness.sdReads.fetch_add(1,std::memory_order_relaxed);harness.sdReadTicks.fetch_add(ticks,std::memory_order_relaxed);
+    }
     return result;
 }
 namespace dusk::native {
@@ -175,6 +180,7 @@ bool Disc::readPhysical(std::uint64_t offset, void* output, std::size_t size) {
     }
 #endif
 #if defined(__3DS__)
+    freezeGuardStallPoint(FreezeStallSite::loader); // stall-test.txt (P65); off: one compare
     const u64 readStart=svcGetSystemTick();
     struct ReadTimer{u64 start;std::size_t bytes;~ReadTimer(){noteDiscRead(svcGetSystemTick()-start,bytes);}} readTimer{readStart,size};
 #endif

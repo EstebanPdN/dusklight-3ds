@@ -124,14 +124,74 @@
 //              the draw method makes, and the eyePos estimate (its error in
 //              units). crowd=0|1 leave the rule to features.txt.
 //
+//   jointmask  (2026-12-03, package logic) a model animated by a morph
+//              (mDoExt_McaMorfSO) on a logic tick whose picture is not drawn
+//              makes only the joints the game reads before the model's next
+//              calc, and their parents. What is read is learned per model data
+//              and calling profile: the first 8 eligible calcs are whole calcs
+//              whose reads (J3DModel::getAnmMtx/setAnmMtx) are recorded; the
+//              next 8 and then 1 in 16 are verify calcs (the partial calc,
+//              then the whole calc that stays, compared bit for bit on the
+//              joints made; a later read of a joint left out counts as a
+//              mismatch); a mismatch bans the slot for the run. A served
+//              partial calc keeps its inputs (animation, frame, base matrix
+//              and scale): a read of a joint it left out, a draw of the model
+//              (entry, viewCalc) or a blend start first makes the whole calc of
+//              that tick from them, and the joints it made keep whatever the
+//              game wrote to them. Only models without joint callbacks, morph
+//              callbacks, CPU-written arrays or a calc callback, outside a
+//              blend and an event (m_Do_ext.cpp). 2 = verify every eligible
+//              calc. On by default (verify: 0 mismatches in 13 rooms).
+//   restdeco   tier (a) of the far-logic rule, decorative parts (2026-12-03,
+//              package logic): the mane of a shadow beast (E_S1, 22 strands
+//              of 16 points, read only by its draw method) does not move on a
+//              tick after a picture the beast was not drawn in; the random
+//              generator and calc_mtx are left as the whole update leaves
+//              them, so the game state is the same. The draw method moves a
+//              rested mane with its root and starts it from rest. What a
+//              player could see: the strands' swing in the first pictures after
+//              the beast comes into view again. Off by default. 2 = verify:
+//              the whole update runs and must leave the beast's bytes outside
+//              the mane, both random generators and calc_mtx as the rest
+//              would leave them.
+//   tobylist   (2026-12-03, package logic) the leaf tiles of the Forest Temple
+//              (OBJ_TOBY, d_a_obj_toby.cpp) search every process two or three
+//              times per tile and tick (an E_HZ waiting under the tile, a
+//              charged boomerang or a flying E_MK_BO, an exploding bomb). The
+//              judges only read state that nothing changes while the tiles
+//              run, and they can only answer for those four names: one walk
+//              per execute keeps those actors in the walk's order, and each
+//              search asks the judge of the list (the same first answer).
+//              2 = verify: each search also walks as the original, which
+//              answers.
+//   searchlist (measurement 2026-12-03) the census prints the process and actor
+//              judge searches with their callers, nodes walked and time.
+//   nodrawtick (P63, off by default) the actors' "not drawn" condition on a
+//              logic tick that enters no draw lists: after the logic-only
+//              pass's camera matrices, the draw tags are walked as in
+//              dScnPly_Draw and every actor gets fopAc_Draw's test without its
+//              draw method (fopAc_LogicOnlyNotDrawn, f_op_actor.cpp), so each
+//              tick's logic reads the condition of the tick before, as on the
+//              GameCube, not of the previous picture. 2 = count only: the test
+//              is made and its differences from the condition the logic reads
+//              are counted ("Native logic nodrawtick"), nothing is written.
+//              Not exact against today's 3DS by design: it changes the game
+//              state toward the GameCube's (Tools/3ds/test_not_drawn_ticks.py).
+//   pcensus    measurement only (default 0): the per-profile census (execute
+//              and joint calc time of every process profile, drawn and undrawn
+//              ticks apart) and the section timers (particles, collider and
+//              background moves, judge searches, audio) time every picture;
+//              with 0 they time the profiled pictures only (one in 30 and the
+//              test's profile phase).
+//
 // sdmc:/3ds/DuskLight/logic.txt, read once at the first use: words separated
 // by spaces or lines. "none" turns every rule off (Alpha 14), "verify" turns
 // every rule on in verify mode; then "key=value" for one rule:
 // procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip crrall gdwrite drawcalc anmcache
-// anmheap calcwait rdjoints, each =0|1|2
+// anmheap calcwait rdjoints jointmask restdeco tobylist nodrawtick, each =0|1|2
 // (0 off: the original code path; 1 on; 2 verify). Every rule's state
 // before logic.txt is read (boot, first actors) is off., census=0|1 (one
-// log line every 300 drawn pictures, "Native logic ...").
+// log line every 300 drawn pictures, "Native logic ..."), pcensus=0|1.
 
 #include <cstring>
 
@@ -161,6 +221,18 @@ struct Config {
     unsigned char crowdVerify = Off;
     bool census = true;
     bool split = false;
+    bool tlsCache = false;
+    // Package logic (2026-12-03). jointmask On: verify tours of 13 rooms with
+    // enemies and NPCs (Forest Temple, Hyrule Field room 5), 0 mismatches;
+    // restdeco Off: it changes the picture (see its line above).
+    unsigned char jointMask = On;
+    unsigned char restDeco = Off;
+    bool profileCensus = false;
+    // On: exact by construction; verify tour of the 13 Forest Temple rooms,
+    // 7 with OBJ_TOBY: 574,946 searches compared, 0 mismatches.
+    unsigned char tobyList = On;
+    // P63: off until the console's same-run A/B (ab=logic:nodrawtick).
+    unsigned char noDrawTick = Off;
 };
 
 inline int parseConfig(const char* text, Config& c) {
@@ -186,11 +258,16 @@ inline int parseConfig(const char* text, Config& c) {
         if (!std::strcmp(word, "none") || !std::strcmp(word, "off")) {
             c.procIndex = c.actorIndex = c.envelope = c.frsqrte = c.fmaf = c.rnd = c.kytag12 = c.ccPre =
                 c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Off;
+            c.tlsCache = false;
+            c.jointMask = c.restDeco = c.tobyList = Off;
+            c.noDrawTick = Off;
             continue;
         }
         if (!std::strcmp(word, "verify")) {
             c.procIndex = c.actorIndex = c.envelope = c.frsqrte = c.fmaf = c.rnd = c.kytag12 = c.ccPre =
                 c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Verify;
+            c.jointMask = c.tobyList = c.restDeco = Verify;
+            c.noDrawTick = Verify;
             continue;
         }
         const char* eq = std::strchr(word, '=');
@@ -240,6 +317,18 @@ inline int parseConfig(const char* text, Config& c) {
             c.census = value != 0;
         } else if (keyLength == 5 && !std::memcmp(word, "split", 5) && value <= 1) {
             c.split = value != 0;
+        } else if (keyLength == 8 && !std::memcmp(word, "tlscache", 8) && value <= 1) {
+            c.tlsCache = value != 0;
+        } else if (keyLength == 9 && !std::memcmp(word, "jointmask", 9)) {
+            c.jointMask = value;
+        } else if (keyLength == 8 && !std::memcmp(word, "restdeco", 8)) {
+            c.restDeco = value;
+        } else if (keyLength == 7 && !std::memcmp(word, "pcensus", 7) && value <= 1) {
+            c.profileCensus = value != 0;
+        } else if (keyLength == 8 && !std::memcmp(word, "tobylist", 8)) {
+            c.tobyList = value;
+        } else if (keyLength == 10 && !std::memcmp(word, "nodrawtick", 10)) {
+            c.noDrawTick = value;
         } else {
             refused++;
         }
@@ -296,11 +385,38 @@ struct Census {
     // blend start, whole calcs owed to a draw, and the verify checks.
     unsigned rdPartial, rdWhole, rdPoseKept, rdCatchUp;
     unsigned rdChecks, rdMismatches, rdPoseChecks, rdPoseMismatches, rdCatchChecks, rdCatchMismatches;
+    // jointmask: morph calcs on undrawn ticks asked, refused by reason
+    // (rule off, blend or no animation, callbacks or CPU arrays, joints over 64
+    // or no slot, event, banned or no gain), learning calcs, partial calcs
+    // served, verify calcs, joints made and left out by the partial calcs,
+    // whole calcs owed (read of a joint left out, draw, blend start), records
+    // lost, and the verify counts.
+    unsigned jmAsked, jmOff, jmBlend, jmShape, jmSize, jmEvent, jmBanned, jmLearn, jmServed, jmVerify;
+    unsigned jmJointsMade, jmJointsLeft, jmLateRead, jmCatchDraw, jmPoseKept, jmLost;
+    unsigned jmChecks, jmMismatches, jmReadMismatches, jmCatchChecks, jmCatchMismatches;
+    // restdeco: mane updates of shadow beasts not drawn, and rested; verify
+    // checks and mismatches (restdeco=2).
+    unsigned decoCandidates, decoRested, decoChecks, decoMismatches;
+    // Timed pictures (pcensus or profiled) in this census window.
+    unsigned timedPictures;
+    // tobylist: lists made, searches served from them (and walked as the
+    // original because the list was full), verify checks and mismatches.
+    unsigned tobyLists, tobyServed, tobyFull, tobyChecks, tobyMismatches;
+    // nodrawtick (P63): passes on undrawn ticks, actors tested, the condition
+    // set or cleared by the test (in mode 2: that would be), one-tick
+    // statuses cleared.
+    unsigned noDrawPasses, noDrawActors, noDrawSet, noDrawCleared, noDrawStatus;
 };
 extern Census census;
 
-// Actor-list walks by any other judge, by judge function (census line).
-void countOtherJudge(void* judge, unsigned nodes);
+// Actor-list walks by any other judge, by judge function (census line); the
+// time is 0 on pictures that are not timed.
+void countOtherJudge(void* judge, unsigned nodes, unsigned long long ticks = 0);
+
+// A census line of any length: OSReport keeps 255 bytes of a line
+// (platforms/3ds/runtime/bootstrap.cpp), so a long line goes out in pieces cut
+// at spaces, the later ones headed "Native logic (cont.):".
+void reportLine(const char* text);
 
 // Measurement aid (census=1): logic time of a tagged piece of code by (tag,
 // id), summed over the census window; the largest print with the census
@@ -312,6 +428,61 @@ void noteHot(const char* tag, int id, unsigned long long ticks);
 // Called once per drawn picture from the process manager; prints the census
 // every 300 drawn pictures when census=1.
 void endPicture();
+
+// Package logic (2026-12-03): timing of the logic by section and by process
+// profile, on the timed pictures (pcensus=1: every picture; else the profiled
+// ones). Game thread only.
+enum Section {
+    secParticle3D,  // dPa_control_c::calc3D in the play scene's draw logic
+    secParticle2D,  // dPa_control_c::calc2D
+    secBgMove,      // dBgS::Move (moving backgrounds)
+    secCcMove,      // dCcS::Move (the collider pass)
+    secAudio,       // mDoAud_Execute (the game side of the sound)
+    secAudioLock,   // time the game thread waited for the audio lock in it
+    secProcSearch,  // fpcEx_Search (every process, by a judge function)
+    secActorSearch, // fopAcIt_Judge by a judge other than id and name
+    secCalc,        // J3DModel::calc and partial calcs
+    secCount
+};
+extern bool g_timing;     // this picture is timed
+extern bool g_tickDraws;  // the logic tick running enters the draw lists
+// The process whose execute runs (fpcEx_Execute; NULL outside).
+extern void* g_execProcess;
+struct SectionTimes {
+    unsigned long long ticks[2][secCount];
+    unsigned calls[2][secCount];
+    unsigned timedTicks[2];
+};
+extern SectionTimes sections;
+unsigned long long hotClock();
+struct SectionScope {
+    int section;
+    unsigned long long start;
+    explicit SectionScope(int s) : section(g_timing ? s : -1), start(0) {
+        if (section >= 0) start = hotClock();
+    }
+    ~SectionScope() {
+        if (section >= 0) {
+            sections.ticks[g_tickDraws][section] += hotClock() - start;
+            sections.calls[g_tickDraws][section]++;
+        }
+    }
+};
+// Start of a logic tick's execute phase (f_pc_manager.cpp).
+void beginTick(bool draws, bool profiled);
+// A timed process execute (fpcEx_Execute) and a timed joint calc.
+int timedExecute(void* process);
+void noteCalc(unsigned long long ticks);
+// An actor executed while it was not drawn (culled), by profile.
+void noteCulledExecute(int prof, unsigned long long ticks);
+// Judge searches by judge function: calls, nodes walked, time (timed only).
+void countProcessJudge(void* judge, void* caller, unsigned nodes, unsigned long long ticks);
+// The automatic test's in-run A/B (dev_console.cpp ab=logic:NAME): the rule
+// NAME of logic.txt (a key of parseConfig; math names three) set to its
+// value at the session's start (flipped false) or the opposite (true: on or
+// verify becomes off, off becomes on). Game thread, between two pictures.
+// False for a name that is no rule.
+bool switchRule(const char* name, bool flipped);
 
 }  // namespace dNativeLogic
 

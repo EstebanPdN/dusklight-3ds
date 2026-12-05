@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Export contiguous situations from one DuskLight forge.test receipt to the tests-new3ds CSV."""
+"""Export contiguous situations from one DuskLight forge.test receipt to the tests-new3ds CSV.
+
+Columns are read by name (docs/INVARIANTS.md I-TEST-14). A column the export cannot do without
+stops it with ``MissingColumn`` (a ValueError naming the file and the column; the command prints it
+and exits 2, as for the other ValueErrors: a file not in the receipt, a wrong checksum, a gap):
+play-frames.csv frame, submit_tick, stage, room, scenario and, without map-play.csv, phase;
+summary.csv zone; map-play.csv frame, stage, room. Every other column is optional: a missing one
+gives '?' in the situation text (scene_flags, frames.csv flags, the summary's stage, room, point,
+form and status, map-play's location, visit, point and action; with --player-states proc and item)
+or an empty cell (heading_degrees from yaw, CPU_ms, GPU_ms, draws).
+"""
 import argparse
 import csv
 import hashlib
@@ -19,14 +29,36 @@ FIELDS = ('series', 'build', 'room', 'phase', 'configuration', 'heading_degrees'
           'cia_sha256', 'cia_before_manifest_sha256')
 DIAGNOSTIC_PHASES = {'profile', 'onecore', 'plain', 'RAM+VRAM dump'}
 APPROACH_PHASES = {'requesting', 'settling', 'loading'}
+REQUIRED = {'play-frames.csv': ('frame', 'submit_tick', 'stage', 'room', 'scenario'),
+            'summary.csv': ('zone',), 'map-play.csv': ('frame', 'stage', 'room')}
+
+
+class MissingColumn(ValueError):
+    """A CSV file of the run lacks a column the export cannot do without."""
 
 
 def checked_csv(folder, receipt, name):
     path = folder / name
+    if name not in receipt.get('files', {}):
+        raise ValueError(f'{name} is not in the receipt of {folder}')
     if hashlib.sha256(path.read_bytes()).hexdigest() != receipt['files'][name]['sha256']:
         raise ValueError(f'Wrong checksum in {path}')
     with path.open(newline='') as source:
         return list(csv.DictReader(source))
+
+
+def need(rows, name, columns, why='the export'):
+    """MissingColumn unless the rows of file `name` carry every column (rows without any are not checked)."""
+    missing = [column for column in columns if rows and column not in rows[0]]
+    if missing:
+        raise MissingColumn(f"{name} has no {', '.join(repr(c) for c in missing)} column "
+                            f"({why} needs it; columns are read by name)")
+
+
+def value(row, column, default='?'):
+    """An optional column's cell, `default` when the file has no such column."""
+    found = row.get(column)
+    return default if found is None else found
 
 
 def windows(intervals):
@@ -53,14 +85,22 @@ def windows(intervals):
 def situations(folder, receipt):
     read = lambda name: checked_csv(folder, receipt, name)
     pictures = read('play-frames.csv')
-    diagnostics = {int(r['frame']): r['flags'] for r in read('frames.csv')}
+    need(pictures, 'play-frames.csv', REQUIRED['play-frames.csv'])
+    flagged = read('frames.csv') if 'frames.csv' in receipt['files'] else []
+    diagnostics = ({int(r['frame']): r['flags'] for r in flagged}
+                   if flagged and 'frame' in flagged[0] and 'flags' in flagged[0] else {})
     if 'map-play.csv' in receipt['files']:
-        route = {int(r['frame']): r for r in read('map-play.csv')}
+        legs = read('map-play.csv')
+        need(legs, 'map-play.csv', REQUIRED['map-play.csv'])
+        route = {int(r['frame']): r for r in legs}
         summaries = {}
     else:
+        need(pictures, 'play-frames.csv', ('phase',), 'the export without map-play.csv')
         route = {}
         summaries = defaultdict(list)
-        for result in read('summary.csv'):
+        results = read('summary.csv')
+        need(results, 'summary.csv', REQUIRED['summary.csv'])
+        for result in results:
             summaries[result['zone']].append(result)
     visits = {}
     last_case = pictures[0]['scenario'] if pictures else None
@@ -80,8 +120,8 @@ def situations(folder, receipt):
                 continue
             if (row['stage'], row['room']) != (leg['stage'], leg['room']):
                 raise ValueError(f'Different room in map-play, frame {number}')
-            entry = f"{leg['location']}, visit {leg['visit']}, point {leg['point']}"
-            phase = leg['action']
+            entry = f"{value(leg, 'location')}, visit {value(leg, 'visit')}, point {value(leg, 'point')}"
+            phase = value(leg, 'action')
         else:
             phase = row['phase']
             results = summaries.get(case)
@@ -99,11 +139,11 @@ def situations(folder, receipt):
             if not phase or phase in APPROACH_PHASES or phase in DIAGNOSTIC_PHASES:
                 yield None, row, ticks
                 continue
-            entry = (f"case {case}, entry {summary['stage']}/{summary['room']} "
-                     f"point {summary['point']}, {summary['form']}, result {summary['status']}")
+            entry = (f"case {case}, entry {value(summary, 'stage')}/{value(summary, 'room')} "
+                     f"point {value(summary, 'point')}, {value(summary, 'form')}, result {value(summary, 'status')}")
             if len(results) > 1:
                 entry += f", visit {visit + 1}"
-        yield (room, entry, phase, row['scene_flags'], diagnostics.get(number, '?')), row, ticks
+        yield (room, entry, phase, value(row, 'scene_flags'), diagnostics.get(number, '?')), row, ticks
 
 
 def identifiers(header, pattern):
@@ -125,9 +165,10 @@ def report(folder, label, player_states=False):
         rows = list(group)
         yield from measurements(receipt, label, key, rows)
         if player_states:
-            for (proc, item), action_rows in groupby(rows, key=lambda sample: (sample[1]['proc'], sample[1]['item'])):
-                action = actions.get(int(proc), proc)
-                equipment = items.get(int(item), item)
+            for (proc, item), action_rows in groupby(rows, key=lambda sample: (value(sample[1], 'proc'),
+                                                                               value(sample[1], 'item'))):
+                action = actions.get(int(proc), proc) if proc != '?' else proc
+                equipment = items.get(int(item), item) if item != '?' else item
                 state = room, entry, f'{phase} / {action} / {equipment}', scene, flags
                 yield from measurements(receipt, label, state, list(action_rows))
 
@@ -147,19 +188,31 @@ def measurements(receipt, label, key, rows):
         count = len(sample)
         config = (f"{entry}, state {scene}, diagnostic flags {flags}, "
                   f"frames {sample[0]['frame']}-{sample[-1]['frame']}")
+        yaw = value(sample[0], 'yaw', None)
         yield ['protocol v1', label, room, f'{phase} {name}', config,
-               round(int(sample[0]['yaw']) * 360 / 65536, 2), count, round(seconds, 6),
+               '' if yaw is None else round(int(yaw) * 360 / 65536, 2), count, round(seconds, 6),
                round(count / seconds, 3), round(1000 * seconds / count, 3),
-               *(round(mean(float(row[k]) for row in sample), 3)
+               *('' if k not in sample[0] else round(mean(float(row[k]) for row in sample), 3)
                  for k in ('exec_ms', 'gpu_ms', 'draws')),
                receipt['run'], receipt['cia_sha256'], receipt['source_sha256']]
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('receipt_folder', type=Path)
     parser.add_argument('label', help='Build or intervention name for the measurement CSV')
     parser.add_argument('--player-states', action='store_true', help='Also split each action by Link procedure and equipped item')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        rows = list(report(args.receipt_folder, args.label, args.player_states))
+    except ValueError as error:  # MissingColumn, a file not in the receipt, a wrong checksum, a gap in the pictures
+        print(f'report_forge_situations: {error}', file=sys.stderr)
+        return 2
     writer = csv.writer(sys.stdout)
     writer.writerow(FIELDS)
-    writer.writerows(report(args.receipt_folder, args.label, args.player_states))
+    writer.writerows(rows)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

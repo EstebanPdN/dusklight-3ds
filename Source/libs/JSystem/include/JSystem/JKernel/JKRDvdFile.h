@@ -61,6 +61,16 @@ public:
 
     static JSUList<JKRDvdFile>& getDvdList() { return sDvdList; }
 
+#if defined(DUSK_TARGET_3DS)
+    // Native New 3DS (I-THR-23): files are opened and closed by the game
+    // thread, JASTaskThread (archive mounts) and the DVD thread on core 2 at
+    // the same time; an unguarded append or remove broke sDvdList (console
+    // data abort in JSUPtrList::remove, Faron Woods, 2026-12-04). A leaf
+    // lock: nothing else is taken while it is held.
+    static void lockDvdList();
+    static void unlockDvdList();
+#endif
+
 private:
     static DUSK_GAME_DATA JSUList<JKRDvdFile> sDvdList;
 };

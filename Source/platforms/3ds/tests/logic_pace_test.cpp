@@ -7,6 +7,7 @@
 #include <cstdio>
 
 using dusk::native::LogicPace;
+using dusk::native::PicturePace;
 
 namespace {
 
@@ -85,12 +86,78 @@ void testCapDebt() {
     assert(h[2] == 2 && h[3] == 2 && h[4] == 2 && once.dropped == 0);
 }
 
+void testPresentationPattern() {
+    for (auto rate : {"30", "20", "15"}) {
+        PicturePace pace;
+        assert(dusk::native::parsePicturePace(rate, pace));
+        const unsigned interval = 60 / unsigned(std::atoi(rate));
+        std::uint32_t refresh = UINT32_MAX - 5; // Real VBlank counter wraps.
+        std::uint64_t tick = 0;
+        for (unsigned n = 0; n < 600 / interval; ++n) {
+            const auto expected = interval == 2 ? 1 : interval == 4 ? 2 : 1 + n % 2;
+            assert(pace.begin(refresh, tick) == expected);
+            assert(pace.target(refresh + 1) == refresh + interval);
+            pace.presented(refresh + interval, tick + 500 * interval, tick + 250, 500);
+            refresh += interval;
+            tick += 500 * interval;
+        }
+        assert(pace.elapsedRefreshes == 600 && pace.accountedTicks == 300 && pace.missedSlots == 0);
+    }
+    PicturePace invalid;
+    assert(!dusk::native::parsePicturePace("20 extra", invalid) && !invalid.enabled());
+    std::puts("presentation lock: 30=1, 20=1/2, 15=2 and 300 ticks in 600 refreshes at every rate");
+}
+
+void testPresentationHitches() {
+    PicturePace pace;
+    assert(dusk::native::parsePicturePace("20", pace));
+    assert(pace.begin(100, 1000) == 1);
+    assert(pace.target(104) == 106);
+    pace.presented(106, 4000, 3000, 500);
+    assert(pace.begin(106, 4000) == 3); // 2 normal ticks and the missed slot's 1 tick.
+    pace.presented(109, 5500, 5200, 500);
+    assert(pace.begin(109, 5500) == 2);
+    assert(pace.target(400) == 400);
+    pace.presented(400, 151000, 151000, 500);
+    assert(pace.begin(400, 151000) == 1);
+    pace.reset();
+    assert(pace.begin(900, 200000) == 1 && pace.target(900) == 903);
+}
+
+void testAutomaticPresentationRate() {
+    PicturePace pace;
+    assert(dusk::native::parsePicturePace("auto", pace));
+    std::uint32_t refresh = 0;
+    std::uint64_t tick = 0;
+    const auto picture = [&](unsigned work) {
+        (void)pace.begin(refresh, tick);
+        const auto target = pace.target(refresh + work / 500);
+        const auto now = tick + (target - refresh) * 500;
+        pace.presented(target, now, tick + work, 500);
+        refresh = target;
+        tick = now;
+    };
+    for (unsigned n = 0; n < 3; ++n) picture(1550);
+    assert(pace.refreshes == 3);
+    picture(1550);
+    assert(pace.refreshes == 4);
+    for (unsigned n = 0; n < 89; ++n) picture(1150);
+    assert(pace.refreshes == 4);
+    picture(1150);
+    assert(pace.refreshes == 3);
+    for (unsigned n = 0; n < 90; ++n) picture(650);
+    assert(pace.refreshes == 2);
+}
+
 }  // namespace
 
 int main() {
     testDefault();
     testFixed();
     testCapDebt();
+    testPresentationPattern();
+    testPresentationHitches();
+    testAutomaticPresentationRate();
     std::printf("logic pace tests passed\n");
     return 0;
 }

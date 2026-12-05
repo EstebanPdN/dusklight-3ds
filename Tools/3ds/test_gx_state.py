@@ -55,7 +55,7 @@ def main():
                  '-I' + str(ROOT / 'Source/extern/aurora/include')]
     for relative in ['runtime/gx_state.cpp', 'gx_api.cpp']:
         source = native / relative
-        commands.append(['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++', *arm_flags, '-c', str(source),
+        commands.append([(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++', *arm_flags, '-c', str(source),
                          '-o', str(BUILD / (source.stem + '-arm.o'))])
     (OUT / 'commands.json').write_text(json.dumps(commands, indent=2) + '\n')
     try:

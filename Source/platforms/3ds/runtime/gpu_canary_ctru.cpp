@@ -4,6 +4,7 @@
 #include "gx_profile.hpp"
 #include "bootstrap.hpp"
 #include "durable_file.hpp"
+#include "session_record.hpp"
 #include "../gx_geometry_pica.hpp"
 #include "release.hpp"
 #include <3ds.h>
@@ -209,21 +210,23 @@ std::array<u32,4096> scratch;
 DurableSlot journalSlot{},sessionSlot{};
 bool journalRunning{};
 void journalWrite(const char* text){++guard.journalWrites;durableSlotWrite(journalSlot,text);}
-// Set once the session record is final (a GPU hang, a fatal error or an
-// exception): nothing may overwrite it before the process ends.
-std::atomic<bool> sessionFinal{};
 // The "running" record waiting for the SD writer thread; sessionLock orders
-// it with the final records (a final record is never overwritten).
+// it with the final records (a GPU hang, a fatal error or an exception, the
+// clean end). The protocol is runtime/session_record.hpp (I-THR-20): the
+// first final record claims the session and is the last record to land
+// (a running write that outlasts the final record's bounded wait is followed
+// by the final record again); a later final record is dropped.
 LightLock sessionLock=1;char sessionPending[200]{};
-// Final records: wait (bounded) for a session write in flight on the writer
-// thread, so "running" cannot land after them. Never blocks for long: the
-// writer may be the faulting thread.
-void finalSessionWrite(const char* record){
-    bool locked=false;
-    for(unsigned n=0;n<300&&!(locked=LightLock_TryLock(&sessionLock)==0);++n)svcSleepThread(1000000);
-    durableSlotWrite(sessionSlot,record);
-    if(locked)LightLock_Unlock(&sessionLock);
-}
+struct SessionIo{
+    bool tryLock()const{return LightLock_TryLock(&sessionLock)==0;}
+    void lock()const{LightLock_Lock(&sessionLock);}
+    void unlock()const{LightLock_Unlock(&sessionLock);}
+    void sleepMs()const{svcSleepThread(1000000);}
+    void write(const char* text)const{durableSlotWrite(sessionSlot,text);}
+};
+dusk::native::session_record::Records<SessionIo> sessionRecords;
+// False when another final record claimed the session first (nothing written).
+bool finalSessionWrite(const char* record){return sessionRecords.finish(record);}
 // gpuCanaryTraceNextPicture: armed until the frame ends, then on for one picture.
 bool traceArmed{},tracing{};unsigned traceIndex{};
 // The previous start's session record and what it means; this start's word.
@@ -1163,8 +1166,8 @@ bool gpuCanaryPreviousStartStoppedGpu(){
             if(stride&&vertexBytes<=1024*1024)if(const auto* vertexData=physicalToVirtual(base+shadow[0x203],vertexBytes))chunk("VERT",vertexData,vertexBytes);
         }
     }
-    // Final: an exception after this point must not relabel the hang as a fatal.
-    sessionFinal.store(true,std::memory_order_release);
+    // Final: an exception after this point must not relabel the hang as a
+    // fatal (a fatal error before it keeps its own record: the first wins).
     {char record[64];std::snprintf(record,sizeof(record),"ended (GPU hang recorded)%s\n",sessionWord);finalSessionWrite(record);}
     // 4. RAM against the CPU's view of the context list and of what its draws
     // read (MEMV; the list as RAM holds it, CMDR). Last, with the session
@@ -1256,7 +1259,7 @@ void gpuCanaryFrameEnd(unsigned long long frame,const char* stage){
     }
     if(tracing){tracing=false;OSReport("Native GPU trace: end, %u draws\n",traceIndex);}
     if(traceArmed){traceArmed=false;tracing=true;traceIndex=0;OSReport("Native GPU trace: the picture after frame %llu\n",frame);}
-    if(frame%60||sessionFinal.load(std::memory_order_acquire))return;
+    if(frame%60||sessionRecords.isFinal())return;
     // Written by the SD writer thread: an SD write with flush on the game
     // thread every 60 pictures was a periodic stall.
     LightLock_Lock(&sessionLock);
@@ -1268,17 +1271,14 @@ void gpuCanaryFrameEnd(unsigned long long frame,const char* stage){
 }
 void gpuCanaryWriteSessionRecord(){
     if(!enabled)return;
-    LightLock_Lock(&sessionLock);
-    if(sessionPending[0]&&!sessionFinal.load(std::memory_order_acquire))durableSlotWrite(sessionSlot,sessionPending);
-    sessionPending[0]=0;
-    LightLock_Unlock(&sessionLock);
+    sessionRecords.writeRunning(sessionPending);
 }
 void gpuCanaryShadowState(const std::uint32_t*& registers,std::size_t& registerWords,const std::uint32_t*& uniformRows,std::size_t& uniformWords){
     registers=shadow.data();registerWords=shadow.size();
     uniformRows=uniforms[0].data();uniformWords=uniforms.size()*4;
 }
 void gpuCanaryTraceNextPicture(){traceArmed=true;}
-void gpuCanarySessionEnd(){if(enabled){flushVerified(verifiedFlushFrame);sessionFinal.store(true,std::memory_order_release);finalSessionWrite("ended\n");}}
+void gpuCanarySessionEnd(){if(enabled){flushVerified(verifiedFlushFrame);finalSessionWrite("ended\n");}}
 GpuPreviousEnd gpuCanaryPreviousEnd(){return previousEnd;}
 void gpuCanarySessionWord(const char* word){std::snprintf(sessionWord,sizeof(sessionWord)," %.15s",word?word:"");if(!sessionWord[1])sessionWord[0]=0;}
 bool gpuCanaryPreviousSessionWord(const char* word){
@@ -1293,13 +1293,13 @@ bool gpuCanaryPreviousSessionWord(const char* word){
     return false;
 }
 void gpuCanarySessionFatal(const char* text){
-    if(!enabled||!sessionSlot.open||sessionFinal.exchange(true,std::memory_order_acq_rel))return;
+    if(!enabled||!sessionSlot.open||sessionRecords.isFinal())return;
     char record[256];
     // The word first: the reason is cut to what the record holds.
     std::snprintf(record,sizeof(record),"ended fatal%s: %.180s%s\n",sessionWord,text?text:"",
         platformGpuFailurePending()?" [GPU work unresolved]":"");
     for(char* at=record+13;*at;++at)if(*at=='\n'&&at[1])*at=' ';
-    finalSessionWrite(record);
+    if(!finalSessionWrite(record))return;
     // A draw that ran alone this frame and completed is not to blame: without
     // this the next start would learn it as a hang. A draw still in flight,
     // or a failed GPU queue, keeps the journal as evidence.

@@ -38,6 +38,13 @@
 #define strcpy SafeStringCopy
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+// A save is the bytes of dSv_save_c (card_to_memory). The 3DS builds before
+// Alpha 2 used short enums: saves stay valid only while the size (and, by
+// Tools/3ds/check_save_layout.py, every field) is the same (I-LOAD-8).
+static_assert(sizeof(dSv_save_c) == 0x958, "dSv_save_c must stay 0x958 bytes: saves of earlier builds");
+#endif
+
 static u8 dSv_item_rename(u8 i_itemNo) {
     switch (i_itemNo) {
     case dItemNo_OIL_BOTTLE_2_e:

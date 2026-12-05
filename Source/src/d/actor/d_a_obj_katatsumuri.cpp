@@ -607,10 +607,6 @@ int daObjKAT_c::Execute() {
 }
 
 void daObjKAT_c::Z_BufferChk() {
-    if (!needsParticleDepth(field_0x808)) {
-        return;
-    }
-
     cXyz projected;
     cXyz curWithOff;
     curWithOff = current.pos;
@@ -634,7 +630,11 @@ void daObjKAT_c::Z_BufferChk() {
     if (projected.x > 0.0f && projected.x < KAT_Z_BUFFERCHK_MAX_X && projected.y > unkFloat1 &&
         projected.y < KAT_Z_BUFFERCHK_MAX_Y - unkFloat1)
     {
-        dComIfGd_peekZ(projected.x,projected.y, &field_0x804);
+        dComIfGd_peekZ(projected.x,projected.y, particleDepthDst(field_0x808, &field_0x804));
+    }
+    // I-LOGIC-19: the skipped peek above kept its queue slot (d_insect.h particleDepthDst).
+    if (!needsParticleDepth(field_0x808)) {
+        return;
     }
 
     f32 near_ = dComIfGd_getView()->near_;

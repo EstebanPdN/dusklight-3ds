@@ -22,6 +22,8 @@
 
 extern "C" void OSReport(const char*,...);
 namespace dusk::native {
+// game_startup.cpp: a forge.test run applies no learned strike (the run measures the build as built).
+bool forgeTestRun();
 // gx_worker_ctru.cpp: the thread that is the game side of the queue and the
 // GPU (the game thread, or the front thread during a run), the game
 // thread's record, and the session word of the GPU guard's record.
@@ -57,10 +59,12 @@ bool takeButton(){buttonPressed=true;return true;}
 // worker draws whatever it is given): the same-frame comparison of pictures
 // and record hashes from one save state for one improvement (Build/alpha26
 // ab.sh's method). Without the second painter as with it.
-unsigned abMask{};bool abPressed{};
+features::Mask abMask{};bool abPressed{};
+// The same for an improvement of features::More (its own mask).
+unsigned abMoreMask{};
 bool takeAbButton(){abPressed=true;return true;}
 void startImprovementAb(){
-    char name[32]{};
+    char name[features::textBytes]{};
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/paint-ab.txt","rb")){
         (void)std::fread(name,1,sizeof(name)-1,file);std::fclose(file);
     }else return;
@@ -70,13 +74,14 @@ void startImprovementAb(){
     for(char* at=name;*at;){
         char* end=std::strchr(at,'+');
         if(end)*end=0;
-        const unsigned mask=features::maskOf(at);
-        if(!mask){abMask=0;break;}
-        abMask|=mask;
+        const auto mask=features::maskOf(at);
+        const unsigned more=features::moreMaskOf(at);
+        if(!mask&&!more){abMask=0;abMoreMask=0;break;}
+        abMask|=mask;abMoreMask|=more;
         if(!end)break;
         at=end+1;
     }
-    if(!abMask){OSReport("Native improvement A/B: no improvement named '%s' (paint-ab.txt)\n",name);return;}
+    if(!abMask&&!abMoreMask){OSReport("Native improvement A/B: no improvement named '%s' (paint-ab.txt)\n",name);return;}
     features::manualReferenceTaker=&takeAbButton;
     wantGxWorker(true,true);
     gxworker::queue().hashRecords(true);
@@ -244,7 +249,7 @@ Choice choose(){
     if(text[0]=='0'){choice.mode=FrontMode::off;choice.why="gx-front.txt 0";return choice;}
     if(forced)chosen=true;
     else if(!chosen){choice.mode=FrontMode::off;choice.why="not chosen (perf_features.hpp, features.txt paint2)";return choice;}
-    if(strikes>=strikesOff&&!forced){choice.mode=FrontMode::off;choice.why="learned (gx-front-learned.txt)";return choice;}
+    if(strikes>=strikesOff&&!forced&&!forgeTestRun()){choice.mode=FrontMode::off;choice.why="learned (gx-front-learned.txt)";return choice;}
     if(text[0]=='d'){choice.mode=FrontMode::deferred;choice.why="gx-front.txt d";}
     else if(text[0]=='2'){choice.core=2;choice.why="gx-front.txt 2";}
     else if(forced)choice.why="gx-front.txt w";
@@ -360,7 +365,17 @@ void stopGxFront(){
 bool gxFrontRunning(){return mode!=FrontMode::off;}
 const char* gxFrontMode(){return mode==FrontMode::thread?(core==3?"w3":"w2"):mode==FrontMode::deferred?"d":"off";}
 void gxFrontPictureEnd(){
-    if(abMask){
+    if(abMask||abMoreMask){
+        // Names of features::More are printed by hand: maskText knows the 32.
+        const auto abText=[]{
+            static char line[96];
+            std::size_t at=0;line[0]=0;
+            if(abMask)at+=std::size_t(std::snprintf(line,sizeof(line),"%s",features::maskText(abMask)));
+            for(unsigned n=0;n<unsigned(features::More::count)&&at<sizeof(line)-1;++n)if(abMoreMask>>n&1u)
+                at+=std::size_t(std::snprintf(line+at,sizeof(line)-at,"%s%s",at?"+":"",features::moreNames[n]));
+            return line;
+        };
+        const auto abOff=[]{return abMask?(features::without&abMask)!=0:(features::moreWithout&abMoreMask)!=0;};
         if(!verify){
             // The picture just made, under the state it was made with;
             // counted in game memory: a save state's pictures carry the same
@@ -368,13 +383,12 @@ void gxFrontPictureEnd(){
             static unsigned abPictures;
             const auto taken=gxworker::queue().takePictureHash();
             OSReport("Native improvement A/B: picture %u hash %08lx records %lu (%s %s)\n",++abPictures,static_cast<unsigned long>(taken.hash),
-                static_cast<unsigned long>(taken.records),features::maskText(abMask),features::without&abMask?"off":"on");
+                static_cast<unsigned long>(taken.records),abText(),abOff()?"off":"on");
         }
         if(abPressed){
             // Between two pictures, game thread, as the improvements switch.
-            abPressed=false;features::setWithout(features::without^abMask);
-            OSReport("Native improvement A/B: %s %s from the next picture (STATS button, paint-ab.txt)\n",features::maskText(abMask),
-                features::without&abMask?"off":"on");
+            abPressed=false;features::setWithout(features::without^abMask);features::setMoreWithout(features::moreWithout^abMoreMask);
+            OSReport("Native improvement A/B: %s %s from the next picture (STATS button, paint-ab.txt)\n",abText(),abOff()?"off":"on");
         }
     }
     if(!verify)return;

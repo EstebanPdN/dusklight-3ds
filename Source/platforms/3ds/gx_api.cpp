@@ -3,6 +3,7 @@
 #include "runtime/gx_stream.hpp"
 #include "runtime/gx_profile.hpp"
 #include "runtime/perf_features.hpp"
+#include "runtime/hud_tape.hpp"
 #include <bit>
 #include <dolphin/os.h>
 #include "runtime/gx_lighting_commands.hpp"
@@ -128,6 +129,7 @@ void GXSetArray(GXAttr attribute,const void* data,u32 size,u8 stride,bool little
     bridge::unsupportedOperation("GXSetArray");
 }
 void GXBegin(GXPrimitive primitive,GXVtxFmt format,u16 count) {
+    dusk::native::hudchange::noteGxDraw();
     if(auto* stream=bridge::commandStream()){
         const unsigned kind=static_cast<unsigned>(primitive),vat=static_cast<unsigned>(format);
         // Merge scope: this primitive continues the one held by the stream
@@ -144,6 +146,7 @@ void GXBegin(GXPrimitive primitive,GXVtxFmt format,u16 count) {
     bridge::begin(primitive,format,count);
 }
 void GXBeginIndexed(GXVtxFmt format,u16 count,const u16* indices,u32 indexCount) {
+    dusk::native::hudchange::noteGxDraw();
     auto* stream=bridge::commandStream();
     if(!stream||unsigned(format)>7||!count||!indices||!indexCount||indexCount%3||!stream->finish())
         streamFailure("GXBeginIndexed/parameters or mode");

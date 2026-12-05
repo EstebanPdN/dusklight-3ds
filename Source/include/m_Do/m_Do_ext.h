@@ -465,6 +465,9 @@ public:
     // joints of `mask` (those a partial calc did not make).
     void nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned long long mask);
     f32 nativeFrame() { return mFrameCtrl.getFrame(); }
+    // logic.txt jointmask (m_Do_ext.cpp): true when the rule made this tick's
+    // calc (learned, verified or partial); false: the original modelCalc.
+    bool nativeJointRule();
 #endif
 
 private:

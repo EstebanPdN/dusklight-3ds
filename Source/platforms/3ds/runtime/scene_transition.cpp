@@ -14,9 +14,7 @@ enum class State { idle, loading, warming };
 State state = State::idle;
 bool enabled = true;
 // loading
-std::uint64_t loadStart{}, lastProgress{};
-unsigned minCreates{};
-int lastDvd{};
+dusk::native::CurtainLoadHold hold{SYSCLOCK_ARM11};
 // warming
 dusk::native::CurtainWarmup warmup;
 bool paintedWorld{};
@@ -76,29 +74,18 @@ extern "C" bool duskNativeTransitionMayOpen() {
     const std::uint64_t t = now();
     if (state != State::loading) {
         state = State::loading;
-        loadStart = lastProgress = t;
-        minCreates = ~0u;
-        lastDvd = -1;
+        hold.begin(t);
         ++transitions;
     }
     const unsigned creates = pendingCreates();
     const int dvd = pendingDvd();
-    // Progress: fewer creates pending than ever in this hold, or the DVD
-    // queue moved (spawners that keep re-creating do not count as progress).
-    if (creates < minCreates || dvd != lastDvd) {
-        if (creates < minCreates) minCreates = creates;
-        lastDvd = dvd;
-        lastProgress = t;
-    }
     const bool player = dComIfGp_getPlayer(0) != nullptr && dComIfGp_roomControl_getStayNo() >= 0;
-    const bool ready = creates == 0 && dvd == 0 && player;
-    // A create can wait for something only a running scene provides: no
-    // progress for a second (and no load in flight) lets the scene start.
-    const bool stalled = dvd == 0 && ms(t - lastProgress) >= 1000.0f;
-    const bool timeout = ms(t - loadStart) >= 10000.0f;
-    if (!(ready || stalled || timeout)) return false;
-    loadMs = ms(t - loadStart);
-    loadReason = ready ? "ready" : timeout ? "timeout" : "stalled";
+    // Progress, ready, stalled and timeout: CurtainLoadHold (scene_transition.hpp).
+    const auto release = hold.observe(t, creates, dvd, player);
+    if (release == CurtainLoadHold::Release::hold) return false;
+    const bool ready = release == CurtainLoadHold::Release::ready;
+    loadMs = ms(t - hold.start);
+    loadReason = ready ? "ready" : release == CurtainLoadHold::Release::timeout ? "timeout" : "stalled";
     if (!ready) {
         OSReport("Native transition %u: released while %u creates and %d DVD commands were pending (%s)\n", transitions,
                  creates, dvd, loadReason);

@@ -19,6 +19,12 @@ bool endGxGeometryFrame();
 // CPU reservations are excluded until commit; successful flushes alone advance
 // the watermark. No draw reads the arena before this publication boundary.
 bool flushGxGeometry();
+// For a list Citro3D submits by itself (GX_ProcessCommandList wrap): the list
+// is always sent (dropping it would leave the frame waiting for its P3D
+// interrupt), so the flush is tried twice and every list sent with geometry
+// still unflushed is counted (K-CACHE-1, tests/gx_cache_rule_property_test.cpp).
+bool flushGxGeometryForList();
+unsigned unflushedGxLists();
 bool flushPendingGxGeometry();
 // Console A/B switch: publish arena bytes with the kernel cache flush instead
 // of a GSP request (same range, no IPC round trip). Off until hardware confirms it.
@@ -32,6 +38,8 @@ bool beginGxTapeGeometry();
 bool endGxTapeGeometry();
 // Alpha 26: the HUD tape's vertex memory (null before its first recording).
 const void* gxTapeGeometryMemory(std::size_t& bytes);
+// hudchange verify (hud_tape_ctru.cpp): the bytes the last recording took.
+std::size_t gxTapeGeometryLastUsed();
 // Retained 2D screens (runtime/screen_tape.hpp). A third buffer that frame
 // begins do not reset, shared by every kept recording. A recording either
 // takes the bytes after the last one (at = gxScreenGeometryAppend) or writes

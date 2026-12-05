@@ -35,6 +35,13 @@ struct VertexDecodePlan {
         }
         return used;
     }
+    // Every attribute but the matrix indices is read through an array (the
+    // static pool's rule, decodeCompactRigidBatchMT; recstore's split records).
+    bool indexedData() const {
+        for(unsigned i=0;i<count&&i<attributes.size();++i)
+            if(attributes[i].attribute>GX_VA_TEX7MTXIDX&&attributes[i].descriptor==GX_DIRECT)return false;
+        return true;
+    }
 private:
     friend class RetainedIndirectMesh;
     friend bool planVertexDecode(const aurora::gx::dl::VtxLayout&, std::span<const GXVtxAttrFmtList>,

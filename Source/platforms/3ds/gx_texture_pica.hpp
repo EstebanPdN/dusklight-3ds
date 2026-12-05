@@ -152,6 +152,12 @@ GxTexturePinStatistics gxTexturePinStatistics();
 // game releases is freed while pinned: recordings that read it are dropped
 // before the game thread decides on their replay (screen_tape_ctru.cpp).
 inline void (*gxTexturePinnedReleaseHook)(const void* data)=nullptr;
+// P38 (runtime/hud_tape_ctru.cpp): told on the thread that draws whenever a
+// pinned storage is given up (evicted, released), with the entry's two
+// storages; and asked by the eviction choice whether a pinned storage is one
+// a queued HUD replay will read: such storage goes after every other one.
+inline void (*gxTexturePinGiveUpHook)(const void* texture,const void* spare)=nullptr;
+inline bool (*gxTexturePinHeldHook)(const void* data)=nullptr;
 // Unit 0 after bindGxTexture: PICA projection mode (per-pixel divide by the
 // third coordinate) or plain 2D. False when no texture is bound to unit 0.
 bool setGxTextureProjection(bool projective);
@@ -165,6 +171,13 @@ std::uint64_t gxTextureLinearEvictions();
 // nothing can go.
 bool releaseLeastNeededTexture(bool& fenced);
 std::size_t gxTextureIdleBytes(); // At most 256 bytes for retired, unused unit bindings.
+// Start-up, after configureGxTextureCache (P53): allocates that 256-byte
+// service image now, so that no later release, eviction or move to VRAM that
+// must repoint a texture unit can fail because the linear heap refuses it
+// (a failed release makes collect() fail, which game_startup treats as
+// fatal). Kept until destroyGxTextures. False (gxTextureFailure) when the
+// heap refuses it here.
+bool reserveGxTextureServiceImage();
 struct GxTextureHalfStatus {
     std::size_t policyEntries{}, residentImages{}, residentBytes{}, sameImagesFullBytes{};
 };

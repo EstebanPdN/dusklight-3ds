@@ -20,6 +20,12 @@ extern "C" float duskNativeDrawTicks __attribute__((weak));
 // d_s_play.cpp). The SD switch tick-logic-off.txt restores Alpha 7, where it
 // ran once per picture.
 extern "C" bool duskNativeTickLogic __attribute__((weak));
+// P60 (d_meter2_draw.cpp): the HUD's draw-time counters advance once per
+// paint. A paint counts as one tick for them (picture_frames() 1, its
+// frame-scaled rest by the picture's ticks), and every tick that skips its
+// paint steps them as that paint would have.
+void dMeter2Draw_hudPaintBegin();
+void dMeter2Draw_hudTickStep();
 // Second-core worker overlap (platforms/3ds runtime/gx_worker.hpp): the worker
 // may still draw the painter's shapes during this tick. Deleting a process
 // frees what they read, creating one builds heaps and may set up shared model
@@ -119,6 +125,9 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
 #endif
     MtxInit();
 #if defined(DUSK_TARGET_3DS)
+    // Census and section timers (d_native_logic.h): whether this tick draws
+    // and whether its picture is timed.
+    dNativeLogic::beginTick(nativeTickDraws(), dusk::native::gxSparseVertexProfiling);
     // Depth peeks (the sun/lens-flare visibility points) read the frame's
     // depth buffer. Only the tick that paints starts with no picture on the
     // GPU; on the later ticks of a picture the peek waited for the whole
@@ -163,6 +172,8 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
             #if defined(DUSK_TARGET_3DS)
             if (nativeTickPaints()) {
                 dusk::game_clock::set_presentation_frames(nativePaintTicks());
+                dusk::game_clock::set_picture_frames(1.0f);
+                dMeter2Draw_hudPaintBegin();
                 // logic.txt calcwait (J3DModel::calc): calcs from here on are
                 // calcs after this picture's painter.
                 J3DModel::sNativePaintSerial++;
@@ -183,6 +194,8 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
                 // The skipped paint would have advanced the screen fader once.
                 fader->advance();
             }
+            // P60: and stepped the HUD's draw-time counters once.
+            if (!nativeTickPaints()) dMeter2Draw_hudTickStep();
 #endif
 #if !defined(DUSK_TARGET_3DS)
             IF_DUSK_BLOCK_END

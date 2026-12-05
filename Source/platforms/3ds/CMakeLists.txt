@@ -3,6 +3,10 @@ project(dusklight_native_3ds LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+option(DUSK_EXPERIMENT_GC_SECTIONS "Request section garbage collection explicitly at link" OFF)
+option(DUSK_EXPERIMENT_HOT_OPT "Build J3D at -O3 and align hot GX stream/processor loops" OFF)
+option(DUSK_EXPERIMENT_MATH_LTO "Use LTO within the native matrix and vector library" OFF)
+option(DUSK_EXPERIMENT_HOT_ORDER "Place selected hot GX and J3D sections together at link" OFF)
 # Enums are int-sized, as the game code assumes (its GameCube original and the
 # PC port): it reads enums out of file data and keeps out-of-range values in
 # them. devkitARM defaults to -fshort-enums, which made every such read zero
@@ -231,8 +235,8 @@ add_executable(dusklight-native
     runtime/gx_state.cpp runtime/gx_pica_math.cpp runtime/gx_pica_tev.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/gx_color_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_mt_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_caster_shader.cpp" runtime/disc.cpp runtime/dump_io.cpp runtime/developer_script.cpp
     runtime/resource_archive.cpp runtime/texture_ia8.cpp runtime/texture_i4.cpp runtime/texture_gx.cpp "${CMAKE_CURRENT_BINARY_DIR}/preview_shader.cpp"
-    runtime/os_sync.cpp runtime/os_thread.cpp runtime/thread_backend_ctru.cpp runtime/eh_globals.cpp
-    runtime/os_time.cpp runtime/os_arena.cpp runtime/primitives_ctru.cpp runtime/video_retrace_ctru.cpp runtime/gpu_sync_ctru.cpp runtime/gpu_list_capture_ctru.cpp runtime/gx_worker_ctru.cpp runtime/gx_front_ctru.cpp runtime/gx_front_wrap.cpp runtime/gpu_canary_ctru.cpp runtime/hud_tape_ctru.cpp runtime/screen_tape_ctru.cpp runtime/core_probe_ctru.cpp runtime/durable_file_ctru.cpp runtime/freeze_guard_ctru.cpp
+    runtime/os_sync.cpp runtime/os_thread.cpp runtime/thread_backend_ctru.cpp runtime/loader_core.cpp runtime/eh_globals.cpp
+    runtime/os_time.cpp runtime/os_arena.cpp runtime/primitives_ctru.cpp runtime/video_retrace_ctru.cpp runtime/gpu_sync_ctru.cpp runtime/gpu_list_capture_ctru.cpp runtime/gx_worker_ctru.cpp runtime/gx_front_ctru.cpp runtime/gx_front_wrap.cpp runtime/gpu_canary_ctru.cpp runtime/hud_tape_ctru.cpp runtime/screen_tape_ctru.cpp runtime/core_probe_ctru.cpp runtime/core_idle_ctru.cpp runtime/durable_file_ctru.cpp runtime/freeze_guard_ctru.cpp
     runtime/gx_framebuffer_ctru.cpp runtime/font_pages.cpp runtime/font_batch.cpp runtime/texture_resources.cpp
     runtime/os_system.cpp runtime/os_system_ctru.cpp runtime/video_mode.cpp
     $<TARGET_OBJECTS:dusk_native_kernel> $<TARGET_OBJECTS:dusk_native_math>
@@ -245,6 +249,34 @@ add_custom_target(dusk_check_ctru_abi
     COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_ABI_CHECK}" "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Checking SDK struct access (enum size boundary)" VERBATIM)
 add_dependencies(dusklight-native dusk_check_ctru_abi)
+# The exact check behind the name gate (P31): the compiler, with every moved SDK
+# member renamed in a shadow copy of the headers, compiles each platform source
+# with its flags from this build's compile_commands.json. About 7 s; it runs
+# again only when a platform source, an SDK header list or the gate changes.
+# It needs clang (the layout oracle targets armv6k); without clang it is left
+# out with a note and the name gate above still runs. forge.test protocol builds
+# turn it off (DUSK_CTRU_ABI_EXACT=OFF): the forge port adds <3ds/svc.h> to two
+# game sources for its trace timers, which the exact check refuses outside
+# Source/platforms/3ds.
+option(DUSK_CTRU_ABI_EXACT "Run the exact SDK struct check (test_ctru_abi_gate.py) before linking" ON)
+find_program(DUSK_ABI_CLANG clang)
+if(DUSK_ABI_CLANG AND DUSK_CTRU_ABI_EXACT)
+    get_filename_component(DUSK_ABI_EXACT "${CMAKE_CURRENT_SOURCE_DIR}/../../../Tools/3ds/test_ctru_abi_gate.py" ABSOLUTE)
+    file(GLOB_RECURSE DUSK_ABI_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/*.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
+    list(FILTER DUSK_ABI_SOURCES EXCLUDE REGEX "/tests/")
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ctru_abi_exact.stamp"
+        COMMAND ${CMAKE_COMMAND} -E env "DEVKITPRO=${DEVKITPRO}"
+                "${DUSK_SHADER_PYTHON}" -I "${DUSK_ABI_EXACT}" --compile-commands "${CMAKE_BINARY_DIR}/compile_commands.json"
+        COMMAND ${CMAKE_COMMAND} -E touch "${CMAKE_CURRENT_BINARY_DIR}/ctru_abi_exact.stamp"
+        DEPENDS ${DUSK_ABI_SOURCES} "${DUSK_ABI_EXACT}" "${DUSK_ABI_CHECK}"
+        COMMENT "Checking SDK struct access exactly (enum size boundary, compiler)" VERBATIM)
+    add_custom_target(dusk_check_ctru_abi_exact DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/ctru_abi_exact.stamp")
+    add_dependencies(dusklight-native dusk_check_ctru_abi_exact)
+else()
+    message(STATUS "exact SDK struct check (test_ctru_abi_gate.py) left out: clang missing or DUSK_CTRU_ABI_EXACT=OFF")
+endif()
 # Code that runs once per vertex must be part of its loop. Whether the
 # compiler inlines it depends on the size of the code around it, so the linked
 # image is what is checked (three silent regressions while Alpha 9 was written).
@@ -252,6 +284,11 @@ get_filename_component(DUSK_INLINING_CHECK "${CMAKE_CURRENT_SOURCE_DIR}/../../..
 add_custom_command(TARGET dusklight-native POST_BUILD
     COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_INLINING_CHECK}" "${CMAKE_NM}" "$<TARGET_FILE:dusklight-native>"
     COMMENT "Checking that per-vertex code is inlined" VERBATIM)
+get_filename_component(DUSK_HOT_TLS_CHECK "${CMAKE_CURRENT_SOURCE_DIR}/../../../Tools/3ds/check_hot_tls.py" ABSOLUTE)
+set_property(TARGET dusklight-native APPEND PROPERTY LINK_DEPENDS "${DUSK_HOT_TLS_CHECK}")
+add_custom_command(TARGET dusklight-native POST_BUILD
+    COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_HOT_TLS_CHECK}" "${CMAKE_OBJDUMP}" "$<TARGET_FILE:dusklight-native>"
+    COMMENT "Checking thread-pointer call budgets in hot code" VERBATIM)
 # Every exception-state access of libstdc++ goes to the per-thread block of
 # runtime/eh_globals.cpp: concurrent unwinds (the worker barrier at exit)
 # aborted on the console with the shared one (Alpha 13, Alpha 15).
@@ -276,10 +313,37 @@ foreach(target dusk_native_math dusk_native_display_list dusklight-native)
     target_compile_options(${target} PRIVATE -O3 -fno-math-errno)
 endforeach()
 target_link_directories(dusklight-native PRIVATE "${DEVKITPRO}/libctru/lib")
-target_link_options(dusklight-native PRIVATE -specs=3dsx.specs
+set(dusk_3dsx_specs 3dsx.specs)
+if(DUSK_EXPERIMENT_HOT_ORDER)
+    set(hot_order "${CMAKE_CURRENT_SOURCE_DIR}/compile/hot_functions.ld")
+    foreach(sdk_file IN ITEMS ld specs)
+        execute_process(COMMAND "${CMAKE_C_COMPILER}" "-print-file-name=3dsx.${sdk_file}"
+            OUTPUT_VARIABLE sdk_${sdk_file} OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    endforeach()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${hot_order}" "${sdk_ld}" "${sdk_specs}")
+    file(READ "${hot_order}" hot_sections)
+    file(READ "${sdk_ld}" sdk_script)
+    file(READ "${sdk_specs}" sdk_driver)
+    string(FIND "${sdk_script}" "*(.text.*)" text_sections)
+    string(FIND "${sdk_driver}" "3dsx.ld%s" driver_script)
+    if(text_sections LESS 0 OR driver_script LESS 0)
+        message(FATAL_ERROR "Cannot locate the SDK's ordinary text input sections or 3dsx.ld spec")
+    endif()
+    # Keep the SDK startup first at the .code entry address. Insert only
+    # before the wildcard for ordinary function sections.
+    string(REPLACE "*(.text.*)" "${hot_sections}\n\t\t*(.text.*)" ordered_script "${sdk_script}")
+    string(REPLACE "3dsx.ld%s" "dusk-ordered-3dsx.ld" ordered_driver "${sdk_driver}")
+    set(dusk_3dsx_specs "${CMAKE_CURRENT_BINARY_DIR}/dusk-ordered-3dsx.specs")
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dusk-ordered-3dsx.ld" CONTENT "${ordered_script}")
+    file(GENERATE OUTPUT "${dusk_3dsx_specs}" CONTENT "${ordered_driver}")
+    set_property(TARGET dusklight-native APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_CURRENT_BINARY_DIR}/dusk-ordered-3dsx.ld" "${dusk_3dsx_specs}")
+endif()
+target_link_options(dusklight-native PRIVATE "-specs=${dusk_3dsx_specs}"
     "-Wl,--wrap=GX_BindQueue"
     "-Wl,--wrap=GX_ProcessCommandList"
     "-Wl,--wrap=C3D_DrawElements"
+    "-Wl,--wrap=gfxScreenSwapBuffers"
     # main.cpp: report silent process ends (abort, exit, _exit) in the log.
     "-Wl,--wrap=abort"
     "-Wl,--wrap=exit"
@@ -291,6 +355,17 @@ target_link_options(dusklight-native PRIVATE -specs=3dsx.specs
     "-Wl,--wrap=__cxa_get_globals"
     "-Wl,--wrap=__cxa_get_globals_fast"
     "-Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/dusklight-native.map")
+if(DUSK_EXPERIMENT_GC_SECTIONS)
+    # Current devkitARM's 3dsx.specs already supplies this flag.
+    target_link_options(dusklight-native PRIVATE "-Wl,--gc-sections")
+endif()
+if(DUSK_EXPERIMENT_MATH_LTO)
+    # Only the pure Dolphin matrix, vector and quaternion sources are LTO
+    # input. Their symbols are absent from the GX/SDK --wrap lists. Retain
+    # native objects for inspection by the shared-state build gates.
+    target_compile_options(dusk_native_math PRIVATE -flto -ffat-lto-objects)
+    target_link_options(dusklight-native PRIVATE -flto=5)
+endif()
 # The second painter (runtime/gx_front_wrap.cpp): every GX entry point the
 # game reaches is wrapped. The names are read from the wrapper file's FRONT_
 # lines, so the list and the wrappers cannot part.
@@ -419,6 +494,16 @@ if(DUSK_SCENE_STARTUP)
 )
 endif()
 
+if(DUSK_EXPERIMENT_HOT_OPT)
+    file(GLOB hot_j3d_sources CONFIGURE_DEPENDS
+        "${DUSK_ROOT}/libs/JSystem/src/J3DGraphBase/*.cpp"
+        "${DUSK_ROOT}/libs/JSystem/src/J3DGraphAnimator/*.cpp")
+    set_property(SOURCE ${hot_j3d_sources} APPEND PROPERTY COMPILE_OPTIONS "-O3")
+    # These two translation units already use -O3 in dusk_native_display_list.
+    set_property(SOURCE runtime/gx_stream.cpp runtime/gx_commands.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "-falign-loops=16")
+endif()
+
 option(DUSK_SCENE_ENVIRONMENT_STARTUP "Link original environment owners and initialize room light state" OFF)
 if(DUSK_SCENE_ENVIRONMENT_STARTUP)
     if(NOT DUSK_SCENE_STARTUP OR NOT DUSK_SCENE_TEXTURES)
@@ -535,6 +620,14 @@ if(DUSK_GAME_STARTUP)
     if(DUSK_GAME_DIAGNOSTICS)
         target_compile_definitions(dusk_native_kernel PRIVATE DUSK_GAME_DIAGNOSTICS=1)
         target_compile_definitions(dusklight-native PRIVATE DUSK_GAME_DIAGNOSTICS=1)
+        # The original game targets copied the kernel's definitions before this point, so game
+        # code that names the macro (the Zora water probe of d_a_bg_obj.cpp) gets it here (P44,
+        # I-BUILD-11; Tools/3ds/check_diagnostics_off.py checks this order).
+        foreach(game_target dusk_original_gameplay dusk_original_environment)
+            if(TARGET ${game_target})
+                target_compile_definitions(${game_target} PRIVATE DUSK_GAME_DIAGNOSTICS=1)
+            endif()
+        endforeach()
     else()
         add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/beta_face.cpp"
             COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/native/beta_face.zst"

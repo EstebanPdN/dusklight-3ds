@@ -34,6 +34,6 @@ void setEveryPicture(bool on);
 bool everyPicture();
 // The "[memory peaks]" lines of a zone report and of a dump.
 void write(std::FILE* file);
-// One log line with the figures that decide the heap sizes.
+// Log the sampled low-water marks for every heap.
 void log();
 }

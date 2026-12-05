@@ -16,12 +16,17 @@ GpuCompletion platformCompleteGpuFor(GpuCompleteReason reason,std::uint64_t time
 // Queue waits are bounded; FrameSync retains the SDK's VBlank synchronization.
 bool platformBeginGpuFrame(std::uint8_t flags);
 bool platformEndGpuFrame(std::uint8_t flags);
+struct PicturePace;
+bool platformEndGpuFramePaced(std::uint8_t flags,PicturePace& pace);
 // Raw replay bypasses the SDK's framebuffer dirty bit. Render owner only.
 void platformMarkGpuRawDraws();
 // Capture the public GPU command span immediately after C3D_FrameBegin.
 bool platformBeginGpuCommands();
 // Keep a conservative complete-draw reserve. Reclaim only after real completion.
 bool platformPrepareGpuDraw();
+// P38: at least `words` command words left in the frame's arena (a raw tape
+// replay), after the same reclaim when needed. Render owner only.
+bool platformEnsureGpuWords(std::uint32_t words);
 // Reserve consecutive public GX entries before a compound SDK operation. This
 // drains/reclaims completed queue entries only; CPU command/geometry storage is
 // retained. Main render owner only; no submission may intervene before use.

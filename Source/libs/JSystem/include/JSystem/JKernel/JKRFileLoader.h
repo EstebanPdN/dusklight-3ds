@@ -55,7 +55,53 @@ public:
 
     static DUSK_GAME_DATA JKRFileLoader* sCurrentVolume;
     static DUSK_GAME_DATA JSUList<JKRFileLoader> sVolumeList;
+#if defined(DUSK_TARGET_3DS)
+    // Native New 3DS: one more after every change of sVolumeList (each mount
+    // and unmount, JKR_NOTE_VOLUME_LIST_CHANGE at every prepend and remove),
+    // so a cache of global name lookups (d_timer.cpp digit images) also sees
+    // an archive unmounted and another mounted at the same address, which
+    // leaves the list's head and length as they were (I-LOGIC-24).
+    static DUSK_GAME_DATA u32 sVolumeListChanges;
+    // Native New 3DS (I-THR-23): sVolumeList is changed by every mount and
+    // unmount and walked by every global lookup, from more than one thread at
+    // a time on this port (the game thread, JASTaskThread running
+    // mDoDvdThd_mountArchive_c, the DVD thread on core 2). The GameCube ran
+    // them on one core where a list operation was never cut in two. Every
+    // change and every walk holds this recursive lock (JKR_VOLUME_LIST_GUARD).
+    // It is a leaf lock: nothing is called while it is held but the list's
+    // own operations and plain comparisons. A walk that calls into the loaders
+    // (getResource, removeResource, detachResource) works on a copy made under
+    // the lock (snapshotVolumeList) with the lock released, because loaders
+    // take heap locks and a heap destroys its loaders (removing them from the
+    // list) with its own lock held (JKRExpHeap::do_freeAll -> callAllDisposer):
+    // holding this lock across a loader call deadlocked the console (case 93).
+    static void lockVolumeList();
+    static void unlockVolumeList();
+    // Copies the loaders of sVolumeList, in list order, under the lock and
+    // returns how many; more than `capacity` mounted volumes is an OSPanic
+    // (the game mounts a few dozen).
+    static int snapshotVolumeList(JKRFileLoader** out, int capacity);
+    static constexpr int kVolumeSnapshotCapacity = 256;
+#endif
 };
+
+#if defined(DUSK_TARGET_3DS)
+struct JKRVolumeListGuard {
+    JKRVolumeListGuard() { JKRFileLoader::lockVolumeList(); }
+    ~JKRVolumeListGuard() { JKRFileLoader::unlockVolumeList(); }
+    JKRVolumeListGuard(const JKRVolumeListGuard&) = delete;
+    JKRVolumeListGuard& operator=(const JKRVolumeListGuard&) = delete;
+};
+#define JKR_VOLUME_LIST_GUARD() JKRVolumeListGuard duskVolumeListGuard
+#else
+#define JKR_VOLUME_LIST_GUARD() ((void)0)
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+#define JKR_NOTE_VOLUME_LIST_CHANGE() (JKRFileLoader::sVolumeListChanges++)
+#else
+#define JKR_NOTE_VOLUME_LIST_CHANGE() ((void)0)
+#endif
 
 inline bool JKRDetachResource(void* resource, JKRFileLoader* fileLoader) {
     return JKRFileLoader::detachResource(resource, fileLoader);

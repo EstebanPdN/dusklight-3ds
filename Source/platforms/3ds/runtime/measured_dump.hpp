@@ -82,7 +82,7 @@ struct Plan {
     // The improvements off for this measurement (perf_features.hpp): all of
     // them, or the ones of a mask.
     bool reference{};
-    unsigned without{};
+    features::Mask without{};
     bool changed()const{return reference||without;}
 };
 inline constexpr Plan dumpPlan{12,6,3,false};
@@ -94,7 +94,8 @@ inline constexpr Plan dumpPlan{12,6,3,false};
 // the second stop. The cause is not decided (Build/alpha25/reports/hang-agent.md),
 // so the room keeps its other measurements and loses only this stage. The
 // automatic test sets it per room; SD switch one-draw-everywhere.txt keeps the
-// stage there too.
+// stage there too. Set it through setOneDrawPictures (below), once a picture:
+// the player may walk into such a room after a measurement began.
 inline bool oneDrawPictures{true};
 struct Sums {
     unsigned pictures{},ticks{},draws{};
@@ -104,7 +105,9 @@ struct State {
     Stage stage=Stage::idle;
     Plan plan{};
     unsigned left{},workerRested{};
-    bool have{},forDump{},oneDrawLeftOut{};
+    // oneDrawCut: the one-draw stage was left out while its lists were on
+    // (leaveOutOneDraw); the next picture boundary ends the measurement.
+    bool have{},forDump{},oneDrawLeftOut{},oneDrawCut{};
     char label[160]{};
     std::uint64_t firstFrame{},lastFrame{};
     std::array<Sums,stageCount> sums{};
@@ -132,7 +135,7 @@ inline State state;
 // changes what the PICA is sent, and without all of them: what each one is
 // worth at the very spot the dump is taken, within the same seconds.
 inline constexpr unsigned comparePictures=6;
-struct Compare {unsigned without{};bool reference{};Sums sums{};};
+struct Compare {features::Mask without{};bool reference{};Sums sums{};};
 inline std::array<Compare,8> compares{};
 inline unsigned compareCount{},compareAt{};
 inline constexpr const char* compareNames[]{"ordon","mips","cull","lod","shadow","vertex"};
@@ -221,6 +224,7 @@ inline void enter(Stage stage){
 // runs. `label`: one line of key=value words that says where and when.
 inline void begin(const Plan& plan,bool forDump,const char* label){
     state.plan=plan;state.forDump=forDump;state.have=false;state.firstFrame=state.lastFrame=0;state.workerRested=0;
+    state.oneDrawCut=false;
     state.oneDrawLeftOut=plan.gpu&&!oneDrawPictures;
     if(state.oneDrawLeftOut)state.plan.gpu=0;
     holdGxWorkerTrials(true);
@@ -232,16 +236,42 @@ inline void begin(const Plan& plan,bool forDump,const char* label){
     features::setWithout(plan.without);
     enter(Stage::warm);
 }
+// The player walked into a room without one-draw pictures after begin()
+// (docs/INVARIANTS.md I-TEST-5): the measurement goes on as one begun in that
+// room, without its gpu stage and with `one_draw_lists=left out`. Before the
+// stage, the stage is simply not entered. While its lists are on (the gpu
+// stage, or a dump's settle picture), the ordinary lists come back from the
+// next picture on, the stage's pictures so far are dropped and that next
+// picture ends the measurement (advance). Kept this way, every measurement
+// is either whole or has no gpu stage at all, and a manual dump (L+R+A) is
+// still taken; abandoning the measurement would lose the dump.
+inline void leaveOutOneDraw(){
+    if(!state.plan.gpu||state.oneDrawLeftOut)return;
+    const bool listsOn=state.stage==Stage::gpu||(state.stage==Stage::settle&&state.forDump);
+    if(!listsOn&&state.stage!=Stage::warm&&state.stage!=Stage::processes&&state.stage!=Stage::sections)return;
+    state.oneDrawLeftOut=true;state.plan.gpu=0;
+    if(!listsOn)return;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    platformSetGpuDiagnostics(basePhases,baseDrawTimes);
+    state.oneDrawCut=true;
+}
+// The room's one-draw rule, decided once a picture (serviceDevConsole) for
+// the next picture: begin() reads it, and a change to "not here" during a
+// measurement leaves its one-draw stage out.
+inline void setOneDrawPictures(bool allowed){
+    oneDrawPictures=allowed;
+    if(!allowed)leaveOutOneDraw();
+}
 // The comparisons of a dump (above): the chosen improvements only, and none
 // while the bottom-screen button holds every improvement off.
 inline void planCompares(){
     compareCount=compareAt=0;
-    const unsigned chosen=features::appliedMask();
+    const auto chosen=features::appliedMask();
     if(!chosen||features::manualReference)return;
     compares[compareCount++]={};
     for(const char* name:compareNames){
-        const unsigned mask=features::maskOf(name);
-        if(mask==(1u<<unsigned(features::Id::ordon))&&features::ordonStage==features::OrdonStage::none)continue;
+        const auto mask=features::maskOf(name);
+        if(mask==(features::Mask{1}<<unsigned(features::Id::ordon))&&features::ordonStage==features::OrdonStage::none)continue;
         if(mask&chosen)compares[compareCount++]={mask,false,{}};
     }
     compares[compareCount++]={0,true,{}};
@@ -261,12 +291,17 @@ inline void write(std::FILE* file);
 // The finished measurement as text behind the ones already waiting.
 inline void keep(){
     if(sizeof(pending)-pendingBytes<12*1024){++pendingRefused;return;}
-    if(auto* file=fmemopen(pending+pendingBytes,sizeof(pending)-pendingBytes,"w")){
+    const std::size_t space=sizeof(pending)-pendingBytes;
+    if(auto* file=fmemopen(pending+pendingBytes,space,"w")){
         write(file);
         const long written=std::ftell(file);
+        const bool failed=std::ferror(file)!=0;
         std::fclose(file);
+        // A measurement that filled the space was cut by fmemopen: count it as
+        // refused instead of keeping a truncated one (docs/INVARIANTS.md).
+        if(failed||written<0||std::size_t(written)+1>=space){++pendingRefused;return;}
         if(written>0)pendingBytes+=std::size_t(written);
-    }
+    }else ++pendingRefused;
 }
 // End of a picture. `dumpRequested`: a full dump waits for its measurement
 // (started here when none runs). True: that dump can be taken now (its
@@ -299,6 +334,15 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
             state.named[n].name=gxNamedProfiles[n].name;
             state.named[n].ticks+=gxNamedProfiles[n].ticks;state.named[n].calls+=gxNamedProfiles[n].calls;
         }
+    }
+    if(state.oneDrawCut){
+        // leaveOutOneDraw while the one-draw lists were on: nothing of the gpu
+        // stage is kept and this (ordinary) picture ends the measurement, through
+        // the settle step below (which only drains the owner times).
+        state.oneDrawCut=false;
+        state.sums[unsigned(Stage::gpu)-1]={};state.sums[unsigned(Stage::settle)-1]={};
+        state.ownerIndices={};state.ownerDraws={};state.casterIndices=0;
+        state.stage=Stage::settle;state.left=1;
     }
     if(--state.left){flagPicture();return false;}
     state.lastFrame=picture.frame;

@@ -500,10 +500,6 @@ void daObjTOMBO_c::ObjHit() {
 }
 
 void daObjTOMBO_c::Z_BufferChk() {
-    if (!needsParticleDepth(field_0x75c)) {
-        return;
-    }
-
     cXyz local_5c;
     cXyz cStack_68;
     cStack_68 = current.pos;
@@ -519,7 +515,11 @@ void daObjTOMBO_c::Z_BufferChk() {
     if (local_5c.x > 0.0f && local_5c.x < FB_WIDTH && local_5c.y > trimHeight &&
         local_5c.y < FB_HEIGHT - trimHeight)
     {
-        dComIfGd_peekZ(local_5c.x, local_5c.y, &field_0x754);
+        dComIfGd_peekZ(local_5c.x, local_5c.y, particleDepthDst(field_0x75c, &field_0x754));
+    }
+    // I-LOGIC-19: the skipped peek above kept its queue slot (d_insect.h particleDepthDst).
+    if (!needsParticleDepth(field_0x75c)) {
+        return;
     }
     f32 near_ = dComIfGd_getView()->near_;
     f32 far_ = dComIfGd_getView()->far_;

@@ -16,6 +16,8 @@
 #include "measured_dump.hpp"
 #include "model_lod.hpp"
 #include "helpers/native_effects.h"
+#include "tour_route.hpp"
+#include "core_idle.hpp"
 #include <3ds.h>
 #include <algorithm>
 #include <cerrno>
@@ -29,7 +31,21 @@
 #ifndef DUSK_DUMP_BUILD_ID
 #define DUSK_DUMP_BUILD_ID "unavailable"
 #endif
+// A test build's own tour options (Build/forge-test build.sh writes the file
+// into its workspace copy of the tree; the repository has none). They come
+// first in the options text, so they win over tour-auto.txt and
+// tour-options.txt words of the same name.
+#if __has_include("tour_build_options.inc")
+#include "tour_build_options.inc"
+#endif
+#ifndef DUSK_TOUR_BUILD_OPTIONS
+#define DUSK_TOUR_BUILD_OPTIONS ""
+#endif
 extern "C" void OSReport(const char*,...);
+// forge.test's device port (device/port.c) supplies the run's frame count:
+// the protocol passes the case number there (tour option cases=frames).
+// Absent from every other build: the weak reference is then null.
+extern "C" unsigned ft_frames(void) __attribute__((weak));
 namespace dusk::native {
 namespace {
 constexpr char tourBinaryHeader[]="build=" DUSK_DUMP_BUILD_ID "\ncompiled=" __DATE__ " " __TIME__ "\n";
@@ -87,6 +103,9 @@ enum TourMode {modeMain,modeStages,modeRooms,modeRandom,modeStory,modeEverything
 // continues the same plan, and tour-options.txt seed=... replays it.
 constexpr unsigned randomZones=94;
 constexpr const char* modeNames[]{"main","stages","rooms","random","story","everything"};
+// frames: the phase's length in logic ticks (route=ticks, the default), or
+// in pictures with route=pictures (the behaviour before 2026-12-03). The
+// target phase is longer in game time: harness.targetTicks.
 struct Phase {const char* name;unsigned frames;};
 // The still and plain phases both hold still, one after the other: still
 // with the native effects on, plain with them off (shadows, the world
@@ -106,9 +125,13 @@ struct Phase {const char* name;unsigned frames;};
 constexpr Phase phases[]={{"idle",60},{"camera",90},{"walk",150},{"action",120},{"target",60},{"items",120},{"still",60},{"onecore",60},{"plain",60},
     {"profile",62},{"menu",150}};
 constexpr unsigned phaseCount=sizeof(phases)/sizeof(*phases),menuPhase=phaseCount-1,profilePhase=phaseCount-2,plainPhase=phaseCount-3,
-    oneCorePhase=phaseCount-4,stillPhase=phaseCount-5,targetPhase=4;
+    oneCorePhase=phaseCount-4,stillPhase=phaseCount-5,actionPhase=3,targetPhase=4;
+// The still phase's program (views, sweep, worst view, A/B blocks) tags its
+// pictures with telemetry phase numbers past the table's.
+enum ProgramTag:unsigned {viewTag=phaseCount,sweepTag,worstTag,abBaseTag,abFlipTag};
 // Phases left out of a zone's overall figures (profile frames are flagged).
-constexpr std::uint32_t apartPhases=(1u<<plainPhase)|(1u<<menuPhase)|(1u<<oneCorePhase);
+// The A/B blocks are not the build as it is (state 1), nor ordinary play.
+constexpr std::uint32_t apartPhases=(1u<<plainPhase)|(1u<<menuPhase)|(1u<<oneCorePhase)|(1u<<abBaseTag)|(1u<<abFlipTag);
 bool menuPhaseOn=true;
 // This start draws on the second core (game_startup.cpp tells; devConsoleSecondCoreState).
 bool secondCoreOn=true;char secondCoreWhy[24]{};
@@ -145,6 +168,12 @@ struct Tour {
     // an event ran in. Alpha 24's console run measured four zones with a message
     // window up (14-19 ms of 2D per picture that the room itself does not cost).
     unsigned arrivalEventPictures{},eventPictures{};
+    // The room case's start in logic ticks (P64): the offset of route tick 0
+    // in the picture it began inside (0: none, or at a picture's start), and
+    // the loop's tick counts of the load's first tick, of arrival (the first
+    // of the ticks it held for) and of route tick 0 (report.txt [harness]).
+    unsigned routeStart{};
+    std::uint32_t loadLogicTick{},arrivalLogicTick{},routeLogicTick{};
     // startTick is this launch's start; elapsedBefore the test time of the
     // launches before a restart (crash or stuck zone), and startedMs the
     // wall clock (osGetTime) of the test's first start. Alpha 6 reset the
@@ -175,6 +204,158 @@ struct Tour {
     char leftBy[200]{};
 } tour;
 std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTick()-tour.startTick);}
+// ---- harness options (2026-12-03) ----
+// Tour words read with route::findOption (tour_route.hpp), from the build's
+// own options, tour-auto.txt and tour-options.txt, and kept in the
+// checkpoint (harness=). Every one is off or as before when absent, except
+// route=ticks and reseed=1 (game time and the room's random generator; the
+// route=pictures word restores the picture-keyed route of Alpha 31).
+//   route=ticks|pictures  phases and inputs counted in logic ticks (default) or pictures
+//   reseed=0|1            reseed the random generators when a room case's phases begin (ticks only)
+//   tick_scale=150        percent: a phase of the table lasts frames*tick_scale/100 logic ticks
+//                         (150: about the pictures the console showed per phase before)
+//   views=0..4            the still phase turns the camera to that many absolute headings
+//                         (spawn camera + 0/90/180/270 degrees), each held view_ticks
+//   view_ticks= turn_ticks=  ticks a view is held (100) / a turn may take at most (240)
+//   view_shots=1          a top-screen BMP at the end of each held view
+//   sweep=1               one camera turn of 360 degrees timed by 30-degree buckets,
+//                         then the slowest heading held as a fifth view ("worst")
+//   sweep_ticks=          longest sweep (600 ticks)
+//   ab=NAME[,NAME...]     in-run A/B of up to four switches at the end of the still
+//                         phase: a features.txt name, logic:NAME (logic.txt), or effects
+//   ab_pictures= ab_blocks=3|5 ab_settle=  pictures per block (60), blocks, pictures
+//                         left out of each block after a toggle (2)
+//   target_ticks=         the target phase's length before the tour's scale (300 ticks at the
+//                         protocol's scale=250)
+//   target_pictures=150   the target phase is then held until it had this many pictures
+//                         (measured, any picture rate), at most 900 ticks longer; 0: ticks only
+//   action_slots=6        the action phase lasts at least this many 40-tick action slots
+//                         (tour_route.hpp actionInput; 0: the table's length only)
+//   event_hold=600        a game event inside the camera..items phases pauses the phase's
+//                         clock, at most this many ticks per phase (eventHoldOpen, L31b);
+//                         0: the event's ticks count as before
+//   view_body=0|1|2       view turns first turn Link's body toward the view: 1 the wolf only
+//                         (his camera springs back behind him at rest), 2 both forms, 0 never
+//   idle_cores=0,2        per-core idle counters (core_idle.hpp): a lowest-priority counting
+//                         thread on each listed core (core 1 refused); report.txt [cores]
+//   menu_ticks=           the menu phase's length, unscaled (0: the table's)
+//   route_log=1           a per-tick route.csv in each room case's folder
+//   export=DIR            copies of per-case files (case-NNN-report.txt, -measure.txt,
+//                         -route.csv) and, at the end, ab.csv view-results.csv sweep.csv story.csv
+//   cases=N[,N...]|frames run these one-based cases in this order in one boot
+//                         (frames: forge.test's run frame count names the case)
+struct HarnessOptions {
+    bool ticks{true},reseed{true},viewShots{},sweep{},routeLog{},caseFromFrames{};
+    unsigned views{},viewTicks{100},turnTicks{240},sweepTicks{600},targetTicks{300},menuTicks{},tickScale{150};
+    unsigned targetPictures{150},actionSlots{6},viewBody{1},idleCores{},eventHold{600};
+    unsigned abPictures{60},abBlocks{3},abSettle{2},abCount{};
+    char ab[4][24]{};
+    char exportDir[64]{};
+    unsigned cases[32]{},caseCount{};
+} harness;
+// The public build's console never runs the automatic test (the beta screen
+// replaces it): there the words are fixed to Alpha 31's picture route with
+// nothing added, and the functions below return at once so the compiler drops
+// their code (about 26 KB).
+#if defined(DUSK_GAME_DIAGNOSTICS)
+constexpr bool harnessBuilt=true;
+#else
+constexpr bool harnessBuilt=false;
+#endif
+bool programAsked(){return harnessBuilt&&(harness.views||harness.sweep||harness.abCount);}
+// The still phase's program, one step after the other.
+enum StillStep:std::uint8_t {stillBase,viewTurn,viewHold,sweepTurn,worstTurn,worstHold,abRun,stillDone};
+struct ViewResult {int target{},reached{};float position[3]{};unsigned pictures{},firstFrame{},lastFrame{};double ms{};bool ok{},taken{};};
+struct AbResult {
+    unsigned sw,block,state,firstFrame,lastFrame,pictures,ticks;
+    float seconds,mean,p95,exec,update,paint,draw,gpu,gpuWait,draws,x,y,z,yaw;
+};
+struct RouteSample {std::uint32_t tick;std::uint16_t phaseTick;std::uint8_t phase,step,flags;std::int16_t linkYaw,cameraYaw;std::uint16_t proc;float x,y,z;};
+static_assert(sizeof(RouteSample)==28,"route samples: 8192 of them in one heap block");
+constexpr unsigned routeSampleCapacity=8192;
+// One room case's run: game time, the spawn headings, the latest tick sample,
+// the still program and what each phase achieved.
+struct CaseRun {
+    std::uint32_t routeTick{},seed{};
+    TourTick tick{};
+    // held: the phase passed its length without ending (no carry, see stepTour).
+    bool haveTick{},spawnKnown{},held{},wasActing{};
+    int spawnLinkYaw{},spawnCamYaw{};
+    std::uint16_t lastEquip{0xffff};
+    route::CameraSteer camera;
+    route::BodyTurn body;
+    route::Coverage coverage;
+    StillStep step{stillBase};
+    unsigned stepTicks{},stepPictures{},view{},holdBase{};
+    int target{};
+    ViewResult views[5];
+    route::YawBuckets buckets;
+    int sweepTurned{},sweepLastYaw{},worst{-1};
+    // The sweep's push, one tick in several when the camera turns faster than
+    // 2 degrees a tick: yaw owed and the turn of the last pushed tick.
+    int sweepDue{},sweepStep{};
+    // The camera did not answer the C-stick (views and sweep left out).
+    bool cameraFixed{};
+    unsigned abSwitch{},abBlock{},abPicture{},abResults{};
+    // A game event inside a route phase (L31b, eventHoldOpen): this picture's
+    // ticks that did not move the phase's clock (held, or the rewind of an
+    // action slot played again), all such ticks before this picture, whether
+    // the last tick was held, the held ticks per phase, the replayed action
+    // ticks, the phases whose cap ended a hold, and an event that outlived the
+    // cap (not held again until it ends).
+    unsigned pictureHeld{},stalled{},holdTicks[phaseCount]{},replayTicks{};
+    std::uint32_t holdCapped{};
+    bool lastHeld{},holdSpent{};
+    // The action phase's plan (tour_route.hpp actionPlan, L31b): its first
+    // place (x, z), the planned slot, its plan, the slots planned as a roll
+    // back toward that place, and the farthest Link went from it.
+    bool actionAnchorSet{};
+    float actionAnchor[2]{},actionDrift{};
+    unsigned actionPlanSlot{~0u},homePlans{};
+    route::ActionPlan actionPlan;
+    route::AbBlock block;
+    AbResult ab[20];
+    bool abFlipped{};
+    unsigned abSavedWithout{};
+    std::uint64_t lastSubmit{};
+} caseRun;
+RouteSample* routeSamples;unsigned routeSampleCount;
+// Per-core idle counters (idle_cores=, core_idle.hpp): the room case's wall
+// and idle time per phase. Read only when a case begins and when its phase
+// changes; nothing per picture, nothing at all without idle_cores=.
+coreidle::Book coreBook;
+void coreIdleMark(unsigned next){
+    if constexpr(!harnessBuilt)return;
+    if(!coreBook.open)return;
+    std::uint32_t units[coreidle::maxCores];coreidle::read(units);
+    coreBook.mark(svcGetSystemTick(),units,next);
+}
+// The threads start with the test's first room case and run until it ends.
+bool coreIdleStarted;
+void coreIdleBegin(){
+    if constexpr(!harnessBuilt)return;
+    coreBook.open=false;
+    if(!harness.idleCores)return;
+    if(!coreIdleStarted){
+        coreIdleStarted=true;
+        const unsigned on=coreidle::start(harness.idleCores);
+        OSReport("Native test: idle counters asked on cores %x, counting on %x\n",harness.idleCores,on);
+    }
+    std::uint32_t units[coreidle::maxCores];coreidle::read(units);
+    coreBook.begin(svcGetSystemTick(),units,coreidle::running(),0);
+}
+void coreIdleStop(){
+    if constexpr(!harnessBuilt)return;
+    coreBook.open=false;
+    if(coreIdleStarted)coreidle::stop();
+    coreIdleStarted=false;
+}
+// The settle before a room case's phases: pictures, and the picture its
+// length was reached in (arrival_event_pictures counts the pictures after).
+struct SettleClock {unsigned pictures{},reachedAt{};} settleClock;
+// Defined with the still program: back to the build's state.
+void abRestore();
+void exportTourFiles();
 // ---- test finished ----
 // The console is left running the test overnight. When the last zone is done
 // the game stands still and the bottom screen says TESTS FINISHED; after
@@ -226,14 +407,104 @@ unsigned roomIndex(unsigned index){return tour.mode==modeEverything?index-story:
 unsigned phaseFrames(unsigned phase){
     if(phase==profilePhase)return phases[phase].frames;
     if(phase==menuPhase&&!menuPhaseOn)return 1;
+    if(phase==menuPhase&&harness.menuTicks)return harness.menuTicks;
     const unsigned scale=tour.mode==modeEverything?unsigned(tour.scale)*40/100:unsigned(tour.scale);
-    return std::max(12u,phases[phase].frames*scale/100u);
+    const unsigned base=!harness.ticks?phases[phase].frames:phase==targetPhase?harness.targetTicks:
+        phases[phase].frames*harness.tickScale/100u;
+    const unsigned length=std::max(12u,base*scale/100u);
+    // The action phase: whole action slots, at least action_slots of them (L31).
+    return harness.ticks&&phase==actionPhase?std::max(length,harness.actionSlots*route::actionSlotTicks):length;
+}
+// The target phase lasts its ticks and then, with route=ticks, is held until
+// it has had target_pictures pictures: measured, whatever the picture rate,
+// not estimated from it (L31); at most 900 ticks past its length, and not
+// after a death or a move. `pictures`: the phase's pictures including the one
+// being made; `frame`: the phase's tick when that picture began. The pad
+// (routePhase) and stepTour ask with the same values, so the ticks of the
+// picture that passes the length stay in the target phase when it is held.
+bool targetHeld(unsigned pictures,unsigned frame){
+    return harness.ticks&&pictures<harness.targetPictures&&frame<phaseFrames(targetPhase)+900u&&!tour.died&&!tour.moved;
 }
 std::uint32_t mix(std::uint32_t value){
     value+=0x9E3779B9u;value=(value^(value>>16))*0x85EBCA6Bu;value=(value^(value>>13))*0xC2B2AE35u;return value^(value>>16);
 }
 // Seed of a zone's random state: never 0 (0 is the fixed test equipment).
 std::uint32_t zoneSeed(unsigned index){const auto value=mix(tour.seed^mix(index+1));return value?value:1;}
+// The harness words of an options text (see HarnessOptions).
+void readHarnessOptions(const char* text){
+    harness=HarnessOptions{};
+    if constexpr(!harnessBuilt){harness.ticks=harness.reseed=false;return;}
+    char word[200];
+    if(route::optionWord(text,"route=",word,sizeof(word)))harness.ticks=std::strcmp(word,"pictures")!=0;
+    harness.reseed=harness.ticks&&route::optionNumber(text,"reseed=",1)!=0;
+    harness.views=std::min(route::optionNumber(text,"views=",0),4u);
+    harness.viewTicks=std::clamp(route::optionNumber(text,"view_ticks=",100),10u,900u);
+    harness.turnTicks=std::clamp(route::optionNumber(text,"turn_ticks=",240),20u,900u);
+    harness.viewShots=route::optionNumber(text,"view_shots=",0)!=0;
+    harness.sweep=route::optionNumber(text,"sweep=",0)!=0;
+    harness.sweepTicks=std::clamp(route::optionNumber(text,"sweep_ticks=",600),60u,3000u);
+    harness.targetTicks=std::clamp(route::optionNumber(text,"target_ticks=",300),12u,3000u);
+    harness.targetPictures=std::min(route::optionNumber(text,"target_pictures=",150),1000u);
+    harness.actionSlots=std::min(route::optionNumber(text,"action_slots=",6),24u);
+    harness.eventHold=std::min(route::optionNumber(text,"event_hold=",600),3000u);
+    harness.viewBody=std::min(route::optionNumber(text,"view_body=",1),2u);
+    if(route::optionWord(text,"idle_cores=",word,sizeof(word)))
+        for(const char* at=word;*at;++at)if(*at>='0'&&*at<'0'+int(coreidle::maxCores))harness.idleCores|=1u<<(*at-'0');
+    harness.tickScale=std::clamp(route::optionNumber(text,"tick_scale=",150),25u,400u);
+    harness.menuTicks=std::min(route::optionNumber(text,"menu_ticks=",0),3000u);
+    harness.routeLog=route::optionNumber(text,"route_log=",0)!=0;
+    harness.abPictures=std::clamp(route::optionNumber(text,"ab_pictures=",60),8u,unsigned(route::AbBlock::capacity));
+    harness.abBlocks=route::optionNumber(text,"ab_blocks=",3)>=5?5u:3u;
+    harness.abSettle=std::min(route::optionNumber(text,"ab_settle=",2),8u);
+    if(route::optionWord(text,"ab=",word,sizeof(word))){
+        for(char* at=word;*at&&harness.abCount<4;){
+            const std::size_t n=std::strcspn(at,",");
+            if(n&&n<sizeof(harness.ab[0])){std::memcpy(harness.ab[harness.abCount],at,n);harness.ab[harness.abCount++][n]=0;}
+            at+=n;if(*at==',')++at;
+        }
+    }
+    route::optionWord(text,"export=",harness.exportDir,sizeof(harness.exportDir));
+    if(route::optionWord(text,"cases=",word,sizeof(word))){
+        if(!std::strcmp(word,"frames")){
+            harness.caseFromFrames=true;
+            if(ft_frames)if(const unsigned n=ft_frames();n>=1&&n<=65535)harness.cases[harness.caseCount++]=n;
+        }else harness.caseCount=route::parseCases(word,harness.cases,32);
+    }
+}
+// The same words, canonical: tour.txt and the checkpoint (harness=).
+void harnessText(char* out,std::size_t size){
+    if constexpr(!harnessBuilt){std::snprintf(out,size,"route=pictures");return;}
+    int n=std::snprintf(out,size,"route=%s reseed=%d views=%u view_ticks=%u turn_ticks=%u view_shots=%d sweep=%d sweep_ticks=%u "
+        "target_ticks=%u target_pictures=%u action_slots=%u event_hold=%u view_body=%u menu_ticks=%u tick_scale=%u route_log=%d ab_pictures=%u ab_blocks=%u ab_settle=%u",
+        harness.ticks?"ticks":"pictures",
+        int(harness.reseed),harness.views,harness.viewTicks,harness.turnTicks,int(harness.viewShots),int(harness.sweep),harness.sweepTicks,
+        harness.targetTicks,harness.targetPictures,harness.actionSlots,harness.eventHold,harness.viewBody,harness.menuTicks,harness.tickScale,int(harness.routeLog),
+        harness.abPictures,harness.abBlocks,harness.abSettle);
+    const auto add=[&](const char* format,auto... values){
+        if(n>=0&&std::size_t(n)<size)n+=std::snprintf(out+n,size-std::size_t(n),format,values...);
+    };
+    for(unsigned i=0;i<harness.abCount;++i)add(i?",%s":" ab=%s",harness.ab[i]);
+    if(harness.exportDir[0])add(" export=%s",harness.exportDir);
+    for(unsigned i=0;i<harness.caseCount;++i)add(i?",%u":" cases=%u",harness.cases[i]);
+    for(unsigned c=0,first=1;c<coreidle::maxCores;++c)if(harness.idleCores>>c&1u){add(first?" idle_cores=%u":",%u",c);first=0;}
+}
+// The build's options first, then the file's: a word of the build wins
+// (number() and findOption take the first).
+void prependBuildOptions(char* text,std::size_t capacity){
+    constexpr const char* build=DUSK_TOUR_BUILD_OPTIONS;
+    const std::size_t length=std::strlen(build);
+    if(!length||length+2>=capacity)return;
+    const std::size_t kept=std::min(std::strlen(text),capacity-length-2);
+    std::memmove(text+length+1,text,kept);text[length+1+kept]=0;
+    std::memcpy(text,build,length);text[length]=' ';
+}
+// The listed case after `index` (zero-based) under cases=, else index+1.
+unsigned listedAfter(unsigned index){
+    if(!harness.caseCount)return index+1;
+    unsigned at=0;
+    while(at<harness.caseCount&&harness.cases[at]!=index+1)++at;
+    return at+1<harness.caseCount?harness.cases[at+1]-1:~0u;
+}
 void buildEntries(int mode){
     entryCount=0;
     if(mode==modeStory){entryCount=story::stepCount;return;}
@@ -285,7 +556,9 @@ bool writeState(ResumePoint resume=inZone){
             tour.scale,int(tour.fullDumps),int(tour.autoExit),tour.limit,tour.failures,int(resume),tour.finished,static_cast<unsigned long>(tour.seed),
             static_cast<unsigned long long>(elapsedSeconds()),static_cast<unsigned long long>(tour.startedMs),holdSeconds,int(menuPhaseOn),
             int(coreProbeOn),tour.storyFirst,story::planVersion,tour.forensicBuckets,int(tour.roomRetry),tour.slowRoomDumps,tour.lastSlowRoom,int(tour.targetProfile),int(tour.idleDump));
-        if(!std::fclose(file)&&written>=0)return true;
+        char words[512];harnessText(words,sizeof(words));
+        const int more=std::fprintf(file,"harness=%s\n",words);
+        if(!std::fclose(file)&&written>=0&&more>=0)return true;
     }
     OSReport("Native test: could not write checkpoint for zone %u\n",tour.index+1);
     return false;
@@ -308,6 +581,10 @@ void summaryHeader(){
             "paint_ms,update_ms,draw_ms,gpu_wait_ms,gpu_tail_ms,audio_ms,draws,over34,over40,over50,rejected,degraded,linear_free_kb,game_free_kb,texture_kb");
         for(unsigned p=0;p<phaseCount;++p)if(p!=profilePhase)std::fprintf(file,",%s_ms",phases[p].name);
         std::fprintf(file,",gpu_busy_ms,gpu_idle_ms");
+        // Appended 2026-12-03 (the harness); audio_underruns stays empty (no counter yet).
+        if(harnessBuilt)std::fputs(",coverage,walk_distance,actions_done,items_used,target_locked_pictures,menu_opened,worst_yaw,worst_view_ms,"
+            "audio_underruns,target_pictures,enemy_seen,views_reached,views_asked,route,case_seed,route_ticks,"
+            "target_ticks,core0_busy_pct,core1_busy_pct,core2_busy_pct,core3_busy_pct",file);
         std::fputc('\n',file);std::fclose(file);
     }
 }
@@ -351,6 +628,10 @@ void powerLine(std::FILE* out,const char* when){
     else std::fprintf(out,"power_%s=unknown\n",when);
 }
 unsigned lastZone(){
+    if(harness.caseCount){
+        unsigned last=0;for(unsigned i=0;i<harness.caseCount;++i)last=std::max(last,harness.cases[i]);
+        return std::min(last,entryCount);
+    }
     const unsigned first=hasStory(tour.mode)?tour.storyFirst:0;
     return tour.limit?first+std::min(tour.limit,entryCount-first):entryCount;
 }
@@ -365,6 +646,13 @@ bool createTour(){
         if(tour.mode==modeStory)menuPhaseOn=false;
     }else if(!tour.seed)tour.seed=mix(std::uint32_t(svcGetSystemTick())^std::uint32_t(osGetTime()));
     buildEntries(tour.mode);
+    // cases=: a listed case past the plan is left out; none left, the last case runs.
+    if(harness.caseCount){
+        unsigned kept=0;
+        for(unsigned i=0;i<harness.caseCount;++i)if(harness.cases[i]<=entryCount)harness.cases[kept++]=harness.cases[i];
+        if(!kept){OSReport("Native test: no listed case is in the plan (%u cases)\n",entryCount);harness.cases[kept++]=entryCount;}
+        harness.caseCount=kept;tour.storyFirst=harness.cases[0]-1;
+    }
     tour.storyFirst=std::min(tour.storyFirst,entryCount-1);
     char file[128];std::snprintf(file,sizeof(file),"%s/tour.txt",tour.dir);
     if(auto* out=std::fopen(file,"wb")){
@@ -377,6 +665,7 @@ bool createTour(){
             static_cast<unsigned long>(osGetMemRegionSize(MEMREGION_APPLICATION)),static_cast<unsigned long>(osGetMemRegionUsed(MEMREGION_APPLICATION)),
             static_cast<unsigned long>(linearSpaceFree()),static_cast<unsigned long>(vramSpaceFree()));
         std::fprintf(out,"seed=%08lx\n",static_cast<unsigned long>(tour.seed));
+        {char words[512];harnessText(words,sizeof(words));std::fprintf(out,"harness=%s\nroute_unit=%s\n",words,harness.ticks?"ticks":"pictures");}
         powerLine(out,"at_start");
         std::fprintf(out,"finished_screen=%u s without input, then power off (tour-options.txt hold=)\nmenu_phase=%d\ncore_probe=%d\n",(tour.autoExit?0u:holdSeconds),
             int(menuPhaseOn),int(coreProbeOn));
@@ -480,12 +769,17 @@ void beginZone(){
     if(storyZone(tour.index))tour.phaseFrame=0;
     planLine();
     setFatalUnattended(true);
+    // An A/B block the last case left flipped ends before this zone's load
+    // (its route may begin inside a picture, P64: not a picture boundary).
+    abRestore();
+    tour.routeStart=0;tour.loadLogicTick=tour.arrivalLogicTick=tour.routeLogicTick=0;
     tour.state=tourWarp;tour.waitFrames=tour.stableFrames=0;tour.zoneTick=svcGetSystemTick();
     // Between zones: the SD log is current if this zone hangs or the power goes.
     setFrameTelemetryTag(0,0);writeState();flushNativeLog();dirty=true;
 }
 bool writeUnfinishedMeasurements();
 void endTour(const char* why){
+    abRestore();coreIdleStop();
     if(!endTourCadence())OSReport("Native test: cadence write failed\n");
     writeUnfinishedMeasurements(); // of a zone the test was stopped in (measured_dump.hpp)
     const auto elapsed=elapsedSeconds();
@@ -510,6 +804,7 @@ void endTour(const char* why){
         if(auto* out=std::fopen(file,"ab")){runCoreProbe(out);std::fclose(out);}
     }
     char text[44];std::snprintf(text,sizeof(text),"Test %s: %u zones, %u failed",why,tour.finished,tour.failures);say(text);
+    exportTourFiles();
     if(tour.autoExit)exitRequested=true;
     if(hold){
         finished={};
@@ -548,6 +843,11 @@ void finishedLine(const char* format,unsigned value){
 }
 void nextZone(){
     tour.roomRetry=false;
+    if(harness.caseCount){
+        const unsigned next=listedAfter(tour.index);
+        if(next>=entryCount){endTour("complete");return;}
+        tour.index=next;beginZone();return;
+    }
     ++tour.index;
     if(tour.index>=lastZone()){endTour("complete");return;}
     beginZone();
@@ -568,6 +868,7 @@ void restartAfterStuckZone(const char* status){
     if(hooks.stuck)hooks.stuck();
     if(storyZone(tour.index))appendStoryResult(tour.index,status,last);
     summaryFailure(tour.index,status);++tour.failures;++tour.index;
+    if(harness.caseCount)tour.index=std::min(listedAfter(tour.index-1),lastZone());
     if(tour.index>=lastZone()){
         // The last zone never loaded: the finished screen holds without a
         // scene behind it; without that screen the game is left.
@@ -596,8 +897,13 @@ void startTour(){
     // tab): tour-options.txt with mode= scale= limit= full= exit=. The
     // emulator gate uses it to start a short test from the title screen, the
     // way it is started on a console.
-    {char text[256];char path[96];std::snprintf(path,sizeof(path),"%s/tour-options.txt",dataRoot);
-     if(readText(path,text,sizeof(text))){
+    {char text[640];char path[96];std::snprintf(path,sizeof(path),"%s/tour-options.txt",dataRoot);
+     const bool file=readText(path,text,sizeof(text));
+     if(!file)text[0]=0;
+     prependBuildOptions(text,sizeof(text));
+     readHarnessOptions(text);
+     if(harness.caseCount)tour.mode=modeEverything;
+     if(file||text[0]){
         tour.mode=configuredMode(text,tour.mode);tour.scale=std::clamp(int(number(text,"scale=",tour.scale)),10,400);
         tour.storyFirst=number(text,"first=",0);
         tour.limit=number(text,"limit=",tour.limit);tour.fullDumps=number(text,"full=",tour.fullDumps)!=0;
@@ -606,6 +912,7 @@ void startTour(){
         tour.autoExit=number(text,"exit=",tour.autoExit)!=0;tour.seed=hexNumber(text,"seed=",0);
         holdSeconds=std::min(number(text,"hold=",defaultHoldSeconds),24u*60u*60u);
         menuPhaseOn=number(text,"menu=",1)!=0;coreProbeOn=number(text,"probe=",1)!=0;
+        if(harness.caseCount)tour.storyFirst=harness.cases[0]-1;
      }}
     if(!createTour()){say("Test: cannot create the tour folder");return;}
     if(hasStory(tour.mode))tour.index=tour.storyFirst;
@@ -619,7 +926,12 @@ bool writeBmp(const char* path,gfxScreen_t screen,int width){
     const int bytes=format==GSP_BGR8_OES?3:2;
     auto* pixels=gfxGetFramebuffer(screen,GFX_LEFT,nullptr,nullptr);
     if(!pixels)return false;
-    GSPGPU_InvalidateDataCache(pixels,240*width*bytes);
+    // The top screen is written by the GPU (display transfer): drop the CPU's
+    // lines first. The bottom screen is the CPU's own console: an invalidate
+    // would throw away text drawn since its last flush, on the LCD and in the
+    // picture (P33); clean it instead.
+    if(screen==GFX_TOP)GSPGPU_InvalidateDataCache(pixels,240*width*bytes);
+    else GSPGPU_FlushDataCache(pixels,240*width*bytes);
     auto* file=std::fopen(path,"wb");
     if(!file)return false;
     static char buffer[16384];std::setvbuf(file,buffer,_IOFBF,sizeof(buffer));
@@ -639,6 +951,547 @@ bool writeBmp(const char* path,gfxScreen_t screen,int width){
     }
     const bool okay=!std::ferror(file);
     return !std::fclose(file)&&okay;
+}
+// ---- harness: game-time route, still program, A/B, coverage (tour_route.hpp) ----
+// A room case is running its phases or settling into them.
+bool roomCaseActive(){return (tour.state==tourSettle||tour.state==tourRun)&&!storyZone(tour.index);}
+// The still phase's program has started and not finished.
+bool programRunning(){
+    return tour.state==tourRun&&!storyZone(tour.index)&&tour.phase==stillPhase&&caseRun.step!=stillBase&&caseRun.step!=stillDone;
+}
+constexpr int viewTolerance=364; // 2 degrees
+const char* stepName(){
+    static const char* const views[]{"view0","view1","view2","view3"};
+    switch(caseRun.step){
+    case viewTurn:case viewHold:return views[std::min(caseRun.view,3u)];
+    case sweepTurn:return "sweep";
+    case worstTurn:case worstHold:return "worst";
+    case abRun:return "ab";
+    default:return nullptr;
+    }
+}
+unsigned programTag(){
+    switch(caseRun.step){
+    case viewTurn:case viewHold:return viewTag;
+    case sweepTurn:return sweepTag;
+    case worstTurn:case worstHold:return worstTag;
+    case abRun:return caseRun.abFlipped?abFlipTag:abBaseTag;
+    default:return stillPhase;
+    }
+}
+void tagProgram(){setFrameTelemetryTag(std::uint16_t(tour.index+1),std::uint8_t(programTag()));dirty=true;}
+float ticksToMs(std::uint64_t ticks){return float(double(ticks)*1000.0/SYSCLOCK_ARM11);}
+// The picture's interval, submission to submission (play-frames interval_ms).
+float pictureInterval(const DevGameStatus& status){
+    const float ms=caseRun.lastSubmit&&status.submitTick>caseRun.lastSubmit?ticksToMs(status.submitTick-caseRun.lastSubmit):status.loopMs;
+    caseRun.lastSubmit=status.submitTick;
+    return ms;
+}
+// When a room case's phases begin: game time from zero, the spawn headings
+// (absolute views and walk legs are relative to them), the random generators
+// reseeded from the case's seed, the per-tick route log. Between two logic
+// ticks, inside a picture too (startRoute, P64): no switch of the build's and
+// no SD here (abRestore runs in beginZone, coreIdleBegin in beginCaseFiles).
+void beginCaseRun(){
+    const auto tick=caseRun.tick;const bool have=caseRun.haveTick;
+    caseRun=CaseRun{};
+    caseRun.tick=tick;caseRun.haveTick=have;
+    caseRun.spawnKnown=have&&tick.valid;
+    caseRun.spawnLinkYaw=tick.linkYaw;caseRun.spawnCamYaw=tick.cameraYaw;
+    caseRun.coverage.wolf=tick.wolf;caseRun.coverage.menuPhase=menuPhaseOn;
+    caseRun.coverage.viewsAsked=harness.views;
+    caseRun.seed=zoneSeed(tour.index);
+    if(harness.reseed&&hooks.reseed)hooks.reseed(caseRun.seed);
+    routeSampleCount=0;
+    if(harness.routeLog&&!routeSamples)routeSamples=static_cast<RouteSample*>(std::malloc(sizeof(RouteSample)*routeSampleCapacity));
+}
+// ---- route time and the room case's own inputs (route=ticks) ----
+// The phase and tick a logic tick belongs to: a phase of the route (idle to
+// items) whose end falls inside a picture carries its later ticks into the
+// next phase, as stepTour counts them; the still phase and those after it
+// never carry (holds, measurements, the program).
+void routePhase(unsigned& phase,unsigned& tick){
+    if(caseRun.held||phase>=stillPhase)return;
+    const unsigned length=phaseFrames(phase);
+    if(tick<length)return;
+    // A target phase held for its pictures does not carry either (targetHeld).
+    if(phase==targetPhase&&targetHeld(caseRun.coverage.targetPictures+1,tour.phaseFrame))return;
+    tick-=length;++phase;
+    tick=std::min(tick,phaseFrames(phase)-1);
+}
+// ---- a game event inside a route phase (L31b) ----
+// Console case 211 (Lakebed Temple, D_MN01 room 3): 25 ticks into the walk a
+// camera event of the room (no message window) ran 463 ticks, through the
+// rest of the walk, the whole action phase and 23 target ticks; Link stood
+// (proc 3) and actions_done was 0. Now the clock of the camera, walk, action,
+// target and items phases waits while an event runs: a tick does not move it
+// when the tick sample before it or after it shows the event (the event's
+// first tick ran before the game said so; the tick after its last one had no
+// input), and the pad gives no input while the sample before shows it (a
+// message window is still answered as before). Bounded: at most event_hold=
+// ticks a phase (default 600), then the phase goes on as before, the report
+// names it (event_hold_capped=) and the same event is not held again in a
+// later phase. Not after a death or a move. The first free action tick after
+// a hold plays its slot again from the start (the rewind counts toward the
+// cap): a roll's run-up cut by the event would lose the slot's action.
+// Decided per logic tick from the tick samples: the route stays a function of
+// game ticks and game state (I-TEST-13, I-TEST-20).
+constexpr std::uint32_t eventHoldPhases=(1u<<1)|(1u<<2)|(1u<<actionPhase)|(1u<<targetPhase)|(1u<<5);
+bool eventShown(const TourTick& t){return t.valid&&t.eventRunning;}
+bool eventHoldOn(unsigned phase){return harnessBuilt&&harness.ticks&&harness.eventHold&&(eventHoldPhases>>phase&1u)&&!tour.died&&!tour.moved;}
+// The phase may still wait for an event.
+bool eventHoldOpen(unsigned phase){
+    const auto& run=caseRun;
+    return eventHoldOn(phase)&&!run.holdSpent&&run.holdTicks[phase]+(phase==actionPhase?run.replayTicks:0u)<harness.eventHold;
+}
+// The pad's side, before the tick (`phase`, `tick`: its route time): true for
+// no input. The first free action tick after a hold goes back to its slot's
+// start (`rewind` ticks).
+bool eventHoldInput(unsigned phase,unsigned& tick,unsigned& rewind){
+    rewind=0;
+    const auto& run=caseRun;
+    if(run.haveTick&&eventShown(run.tick))return eventHoldOpen(phase);
+    if(run.lastHeld&&phase==actionPhase&&tick<phaseFrames(actionPhase)/route::actionSlotTicks*route::actionSlotTicks){
+        rewind=tick%route::actionSlotTicks;tick-=rewind;
+    }
+    return false;
+}
+// The clock's side, after the tick (`after`: its sample, caseRun.tick still the
+// one before): the same route time and rewind as the pad, then whether the
+// tick moved the clock. Returns true when it did not (held).
+bool noteEventHold(unsigned phase,unsigned& tick,const TourTick& after){
+    auto& run=caseRun;
+    unsigned rewind;
+    (void)eventHoldInput(phase,tick,rewind);
+    run.pictureHeld+=rewind;run.replayTicks+=rewind;
+    const bool event=(run.haveTick&&eventShown(run.tick))||eventShown(after);
+    const bool held=event&&eventHoldOpen(phase);
+    if(held){++run.pictureHeld;++run.holdTicks[phase];}
+    else if(event&&eventHoldOn(phase)&&!run.holdSpent){run.holdSpent=true;run.holdCapped|=1u<<phase;}
+    if(!eventShown(after))run.holdSpent=false;
+    run.lastHeld=held;
+    return held;
+}
+// The A/B of `effects` holds the plain state in its flipped blocks.
+bool effectsFlipped(){
+    return caseRun.abFlipped&&caseRun.step==abRun&&caseRun.abSwitch<harness.abCount&&!std::strcmp(harness.ab[caseRun.abSwitch],"effects");
+}
+// An enemy the target phase turns to: the nearest live one of the room, this
+// close (horizontal units; Link walks toward it until lockNear).
+constexpr float enemyReach=2000.0f,lockNear=450.0f;
+// Once per picture of a room case's phases: the pictures the target phase
+// held a lock in (play-frames target_locked has them one by one).
+void notePictureCoverage(const DevGameStatus&){
+    auto& c=caseRun.coverage;
+    if(tour.phase==targetPhase){++c.targetPictures;if(caseRun.haveTick&&caseRun.tick.locked)++c.lockedPictures;}
+}
+// The target phase, tick by tick: Link turns toward the nearest enemy in
+// reach (no L while turning: L held without a target fixes his facing), then
+// holds L, walking on while farther than lockNear, released 2 ticks in 24
+// while nothing is locked (a press finds a target, holding does not). Locked,
+// or with no enemy, the phase's older pattern: L, strafe from half way, B
+// cuts and A jumps.
+void targetPad(unsigned f,unsigned n,std::uint32_t& keys,std::int16_t& circleX,std::int16_t& circleY){
+    const auto& t=caseRun.tick;
+    const unsigned percent=f*100/n;
+    const auto pulse=[&](unsigned period,unsigned offset){return (f+period-offset)%period<3;};
+    if(t.valid&&t.enemy&&t.enemyDistance<enemyReach&&!t.locked&&percent<60){
+        const float dx=t.enemyX-t.position[0],dz=t.enemyZ-t.position[2];
+        const int toward=route::wrapAngle(int(std::lround(std::atan2(dx,dz)*32768.0/3.14159265358979)));
+        const bool facing=std::abs(route::angleError(toward,t.linkYaw))<=route::degreesToAngle(30.0f);
+        if(!facing)route::worldStick(toward,t.cameraYaw,70.0f,circleX,circleY);
+        else{
+            if(f%24>=2)keys|=KEY_L;
+            if(t.enemyDistance>lockNear)route::worldStick(toward,t.cameraYaw,110.0f,circleX,circleY);
+        }
+        return;
+    }
+    keys|=KEY_L;
+    if(t.valid&&!t.locked&&f%24<2)keys&=~KEY_L;
+    if(percent>=50)circleX=150;
+    if(pulse(16,0))keys|=KEY_B;
+    if(pulse(32,8))keys|=KEY_A;
+}
+// The walk, the action and the target phases along world headings relative
+// to Link's heading at the spawn (the camera's own yaw only converts them to
+// the stick): the same route whatever the camera did before.
+bool harnessMovement(unsigned phase,unsigned f,unsigned n,std::uint32_t& keys,std::int16_t& circleX,std::int16_t& circleY){
+    if constexpr(!harnessBuilt)return false;
+    auto& run=caseRun;
+    const auto& t=run.tick;
+    switch(phase){
+    case 2:route::worldStick(run.spawnLinkYaw+route::walkLeg(f,n),t.cameraYaw,150.0f,circleX,circleY);return true;
+    case actionPhase:{
+        // One action per slot (tour_route.hpp actionInput, L31), planned at the
+        // slot's first tick from where Link stands (actionPlan, L31b): a roll
+        // back toward the phase's first place when he is farther than
+        // actionHomeRadius from it. A slot played again is planned again.
+        if(!run.actionAnchorSet&&t.valid){run.actionAnchorSet=true;run.actionAnchor[0]=t.position[0];run.actionAnchor[1]=t.position[2];}
+        const unsigned slot=f/route::actionSlotTicks;
+        if(f%route::actionSlotTicks==0||run.actionPlanSlot!=slot){
+            run.actionPlanSlot=slot;
+            run.actionPlan=t.valid&&run.actionAnchorSet?route::actionPlan(slot,run.actionAnchor[0]-t.position[0],run.actionAnchor[1]-t.position[2],
+                run.spawnLinkYaw):route::scheduledPlan(slot);
+            if(run.actionPlan.home&&slot<n/route::actionSlotTicks)++run.homePlans;
+        }
+        const auto in=route::actionInput(f,n,run.actionPlan);
+        if(in.keys&route::actionKeyA)keys|=KEY_A;
+        if(in.keys&route::actionKeyB)keys|=KEY_B;
+        if(in.keys&route::actionKeyL)keys|=KEY_L;
+        if(in.world)route::worldStick(caseRun.spawnLinkYaw+in.heading,t.cameraYaw,in.magnitude,circleX,circleY);
+        else{circleX=in.x;circleY=in.y;}
+        return true;}
+    // Held past its length for its pictures (targetHeld): the pattern again.
+    case targetPhase:targetPad(f%n,n,keys,circleX,circleY);return true;
+    default:return false;
+    }
+}
+// ---- in-run A/B ----
+bool abWasChosen;
+// Sets one switch of ab= to the build's value (false) or the opposite (true).
+bool abApply(unsigned sw,bool flipped){
+    const char* name=harness.ab[sw];
+    caseRun.abFlipped=flipped;
+    if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
+    if(!std::strncmp(name,"logic:",6))return hooks.logicSwitch&&hooks.logicSwitch(name+6,flipped);
+    const unsigned mask=features::maskOf(name);
+    if(!mask)return false;
+    // An improvement the session has on is held off through the same mask the
+    // measurements use. One it has off is not switched on in the middle of a
+    // run (some start threads or tables at boot): its blocks are left out.
+    if(!abWasChosen)return false;
+    features::setWithout(flipped?(caseRun.abSavedWithout|mask):caseRun.abSavedWithout);
+    return true;
+}
+// The first switch from `sw` on that can be set; abCount when none is left.
+// A name that is no switch, or an improvement off in this session, is
+// reported once in the log and left out (no ab.csv rows).
+void abBeginSwitch(unsigned sw){
+    for(;sw<harness.abCount;++sw){
+        caseRun.abSwitch=sw;caseRun.abBlock=caseRun.abPicture=0;caseRun.block={};
+        const unsigned mask=features::maskOf(harness.ab[sw]);
+        unsigned id=0;while(mask&&!(mask>>id&1u))++id;
+        abWasChosen=mask&&features::chosen[id];
+        caseRun.abSavedWithout=features::without;
+        if(abApply(sw,false))return;
+        OSReport("Native test A/B: %s is no switch or is off in this session; left out\n",harness.ab[sw]);
+    }
+    caseRun.abSwitch=harness.abCount;caseRun.abFlipped=false;
+}
+// Back to the build's state (a case that ends or a test that stops in a block).
+void abRestore(){
+    if constexpr(!harnessBuilt)return;
+    if(caseRun.step==abRun&&caseRun.abSwitch<harness.abCount&&caseRun.abFlipped)abApply(caseRun.abSwitch,false);
+    caseRun.abFlipped=false;
+}
+void abFinishBlock(){
+    auto& run=caseRun;auto& b=run.block;
+    if(run.abResults<sizeof(run.ab)/sizeof(*run.ab)){
+        const auto& t=run.tick;
+        run.ab[run.abResults++]={run.abSwitch,run.abBlock,route::abState(run.abBlock),b.firstFrame,b.lastFrame,b.pictures,b.ticks,
+            float(b.seconds),b.mean(b.intervalSum),b.p95(),b.mean(b.exec),b.mean(b.update),b.mean(b.paint),b.mean(b.draw),
+            b.mean(b.gpu),b.mean(b.gpuWait),b.mean(b.draws),t.position[0],t.position[1],t.position[2],route::angleToDegrees(t.cameraYaw)};
+    }
+    b={};
+}
+// One picture of the A/B step; false when every switch is done.
+bool abStep(const DevGameStatus& status,float interval){
+    auto& run=caseRun;
+    if(run.abSwitch>=harness.abCount)return false;
+    if(!run.abPicture&&!run.abBlock&&measured::active())return true; // a measurement owns the switches
+    if(run.abPicture>=harness.abSettle)
+        run.block.add(unsigned(status.frame),interval,status.execMs,status.updateMs,status.paintMs,status.drawMs,status.gpuMs,
+                      status.gpuWaitMs,status.draws,status.ticks);
+    if(++run.abPicture<harness.abSettle+harness.abPictures)return true;
+    abFinishBlock();run.abPicture=0;
+    if(++run.abBlock>=harness.abBlocks){
+        abApply(run.abSwitch,false);
+        abBeginSwitch(run.abSwitch+1);
+        if(run.abSwitch>=harness.abCount)return false;
+    }else abApply(run.abSwitch,route::abState(run.abBlock)!=0);
+    tagProgram();
+    return true;
+}
+// ---- the still program ----
+void viewShot(unsigned view){
+    char path[160];
+    if(harness.exportDir[0])std::snprintf(path,sizeof(path),"%s/case-%03u-view-%u.bmp",harness.exportDir,tour.index+1,view);
+    else std::snprintf(path,sizeof(path),"%s/view-%u.bmp",tour.zoneDir,view);
+    writeBmp(path,GFX_TOP,400);flagNextFrameTelemetry(telemetryDiagnosticFrame);
+}
+// view_body= (L30): the wolf's camera rests behind him, so his body turns
+// toward the view first (tour_route.hpp BodyTurn); 2: Link's as well.
+bool bodyTurnWanted(){return harness.viewBody==2||(harness.viewBody==1&&caseRun.haveTick&&caseRun.tick.wolf);}
+void startTurn(StillStep step,int target){
+    caseRun.step=step;caseRun.target=target;caseRun.stepTicks=caseRun.stepPictures=0;caseRun.camera.reset();
+    caseRun.body.start(bodyTurnWanted());tagProgram();
+}
+// After the views (or without them): the sweep, the A/B blocks, the end.
+void afterViews(){
+    auto& run=caseRun;
+    if(harness.sweep&&run.step!=worstHold&&run.step!=sweepTurn){
+        run.step=sweepTurn;run.stepTicks=run.stepPictures=0;run.sweepTurned=0;run.sweepLastYaw=run.tick.cameraYaw;tagProgram();return;
+    }
+    if(harness.abCount){
+        run.step=abRun;abBeginSwitch(0);
+        if(run.abSwitch<harness.abCount){tagProgram();return;}
+    }
+    run.step=stillDone;tagProgram();
+}
+// One picture of the still phase past its own length. True while the
+// program holds the phase.
+bool stillProgram(const DevGameStatus& status){
+    if constexpr(!harnessBuilt)return false;
+    auto& run=caseRun;
+    const float interval=pictureInterval(status);
+    run.stepTicks+=status.ticks;++run.stepPictures;
+    switch(run.step){
+    case stillBase:
+        run.holdBase=tour.phaseFrame;
+        if(!programAsked()||!run.spawnKnown){run.step=stillDone;return false;}
+        if(harness.views)startTurn(viewTurn,run.spawnCamYaw);
+        else afterViews();
+        return run.step!=stillDone;
+    case viewTurn:case worstTurn:{
+        if(run.body.finished()&&run.camera.gaveUp()){
+            // Three probes turned nothing: a fixed camera (small interiors).
+            OSReport("Native test zone %u: the camera does not answer the C-stick here; views and sweep left out\n",tour.index+1);
+            run.cameraFixed=true;run.step=sweepTurn;afterViews();
+            return run.step!=stillDone;
+        }
+        const bool there=route::viewTurnDone(run.camera,run.body,run.target,run.tick.cameraYaw,viewTolerance);
+        if(there||run.stepTicks>=harness.turnTicks){
+            auto& v=run.views[run.step==worstTurn?4:run.view];
+            v={};v.target=run.target;
+            run.step=run.step==worstTurn?worstHold:viewHold;run.stepTicks=run.stepPictures=0;
+        }
+        return true;}
+    case viewHold:case worstHold:{
+        auto& v=run.views[run.step==worstHold?4:run.view];
+        if(!v.pictures)v.firstFrame=unsigned(status.frame);
+        v.lastFrame=unsigned(status.frame);++v.pictures;v.ms+=interval;
+        if(run.stepTicks<harness.viewTicks)return true;
+        const auto& t=run.tick;
+        v.reached=t.cameraYaw;v.position[0]=t.position[0];v.position[1]=t.position[1];v.position[2]=t.position[2];
+        v.ok=route::viewReached(run.camera,v.target,t.cameraYaw,viewTolerance);v.taken=true;
+        if(harness.viewShots)viewShot(run.step==worstHold?4:run.view);
+        if(run.step==viewHold){
+            run.coverage.viewsReached+=v.ok;
+            if(++run.view<harness.views){startTurn(viewTurn,run.spawnCamYaw+int(run.view)*16384);return true;}
+        }
+        if(run.step==worstHold){run.step=sweepTurn;} // marks the sweep done for afterViews
+        afterViews();
+        return run.step!=stillDone;}
+    case sweepTurn:{
+        const int yaw=run.tick.cameraYaw;
+        run.sweepTurned+=std::abs(route::wrapAngle(yaw-run.sweepLastYaw));run.sweepLastYaw=yaw;
+        run.buckets.add(route::wrapAngle(yaw-run.spawnCamYaw),interval);
+        if(run.sweepTurned<route::fullTurn&&run.stepTicks<harness.sweepTicks)return true;
+        run.worst=run.buckets.worst(2);
+        if(run.worst<0)run.worst=run.buckets.worst(1);
+        if(run.worst>=0){startTurn(worstTurn,run.spawnCamYaw+route::YawBuckets::centre(unsigned(run.worst)));return true;}
+        afterViews();
+        return run.step!=stillDone;}
+    case abRun:
+        if(abStep(status,interval))return true;
+        run.step=stillDone;tagProgram();
+        return false;
+    case stillDone:return false;
+    }
+    return false;
+}
+// The pad while the program holds the still phase: turns steer the camera,
+// the sweep turns it at a constant push, everything else stands.
+void stillProgramPad(std::int16_t& cstickX,std::int16_t& circleX,std::int16_t& circleY){
+    if constexpr(!harnessBuilt)return;
+    auto& run=caseRun;
+    switch(run.step){
+    // The body first when asked (view_body=), then the camera.
+    case viewTurn:case worstTurn:
+        cstickX=route::viewTurnPad(run.camera,run.body,run.target,run.tick.linkYaw,run.tick.cameraYaw,viewTolerance,circleX,circleY);break;
+    // A held view is corrected only when it drifted past twice the band.
+    case viewHold:case worstHold:cstickX=route::viewHoldPad(run.camera,run.target,run.tick.cameraYaw,viewTolerance);break;
+    // The sweep turns about 2 degrees a tick on average: a camera that turns
+    // faster at its smallest push (the game's: about 7.5) is pushed one tick
+    // in several (sweepStep: what the last pushed tick turned). The push for
+    // 2 degrees a tick comes from the learned response (L30b, stickFor).
+    case sweepTurn:{
+        const int stick=run.camera.known?run.camera.stickFor(364,1,140):96;
+        run.sweepDue+=364;
+        const int step=std::max(run.sweepStep,364);
+        if(run.sweepDue>=step){run.sweepDue-=step;cstickX=std::int16_t(stick*run.camera.sign);}
+        else cstickX=0;
+        run.camera.lastStick=cstickX;break;}
+    default:break;
+    }
+}
+// ---- outputs of a room case ----
+bool appendLine(const char* name,const char* header,const char* line){
+    char path[128];std::snprintf(path,sizeof(path),"%s/%s",tour.dir,name);
+    struct stat info{};
+    const bool fresh=stat(path,&info)!=0;
+    auto* file=std::fopen(path,"ab");
+    if(!file)return false;
+    bool ok=(!fresh||std::fputs(header,file)>=0)&&std::fputs(line,file)>=0;
+    return !std::fclose(file)&&ok;
+}
+// A copy of `source` as `name` in the export folder (export=).
+bool exportFile(const char* source,const char* name){
+    if(!harnessBuilt||!harness.exportDir[0])return false;
+    auto* in=std::fopen(source,"rb");
+    if(!in)return false;
+    char target[160];std::snprintf(target,sizeof(target),"%s/%s",harness.exportDir,name);
+    auto* out=std::fopen(target,"wb");
+    // A heap buffer only while copying (16 KB: few SD calls).
+    constexpr std::size_t size=16384;
+    char* buffer=static_cast<char*>(std::malloc(size));
+    bool ok=out!=nullptr&&buffer!=nullptr;
+    while(ok){
+        const auto n=std::fread(buffer,1,size,in);
+        if(!n)break;
+        ok=std::fwrite(buffer,1,n,out)==n;
+    }
+    std::free(buffer);
+    std::fclose(in);
+    if(out)ok=!std::fclose(out)&&ok;
+    return ok;
+}
+void exportCaseFile(const char* dir,const char* file){
+    char source[176],name[64];
+    std::snprintf(source,sizeof(source),"%s/%s",dir,file);
+    std::snprintf(name,sizeof(name),"case-%03u-%s",tour.index+1,file);
+    exportFile(source,name);
+}
+// The tour's harness files at its end (forge.test moves tour.txt, summary.csv
+// and zones.csv itself: never written here, a rename onto them would fail).
+void exportTourFiles(){
+    if(!harness.exportDir[0])return;
+    for(const char* name:{"ab.csv","view-results.csv","sweep.csv","story.csv"}){
+        char source[128];std::snprintf(source,sizeof(source),"%s/%s",tour.dir,name);
+        exportFile(source,name);
+    }
+}
+// report.txt's [harness] section of a room case.
+void reportCaseHarness(std::FILE* report){
+    if constexpr(!harnessBuilt)return;
+    const auto& run=caseRun;
+    char coverage[7];run.coverage.text(coverage);
+    {
+        std::fprintf(report,"[harness]\nroute=%s\nroute_ticks=%lu\nreseed=%s\ncase_seed=%08lx\nspawn_link_yaw=%.1f\nspawn_camera_yaw=%.1f\n"
+            "coverage=%s\nwalk_distance=%.1f\nactions_done=%u\nitems_used=%u\nenemy_seen=%d\ntarget_locked_pictures=%u\ntarget_pictures=%u\n"
+            "menu_opened=%u\nviews_reached=%u/%u\ncamera_fixed=%d\n",harness.ticks?"ticks":"pictures",static_cast<unsigned long>(run.routeTick),
+            harness.reseed?"yes":"no",static_cast<unsigned long>(run.seed),route::angleToDegrees(run.spawnLinkYaw),
+            route::angleToDegrees(run.spawnCamYaw),coverage,run.coverage.walkDistance,run.coverage.actions,run.coverage.items,
+            int(run.coverage.enemySeen),run.coverage.lockedPictures,run.coverage.targetPictures,run.coverage.menuState(),
+            run.coverage.viewsReached,run.coverage.viewsAsked,int(run.cameraFixed));
+        if(run.worst>=0)std::fprintf(report,"worst_yaw=%.0f\nworst_view_ms=%.2f\n",route::angleToDegrees(route::YawBuckets::centre(unsigned(run.worst))),
+            run.views[4].pictures?run.views[4].ms/run.views[4].pictures:0.0);
+        // The target phase as it ran (L31): its ticks, and the pictures it was held for.
+        std::fprintf(report,"target_ticks=%u\ntarget_ticks_asked=%u\ntarget_pictures_asked=%u\naction_ticks=%u\nview_body=%u\n",
+            run.coverage.targetTicks,phaseFrames(targetPhase),harness.ticks?harness.targetPictures:0u,phaseFrames(actionPhase),harness.viewBody);
+        // Game events inside the route phases (L31b): the ticks each phase's
+        // clock waited (event_hold= the cap a phase; 0: off), the action ticks
+        // played again after a hold, the phases whose cap ended a hold; and
+        // the action phase's plan: slots planned as a roll back toward its
+        // first place, the farthest Link went from that place (units).
+        if(harness.ticks){
+            unsigned total=0;
+            for(unsigned p=0;p<phaseCount;++p)total+=run.holdTicks[p];
+            std::fprintf(report,"event_hold=%u\nevent_hold_ticks=%u\n",harness.eventHold,total);
+            for(unsigned p=0;p<phaseCount;++p)if(eventHoldPhases>>p&1u)std::fprintf(report,"%s_event_hold_ticks=%u\n",phases[p].name,run.holdTicks[p]);
+            std::fprintf(report,"action_replayed_ticks=%u\nevent_hold_capped=",run.replayTicks);
+            if(!run.holdCapped)std::fputs("none",report);
+            for(unsigned p=0,first=1;p<phaseCount;++p)if(run.holdCapped>>p&1u){std::fprintf(report,first?"%s":",%s",phases[p].name);first=0;}
+            std::fprintf(report,"\naction_home_slots=%u\naction_drift_max=%.1f\n",run.homePlans,run.actionDrift);
+        }
+        // The case's start in the loop's logic ticks (P64): the load (warp to
+        // arrival) runs in wall time, arrival to route tick 0 is the same at any
+        // picture rate (20 ticks held, the settle, an arrival event's ticks).
+        if(harness.ticks)std::fprintf(report,"load_logic_ticks=%lu\narrival_logic_tick=%lu\nroute_logic_tick=%lu\nstart_ticks_after_arrival=%lu\n",
+            static_cast<unsigned long>(tour.arrivalLogicTick-tour.loadLogicTick),static_cast<unsigned long>(tour.arrivalLogicTick),
+            static_cast<unsigned long>(tour.routeLogicTick),static_cast<unsigned long>(tour.routeLogicTick-tour.arrivalLogicTick));
+    }
+    // Per-core idle counters (idle_cores=, L29): busy percent per phase and
+    // over the play phases idle..still.
+    if(coreBook.cores){
+        std::fprintf(report,"[cores]\nidle_cores_counted=%x\nidle_cores_asked=%x\nidle_gap_us=%.1f\n",coreBook.cores,harness.idleCores,
+            coreidle::gapMicroseconds());
+        for(unsigned c=0;c<coreidle::maxCores;++c)if(coreBook.cores>>c&1u)
+            std::fprintf(report,"core%u_busy_pct=%.1f\n",c,coreBook.busy(c,0,stillPhase));
+        for(unsigned p=0;p<phaseCount;++p){
+            std::fprintf(report,"%s_seconds=%.3f\n",phases[p].name,double(coreBook.wall[p])/SYSCLOCK_ARM11);
+            for(unsigned c=0;c<coreidle::maxCores;++c)if(coreBook.cores>>c&1u)
+                std::fprintf(report,"%s_core%u_busy_pct=%.1f\n",phases[p].name,c,coreBook.busy(c,p,p));
+        }
+    }
+}
+// The room case's tour files: view-results.csv, sweep.csv, ab.csv (one row per
+// view, bucket and block), its route.csv (route_log=1), then the exports.
+void writeCaseHarness(const Entry& e){
+    if constexpr(!harnessBuilt)return;
+    auto& run=caseRun;
+    const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
+    char line[512];
+    for(unsigned v=0;v<5;++v){
+        const auto& view=run.views[v];
+        if(!view.taken)continue;
+        std::snprintf(line,sizeof(line),"%u,%s,%d,%s,%u,%.1f,%.1f,%.1f,%d,%.1f,%.1f,%.1f,%u,%.2f,%u,%u,%.1f\n",tour.index+1,z.stage,int(r.room),
+            e.form?"wolf":"human",v,route::angleToDegrees(view.target-run.spawnCamYaw),route::angleToDegrees(view.reached-run.spawnCamYaw),
+            route::angleToDegrees(route::angleError(view.reached,view.target)),int(view.ok),view.position[0],view.position[1],view.position[2],
+            view.pictures,view.pictures?view.ms/view.pictures:0.0,view.firstFrame,view.lastFrame,route::angleToDegrees(run.spawnCamYaw));
+        appendLine("view-results.csv","case,stage,room,form,view,target_yaw,reached_yaw,error_deg,reached,x,y,z,pictures,mean_ms,first_frame,last_frame,spawn_camera_yaw\n",line);
+    }
+    if(harness.sweep)for(unsigned b=0;b<route::YawBuckets::count;++b){
+        std::snprintf(line,sizeof(line),"%u,%s,%d,%s,%u,%.0f,%u,%.2f,%d\n",tour.index+1,z.stage,int(r.room),e.form?"wolf":"human",b,
+            route::angleToDegrees(route::YawBuckets::centre(b)),run.buckets.pictures[b],run.buckets.mean(b),int(run.worst==int(b)));
+        appendLine("sweep.csv","case,stage,room,form,bucket,yaw,pictures,mean_ms,worst\n",line);
+    }
+    for(unsigned i=0;i<run.abResults;++i){
+        const auto& a=run.ab[i];
+        std::snprintf(line,sizeof(line),"%u,%s,%d,still,%s,%u,%u,%u,%u,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%u,%.2f,%.2f,%.2f,%.1f\n",
+            tour.index+1,z.stage,int(r.room),harness.ab[a.sw],a.block,a.state,a.firstFrame,a.lastFrame,a.pictures,a.seconds,a.mean,a.p95,
+            a.exec,a.update,a.paint,a.draw,a.gpu,a.gpuWait,a.draws,a.ticks,a.x,a.y,a.z,a.yaw);
+        appendLine("ab.csv","case,stage,room,phase,switch,block,state,first_frame,last_frame,pictures,seconds,mean_ms,p95_ms,exec_ms,update_ms,"
+            "paint_ms,draw_ms,gpu_ms,gpu_wait_ms,draws,ticks,x,y,z,yaw\n",line);
+    }
+    if(routeSamples&&routeSampleCount){
+        char path[176];std::snprintf(path,sizeof(path),"%s/route.csv",tour.zoneDir);
+        if(auto* file=std::fopen(path,"wb")){
+            // One SD write per 8 KB (about 27 ms per call on the console).
+            char* buffer=static_cast<char*>(std::malloc(8192));
+            if(buffer)std::setvbuf(file,buffer,_IOFBF,8192);
+            std::fputs("tick,phase,phase_tick,step,x,y,z,link_yaw,camera_yaw,locked,menu,event,proc,held\n",file);
+            for(unsigned i=0;i<routeSampleCount;++i){
+                const auto& q=routeSamples[i];
+                std::fprintf(file,"%lu,%s,%u,%u,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u,%u,%u,%u\n",static_cast<unsigned long>(q.tick),
+                    q.phase<phaseCount?phases[q.phase].name:"-",unsigned(q.phaseTick),unsigned(q.step),
+                    q.x,q.y,q.z,route::angleToDegrees(q.linkYaw),route::angleToDegrees(q.cameraYaw),unsigned(q.flags&1u),unsigned(q.flags>>1&1u),unsigned(q.flags>>2&1u),unsigned(q.proc),unsigned(q.flags>>3&1u));
+            }
+            std::fclose(file);
+            std::free(buffer);
+        }
+    }
+    exportCaseFile(tour.zoneDir,"report.txt");exportCaseFile(tour.zoneDir,"measure.txt");
+    if(routeSamples&&routeSampleCount)exportCaseFile(tour.zoneDir,"route.csv");
+}
+// summary.csv's trailing harness columns of a finished room case.
+void summaryHarnessColumns(std::FILE* file){
+    if constexpr(!harnessBuilt)return;
+    const auto& run=caseRun;
+    char coverage[7];run.coverage.text(coverage);
+    double worstMs=run.views[4].pictures?run.views[4].ms/run.views[4].pictures:0.0;
+    std::fprintf(file,",%s,%.1f,%u,%u,%u,%u,",coverage,run.coverage.walkDistance,run.coverage.actions,run.coverage.items,
+        run.coverage.lockedPictures,run.coverage.menuState());
+    if(run.worst>=0)std::fprintf(file,"%.0f,%.2f",route::angleToDegrees(route::YawBuckets::centre(unsigned(run.worst))),worstMs);
+    else std::fputs(",",file);
+    std::fprintf(file,",,%u,%d,%u,%u,%s,%08lx,%lu",run.coverage.targetPictures,int(run.coverage.enemySeen),run.coverage.viewsReached,
+        run.coverage.viewsAsked,harness.ticks?"ticks":"pictures",static_cast<unsigned long>(run.seed),static_cast<unsigned long>(run.routeTick));
+    // target_ticks, then the busy percent of cores 0-3 over idle..still (empty: not counted).
+    std::fprintf(file,",%u",run.coverage.targetTicks);
+    for(unsigned c=0;c<coreidle::maxCores;++c){
+        const float busy=coreBook.busy(c,0,stillPhase);
+        if(busy>=0)std::fprintf(file,",%.1f",busy);else std::fputc(',',file);
+    }
 }
 void statsLine(std::FILE* file,const char* name,const TelemetryStats& s){
     std::fprintf(file,"[%s]\nframes=%lu\nflagged_frames=%lu\nsaturated=%lu\nloop_mean_ms=%.2f\nloop_p50_ms=%.2f\nloop_p95_ms=%.2f\nloop_p99_ms=%.2f\nloop_max_ms=%.2f\nfps=%.2f\n"
@@ -675,6 +1528,7 @@ bool finishZone(const DevGameStatus& status){
         // The section keeps its Alpha 6 name: the menu phase is left out of it too.
         statsLine(file,"all phases except plain and profile",all);
         for(unsigned p=0;p<phaseCount;++p)if(p!=profilePhase){TelemetryStats part{};frameTelemetryStats(zone,int(p),part);statsLine(file,phases[p].name,part);}
+        reportCaseHarness(file);
         const auto heap=mallinfo();
         std::fprintf(file,"[memory]\nlinear_free=%lu\nvram_free=%lu\napplication_used=%lu\nmalloc_used=%lu\nmalloc_free=%lu\n"
             "telemetry_dropped=%lu\ntelemetry_saturated=%lu\n[renderer]\n",
@@ -710,8 +1564,10 @@ bool finishZone(const DevGameStatus& status){
             static_cast<unsigned long>(status.textureBytes/1024));
         for(unsigned p=0;p<phaseCount;++p)if(p!=profilePhase){TelemetryStats part{};frameTelemetryStats(zone,int(p),part);std::fprintf(file,",%.2f",part.loopMean);}
         std::fprintf(file,",%.2f,%.2f",all.gpuBusy,all.gpuIdle);
+        summaryHarnessColumns(file);
         std::fputc('\n',file);std::fclose(file);
     }
+    writeCaseHarness(e);
     const bool passed=std::strcmp(result,"ok")==0;
     if(!passed && (tour.mode==modeEverything || std::strcmp(result,"moved")!=0))++tour.failures;
     ++tour.finished;
@@ -1080,9 +1936,9 @@ constexpr unsigned measureFirstPictures=20,measureEveryPictures=40,measurePairPi
 struct ZoneMeasure {unsigned zone{},taken{},waited{},zones{},stillTicks{};} zoneMeasure; // zone: tour.index+1 of the measurements taken
 // The n-th improvement a room leaves out, as a mask: only the ones that apply
 // here. 0 past the last.
-unsigned roomKnockout(unsigned n){
-    const unsigned applied=features::appliedMask();
-    for(const char* name:roomKnockouts[tour.index%3u])if(const unsigned mask=features::maskOf(name);mask&applied){if(!n--)return mask;}
+features::Mask roomKnockout(unsigned n){
+    const auto applied=features::appliedMask();
+    for(const char* name:roomKnockouts[tour.index%3u])if(const auto mask=features::maskOf(name);mask&applied){if(!n--)return mask;}
     return 0;
 }
 // The zone writes its results into `dir`: its measurements with them. One
@@ -1142,7 +1998,8 @@ bool measureZone(const DevGameStatus& status){
     const bool playing=tour.state==tourRun&&status.playScene&&status.playerReady&&!status.stageChanging&&!status.transitionHeld&&!tour.died;
     const bool story=storyZone(tour.index);
     if(!playing||measured::active()||zoneMeasure.taken>=(story?measureMostPerZone:measureMostPerRoom))return false;
-    bool reference;unsigned one=0,wait,needed;
+    if(programRunning())return false; // the program's views and A/B blocks own the hold
+    bool reference;features::Mask one=0;unsigned wait,needed;
     if(cadenceSurvey()){
         if(zoneMeasure.taken || (story ? tour.storyRun.rendered<60 : tour.phase!=roomOwnerPhase()))return false;
         reference=false;wait=2;needed=0;
@@ -1184,12 +2041,120 @@ bool measureZone(const DevGameStatus& status){
     return false;
 }
 
+// ---- the room case's start in logic ticks (route=ticks, P64) ----
+// Arrival is tested after every logic tick of the load, the settle counts
+// ticks, and the route begins with the tick after the one the settle ends on,
+// inside a picture too. So the case's first route tick is the same number of
+// logic ticks after arrival however ticks group into pictures; a load that
+// ends later in wall time moves arrival, not that count. Before (to L32)
+// arrival was tested once a picture, held for 20 pictures (20 to 80 ticks),
+// and the settle's end tested at the picture's end, 0 to 3 ticks late.
+// tour.waitFrames counts the load's and the settle's ticks as tour.phaseFrame
+// counts the route's: at a picture's start the ticks the state has run, so
+// the picture's tick at offset o is the state's tick waitFrames+o. A state
+// entered inside a picture starts at minus the offset of its first tick
+// (unsigned wrap); the picture's end adds the picture's ticks.
+// A tick's boundary reads the tick sample inside a picture (devConsolePadTick,
+// before the next tick's input) and the picture's status at its end (stepTour,
+// after the curtain's release). One tick a picture (real-speed-off.txt) has
+// picture ends only: the start of before, tick for tick. route=pictures counts
+// pictures, one boundary a picture (Alpha 31).
+struct CaseView {const char* stage;int room;bool playScene,playerReady,stageChanging,transitionHeld,eventRunning,dialogue;};
+CaseView caseView(const DevGameStatus& s){return {s.stage,s.room,s.playScene,s.playerReady,s.stageChanging,s.transitionHeld,s.eventRunning,s.dialogueActive};}
+CaseView caseView(const TourTick& t){return {t.stage,t.room,t.playScene,t.playerReady,t.nextStage,t.transitionHeld,t.eventRunning,t.dialogue};}
+// A tick of the load or the settle ran; its boundary is still to come.
+bool caseTickPending;
+bool caseClockActive(){return harness.ticks&&(tour.state==tourLoad||tour.state==tourSettle)&&!storyZone(tour.index);}
+// Arrived: the zone's stage runs with its player, no scene change, no curtain,
+// in the zone's room (some start points hand Link to another stage: after a
+// while a running scene elsewhere counts, reported "moved"); held for 20
+// ticks (pictures with route=pictures), not before the load's 20th.
+bool loadArrived(const CaseView& v,unsigned count){
+    const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
+    const bool there=!std::strncmp(v.stage,z.stage,8);
+    const bool arrived=v.playScene&&v.playerReady&&!v.stageChanging&&!v.transitionHeld&&
+        (there?v.room==int(r.room)||count>300:count>450);
+    tour.stableFrames=arrived&&count>=20?tour.stableFrames+1:0;
+    return tour.stableFrames>=20;
+}
+// route=ticks: the settle and the arrival event's bound in logic ticks, the
+// same game time at any speed.
+unsigned settleLength(){return std::max(15u,45u*unsigned(tour.scale)/100u)*(harness.ticks?harness.tickScale:100u)/100u;}
+// An event that starts on arrival (someone talks, a short scene) is let
+// finish first; the virtual pad answers its message windows. Bounded: a
+// room whose event never ends is measured as it is and says so.
+bool settleDone(const CaseView& v,unsigned count){
+    const unsigned settle=settleLength();
+    return count>=settle&&!(v.eventRunning&&count<settle+(v.dialogue?arrivalDialogueMost:arrivalEventMost));
+}
+// `next`: the offset in its picture of the state's first tick (0: a picture's start).
+void enterSettle(unsigned next){
+    tour.loadTicks=svcGetSystemTick()-tour.zoneTick;tour.state=tourSettle;tour.waitFrames=0u-next;settleClock={};
+}
+// The route begins with the tick at offset `next` of its picture: game time
+// from zero, the case's state, its spawn headings and random generators
+// (beginCaseRun), between two logic ticks. Its folder and telemetry follow at
+// the picture's end (beginCaseFiles), where stepTour counts the picture's
+// route ticks.
+void startRoute(unsigned next){
+    tour.phase=0;tour.phaseFrame=0u-next;tour.routeStart=next;
+    tour.moved=tour.died=tour.invalidPosition=false;tour.diedPhase=0;tour.menuPictures=0;tour.blockedDoorInputs=0;
+    tour.logMark=nativeLogPosition();
+    if(hooks.refillLife)hooks.refillLife();
+    tour.state=tourRun;
+    beginCaseRun();
+    tour.routeLogicTick=caseRun.tick.logicTick+1;
+}
+// The boundary after a tick of the load or the settle: `next` is the offset of
+// the tick after it in the picture (0: the picture ended and waitFrames has
+// its ticks). Returns true when the state moved on.
+bool caseClockTick(const CaseView& v,unsigned next){
+    const unsigned count=tour.waitFrames+next;
+    if(tour.state==tourLoad){
+        const bool arrived=loadArrived(v,count);
+        if(tour.stableFrames==1)tour.arrivalLogicTick=caseRun.tick.logicTick;
+        if(!arrived)return false;
+        enterSettle(next);
+        return true;
+    }
+    if(tour.state!=tourSettle||!settleDone(v,count))return false;
+    startRoute(next);
+    return true;
+}
+// At the end of the picture a room case's route began in: its folder, the
+// counters it is measured from, its telemetry and idle counters.
+void beginCaseFiles(const DevGameStatus& status){
+    tour.arrivalEventPictures=settleClock.pictures-settleClock.reachedAt-1;tour.eventPictures=0;
+    roomDirectory(tour.zoneDir,sizeof(tour.zoneDir));
+    directory(tour.zoneDir);
+    tour.rejected0=status.rejected;tour.degraded0=status.degraded;
+    setFrameTelemetryTag(std::uint16_t(tour.index+1),0);flagNextFrameTelemetry(telemetryDiagnosticFrame);
+    dirty=true;
+    coreIdleBegin();
+    tour.visualSchedule.enter();
+}
+
+bool stepTourPicture(const DevGameStatus& status);
 // One step per completed frame. Returns true after SD work.
 bool stepTour(const DevGameStatus& status){
+    if constexpr(!harnessBuilt)return stepTourPicture(status);
+    caseTickPending=false; // the picture's last tick: its boundary is this status
+    if(tour.state!=tourRun||!tour.routeStart)return stepTourPicture(status);
+    // The route began inside this picture (P64): the case's files now, and
+    // the picture's route ticks counted as a run picture of that many ticks.
+    DevGameStatus run=status;run.ticks=status.ticks-tour.routeStart;
+    tour.phaseFrame=tour.routeStart=0;
+    ++settleClock.pictures; // the settle's last picture, as when it ends at a picture's end
+    beginCaseFiles(status);
+    stepTourPicture(run);
+    return true;
+}
+// The step of one picture.
+bool stepTourPicture(const DevGameStatus& status){
     if(tour.state==tourIdle)return false;
     const bool measuredWrote=measureZone(status);
     if(storyZone(tour.index))return stepStory(status)||measuredWrote;
-    setPlain(tour.state==tourRun&&tour.phase==plainPhase);
+    setPlain((tour.state==tourRun&&tour.phase==plainPhase)||effectsFlipped());
     setSecondCore(tour.state!=tourRun?SecondCoreTest::play:tour.phase==oneCorePhase?SecondCoreTest::off:
                   tour.phase==stillPhase?SecondCoreTest::measured:SecondCoreTest::play);
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
@@ -1205,41 +2170,32 @@ bool stepTour(const DevGameStatus& status){
             if(warpWaitedTooLong())restartAfterStuckZone("warp-refused");
         }
         return false;
-    case tourLoad:{
-        ++tour.waitFrames;
+    case tourLoad:
         noteSceneChange(status);
-        // Some start points hand the player straight to another stage: after
-        // a while a running scene elsewhere counts as arrival (reported "moved").
-        const bool there=!std::strncmp(status.stage,z.stage,8);
-        const bool arrived=status.playScene&&status.playerReady&&!status.stageChanging&&!status.transitionHeld&&
-            (there?status.room==int(r.room)||tour.waitFrames>300:tour.waitFrames>450);
-        tour.stableFrames=arrived&&tour.waitFrames>=20?tour.stableFrames+1:0;
-        if(tour.stableFrames>=20){
-            tour.loadTicks=svcGetSystemTick()-tour.zoneTick;tour.state=tourSettle;tour.waitFrames=0;
-        }else if(seconds(svcGetSystemTick()-tour.zoneTick)>=150)restartAfterStuckZone("load-timeout");
-        return false;}
-    case tourSettle:{
-        const unsigned settle=std::max(15u,45u*unsigned(tour.scale)/100u);
-        if(++tour.waitFrames<settle)return false;
-        // An event that starts on arrival (someone talks, a short scene) is let
-        // finish first; the virtual pad answers its message windows. Bounded: a
-        // room whose event never ends is measured as it is and says so.
-        if(status.eventRunning&&tour.waitFrames<settle+(status.dialogueActive?arrivalDialogueMost:arrivalEventMost))return false;
-        tour.arrivalEventPictures=tour.waitFrames-settle;tour.eventPictures=0;
-        roomDirectory(tour.zoneDir,sizeof(tour.zoneDir));
-        directory(tour.zoneDir);
-        tour.phase=tour.phaseFrame=0;tour.moved=tour.died=tour.invalidPosition=false;tour.diedPhase=0;tour.menuPictures=0;
-        tour.blockedDoorInputs=0;
-        tour.rejected0=status.rejected;tour.degraded0=status.degraded;tour.logMark=nativeLogPosition();
-        if(hooks.refillLife)hooks.refillLife();
-        setFrameTelemetryTag(std::uint16_t(tour.index+1),0);flagNextFrameTelemetry(telemetryDiagnosticFrame);
-        tour.state=tourRun;dirty=true;
-        tour.visualSchedule.enter();
+        // The picture's last tick (its others had their boundary inside the
+        // picture, P64); with route=pictures the picture.
+        tour.waitFrames+=harness.ticks?status.ticks:1u;
+        if(!caseClockTick(caseView(status),0)&&seconds(svcGetSystemTick()-tour.zoneTick)>=150)restartAfterStuckZone("load-timeout");
+        return false;
+    case tourSettle:
+        ++settleClock.pictures;tour.waitFrames+=harness.ticks?status.ticks:1u;
+        if(tour.waitFrames<settleLength())settleClock.reachedAt=settleClock.pictures;
+        if(!caseClockTick(caseView(status),0))return false;
+        beginCaseFiles(status);
         captureScheduledTourPicture(status);
-        return true;}
+        return true;
     case tourRun:{
+        // The phase's clock: logic ticks with route=ticks (the profile phase
+        // counts pictures, its measurement's window), else pictures. A mark
+        // of the phase fires in the picture whose ticks reach it. The ticks an
+        // event held (and an action slot's rewind) did not move it (L31b).
+        const unsigned from=tour.phaseFrame,to=from+(harness.ticks&&tour.phase!=profilePhase?status.ticks-caseRun.pictureHeld:1u);
+        caseRun.stalled+=caseRun.pictureHeld;caseRun.pictureHeld=0;
+        // Asked with the values the pad saw (routePhase): before this picture is counted.
+        const bool targetHold=tour.phase==targetPhase&&targetHeld(caseRun.coverage.targetPictures+1,from);
+        const auto at=[&](unsigned mark){return mark>=from&&mark<to;};
         const bool singleIdle = tour.limit==1 && tour.phase==0;
-        if(tour.limit==1 && tour.phaseFrame==1 && (singleIdle || tour.phase==targetPhase)){
+        if(tour.limit==1 && at(1) && (singleIdle || tour.phase==targetPhase)){
             if(hooks.logRoomPose)hooks.logRoomPose(phases[tour.phase].name,status);
             if(singleIdle && tour.idleDump && hooks.fullDump)hooks.fullDump(false);
         }
@@ -1262,10 +2218,11 @@ bool stepTour(const DevGameStatus& status){
                 tour.index+1,phases[tour.phase].name);
         }
         if(tour.died)flagNextFrameTelemetry(telemetryDiagnosticFrame);
+        notePictureCoverage(status);
         if(tour.phase==menuPhase&&menuPhaseOn){
             if(status.menuOpen)++tour.menuPictures;
             // shot3: the menu, open (45 % of the phase; it closes from 70 %).
-            if(tour.phaseFrame==phaseFrames(menuPhase)*45/100){
+            if(at(phaseFrames(menuPhase)*45/100)){
                 if(tour.mode==modeEverything)captureTourEvidence(TourVisualReason::evidence);
                 else{
                     char path[160];std::snprintf(path,sizeof(path),"%s/shot3.bmp",tour.zoneDir);
@@ -1274,13 +2231,13 @@ bool stepTour(const DevGameStatus& status){
             }
         }
         if(tour.mode==modeEverything && !cadenceSurvey() && (tour.phase==1||tour.phase==stillPhase) &&
-           tour.phaseFrame==phaseFrames(tour.phase)/2 && !tour.moved && !tour.died &&
+           at(phaseFrames(tour.phase)/2) && !tour.moved && !tour.died &&
            status.playScene && !status.stageChanging && status.room==int(r.room)){
             // The completed GSP ring retains timings after the game recycles
             // command buffers. Save the words as well for these two views.
             requestGpuListCapture(tour.zoneDir,phases[tour.phase].name,z.stage,r.room);
         }
-        if(tour.phase==stillPhase && tour.phaseFrame==phaseFrames(stillPhase)*3/4)
+        if(tour.phase==stillPhase && at(phaseFrames(stillPhase)*3/4))
             captureSlowRoom(status);
         // Development (SD switch gpu-trace.txt): the draws of one picture of
         // the still phase, line by line (gpu_canary.hpp). The game frame is the
@@ -1294,15 +2251,25 @@ bool stepTour(const DevGameStatus& status){
                 if(file){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
                 wanted=!file?0:text[0]=='e'?2:1;
             }
-            if((wanted==1&&tour.phase==6&&tour.phaseFrame==phaseFrames(6)/2)||
-               (wanted==2&&tour.phase==phaseCount-1&&tour.phaseFrame+5==phaseFrames(phaseCount-1)))gpuCanaryTraceNextPicture();
+            if((wanted==1&&tour.phase==6&&at(phaseFrames(6)/2))||
+               (wanted==2&&tour.phase==phaseCount-1&&at(phaseFrames(phaseCount-1)-5)))gpuCanaryTraceNextPicture();
         }
-        if(tour.phaseFrame+1>=phaseFrames(tour.phase)&&tour.phase+1==phaseCount)
+        if(to>=phaseFrames(tour.phase)&&tour.phase+1==phaseCount)
             captureTourEvidence(TourVisualReason::exit);
         // The full dump times several pictures before snapshotting the last GPU lists.
         // Keep the idle input and camera through that burst on a directed run.
         const bool capturingIdle=singleIdle && tour.idleDump && hooks.fullDumpBusy && hooks.fullDumpBusy();
-        if(++tour.phaseFrame>=phaseFrames(tour.phase)&&!capturingIdle&&!roomMeasuresPending()){
+        // A phase held past its length (the idle dump, the still phase's
+        // measurements and program) gives no carry: the pad stood or ran the
+        // program meanwhile. Otherwise the ticks past the end already ran the
+        // next phase's input (devConsoleVirtualPad) and stay counted in it.
+        const bool wasHeld=caseRun.held;
+        tour.phaseFrame=to;
+        bool ended=tour.phaseFrame>=phaseFrames(tour.phase)&&!capturingIdle&&!roomMeasuresPending();
+        if(ended&&tour.phase==stillPhase&&stillProgram(status))ended=false;
+        if(ended&&targetHold)ended=false;
+        caseRun.held=tour.phaseFrame>=phaseFrames(tour.phase)&&!ended;
+        if(ended){
             if(tour.phase==1){ // shot1: the view after the camera sweep
                 if(tour.mode==modeEverything)captureTourEvidence(TourVisualReason::evidence);
                 else{
@@ -1310,13 +2277,16 @@ bool stepTour(const DevGameStatus& status){
                     writeBmp(path,GFX_TOP,400);wrote=true;flagNextFrameTelemetry(telemetryDiagnosticFrame);
                 }
             }
-            tour.phaseFrame=0;
+            const unsigned length=phaseFrames(tour.phase);
+            tour.phaseFrame=harness.ticks&&tour.phase<stillPhase&&!wasHeld?tour.phaseFrame-length:0;
+            coreIdleMark(tour.phase+1);
             if(++tour.phase==phaseCount){
                 setFrameTelemetryTag(0,0);
                 const bool passed=finishZone(status);
                 if(requestZoneFullDump(!passed))return true;
                 nextZone();return true;
             }
+            tour.phaseFrame=std::min(tour.phaseFrame,phaseFrames(tour.phase)-1); // a phase is never skipped whole
             // Every phase starts with the zone's starting life (never after a death).
             if(!tour.died&&hooks.refillLife)hooks.refillLife();
             setFrameTelemetryTag(std::uint16_t(tour.index+1),std::uint8_t(tour.phase));dirty=true;
@@ -1365,7 +2335,9 @@ void button(const Button& b,const char* label,int style){
 const char* tourStateName(){
     if(storyZone(tour.index)&&tour.state!=tourIdle)return story::phaseNames[tour.storyRun.phase];
     switch(tour.state){case tourWarp:return "requesting";case tourLoad:return "loading";case tourSettle:return "settling";
-    case tourRun:return phases[tour.phase].name;case tourDump:return "RAM+VRAM dump";}
+    case tourRun:if(const char* step=programRunning()?stepName():nullptr)return step;
+        return phases[tour.phase].name;
+    case tourDump:return "RAM+VRAM dump";}
     return "idle";
 }
 void drawStats(){
@@ -1583,8 +2555,13 @@ void resumeBootZone(){
 void initializeDevConsole(const DevGameHooks& game){
     hooks=game;
     if(betaScreenEnabled())return;
-    char text[512];
+    char text[1024];
     if(readText(statePath,text,sizeof(text))){
+        {char words[512]{};
+         if(const char* at=route::findOption(text,"harness=")){
+             const std::size_t n=std::min(std::strcspn(at,"\r\n"),sizeof(words)-1);std::memcpy(words,at,n);words[n]=0;
+         }
+         readHarnessOptions(words);}
         useTourCard();
         // Resume the checkpoint with the same itinerary and seed.
         if(const auto* dir=std::strstr(text,"dir=")){
@@ -1619,7 +2596,7 @@ void initializeDevConsole(const DevGameHooks& game){
         tour.storyFirst=std::min(number(text,"story_first=",0),entryCount-1);
         const unsigned point=number(text,"resume=",inZone);
         if(tour.dir[0]&&failed<lastZone()&&point==afterRoomResult&&tour.mode==modeEverything&&!storyZone(failed)){
-            tour.index=failed+1;tour.finished=number(text,"finished=",0);restoreElapsed(text);
+            tour.index=harness.caseCount?std::min(listedAfter(failed),lastZone()):failed+1;tour.finished=number(text,"finished=",0);restoreElapsed(text);
             if(tour.index<lastZone()){resumeBootZone();writeState();}
             else endTour("complete after an interrupted dump");
         }else if(tour.dir[0]&&failed<lastZone()&&point==nextUntested){
@@ -1650,7 +2627,7 @@ void initializeDevConsole(const DevGameHooks& game){
             summaryFailure(failed,gpuStop?"gpu-stop":"crash-or-reset");++tour.failures;
             // finished= was written when the crashed zone began; earlier failed
             // zones are not finished ones (the old count assumed none).
-            tour.index=failed+1;tour.finished=number(text,"finished=",failed);restoreElapsed(text);
+            tour.index=harness.caseCount?std::min(listedAfter(failed),lastZone()):failed+1;tour.finished=number(text,"finished=",failed);restoreElapsed(text);
             if(tour.index<lastZone()){
                 resumeBootZone();writeState();
             }else{tour.state=tourWarp;endTour("complete after a crash");}
@@ -1659,6 +2636,7 @@ void initializeDevConsole(const DevGameHooks& game){
     }
     char path[96];std::snprintf(path,sizeof(path),"%s/tour-auto.txt",dataRoot);
     const bool configured=readText(path,text,sizeof(text));
+    if(configured)prependBuildOptions(text,sizeof(text));
     struct stat receipt{};
     const bool firstSurvey=!configured && stat(firstTourReceipt,&receipt)!=0 && errno==ENOENT;
     if(configured||firstSurvey){
@@ -1671,6 +2649,8 @@ void initializeDevConsole(const DevGameHooks& game){
         tour.seed=hexNumber(text,"seed=",0);holdSeconds=std::min(number(text,"hold=",defaultHoldSeconds),24u*60u*60u);
         menuPhaseOn=number(text,"menu=",1)!=0;coreProbeOn=number(text,"probe=",1)!=0;
         tour.storyFirst=number(text,"first=",0);
+        readHarnessOptions(text);
+        if(harness.caseCount){tour.mode=modeEverything;tour.storyFirst=harness.cases[0]-1;}
         if(createTour()){
             tour.index=tour.storyFirst;
             if(!hasStory(tour.mode))tour.finished=tour.index;
@@ -1715,6 +2695,9 @@ void labelDevConsoleFrameTelemetry(){
         case tourRun:
             phase=story?story::phaseNames[tour.storyRun.phase]:phases[tour.phase].name;
             diagnostic=!story&&(tour.phase==oneCorePhase||tour.phase==plainPhase||tour.phase==profilePhase);
+            // The still phase's program: views, sweep, worst view, A/B blocks
+            // (a flipped block is not the build: diagnostic).
+            if(!story&&programRunning()){phase=stepName();diagnostic=caseRun.abFlipped;}
             break;
         case tourDump: phase="dump";diagnostic=true;break;
         }
@@ -1722,9 +2705,9 @@ void labelDevConsoleFrameTelemetry(){
     // Phase names have static storage. Only format on a transition.
     static const char* previous=nullptr;
     static unsigned previousStep=~0u;
-    static bool previousStory=false;
-    if(phase==previous&&step==previousStep&&story==previousStory)return;
-    previous=phase;previousStep=step;previousStory=story;
+    static bool previousStory=false,previousDiagnostic=false;
+    if(phase==previous&&step==previousStep&&story==previousStory&&diagnostic==previousDiagnostic)return;
+    previous=phase;previousStep=step;previousStory=story;previousDiagnostic=diagnostic;
     char label[24];
     if(phase)std::snprintf(label,sizeof(label),"%s-%s",story?"story":"room",phase);
     setFrameTelemetryActivity(phase?label:"free-play",step,diagnostic);
@@ -1820,6 +2803,56 @@ static const DevGameStatus* tickChapterStatus{};
 void devConsolePadTick(unsigned offset,const DevGameStatus* chapterStatus){
     padTickOffset=offset;
     tickChapterStatus=chapterStatus;
+    // The previous tick of a room case's load or settle (P64): its boundary,
+    // before this tick's input (the picture's last one is stepTour's).
+    if constexpr(harnessBuilt)if(caseTickPending&&offset){caseTickPending=false;caseClockTick(caseView(caseRun.tick),offset);}
+}
+// ---- the room case's tick samples (game_startup.cpp, after each logic tick) ----
+bool devConsoleWantsTourTicks(){return roomCaseActive()||caseClockActive();}
+bool devConsoleWantsArrival(){return harnessBuilt&&caseClockActive();}
+bool devConsoleWantsEnemy(){return harness.ticks&&tour.state==tourRun&&!storyZone(tour.index)&&(tour.phase==3||tour.phase==targetPhase);}
+void devConsoleTourTick(const TourTick& t){
+    auto& run=caseRun;
+    // The tick that just ran (padTickOffset is still its index in the picture),
+    // and whether an event held it (L31b), decided before run.tick takes this
+    // tick's sample: every route tick, as the pad saw it.
+    unsigned phase=tour.phase,tick=tour.phaseFrame;
+    if(harness.ticks&&phase!=profilePhase){tick+=padTickOffset-caseRun.pictureHeld;routePhase(phase,tick);}
+    const bool held=tour.state==tourRun&&noteEventHold(phase,tick,t);
+    const TourTick previous=run.tick;const bool had=run.haveTick;
+    run.tick=t;run.haveTick=true;
+    if(caseClockActive()){caseTickPending=true;if(tour.state==tourLoad&&!tour.loadLogicTick)tour.loadLogicTick=t.logicTick;}
+    if(!t.valid)return;
+    const bool sweepPushed=run.camera.lastStick!=0;
+    run.camera.observe(t.cameraYaw);
+    if(run.step==sweepTurn&&sweepPushed&&std::abs(run.camera.rate)>16)run.sweepStep=std::abs(run.camera.rate);
+    if(tour.state!=tourRun)return;
+    ++run.routeTick;
+    // Coverage counts the ticks Link was free in (not held by an event).
+    auto& c=run.coverage;
+    if(phase==2&&!held&&had&&previous.valid)c.walkDistance+=std::hypot(t.position[0]-previous.position[0],t.position[2]-previous.position[2]);
+    if(phase==3&&!held&&t.acting&&!run.wasActing)++c.actions;
+    run.wasActing=t.acting;
+    if(phase==3&&run.actionAnchorSet)
+        run.actionDrift=std::max(run.actionDrift,std::hypot(t.position[0]-run.actionAnchor[0],t.position[2]-run.actionAnchor[1]));
+    if(phase==5&&!held&&run.lastEquip!=0xffff&&t.equip!=run.lastEquip)++c.items;
+    run.lastEquip=t.equip;
+    if(phase==targetPhase&&!held){++c.targetTicks;if(t.enemy&&t.enemyDistance<enemyReach)c.enemySeen=true;}
+    if(phase==menuPhase){if(t.menuOpen)c.menuOpened=true;else if(c.menuOpened)c.menuClosed=true;}
+    if(routeSamples&&routeSampleCount<routeSampleCapacity)
+        routeSamples[routeSampleCount++]={run.routeTick,std::uint16_t(std::min(tick,65535u)),std::uint8_t(phase),std::uint8_t(run.step),
+            std::uint8_t((t.locked?1:0)|(t.menuOpen?2:0)|(t.eventRunning?4:0)|(held?8:0)),t.linkYaw,t.cameraYaw,t.proc,t.position[0],t.position[1],t.position[2]};
+}
+// The test's labels of the picture being submitted (play-frames.csv).
+void devConsolePictureTags(HarnessPicture& h){
+    if(!roomCaseActive()||tour.state!=tourRun)return;
+    const auto& run=caseRun;
+    h.routeTick=std::uint16_t(run.routeTick);
+    if(run.haveTick)h.flags=std::uint8_t((run.tick.locked?1:0)|(run.tick.dialogue?2:0)|(run.tick.menuOpen?4:0));
+    if(run.step==abRun&&run.abSwitch<harness.abCount){h.abBlock=std::int8_t(run.abBlock);h.abState=std::int8_t(route::abState(run.abBlock));}
+    if(run.step==viewHold)h.view=std::int8_t(run.view);
+    else if(run.step==worstHold)h.view=4;
+    else if(run.step==sweepTurn)h.view=5;
 }
 bool applyRoomProbeMovement(unsigned phase,unsigned step,unsigned length,std::uint32_t& keys,
                             std::int16_t& circleX,std::int16_t& circleY,std::int16_t& cstickX){
@@ -1849,8 +2882,10 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
     // A room's message windows are answered wherever they open: on arrival
     // (the room waits for them) and in any phase (an event the test's own
     // inputs started), so that the measurements see the room, not the window.
-    if((tour.state==tourSettle||tour.state==tourRun)&&!storyZone(tour.index)&&last.dialogueActive){
-        if((tour.state==tourSettle?tour.waitFrames:tour.phaseFrame)%18==0)keys|=KEY_A;
+    const bool roomTicks=harness.ticks&&caseRun.haveTick&&(tour.state==tourSettle||tour.state==tourRun)&&!storyZone(tour.index);
+    if((tour.state==tourSettle||tour.state==tourRun)&&!storyZone(tour.index)&&(roomTicks?caseRun.tick.dialogue:last.dialogueActive)){
+        // In a route phase the count goes on through the ticks an event held (caseRun.stalled, L31b).
+        if(((tour.state==tourSettle?tour.waitFrames:tour.phaseFrame+caseRun.stalled)+(roomTicks?padTickOffset:0))%18==0)keys|=KEY_A;
         return;
     }
     if(tour.state!=tourRun)return;
@@ -1905,9 +2940,17 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
         }
         return;
     }
-    const unsigned f=tour.phaseFrame,n=phaseFrames(tour.phase),percent=f*100/n;
+    // Route time of this tick: with route=ticks the phase's tick (carried
+    // into the next phase when this picture passes its end, routePhase).
+    unsigned phase=tour.phase,tick=tour.phaseFrame;
+    if(harness.ticks&&phase!=profilePhase){tick+=padTickOffset-caseRun.pictureHeld;routePhase(phase,tick);}
+    // A game event's tick: no input, the phase's clock waits (L31b, eventHoldInput).
+    unsigned rewind;if(eventHoldInput(phase,tick,rewind))return;
+    if(phase==stillPhase&&tick>=phaseFrames(stillPhase)){stillProgramPad(cstickX,circleX,circleY);return;}
+    const unsigned f=tick,n=phaseFrames(phase),percent=f*100/n;
+    const bool steered=harness.ticks&&caseRun.spawnKnown&&harnessMovement(phase,f,n,keys,circleX,circleY);
     auto pulse=[&](unsigned period,unsigned offset){return (f+period-offset)%period<3;};
-    if(!applyRoomProbeMovement(tour.phase,f,n,keys,circleX,circleY,cstickX))switch(tour.phase){
+    if(!steered&&!applyRoomProbeMovement(phase,f,n,keys,circleX,circleY,cstickX))switch(phase){
     case targetPhase: // targeting: strafing, swings and jumps
         keys|=KEY_L;if(percent>=50)circleX=150;
         if(pulse(16,0))keys|=KEY_B;
@@ -1926,7 +2969,8 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
         if((percent>=84&&percent<87)||(percent>=92&&percent<95))keys|=KEY_B;
         break;
     }
-    steerCastleStreetSurvey(last,tour.phase,percent,circleX,circleY);
+    // The latest tick sample, not the picture's status (P49, I-TEST-13).
+    if(caseRun.haveTick)steerCastleStreetSurvey(caseRun.tick,phase,percent,circleX,circleY);
     // Room probes ask A for a roll or jump. At a door the same input orders
     // the exit event, leaving subsequent item and menu samples in another room.
     if((keys&KEY_A) && hooks.doorPrompt && hooks.doorPrompt()){
@@ -1976,7 +3020,7 @@ bool serviceDevConsole(const DevGameStatus& status){
     last=status;
     // Wherever the game is, in the test or in ordinary play: a full dump
     // (L+R+A) measures with one draw per list too.
-    measured::oneDrawPictures=oneDrawEverywhere()||!oneDrawStopRoom(status.stage,status.room);
+    measured::setOneDrawPictures(oneDrawEverywhere()||!oneDrawStopRoom(status.stage,status.room));
     smoothLoop=smoothLoop>0?smoothLoop*0.9f+status.loopMs*0.1f:status.loopMs;
     smoothExec=smoothExec>0?smoothExec*0.9f+status.execMs*0.1f:status.execMs;
     smoothTicks=smoothTicks>0?smoothTicks*0.9f+float(status.ticks)*0.1f:float(status.ticks);
@@ -1994,5 +3038,7 @@ void devConsoleRedraw(){dirty=true;}
 void shutdownDevConsole(){
     // A clean exit (EXIT, HOME close) must not resume the test at the next launch.
     if(tour.state!=tourIdle&&!tour.restarting){tour.autoExit=false;endTour("stopped by exit");}
+    // A restart leaves without endTour: the counting threads end before libc unmaps their stacks.
+    coreIdleStop();
 }
 }

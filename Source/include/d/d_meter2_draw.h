@@ -53,6 +53,10 @@ public:
                                    JUtility::TColor, JUtility::TColor, f32, u8);
     void drawPikariHakusha(f32, f32, f32, f32, JUtility::TColor, JUtility::TColor,
                                           JUtility::TColor, JUtility::TColor);
+    void drawLightDropPikari();
+#if defined(DUSK_TARGET_3DS)
+    void hudReplayStep();
+#endif
     void changeTextureLife(int, bool, u8);
     void drawLife(s16, s16, f32, f32);
     void setAlphaLifeChange(bool);

@@ -87,9 +87,14 @@ bool busyWindow(int core,void* memory,std::uint32_t& loops,Gsp& gsp,std::uint32_
         loops=task.loops.load(std::memory_order_relaxed)-before;
         fpscr=task.fpscr;
     }
+    // The kernel handle, taken while the thread cannot end (it runs until
+    // `stop`), and result 0 only: libctru's threadJoin returns as soon as its
+    // finished flag is set, before the thread has left, and the kernel's
+    // timeout (0x09401BFE) passes R_SUCCEEDED (I-THR-14).
+    const Handle kernel=threadGetHandle(thread);
     task.stop.store(true,std::memory_order_release);
     // A thread that never got the core is left behind rather than waited for.
-    if(R_SUCCEEDED(threadJoin(thread,2000000000ull)))threadFree(thread);
+    if(svcWaitSynchronization(kernel,2000000000ll)==0)threadFree(thread);
     else line(nullptr,"thread on core %d did not end within 2 s",core);
     return ran;
 }

@@ -430,10 +430,6 @@ void daObjKABUTO_c::MoveAction() {
 }
 
 void daObjKABUTO_c::Z_BufferChk() {
-    if (!needsParticleDepth(mLocation)) {
-        return;
-    }
-
     cXyz vec2, vec1;
     vec1 = current.pos;
     vec1.y += 20.0f;
@@ -446,7 +442,11 @@ void daObjKABUTO_c::Z_BufferChk() {
         trim_height = 0.0f;
     }
     if (vec2.x > 0.0f && vec2.x < FB_WIDTH && vec2.y > trim_height && vec2.y < FB_HEIGHT - trim_height) {
-        dComIfGd_peekZ(vec2.x, vec2.y, &mBufferZ);
+        dComIfGd_peekZ(vec2.x, vec2.y, particleDepthDst(mLocation, &mBufferZ));
+    }
+    // I-LOGIC-19: the skipped peek above kept its queue slot (d_insect.h particleDepthDst).
+    if (!needsParticleDepth(mLocation)) {
+        return;
     }
 
     f32 near_ = dComIfGd_getView()->near_;

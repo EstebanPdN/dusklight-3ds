@@ -4,6 +4,9 @@
 */
 
 #include "d/dolzel_rel.h" // IWYU pragma: keep
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_actor_fade.h"
+#endif
 #include "helpers/platform_features.h"
 
 #include "d/actor/d_a_obj_wchain.h"
@@ -320,6 +323,9 @@ static int daObjWchain_Execute(daObjWchain_c* i_this) {
 }
 
 void daObjWchain_shape_c::draw() {
+#if defined(DUSK_TARGET_3DS)
+    const dNativeLod::PacketFadeScope nativeFade(mNativeFade);
+#endif
     daObjWchain_c* chain = (daObjWchain_c*)getUserArea();
     cXyz* pos = chain->getChainPos();
     csXyz* angle = chain->getChainAngle();
@@ -403,7 +409,11 @@ int daObjWchain_c::draw() {
     g_env_light.setLightTevColorType_MAJI(mpHandleModel, &tevStr);
     mDoExt_modelUpdateDL(mpHandleModel);
     g_env_light.setLightTevColorType_MAJI(mpChainModelData, &tevStr);
+#if defined(DUSK_TARGET_3DS)
+    dNativeLod::entryFadedPacket(&mShape, mShape.mNativeFade, dComIfGd_getOpaList());
+#else
     dComIfGd_getOpaList()->entryImm(&mShape, 0);
+#endif
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
     auto& samples = dusk::interp::get<WchainInterp>(this);
     samples.positions.capture(CHAIN_COUNT + 1, [&](int i) {

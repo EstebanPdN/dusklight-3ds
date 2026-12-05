@@ -6,6 +6,9 @@
 #include "entry_window.hpp"
 // The label of what the game thread issues next (gx_front_wrap.cpp).
 extern "C" void duskNativePaintOwner(unsigned owner);
+#if defined(__3DS__)
+extern "C" unsigned char dusk_native_tls_cache;
+#endif
 namespace dusk::native {
 enum class GxProfilePart:unsigned { command,texture,decode,vertices,submit,wait,stream,copy,encode,vertexDecode,vertexTransform,vertexLighting,vertexFog,gamePaint,gameUpdate,gameDraw,arrayValidate,vertexRigid,vertexCpu,vertexPosition,fusedConvert,fusedCheckedFlush,count };
 struct GxProfileTotals {
@@ -15,6 +18,11 @@ struct GxProfileTotals {
 };
 inline GxProfileTotals gxProfileTotals;
 inline bool gxSparseVertexProfiling{};
+// Diagnostic (SD file profile-owner.txt, a profile name + 1; 0: everyone): on
+// a profiled picture the named timers of a J3D material packet run only for
+// the packets of this owner's models, so "Native painter j3d.*" lines say
+// where one actor's paint goes (254: Link). Read once at start; game thread.
+inline std::uint16_t gxNamedProfileOwner{};
 inline bool gxProfileEveryFrame{};
 inline bool gxVertexLayoutTracing{};
 // Diagnostic: restrict named/part timers to one draw class (-1 all, 2 ortho, 3 persp).
@@ -27,17 +35,23 @@ std::uint64_t gxProfileTick();
 static_assert(unsigned(GxProfilePart::count)<=entry::partSyncWait,"entry window part table");
 struct GxProfileScope {
 #if defined(__3DS__)
-    unsigned part;std::uint64_t start;bool active,windowed;
+    unsigned part;std::uint64_t start;bool active,windowed{};
+    entry::Stack* local{};
     explicit GxProfileScope(GxProfilePart p):GxProfileScope(p,gxSparseVertexProfiling||gxProfileEveryFrame,true){}
     GxProfileScope(GxProfilePart p,bool enabled):GxProfileScope(p,enabled,enabled){}
-    GxProfileScope(GxProfilePart p,bool enabled,bool observe):part(unsigned(p)),start(0),active(enabled),windowed(observe&&entry::active()&&entry::stack.push()){
+    GxProfileScope(GxProfilePart p,bool enabled,bool observe):part(unsigned(p)),start(0),active(enabled){
+        if(observe&&entry::active()){
+            auto& stack=entry::stack;
+            windowed=stack.push();
+            if(windowed&&dusk_native_tls_cache)local=&stack;
+        }
         if(active||windowed)start=gxProfileTick();
     }
     ~GxProfileScope(){
         if(active||windowed){
             const auto elapsed=gxProfileTick()-start;
             if(active){gxProfileTotals.ticks[part]+=elapsed;++gxProfileTotals.calls[part];}
-            if(windowed)entry::scopeEnd(part,elapsed);
+            if(windowed)entry::scopeEnd(local?*local:entry::stack,part,elapsed);
         }
     }
 #else
@@ -135,7 +149,8 @@ inline bool gxCasterPassNow{};
 inline std::uint32_t gxCasterIndices{};
 inline void gxCountOwnerDraw(int indices){
     if(!gxOwnerCounting.load(std::memory_order_relaxed))[[likely]]return;
-    const unsigned owner=gxDrawOwnerNow()<gxProcessProfileCapacity?gxDrawOwnerNow():0;
+    const unsigned current=gxDrawOwnerNow();
+    const unsigned owner=current<gxProcessProfileCapacity?current:0;
     gxOwnerIndices[owner]+=std::uint32_t(indices>0?indices:0);++gxOwnerDraws[owner];
     if(gxCasterPassNow)gxCasterIndices+=std::uint32_t(indices>0?indices:0);
 }

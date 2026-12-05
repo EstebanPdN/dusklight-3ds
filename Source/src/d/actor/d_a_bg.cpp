@@ -637,6 +637,26 @@ int daBg_c::draw() {
     return 1;
 }
 
+#if defined(DUSK_TARGET_3DS)
+// P63 (logic.txt nodrawtick): what daBg_c::draw leaves in the clipper for
+// the actors drawn after a room (fopAc_LogicOnlyNotDrawn, f_op_actor.cpp):
+// its far plane moved to 1000000 and not put back, unless the room's
+// background parts draw (dBgp_c::draw: changeFar(100000), then resetFar).
+// Only the clipper copy of the not-drawn pass is written; nothing is drawn.
+void daBg_LogicOnlyClipper(fopAc_ac_c* i_this, mDoLib_logicClipper& i_clipper) {
+    int roomNo = fopAcM_GetParam(i_this);
+    i_clipper.changeFar(1000000.0f);
+    dBgp_c* bgp = dStage_roomControl_c::getBgp(roomNo);
+    if (bgp != NULL) {
+        if (bgp->mPointer == NULL || bgp->field_0x130 != ((dBgp_c::stage_map_unit_class*)bgp->mPointer)->num) {
+            return;
+        }
+        i_clipper.changeFar(100000.0f);
+        i_clipper.resetFar();
+    }
+}
+#endif
+
 int daBg_c::execute() {
     daBg_Part* bgPart = mBgParts;
 

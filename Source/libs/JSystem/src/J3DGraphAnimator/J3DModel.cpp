@@ -35,6 +35,24 @@
 #include "d/d_native_logic.h"
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+void dNativeJoints_Access(J3DModel* model, int joint, bool write);  // m_Do_ext.cpp
+void dNativeJoints_BeforeCalc(J3DModel* model);
+void dNativeJoints_BeforeDraw(J3DModel* model);
+namespace {
+// Census (d_native_logic.h): joint calc time charged to the process that
+// runs it, on the timed pictures.
+struct NativeCalcTimer {
+    unsigned long long start;
+    NativeCalcTimer() : start(dNativeLogic::g_timing ? dNativeLogic::hotClock() : 0) {}
+    ~NativeCalcTimer() {
+        if (start != 0) dNativeLogic::noteCalc(dNativeLogic::hotClock() - start);
+    }
+};
+}  // namespace
+#endif
+
+
 #if defined(DUSK_PICA_GAME_DRAW)
 bool J3DModel::copyNativePalette(const dusk::pica::UniformBinding& binding, dusk::pica::Palette& out) {
     out = {}; out.count = 0;
@@ -78,6 +96,8 @@ void J3DModel::initialize() {
     mNativeFadePhase = 0;
     mNativeFade = 255;
     mNativeFarSheen = false;
+    mNativeJointState = 0;
+    mNativeJointIndex = 0;
     mNativeCalcSerial = 0;
 #endif
 
@@ -177,7 +197,21 @@ void J3DModel::prepare_presentation_view() {
     MTXConcat(j3dSys.getViewMtx(), presentationBase, mInternalView);
 }
 
+#if defined(DUSK_TARGET_3DS)
+MtxP J3DModel::getAnmMtx(int jointNo) {
+    if (mNativeJointState != 0) {
+        dNativeJoints_Access(this, jointNo, false);
+    }
+    return mMtxBuffer->getAnmMtx(jointNo);
+}
+#endif
+
 void J3DModel::setAnmMtx(int jointNo, Mtx m) {
+#if defined(DUSK_TARGET_3DS)
+    if (mNativeJointState != 0) {
+        dNativeJoints_Access(this, jointNo, true);
+    }
+#endif
     mMtxBuffer->setAnmMtx(jointNo, m);
     dusk::interp::record_final_mtx(mMtxBuffer->getAnmMtx(jointNo));
 }
@@ -353,6 +387,12 @@ void J3DModel::makeDL() {
 
 void J3DModel::calcMaterial() {
     J3D_TICK_PROFILE(tick_profile, "j3d.calcMaterial");
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt jointmask: a partial calc pending makes the whole calc first.
+    if (mNativeJointState != 0) {
+        dNativeJoints_BeforeDraw(this);
+    }
+#endif
     j3dSys.setModel(this);
 
     if (checkFlag(J3DMdlFlag_SkinPosCpu)) {
@@ -393,6 +433,12 @@ void J3DModel::calcMaterial() {
 }
 
 void J3DModel::calcDiffTexMtx() {
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt jointmask: a partial calc pending makes the whole calc first.
+    if (mNativeJointState != 0) {
+        dNativeJoints_BeforeDraw(this);
+    }
+#endif
     j3dSys.setModel(this);
 
     u16 matNum =  mModelData->getMaterialNum();
@@ -536,6 +582,7 @@ bool J3DModel::nativeCalcPartial(unsigned long long visit) {
         return false;
     }
     J3D_TICK_PROFILE(tick_profile, "j3d.calc");
+    NativeCalcTimer census_timer;
     j3dSys.setModel(this);
     j3dSys.offFlag(J3DSysFlag_SkinPosCpu);
     j3dSys.offFlag(J3DSysFlag_SkinNrmCpu);
@@ -567,6 +614,10 @@ bool J3DModel::nativeCalcPartial(unsigned long long visit) {
 void J3DModel::calc() {
     J3D_TICK_PROFILE(tick_profile, "j3d.calc");
 #if defined(DUSK_TARGET_3DS)
+    if (mNativeJointState != 0) {
+        dNativeJoints_BeforeCalc(this);
+    }
+    NativeCalcTimer census_timer;
     // The share of the calcs made on ticks whose picture is not drawn.
     static const unsigned nodraw_index = dusk::native::registerGxNamedProfile("j3d.calc.nodraw");
     dusk::native::GxTickProfileScope nodraw_profile(sNativeTickNoDraw ? nodraw_index : ~0u);
@@ -707,6 +758,12 @@ void J3DModel::calc() {
 
 void J3DModel::entry() {
     DUSK_TICK_PROFILE(tick_profile, "j3d.entry");
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt jointmask: a partial calc pending makes the whole calc first.
+    if (mNativeJointState != 0) {
+        dNativeJoints_BeforeDraw(this);
+    }
+#endif
     j3dSys.setModel(this);
 #if defined(DUSK_TARGET_3DS)
     mNativeOwner = dusk::native::gxEntryOwner;
@@ -743,6 +800,12 @@ void J3DModel::entry() {
 
 void J3DModel::viewCalc() {
     J3D_TICK_PROFILE(tick_profile, "j3d.viewCalc");
+#if defined(DUSK_TARGET_3DS)
+    // logic.txt jointmask: a partial calc pending makes the whole calc first.
+    if (mNativeJointState != 0) {
+        dNativeJoints_BeforeDraw(this);
+    }
+#endif
 #if defined(DUSK_TARGET_3DS)
     if (mNativeEnvelopePending) {
         sNativeEnvelopeCount[2]++;

@@ -6,6 +6,9 @@
 
 class daObjWchain_shape_c : public J3DPacket {
 public:
+#if defined(DUSK_TARGET_3DS)
+    u8 mNativeFade = 255;  // rule "fade": the actor's opacity when it entered the chain
+#endif
     void draw();
     ~daObjWchain_shape_c() {}
 };

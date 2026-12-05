@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host test of the logic pace (runtime/logic_pace.hpp, SD switch tick-pace.txt)."""
+"""Host test of logic and presentation pace (tick-pace.txt and picture-rate.txt)."""
 import json
 from pathlib import Path
 import subprocess
@@ -15,7 +15,14 @@ def main():
                     str(ROOT / 'Source/platforms/3ds/tests/logic_pace_test.cpp'), '-o', str(exe)],
                    cwd=ROOT, check=True)
     result = subprocess.run([str(exe)], cwd=ROOT, check=True, capture_output=True, text=True)
-    print(json.dumps({'status': 'pass', 'origin': 'host synthetic', 'output': result.stdout.strip().splitlines()},
+    # Property tests: random sequences from fixed seeds (Docs/3ds/INVARIANTS.md I-PACE-*).
+    prop = BUILD / 'logic-pace-property-test'
+    subprocess.run(['clang++', '-std=c++20', '-O1', '-g', '-fsanitize=address,undefined', '-Wall', '-Werror',
+                    str(ROOT / 'Source/platforms/3ds/tests/logic_pace_property_test.cpp'), '-o', str(prop)],
+                   cwd=ROOT, check=True)
+    properties = subprocess.run([str(prop), '200'], cwd=ROOT, check=True, capture_output=True, text=True)
+    print(json.dumps({'status': 'pass', 'origin': 'host synthetic',
+                      'output': result.stdout.strip().splitlines() + properties.stdout.strip().splitlines()},
                      indent=2))
 
 

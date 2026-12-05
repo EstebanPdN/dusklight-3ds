@@ -21,6 +21,12 @@
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_native_lod.h"
 #include "d/d_native_logic.h"
+#include "d/d_tick_profile.h"
+#include "dusk/game_clock.h"
+#include "f_op/f_op_draw_iter.h"
+#include "f_pc/f_pc_leaf.h"
+#include "f_pc/f_pc_pause.h"
+#include "m_Do/m_Do_lib.h"
 #include "../../platforms/3ds/runtime/perf_features.hpp"
 #endif
 
@@ -270,9 +276,11 @@ static int fopAc_Draw(void* i_this) {
             const bool save_tiny = dNativeLod::drawOwnerTiny;
             const u8 save_fade = dNativeLod::drawOwnerFade;
             if (dusk::native::features::on(dusk::native::features::Id::fade)) {
-                // Rule "fade": the same actors, an opacity instead of the step.
-                dNativeLod::drawOwnerFade = var_r28 != 2 && fopAcM_CheckStatus(actor, fopAcStts_CULL_e) ?
-                                                fopAcM_nativeLodOpacity(actor) : 255;
+                // Rule "fade": the same actors, an opacity instead of the step, and that opacity
+                // changes over a few pictures when the rules switch at once (an event, a lock-on).
+                dNativeLod::drawOwnerFade = fopAcM_CheckStatus(actor, fopAcStts_CULL_e) ?
+                    u8(dNativeLod::timedOpacity(unsigned(fopAcM_GetID(actor)), fopAcM_nativeLodOpacity(actor),
+                                                dNativeLod::drawPhase)) : 255;
                 dNativeLod::drawOwnerTiny = dNativeLod::drawOwnerFade == 0;
                 dNativeLod::census.fadingActors += dNativeLod::drawOwnerFade != 0 && dNativeLod::drawOwnerFade != 255;
             } else {
@@ -315,6 +323,94 @@ static int fopAc_Draw(void* i_this) {
 }
 
 #if defined(DUSK_TARGET_3DS)
+// P63 (logic.txt nodrawtick, off by default): the actors' "not drawn"
+// condition on a logic tick that enters no draw lists.
+//
+// fopAc_Draw sets or clears fopAcCnd_NODRAW_e and clears the one-tick status
+// fopAcStts_NODRAW_e. The GameCube draws every tick, so the next tick's logic
+// reads the condition of the tick before: fopAc_Execute rests the NOEXEC
+// actors that were not drawn (flags, laundry, chandeliers, ice blocks, the
+// raft, bridges, four NPCs), E_TT attacks and chases only when drawn, the
+// Zora swimmers delete themselves when not drawn, room unload deletes the
+// objects that were not drawn (d_s_room.cpp). The 3DS game clock runs one to
+// LogicPace::maxTicks ticks a picture and enters the draw lists only on the
+// last one (f_pc_manager.cpp drawTick), so on the other ticks the logic read
+// the condition of the previous picture, and a one-tick status set by an
+// execute stayed until the picture's draw.
+//
+// Here, after the camera matrices of the logic-only pass
+// (dScnPly_LogicOnlyDraw, d_s_play.cpp), the draw tags are walked in the
+// order of dScnPly_Draw's walk and each actor gets fopAc_Draw's test without
+// its draw method: the gates of fpcDw_Execute (draw pause), fpcLf_Draw
+// (TARGET_PC sim frame, unk_0xBC) and fopAc_Draw (pause flag), then the same
+// condition, with the view matrix the cameras before it would have put in
+// j3dSys (dCamera_LogicOnlyCullView) and a private copy of the clipper that
+// follows the one draw method that leaves its far plane changed (daBg_c::draw,
+// daBg_LogicOnlyClipper). The level-of-detail rules of fopAc_Draw (tiny,
+// fade, farfade) choose models only and stay out. Nothing is drawn, no GPU
+// work, j3dSys and mDoLib_clipper are not written.
+// Mode 2 (verify) makes the test and counts where it differs from the
+// condition the logic reads, and writes nothing.
+// I-LOGIC-14 judges this function as the one port site that sets the flag
+// (Tools/3ds/check_logic_rows.py); Tools/3ds/test_not_drawn_ticks.py checks
+// it against fopAc_Draw.
+MtxP dCamera_LogicOnlyCullView(void* i_proc);
+void daBg_LogicOnlyClipper(fopAc_ac_c* i_this, mDoLib_logicClipper& i_clipper);
+s32 fopAcM_cullingCheckView(fopAc_ac_c const* i_actor, MtxP i_view, mDoLib_logicClipper& i_clipper);
+
+static void fopAc_LogicOnlyNotDrawnActor(void* i_proc, MtxP i_view, mDoLib_logicClipper& i_clipper, bool i_write) {
+    base_process_class* proc = (base_process_class*)i_proc;
+    if (fpcPause_IsEnable(proc, 2) || !fpcBs_Is_JustOfType(g_fpcLf_type, proc->subtype)) {
+        return;
+    }
+    leafdraw_class* leaf = (leafdraw_class*)i_proc;
+    if (((leafdraw_method_class DUSK_CONST*)proc->methods)->draw_method != (process_method_func)fpcLf_Draw ||
+        leaf->leaf_methods->draw_method != (process_method_func)fopAc_Draw) {
+        return;
+    }
+    if ((!leaf->draw_interp_frame && !dusk::game_clock::is_sim_frame()) || leaf->unk_0xBC != 0) {
+        return;
+    }
+    fopAc_ac_c* actor = (fopAc_ac_c*)i_proc;
+    if (!dComIfGp_isPauseFlag()) {
+        int var_r28 = dComIfGp_event_moveApproval(actor);
+        const bool drawn = (var_r28 == 2 || (!fopAcM_CheckStatus(actor, fopAc_ac_c::getStopStatus()) &&
+            (!fopAcM_CheckStatus(actor, fopAcStts_CULL_e) || !fopAcM_cullingCheckView(actor, i_view, i_clipper)))) &&
+            !fopAcM_CheckStatus(actor, fopAcStts_UNK_0x20000000_e | fopAcStts_NODRAW_e);
+        const bool was = fopAcM_CheckCondition(actor, fopAcCnd_NODRAW_e) != 0;
+        dNativeLogic::census.noDrawActors++;
+        dNativeLogic::census.noDrawSet += !drawn && !was;
+        dNativeLogic::census.noDrawCleared += drawn && was;
+        dNativeLogic::census.noDrawStatus += fopAcM_CheckStatus(actor, fopAcStts_NODRAW_e) != 0;
+        if (drawn && fopAcM_GetName(actor) == fpcNm_BG_e) {
+            daBg_LogicOnlyClipper(actor, i_clipper);
+        }
+        if (!i_write) {
+            return;
+        }
+        if (drawn) {
+            fopAcM_OffCondition(actor, fopAcCnd_NODRAW_e);
+        } else {
+            fopAcM_OnCondition(actor, fopAcCnd_NODRAW_e);
+        }
+        fopAcM_OffStatus(actor, fopAcStts_NODRAW_e);
+    }
+}
+
+void fopAc_LogicOnlyNotDrawn(int i_mode) {
+    DUSK_TICK_PROFILE(not_drawn_profile, "tick.notDrawn");
+    dNativeLogic::census.noDrawPasses++;
+    mDoLib_logicClipper clipper = {mDoLib_clipper::mClipper};
+    MtxP view = j3dSys.getViewMtx();
+    for (create_tag_class* i = fopDwIt_Begin(); i != NULL; i = fopDwIt_Next(i)) {
+        if (MtxP camera_view = dCamera_LogicOnlyCullView(i->mpTagData)) {
+            view = camera_view;
+            continue;
+        }
+        fopAc_LogicOnlyNotDrawnActor(i->mpTagData, view, clipper, i_mode == dNativeLogic::On);
+    }
+}
+
 // features::farLogic (perf_features.hpp, features.txt logic=1): the original
 // lets an actor with the NOEXEC status rest while it was not drawn (culled);
 // a reviewed profile rests the same way when its own rule (in its actor
@@ -397,6 +493,15 @@ static int fopAc_Execute(void* i_this) {
             print_error_check_c error_check(actor, print_error_check_c::sEXECUTE);
             #endif
 
+#if defined(DUSK_TARGET_3DS)
+            // Census: execute time of actors that were not drawn (culled), what
+            // a far-logic tier could save.
+            if (dNativeLogic::g_timing && fopAcM_CheckCondition(actor, fopAcCnd_NODRAW_e)) {
+                const unsigned long long start = dNativeLogic::hotClock();
+                ret = fpcMtd_Execute((process_method_class DUSK_CONST*)actor->sub_method, actor);
+                dNativeLogic::noteCulledExecute(fopAcM_GetProfName(actor), dNativeLogic::hotClock() - start);
+            } else
+#endif
             ret = fpcMtd_Execute((process_method_class DUSK_CONST*)actor->sub_method, actor);
 
             #if DEBUG

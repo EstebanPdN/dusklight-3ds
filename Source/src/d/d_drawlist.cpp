@@ -19,6 +19,7 @@
 #include "../../platforms/3ds/runtime/shadow_casters.hpp"
 #include "../../platforms/3ds/runtime/shadow_floor_wire.hpp"
 #include "../../platforms/3ds/runtime/kept_work.hpp"
+#include "../../platforms/3ds/runtime/shadow_reuse.hpp"
 extern "C" bool duskNativeCanBatchShadowFloor();
 extern "C" void duskNativeStreamWrite(const void* data, unsigned size);
 #include "../../platforms/3ds/runtime/perf_features.hpp"
@@ -1225,9 +1226,9 @@ u32 l_realPolyKeptUse, l_realPolyKeptHits, l_realPolyKeptSearches;
 
 // The receivers of a caster that moved under 1/8 of the box's reach across
 // (40 units for Link) and 3 up or down, whose box grew or shrank under 1 % and whose light turned under 1
-// degree. An idling Link breathes and a lamp flickers every picture; a
-// walking Link moves 5 to 20 units. The search box reaches 0.4 x the shadow
-// size (320 units for Link) past the caster on every side while the shadow
+// degree (runtime/shadow_reuse.hpp, tests/shadow_reuse_property_test.cpp).
+// An idling Link breathes and a lamp flickers every picture; a walking Link
+// moves 5 to 20 units. The search box reaches 0.4 x the shadow size (320 units for Link) past the caster on every side while the shadow
 // image stays near its middle, so the triangles that enter or leave the box
 // over 40 units lie where the image is empty. The receiver matrix is still
 // made every picture: the shadow follows the caster.
@@ -1235,11 +1236,9 @@ bool realPolySameInputs(const RealPolyKept& e, const cXyz& center, f32 size, f32
     if (!e.valid) {
         return false;
     }
-    const f32 dx = e.center.x - center.x, dy = e.center.y - center.y, dz = e.center.z - center.z;
-    const f32 dot = e.light.x * light.x + e.light.y * light.y + e.light.z * light.z;
-    const f32 across = 0.125f * size;  // 40 units for Link's 320
-    return dx * dx + dz * dz < across * across && std::fabs(dy) < 3.0f && std::fabs(e.size - size) <= 0.01f * size &&
-           std::fabs(e.height - height) < 1.0f && dot > 0.99985f;
+    return dusk::native::shadowSearchInputsClose(
+        {e.center.x, e.center.y, e.center.z, e.size, e.height, e.light.x, e.light.y, e.light.z},
+        {center.x, center.y, center.z, size, height, light.x, light.y, light.z});
 }
 }  // namespace
 #endif
@@ -2568,6 +2567,10 @@ void dDlst_peekZ_c::peekData() {
 #if defined(DUSK_TARGET_3DS)
     // This queue drain contains only sequential reads of the same EFB: capture
     // once without retaining a cache across any game draw, copy or target swap.
+    // A slot without a destination is the placeholder of a skipped exhibit
+    // insect peek (d_insect.h particleDepthDst, I-LOGIC-19): it took its place
+    // in the 64 slots as in the original and reads nothing (a queue of only
+    // placeholders makes no readback at all; peekFramebufferDepthBatch).
     dusk::native::FramebufferDepthQuery queries[64];
     for (int i = 0; i < mCount; i++) {
         queries[i] = {static_cast<u16>(mEntries[i].x), static_cast<u16>(mEntries[i].y), mEntries[i].dst};

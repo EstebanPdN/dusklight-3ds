@@ -316,4 +316,25 @@ inline MergedHeader* headerOf(const void* list,std::uint32_t generation){
     auto* h=reinterpret_cast<MergedHeader*>(const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(list))-sizeof(MergedHeader));
     return h->magic==mergedMagic&&h->generation==generation?h:nullptr;
 }
+// Levels of detail and merged runs (I-PICA-23; J3DShape::drawMtxGroups, the
+// game side). A shape's levels (zelda.lod) are cut for its own matrix
+// groups: a group that takes a level this picture selects it around its own
+// list, and a merged run has no group lists. So a shape whose scene level is
+// reduced this picture (in D_MN05A also its caster's level) is never merged:
+// its groups are drawn one by one with their levels. Elsewhere a shape whose
+// only reduced level is its caster's is merged and casts at full detail.
+// `levels`: the shape has a zelda.lod record this picture.
+constexpr bool lodReducesShape(bool levels,std::uint8_t scene,std::uint8_t shadow,bool shadowLevelsKeepGroups){
+    return levels&&(scene!=0||(shadowLevelsKeepGroups&&shadow!=0));
+}
+// Whether group `group` of a shape selects its levels around its list.
+constexpr bool lodReducesGroup(bool levels,std::uint32_t generation,unsigned group,unsigned levelGroups,
+                               std::uint8_t scene,std::uint8_t shadow){
+    return levels&&generation!=0&&group<levelGroups&&(scene|shadow)!=0;
+}
+// drawMtxGroups tries the merged runs (J3DNativeSkinDraw) only from the first
+// group with nothing loaded yet, on recorded arrays, and with no reduced level.
+constexpr bool mayMergeGroups(unsigned first,bool firstLoaded,std::uint32_t generation,bool reduced){
+    return first==0&&!firstLoaded&&generation!=0&&!reduced;
+}
 }

@@ -128,7 +128,7 @@ struct RigidVertexPlan {
     // The origin the rows currently carry (zero for rows freshly placed from
     // the registers): finishing a plan twice does not fold it twice.
     std::array<float,3> foldedOrigin{};
-    bool normalsUnused{}; // unlit: normal matrix rows may be absent (zeroed)
+    bool normalsUnused{}; // unlit or ambient-only: zero normal rows (P19), the registers not read
     // Multi-texture: the combiner reads the lit alpha and no rasterized RGB
     // (Midna's shadow form). The light loop sums the alpha channel's lights in
     // x, y and z, which nothing reads, and the program multiplies the material
@@ -337,9 +337,18 @@ inline bool placeRigidMatrix(const CommandRegisters& r,unsigned index,RigidVerte
             if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;
             values[row][c]=std::bit_cast<float>(r.xf[at]);
         }
+        // P19 (I-HUD-16): a draw that reads no normal (unlit or lit by its
+        // ambient alone: one dummy light of colour zero, u[12].w = 0) gets
+        // zero normal rows, not the normal matrix memory. Nothing it computes
+        // from them reaches an output, but the rows are sent: a 2D pane never
+        // loads a normal matrix, so they carried whatever the 3D scene left
+        // in the slot, outside the retained screens' fingerprint and bank key
+        // (gx::screenBankKey leaves the matrix memory out), and a replay sent
+        // other uniform words than a fresh draw (screen-tape verify, console:
+        // register 0x2c1, uniform row 3).
+        if(normalsUnused){values[3+row]={};continue;}
         for(unsigned c=0;c<3;++c){const auto at=0x400+3*index+3*row+c;
-            if(!r.xfValid[at]){if(normalsUnused){values[3+row][c]=0;continue;}return false;}
-            if((r.xf[at]&0x7fffffffu)>limit)return false;
+            if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;
             values[3+row][c]=std::bit_cast<float>(r.xf[at]);}
     }
     if(p.compactPalette&&p.matrices){

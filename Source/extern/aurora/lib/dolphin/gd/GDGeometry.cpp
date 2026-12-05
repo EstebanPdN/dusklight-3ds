@@ -5,6 +5,20 @@
 #include "dolphin/gx/GXAurora.h"
 #if !defined(DUSK_TARGET_3DS)
 #include "gd.hpp"
+#else
+namespace {
+void putGDWord(u8* dst, u32 word) {
+    dst[0] = u8(word >> 24);
+    dst[1] = u8(word >> 16);
+    dst[2] = u8(word >> 8);
+    dst[3] = u8(word);
+}
+[[gnu::noinline]] void writeVtxDescFields(u32 low, u32 high, u32 xf) {
+    GDWriteCPCmd(CP_REG_VCD_LO_ID, low);
+    GDWriteCPCmd(CP_REG_VCD_HI_ID, high);
+    GDWriteXFCmd(XF_REG_INVERTEXSPEC_ID, xf);
+}
+}
 #endif
 
 void GDSetVtxDescv(const GXVtxDescList* attrPtr) {
@@ -118,9 +132,25 @@ void GDSetVtxDescv(const GXVtxDescList* attrPtr) {
         }
     }
 
-    GDWriteCPCmd(CP_REG_VCD_LO_ID, CP_REG_VCD_LO(pnMtxIdx, txMtxIdxMask, posn, norm, col0, col1));
-    GDWriteCPCmd(CP_REG_VCD_HI_ID, CP_REG_VCD_HI(tex0, tex1, tex2, tex3, tex4, tex5, tex6, tex7));
-    GDWriteXFCmd(XF_REG_INVERTEXSPEC_ID, XF_REG_INVTXSPEC(ncols, nnorms, ntexs));
+    const u32 low = CP_REG_VCD_LO(pnMtxIdx, txMtxIdxMask, posn, norm, col0, col1);
+    const u32 high = CP_REG_VCD_HI(tex0, tex1, tex2, tex3, tex4, tex5, tex6, tex7);
+    const u32 xf = XF_REG_INVTXSPEC(ncols, nnorms, ntexs);
+#if defined(DUSK_TARGET_3DS)
+    if (dusk_native_tls_cache && !dusk_native_gd_bytewise) {
+        u8 bytes[21] = {GX_LOAD_CP_REG, CP_REG_VCD_LO_ID, 0, 0, 0, 0,
+                        GX_LOAD_CP_REG, CP_REG_VCD_HI_ID, 0, 0, 0, 0,
+                        GX_LOAD_XF_REG, 0, 0, u8(XF_REG_INVERTEXSPEC_ID >> 8), u8(XF_REG_INVERTEXSPEC_ID)};
+        putGDWord(bytes + 2, low);
+        putGDWord(bytes + 8, high);
+        putGDWord(bytes + 17, xf);
+        if (GDNativeTryWrite(bytes, sizeof(bytes))) return;
+    }
+    writeVtxDescFields(low, high, xf);
+#else
+    GDWriteCPCmd(CP_REG_VCD_LO_ID, low);
+    GDWriteCPCmd(CP_REG_VCD_HI_ID, high);
+    GDWriteXFCmd(XF_REG_INVERTEXSPEC_ID, xf);
+#endif
 }
 
 void GDSetVtxAttrFmtv(GXVtxFmt vtxfmt, const GXVtxAttrFmtList* list) {
@@ -248,6 +278,18 @@ void GDSetVtxAttrFmtv(GXVtxFmt vtxfmt, const GXVtxAttrFmtList* list) {
     GDWriteCPCmd(vtxfmt + CP_REG_VAT_GRP2_ID, CP_REG_VAT_GRP2(tx4Frac, tx5Cnt, tx5Type, tx5Frac, tx6Cnt, tx6Type, tx6Frac, tx7Cnt, tx7Type, tx7Frac));
 }
 
+#if defined(DUSK_TARGET_3DS)
+// The reference and overflow paths use the original per-field checks.
+[[gnu::noinline]] static void writeArrayFields(s32 cpAttr, void* base_ptr, u32 size, u8 stride, bool le) {
+    GDOverflowCheck(22);
+    GDWriteAuroraCmd(cpAttr + GX_AURORA_LOAD_ARRAYBASE);
+    GDWrite_u64((u64)base_ptr);
+    GDWrite_u32(size);
+    GDWrite_u8(le ? 1 : 0);
+    GDWriteCPCmd(cpAttr + CP_REG_ARRAYSTRIDE_ID, stride);
+}
+#endif
+
 void GDSetArraySized(GXAttr attr, void* base_ptr, u32 size, u8 stride, bool le) {
   s32 cpAttr;
   if (attr == GX_VA_NBT) {
@@ -261,10 +303,22 @@ void GDSetArraySized(GXAttr attr, void* base_ptr, u32 size, u8 stride, bool le) 
       size > UINTPTR_MAX - reinterpret_cast<uintptr_t>(base_ptr)) {
     OSPanic(__FILE__, __LINE__, "GDSetArraySized has invalid attribute or bounds");
   }
-  GDOverflowCheck(22);
+  if (dusk_native_tls_cache && !dusk_native_gd_bytewise) {
+    const auto address = u64(reinterpret_cast<uintptr_t>(base_ptr));
+    const auto command = u16(cpAttr + GX_AURORA_LOAD_ARRAYBASE);
+    u8 bytes[22] = {GX_AURORA, u8(command >> 8), u8(command)};
+    putGDWord(bytes + 3, u32(address >> 32));
+    putGDWord(bytes + 7, u32(address));
+    putGDWord(bytes + 11, size);
+    bytes[15] = le ? 1 : 0;
+    bytes[16] = GX_LOAD_CP_REG;
+    bytes[17] = u8(cpAttr + CP_REG_ARRAYSTRIDE_ID);
+    putGDWord(bytes + 18, stride);
+    if (GDNativeTryWrite(bytes, sizeof(bytes))) return;
+  }
+  writeArrayFields(cpAttr, base_ptr, size, stride, le);
 #else
   assert((cpAttr & ~0xF) == 0);
-#endif
 
   GDWriteAuroraCmd(cpAttr + GX_AURORA_LOAD_ARRAYBASE);
   GDWrite_u64((u64)base_ptr);
@@ -272,6 +326,7 @@ void GDSetArraySized(GXAttr attr, void* base_ptr, u32 size, u8 stride, bool le) 
   GDWrite_u8(le ? 1 : 0);
 
   GDWriteCPCmd(cpAttr + CP_REG_ARRAYSTRIDE_ID, stride);
+#endif
 }
 
 #if defined(DUSK_TARGET_3DS)

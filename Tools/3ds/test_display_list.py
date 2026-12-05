@@ -28,7 +28,7 @@ def main():
     binary = OUT / 'display-list-test'
     commands = [['clang++', *common, '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                  *map(str,sources), str(test), '-o', str(binary)]]
-    arm = '/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++'
+    arm = (os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++'
     for source in sources:
         commands.append([arm, *common, '-O2', '-march=armv6k', '-mtune=mpcore', '-mfloat-abi=hard',
                          '-mfpu=vfp', '-mtp=soft', '-D__3DS__', '-fstack-usage', '-c', str(source),

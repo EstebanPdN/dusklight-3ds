@@ -20,6 +20,16 @@ public:
     bool suppress() const { return suppress_; }
     bool arming() const { return timing_; }
 };
+// The keys the chord trigger sees (updateApplicationDumpInput). Public builds
+// dump from the DUMP bar of the lower screen: there L+R+A stays with the game
+// (holding L-targeting and the shield while pressing A), commit 1e40a6e.
+constexpr std::uint32_t dumpChordKeys(std::uint32_t held, bool publicDumpBar) {
+    return publicDumpBar ? 0u : held;
+}
+// While true the game's pad reads zero (pad_native.cpp, PADRead).
+constexpr bool dumpInputSuppressed(bool triggerSuppress, bool requested, bool active, bool resumeBlocked) {
+    return triggerSuppress || requested || active || resumeBlocked;
+}
 struct Blob { const void* data{}; std::size_t bytes{}; };
 struct Metadata {
     std::uint64_t frame{}, timestamp{};

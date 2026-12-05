@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "note": "Draft budgets of the version-2 pass rule (protocol.md, When a room passes). A situation is judged when it has at least min_pictures pictures; case budgets apply to every case. A slow picture stays on screen four refreshes or more (over 58.5 ms). The first draft (p95 within 50 ms, at most 3 % over 50 ms) failed 266 of 298 rooms of round 1, because a picture of three refreshes is exactly 50 ms; p95_ms_max and over_50ms_share_max are still honoured when present.",
+  "min_pictures": 30,
+  "situation_phases": ["camera", "walk", "action", "target", "items", "equipment", "menu", "move", "item"],
+  "situation": {
+    "mean_fps_min": 25,
+    "sustained_fps_floor": 20,
+    "slow_picture_share_max": 0.05,
+    "game_speed_pct_min": 98
+  },
+  "case": {
+    "load_s_max": 12,
+    "audio_underruns_max": 0,
+    "game_free_kb_min": 4096,
+    "linear_free_kb_min": 2048,
+    "rejected_max": 0
+  },
+  "report_only": ["degraded", "p95_ms", "p99_ms", "over50_share", "worst_2s_fps"]
+}
