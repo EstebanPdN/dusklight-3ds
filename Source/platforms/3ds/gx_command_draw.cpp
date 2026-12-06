@@ -5312,6 +5312,9 @@ void printLinkPica(linkpica::Mode mode){
     char line[253];
     for(unsigned n=0;n<linkpica::reportLines;++n)
         if(linkpica::formatReport(line,sizeof(line),n,mode,w.store.stats,w.store,w.pictures,time)>0)OSReport("%s",line);
+    std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
+    if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another)\n",
+        static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept));
 }
 // The report every 300 pictures when a count moved; on the thread that
 // draws (the counts are its own).

@@ -145,6 +145,9 @@ bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned ind
 // captured under the program today's draw runs and is drawn only under that
 // one. Thread that draws.
 unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
+// Native Link draws after which Citro3D's state was marked changed, and those
+// that followed another native draw directly (its marks still set).
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept);
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch

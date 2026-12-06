@@ -647,6 +647,7 @@ RigidProgram rigidProgramFor(const gx::RigidVertexPlan& rigid,bool fogOnly,bool 
 }
 void setVertexVariantsAllowed(bool allowed){variantsAllowed=allowed;}
 unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false));}
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept){marked=linkStateMarks;kept=linkStateKept;}
 // Census of the multi-texture program's draws by plan kind
 // (runtime/gx_vertex_variant.hpp): draws and indices per key, reported every
 // 300 pictures with the program changes. The drawing side counts; the game
@@ -1852,6 +1853,15 @@ std::uint32_t linkKickAddress{};
 // Kicks that found no room after their words (never expected: the room for
 // the words and every kick is checked first).
 std::uint32_t linkKicksLost{};
+// Where the last native Link draw's words ended: the command buffer, the
+// offset after its kicks and the span (no submission, reclaim or canary split
+// since). A native draw that starts exactly there follows it with nothing
+// emitted in between: Citro3D sent nothing, so the groups and uniform rows the
+// previous one marked changed are still marked (Citro3D clears a mark only
+// when it sends that state, into the command buffer).
+struct LinkTail {const u32* buffer{};u32 offset{};std::uint32_t span{};bool valid{};};
+LinkTail linkTail;
+std::uint64_t linkStateMarks{},linkStateKept{};
 // The indexed draw Citro3D appends after its context update (drawElements.c),
 // with the index buffer word of this run. The GPU guard calls it in place of
 // the library's draw (and again when it isolates the draw).
@@ -1922,6 +1932,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     // Copied (never a jump into the CPU heap), then the copy gets this
     // draw's rows and colours: the prepared words stay as captured. The
     // command buffer is flushed when the list is submitted, after this.
+    const bool follows=linkTail.valid&&linkTail.buffer==buffer&&linkTail.offset==offset&&linkTail.span==platformGpuSpanSerial();
     std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
     linkpica::patchCopy(buffer+offset,p,plan,konst);
     GPUCMD_SetBufferOffset(offset+p.stateWords);
@@ -1947,9 +1958,14 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     // with the next guarded draw's or when the list is submitted.
     if(raw)gpuCanaryCountRawDraws(kicks);
     // Citro3D did not send these words: every group, uniform row and this
-    // file's filters are sent again by the next draw through it (once).
-    blockReplayed();
+    // file's filters are sent again by the next draw through it (once). After
+    // another native draw with nothing in between, Citro3D's marks are still
+    // set: only the state serial moves.
+    if(follows){++gxPicaStateSerial;++linkStateKept;}
+    else{blockReplayed();++linkStateMarks;}
     invalidatePicaCommandState();
+    {u32* end{};u32 endSize{},endOffset{};GPUCMD_GetBuffer(&end,&endSize,&endOffset);
+     linkTail={end,endOffset,platformGpuSpanSerial(),end!=nullptr};}
     if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
