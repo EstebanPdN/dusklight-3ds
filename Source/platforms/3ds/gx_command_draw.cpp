@@ -4776,6 +4776,48 @@ struct LinkPicaWork {
     std::array<std::uint64_t,6> partMisses{};
 };
 LinkPicaWork* linkWork{};
+// Verify mode only: the BP words of the trimmed key (gx_record_key.hpp, its
+// bp part in the same order and masks) as each slot's capture read them, so
+// a state miss in the bp part names the register that moved.
+struct LinkBpSnap {std::uint16_t count{};std::array<std::uint8_t,104> regs{};std::array<std::uint32_t,104> values{};};
+LinkBpSnap* linkBpSnaps{};
+std::array<std::uint64_t,256> linkBpRegMisses{};
+unsigned linkBpLines=12;
+// Path refusals by cause: 0 another record or batch, 1 no material epoch, 2 armed and never asked, 3 asked and not kept.
+std::array<std::uint64_t,4> linkPathWhy{};
+void linkBpWords(const gx::CommandRegisters& r,LinkBpSnap& out){
+    out.count=0;
+    auto word=[&](unsigned reg,std::uint32_t mask=0xffffffu){
+        if(out.count<out.regs.size()){out.regs[out.count]=std::uint8_t(reg);out.values[out.count++]=(r.bp[reg]&mask)|(std::uint32_t(r.bpValid[reg])<<24);}
+    };
+    word(0);
+    const unsigned stages=((r.bp[0]>>10)&15)+1;
+    for(unsigned i=0;i<stages;++i){
+        const unsigned shift=12*(i&1);
+        word(0xc0+2*i);word(0xc1+2*i);word(0x10+i);
+        word(0x28+i/2,0x3ffu<<shift);word(0xf6+i/2,0x3ffu<<(4+10*(i&1)));
+    }
+    for(unsigned reg=0xf6;reg<=0xfd;++reg)word(reg,15);
+    for(const unsigned reg:{0x20u,0x21u,0x59u,0x40u,0x41u,0x42u,0x43u,0xf3u,0xf5u})word(reg);
+    word(0xf1,0xf00000u);
+}
+// A bp-part state miss of slot `slot`: count the first register that moved.
+void noteLinkBpMiss(unsigned slot,const gx::CommandRegisters& r,const void* list){
+    if(!linkBpSnaps)return;
+    const auto& was=linkBpSnaps[slot];
+    LinkBpSnap now;linkBpWords(r,now);
+    unsigned differing=0,first=256;std::uint32_t a=0,b=0;
+    const unsigned n=std::min(was.count,now.count);
+    for(unsigned i=0;i<n;++i)if(was.regs[i]!=now.regs[i]||was.values[i]!=now.values[i]){
+        if(!differing){first=now.regs[i];a=was.values[i];b=now.values[i];}
+        ++differing;
+    }
+    if(was.count!=now.count&&!differing){first=0;a=was.count;b=now.count;++differing;}
+    if(first<256)++linkBpRegMisses[first];
+    if(linkBpLines){--linkBpLines;
+        OSReport("Native Link PICA bp miss: list=%p slot=%u reg=%02x was=%07lx now=%07lx words differing=%u (of %u)\n",list,slot,first&255u,
+            static_cast<unsigned long>(a),static_cast<unsigned long>(b),differing,unsigned(now.count));}
+}
 // The capture linkPicaDraw armed for the shape it left to today's path:
 // asked of the next submitNativeRigid by armLinkCapture (`requested`), kept
 // by keepLinkCapture. `verify`: the native words are in verifyWords.
@@ -5031,7 +5073,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         DrawLive live(r,shape,*cache,context);
         unsigned part=0;
         const auto why=linkpica::check(*p,r,kept,live,plan,&part);
-        if(why==linkpica::Miss::state&&part<w.partMisses.size())++w.partMisses[part];
+        if(why==linkpica::Miss::state&&part<w.partMisses.size()){++w.partMisses[part];if(part==0)noteLinkBpMiss((store.wordOf(*p)&0xffu)-1u,r,shape.list);}
         if(why!=linkpica::Miss::count)return miss(why,true);
     }
     if(mode==linkpica::Mode::verify){
@@ -5077,7 +5119,7 @@ bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels
     if(!q.armed)return false;
     q.armed=false;
     auto why=linkpica::Refusal::count;
-    if(rec.list!=q.list||rec.generation!=q.generation||rec.batch!=1)why=linkpica::Refusal::path;
+    if(rec.list!=q.list||rec.generation!=q.generation||rec.batch!=1){why=linkpica::Refusal::path;++linkPathWhy[0];}
     // A fade or levels of detail at the submit: this picture's, not the shape's.
     else if(levels||gxDrawFade()!=255)why=linkpica::Refusal::passing;
     else if(!rec.multiTexture)why=linkpica::Refusal::single;
@@ -5148,7 +5190,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     const unsigned stateWords=unsigned(split);
     if(!stateWords||stateWords>linkpica::maxStateWords)return refuse(linkpica::Refusal::size);
     std::uint32_t epoch{};
-    if(!tape::materialEpoch(epoch))return refuse(linkpica::Refusal::path);
+    if(!tape::materialEpoch(epoch)){++linkPathWhy[1];return refuse(linkpica::Refusal::path);}
     blocks::UniformLayout layout;
     if(!blocks::findUniformWords({cap.words,stateWords},layout))return refuse(linkpica::Refusal::layout);
     // The palette as a native draw places it, row for row the one sent.
@@ -5267,6 +5309,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     auto& n=*p;
     n.epoch=epoch;n.record=&rec;
     (void)nativeStateKey(r,rec.generation,rec.list,&n.parts,true);
+    if(linkBpSnaps)linkBpWords(r,linkBpSnaps[(store.wordOf(*p)&0xffu)-1u]);
     n.matrixIndex=r.matrixIndex;n.matrixIndexValid=std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1);
     n.extent=gx::currentTargetExtent;
     n.registration=gx::textureRegistrationSerial();n.storage=gxTextureStorageSerial;
@@ -5301,6 +5344,7 @@ void endLinkCapture(){
     auto& q=linkCapture;
     if(!q.armed&&!q.requested)return;
     if(q.requested)cancelPicaBlockCapture();
+    ++linkPathWhy[q.requested?3:2];
     linkRefused(q,linkpica::Refusal::path,gx::textureFrameCounter);
     q.armed=q.requested=false;
 }
@@ -5320,6 +5364,15 @@ void printLinkPica(linkpica::Mode mode){
      if(m[0]|m[1]|m[2]|m[3]|m[4]|m[5])OSReport("Native Link PICA state misses by key part: bp %llu texture %llu cp %llu xf %llu matrix %llu target %llu\n",
         static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),
         static_cast<unsigned long long>(m[3]),static_cast<unsigned long long>(m[4]),static_cast<unsigned long long>(m[5]));}
+    if(linkBpSnaps){
+        char text[200];unsigned at=0;
+        for(unsigned reg=0;reg<256&&at+24<sizeof(text);++reg)if(linkBpRegMisses[reg])
+            at+=unsigned(std::snprintf(text+at,sizeof(text)-at," %02x:%llu",reg,static_cast<unsigned long long>(linkBpRegMisses[reg])));
+        if(at)OSReport("Native Link PICA bp misses by first register:%s\n",text);
+    }
+    {const auto& m=linkPathWhy;
+     if(m[0]|m[1]|m[2]|m[3])OSReport("Native Link PICA path refusals: other record %llu, no epoch %llu, never asked %llu, asked not kept %llu\n",
+        static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
     std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
     if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another)\n",
         static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept));
@@ -5367,6 +5420,7 @@ void configureLinkPica(){
             if((pool=static_cast<std::uint32_t*>(std::malloc(words*sizeof(std::uint32_t))))){poolWords=words;break;}
         if(!work||!entries||!pool){delete work;delete[] entries;std::free(pool);mode=linkpica::Mode::off;poolWords=0;}
         else{work->store.attach(entries,linkSlots,pool,poolWords);linkWork=work;}
+        if(linkWork&&mode==linkpica::Mode::verify)linkBpSnaps=new(std::nothrow) LinkBpSnap[linkSlots];
     }
     OSReport("Native Link PICA: %s, %u slots, pool %lu KiB, GPU guard %s (SD switch link-pica.txt: 0 off, 1 on, v verify; parse, noparse)\n",
         linkpica::modeName(mode),linkWork?linkSlots:0u,static_cast<unsigned long>(poolWords/256),
