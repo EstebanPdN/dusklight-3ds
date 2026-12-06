@@ -394,7 +394,8 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
         if(!rec.sameInputs)return Miss::record;
     }
     {LINKPICA_SECTION(texgen,"linkpica.ck.texgen");
-    if(!sameTexgenInputs(r,p.texgen,kept+p.stateWords))return Miss::texgen;}
+    if(!sameTexgenInputs(r,p.texgen,kept+p.stateWords))return Miss::texgen;
+    }
     // The rows of this picture.
     const ModelRows* model=live.modelRows(p.required);
     if(!model||!(model->shape==p.color)||model->lightCount!=p.lights)return Miss::rows;
@@ -405,7 +406,8 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     const FogRows* fogRows=live.fogRows(*fog,p.fogPrimaryAlpha,p.fogPrimaryRed);
     if(!fogRows)return Miss::fog;
     {LINKPICA_SECTION(konst,"linkpica.ck.konst");
-    if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;}
+    if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;
+    }
     plan.skinEntries=0;
     const unsigned position=p.firstMatrix!=0xff?p.firstMatrix:r.matrixIndex[0]&63;
     {LINKPICA_SECTION(palette,"linkpica.ck.palette");
