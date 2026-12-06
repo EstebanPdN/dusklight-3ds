@@ -78,6 +78,7 @@ enum class Miss : std::uint8_t {
     epoch,     // the packet's material epoch moved
     state,     // a register part of the state key, the matrix selectors or the target moved
     geometry,  // the resident vertices or indices were filled again (cache epochs)
+    record,    // today's record of the shape is gone, another or no longer accepted (today's path would not replay it)
     textures,  // a texture register word, a TLUT load, the storage or (images gone) the registration moved
     switches,  // the switches the words were made under changed
     texgen,    // a texture or post matrix a texgen reads moved
@@ -85,6 +86,7 @@ enum class Miss : std::uint8_t {
     fog,       // the fog rows: the planner would refuse them
     palette,   // the palette placement refused or laid the rows out differently
     konst,     // the TEV colours moved and could not be planned again
+    program,   // today's draw runs a vertex variant program (vertexVariants), not the captured general one
     fade,      // a faded draw (blend constant): today's path, no capture (temporary)
     levels,    // levels of detail chosen for this shape: today's path, no capture (temporary)
     room,      // no room in the command buffer, or the context cannot take the words
@@ -92,7 +94,7 @@ enum class Miss : std::uint8_t {
     count
 };
 inline constexpr const char* missNames[unsigned(Miss::count)]{
-    "new","epoch","state","geom","tex","switch","texgen","rows","fog","pal","konst","fade","lod","room","rest"};
+    "new","epoch","state","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest"};
 // A miss for what this picture draws, not for what the shape is (a fade, a
 // level of detail): checked before anything else, it arms no capture and does
 // not count towards the rest rule (a fade of a few pictures must not leave
@@ -318,6 +320,9 @@ struct Prepared {
     // with `shape`: the trimmed bp and texture parts while keytrim is on).
     std::array<std::uint32_t,6> parts{};
     std::array<std::uint32_t,2> matrixIndex{};std::uint32_t matrixIndexValid{};
+    // Today's record the words were captured from (gx_command_draw.cpp
+    // NativeShapeRecord): the lookup must still find this one and accept it.
+    const void* record{};
     gx::TargetExtent extent{};
     std::uint64_t registration{};
     std::uint32_t storage{},switches{},mipBias{},cacheEpoch{},indexEpoch{};
@@ -334,7 +339,9 @@ struct Prepared {
     // Rows 11-18 as captured (FogRows writes x, y and z).
     std::array<std::array<float,4>,8> fixedRows{};
     // The colour and fog of the capture.
-    ColorShape color{};std::uint8_t required{},lights{};
+    // `programLights`: the light loop count of the capture's plan (the
+    // vertex variant key reads it).
+    ColorShape color{};std::uint8_t required{},lights{},programLights{};
     bool fogPrimaryAlpha{},fogPrimaryRed{},fogUnit{},fogEnabled{};
     // Texgen inputs (their snapshot follows the state words).
     TexgenInputs texgen{};
@@ -383,9 +390,9 @@ struct Statistics {
     // side only).
     std::uint64_t checked{},equal{},different{},verifySkipped{};
     std::uint64_t equalDrawn{},equalCulled{},equalRuns{},differentWords{},differentCull{};
-    // Store: captures written over their slot's words, slots taken from
-    // another shape, pools emptied whole.
-    std::uint64_t recycles{},evictions{},clears{};
+    // Store: captures written over their slot's words, slots of a tape made
+    // again taken back, slots taken from another shape, pools emptied whole.
+    std::uint64_t recycles{},evictions{},clears{},orphans{};
     // Draws whose words were already in the command buffer when something
     // failed (never expected: counted, the draw is lost for this picture).
     std::uint64_t surprises{};
@@ -403,11 +410,14 @@ public:
     // slot taken by another shape since. The slot may hold no words (valid).
     Prepared* find(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation);
     std::uint32_t wordOf(const Prepared& p)const{return (std::uint32_t(&p-entries)+1u)|((p.serial&0xffffffu)<<8);}
-    // A slot for a capture of this shape: the one its word names, else a
-    // free one, else the one used longest ago (not in `picture`). A slot
-    // taken for another shape gets a new serial and holds no words (a tape
-    // made again starts from word 0: its shapes take new slots).
-    Prepared* claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture);
+    // A slot for a capture of this shape: the one its word names; else one
+    // of the same list and generation not drawn in this picture or the one
+    // before (left by a tape made again: its shapes start from word 0, and
+    // the old slot would hold its words until evicted); else a free one;
+    // else, when `evict`, the one used longest ago (not in `picture`). A slot
+    // taken for another shape gets a new serial; its storage is kept.
+    Prepared* claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture,
+                    bool evict=true);
     // Room for `count` words in `p`'s storage; its old words go. False:
     // too many words. A full pool is emptied first (every prepared draw goes).
     bool reserve(Prepared& p,std::uint32_t count);
@@ -428,6 +438,74 @@ private:
 // into a copy of its prepared state words.
 void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst);
 constexpr unsigned maxStateWords=2048;
+// ---- the checks of a native draw (linkPicaDraw) ----
+// Today's record of the shape as today's lookup finds it (nativeFind with
+// the state key's parts): which, its batches, kept whole or not, and
+// sameRecordInputs.
+struct RecordFacts {
+    const void* record{};unsigned batchCount{};bool partial{},sameInputs{};
+};
+// The live facts a prepared draw is compared with, asked in the checks'
+// order (a fact is only paid for when the checks before it passed).
+// gx_command_draw.cpp answers from the live state, the host tests from
+// their own.
+class Live {
+public:
+    virtual bool materialEpoch(std::uint32_t& epoch)=0;   // tape::materialEpoch
+    virtual std::uint32_t cacheEpoch()=0;                  // the compact cache's
+    virtual std::uint32_t indexEpoch()=0;                  // residentIndexEpoch
+    virtual std::uint32_t storageSerial()=0;               // gxTextureStorageSerial
+    virtual std::uint64_t registrationSerial()=0;          // gx::textureRegistrationSerial
+    // The images again by token after the registration serial moved
+    // (linkTexturesHold; true keeps p.registration up to date).
+    virtual bool texturesHold(Prepared& p)=0;
+    virtual std::uint32_t switches()=0;                    // linkSwitches
+    virtual std::uint32_t mipBias()=0;                     // linkMipBias
+    virtual const gx::TargetExtent& extent()=0;            // gx::currentTargetExtent
+    virtual bool recordStore()=0;                          // features More::recordStore
+    // The state key's parts (nativeStateKey of p's generation and list) and
+    // today's record under that key.
+    virtual RecordFacts record(const Prepared& p,std::array<std::uint32_t,6>& parts)=0;
+    // The model rows for the live projection and colour registers; null
+    // where the planner refuses (linkModelRows).
+    virtual const ModelRows* modelRows(std::uint8_t required)=0;
+    // This draw's vertex fog plan (no fog when vertex fog is off); null
+    // where the planner refuses.
+    virtual const gx::VertexFogPlan* fog()=0;
+    virtual const FogRows* fogRows(const gx::VertexFogPlan& fog,bool primaryAlpha,bool primaryRed)=0;  // linkFogRows
+    // The TEV colours planned again (planLinkKonst: sets p.konstNow and
+    // p.colors); false where that refuses.
+    virtual bool planKonst(Prepared& p,const gx::VertexFogPlan& fog)=0;
+    // True where today's draw of these rows would run a vertex variant
+    // program (linkPicaVariant), not the captured general one.
+    virtual bool variant(const gx::RigidVertexPlan& plan,unsigned lights)=0;
+protected:
+    ~Live()=default;
+};
+// The checks of a native draw after the store lookup and the rest rule
+// (linkPicaDraw), in order: the material epoch, the cache epochs, the
+// textures (storage, register words, selected TLUTs, the images when the
+// registration moved, the mip sampling decision), the switches and mip
+// bias, the target and matrix selectors, the state key's parts, today's
+// record, the texgen inputs (`kept`: the prepared state words, the texgen
+// snapshot behind them), then the rows: model, fog, the fog ramp's curve,
+// the TEV colours, the palette and the draw's rows, and the program.
+// Miss::count when every check passed: `plan` then holds this draw's rows
+// and p.konstNow its TEV colours.
+Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan);
+// The cache keys of the rows linkPicaDraw keeps between draws. Model rows:
+// equal inputs (the colour registers, the projection, the required
+// channels, the lit-alpha switch) give equal rows.
+struct ModelKey {
+    ColorInputs inputs{};std::array<float,16> projection{};
+    std::uint8_t required{};bool litAlpha{};
+};
+void takeModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,ModelKey& out);
+bool sameModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,const ModelKey& kept);
+// Fog rows: the target's logical width, the constant ramp switch, whether
+// the fog was planned (vertex fog on), the fog unit and the primary flags
+// (the rows also follow the fog plan, by its own serial).
+std::uint32_t fogRowsKey(unsigned logicalWidth,bool constantRamp,bool planned,bool fogUnit,bool primaryRed,bool primaryAlpha);
 // ---- the rest rule (M1's directGaveUp) ----
 // Three misses in a row (no draw from the words between them) rest the
 // shape for this many pictures: today's path draws it, nothing is captured.
@@ -462,7 +540,10 @@ struct Timing {
 };
 constexpr unsigned reportLines=6;
 // Verify's verdict over a whole run: "DIFFERENT" when any compare differed,
-// "NO COVERAGE" when no nonempty draw was compared equal, else "PASS".
+// "NO COVERAGE" when no nonempty draw was compared equal, "PARTIAL" when
+// fewer than nine in ten of the compares asked for could be made
+// (verifyCoverage: made / (made + unavailable)), else "PASS".
 const char* verifyVerdict(const Statistics& s);
+double verifyCoverage(const Statistics& s);
 int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time);
 }

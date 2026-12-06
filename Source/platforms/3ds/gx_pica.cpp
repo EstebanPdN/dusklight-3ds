@@ -635,14 +635,18 @@ static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,in
 // which every variant shares: a change of variant re-sends no row.
 namespace {
 struct RigidProgram {shaderProgram_s* program;const shaderProgram_s* layout;std::uint32_t key;unsigned variant;};
+unsigned variantFor(std::uint32_t key){
+    return variantsReady&&variantsAllowed&&features::on(features::Id::vertexVariants)?gx::vertexVariantFor(key):0;
+}
 RigidProgram rigidProgramFor(const gx::RigidVertexPlan& rigid,bool fogOnly,bool generalOnly=false){
     if(!rigid.multiTexture)return {&rigidProgram,&rigidProgram,0,0};
     const std::uint32_t key=gx::vertexPlanKey(rigid.uniforms,rigid.lights,fogOnly);
-    const unsigned variant=!generalOnly&&variantsReady&&variantsAllowed&&features::on(features::Id::vertexVariants)?gx::vertexVariantFor(key):0;
+    const unsigned variant=generalOnly?0:variantFor(key);
     return {variant?&variantPrograms[variant]:&rigidMtProgram,&rigidMtProgram,key,variant};
 }
 }
 void setVertexVariantsAllowed(bool allowed){variantsAllowed=allowed;}
+bool linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false))!=0;}
 // Census of the multi-texture program's draws by plan kind
 // (runtime/gx_vertex_variant.hpp): draws and indices per key, reported every
 // 300 pictures with the program changes. The drawing side counts; the game

@@ -18,13 +18,15 @@
 // - a prepared draw replayed on another bank (its rows made again from that
 //   bank, written with the new TEV colours into a copy of the kept words,
 //   the indexed draw appended) is word for word what today's path emits for
-//   that bank whenever the native checks pass: over matrix-only changes (always
+//   that bank whenever the real checks (linkpica::check) pass: over matrix-only changes (always
 //   a hit), new TEV colours (always a hit) and single-word changes anywhere
 //   today's rows read outside the record key (XF matrix, normal, post-matrix
 //   and light memory, the colour, viewport and projection registers, the BP
 //   fog registers) - no hit may differ from today's words, and a hit where
 //   today's planner refuses is a failure too;
 // - the model-row cache key: equal colour inputs give equal model rows;
+// - every check of linkpica::check on its own (sequenceChecks) and every
+//   input of the row cache keys (keyChecks);
 // - the store (slots, serials, recycling, LRU), the rest rule, the report
 //   line lengths, the switch file, the indexed draw words, the TEV colour
 //   places and the texgen inputs.
@@ -185,43 +187,163 @@ blocks::PaletteShape paletteOf(const RigidVertexPlan& recorded,const Shape& s){
 }
 bool sameRow(const std::array<float,4>& a,const std::array<float,4>& b){return !std::memcmp(a.data(),b.data(),sizeof(a));}
 // A prepared draw as keepLinkCapture keeps it (the fields its checks and
-// patch read), and its texgen snapshot.
+// patch read), and its texgen snapshot (behind the state words in `all`).
 struct Kept {
     std::vector<std::uint32_t> words; // state words (no indexed draw)
     linkpica::Prepared p;
-    std::vector<std::uint32_t> texgen;
+    std::vector<std::uint32_t> texgen,all;
     std::uint32_t address{},count{};
 };
-// The native draw of linkPicaDraw for bank `r` (its checks, then the rows,
-// the copy, the patch and the indexed draw). False: a miss.
+// The live facts of a test draw: the real planners on bank `r` (as
+// linkPicaDraw's own answers plan them: nativeProjection's clip projection,
+// planRasterColorChannel and makeModelRows, planVertexFog, makeFogRows at the
+// shape's width); every other fact the prepared draw's own, unless a check
+// changes it.
 gx::RigidVertexPlan nativePlan,nativeScratch;
-bool nativeDraw(const CommandRegisters& r,const Shape& s,const Kept& k,const std::array<std::uint32_t,7>& konst,std::vector<std::uint32_t>& out,
-                int* why=nullptr){
-    const auto& p=k.p;
-    auto miss=[&](int reason){if(why)*why=reason;return false;};
-    if(!linkpica::sameTexgenInputs(r,p.texgen,k.texgen.data()))return miss(1);
-    VertexTransformPlan transform;
-    if(!planVertexTransform(r,0,transform,nullptr))return miss(2);
-    RasterColorPlan color;
-    linkpica::ModelRows model;
-    if(!planRasterColorChannel(r,0,p.required,color,nullptr,false)||
-       !linkpica::makeModelRows(color,transform.clipProjection(),features::on(features::Id::litAlpha),nativeScratch,model))return miss(3);
-    if(!(model.shape==p.color)||model.lightCount!=p.lights)return miss(4);
-    VertexFogPlan fog;
-    if(!planVertexFog(r,fog)||fog.enabled!=p.fogEnabled)return miss(5);
-    linkpica::FogRows fogRows;
-    if(!linkpica::makeFogRows(fog,p.fogPrimaryAlpha,p.fogPrimaryRed,fog.enabled&&!p.fogPrimaryAlpha&&!p.fogPrimaryRed,s.width,
-                              rigidConstantFogRamp,fogRows))return miss(6);
+struct TestLive final:linkpica::Live {
+    const CommandRegisters& r;const Shape& s;
+    std::array<std::uint32_t,7> konst{};
+    bool epochKnown=true,hold=true,store=false,noModel=false,noFog=false,noFogRows=false,konstOk=true,variantOn=false;
+    std::uint32_t epoch{},cache{},index{},storage{},switchWords{},bias{};std::uint64_t registration{};
+    gx::TargetExtent target{};std::array<std::uint32_t,6> parts{};linkpica::RecordFacts rec{};
+    unsigned holds=0,konstCalls=0;
+    linkpica::ModelRows model;VertexFogPlan fogPlan;linkpica::FogRows rows;
+    TestLive(const CommandRegisters& bank,const Shape& shape,const linkpica::Prepared& p):r(bank),s(shape){
+        epoch=p.epoch;cache=p.cacheEpoch;index=p.indexEpoch;storage=p.storage;switchWords=p.switches;bias=p.mipBias;
+        registration=p.registration;target=p.extent;parts=p.parts;rec={p.record,1,false,true};
+    }
+    bool materialEpoch(std::uint32_t& e)override{e=epoch;return epochKnown;}
+    std::uint32_t cacheEpoch()override{return cache;}
+    std::uint32_t indexEpoch()override{return index;}
+    std::uint32_t storageSerial()override{return storage;}
+    std::uint64_t registrationSerial()override{return registration;}
+    bool texturesHold(linkpica::Prepared& p)override{++holds;if(hold)p.registration=registration;return hold;}
+    std::uint32_t switches()override{return switchWords;}
+    std::uint32_t mipBias()override{return bias;}
+    const gx::TargetExtent& extent()override{return target;}
+    bool recordStore()override{return store;}
+    linkpica::RecordFacts record(const linkpica::Prepared&,std::array<std::uint32_t,6>& out)override{out=parts;return rec;}
+    const linkpica::ModelRows* modelRows(std::uint8_t required)override{
+        if(noModel)return nullptr;
+        VertexTransformPlan transform;RasterColorPlan color;
+        if(!planVertexTransform(r,0,transform,nullptr)||!planRasterColorChannel(r,0,required,color,nullptr,false)||
+           !linkpica::makeModelRows(color,transform.clipProjection(),features::on(features::Id::litAlpha),nativeScratch,model))return nullptr;
+        return &model;
+    }
+    const VertexFogPlan* fog()override{return !noFog&&planVertexFog(r,fogPlan)?&fogPlan:nullptr;}
+    const linkpica::FogRows* fogRows(const VertexFogPlan& f,bool primaryAlpha,bool primaryRed)override{
+        if(noFogRows)return nullptr;
+        return linkpica::makeFogRows(f,primaryAlpha,primaryRed,f.enabled&&!primaryAlpha&&!primaryRed,s.width,rigidConstantFogRamp,rows)?&rows:nullptr;
+    }
+    bool planKonst(linkpica::Prepared& p,const VertexFogPlan&)override{++konstCalls;if(!konstOk)return false;p.konstNow=konst;p.colors=linkpica::liveColors(r);return true;}
+    bool variant(const gx::RigidVertexPlan&,unsigned)override{return variantOn;}
+};
+// The native draw of linkPicaDraw for bank `r`: the real checks
+// (linkpica::check), then the copy, the patch and the indexed draw. False: a
+// miss (`why`). `konst`: the TEV colours of this draw's material (the
+// prepared draw holds them as its current ones).
+bool nativeDraw(const CommandRegisters& r,const Shape& s,Kept& k,const std::array<std::uint32_t,7>& konst,std::vector<std::uint32_t>& out,
+                linkpica::Miss* why=nullptr){
+    auto& p=k.p;
+    p.konstNow=konst;
+    TestLive live(r,s,p);live.konst=konst;
     for(auto& row:nativePlan.uniforms)for(auto& v:row)v=std::bit_cast<float>(0x7fc00000u|(u32(&row-nativePlan.uniforms.data())*7u));
-    nativePlan.skinEntries=0;
-    if(!blocks::placePalette(r,s.position(r),p.palette,nativePlan)||!(blocks::paletteRows(nativePlan)==p.paletteRows))return miss(7);
-    linkpica::placeRows(nativePlan,model,fogRows,p.fixedRows);
-    if(!(linkpica::drawRows(nativePlan)==p.rows))return miss(8);
+    const auto miss=linkpica::check(p,r,k.all.data(),live,nativePlan);
+    if(why)*why=miss;
+    if(miss!=linkpica::Miss::count)return false;
     out.assign(k.words.begin(),k.words.end());
-    linkpica::patchCopy(out.data(),p,nativePlan,konst);
+    linkpica::patchCopy(out.data(),p,nativePlan,p.konstNow);
     const auto at=out.size();out.resize(at+pica_indexed::count);
     linkpica::writeKick(out.data()+at,k.address,k.count);
     return true;
+}
+// Every check of linkpica::check on its own, from a draw that passes: each
+// changed fact gives its miss, and the facts asked only on demand (the images
+// by token, the TEV colours) are asked only then.
+void sequenceChecks(const CommandRegisters& base,const Shape& s,const Kept& kept,const std::array<std::uint32_t,7>& konst){
+    using linkpica::Miss;
+    unsigned checks=0;
+    auto expect=[&](Miss want,auto&& change,const char* what){
+        Kept k=kept;CommandRegisters r=base;
+        k.p.konstNow=konst;
+        TestLive live(r,s,k.p);live.konst=konst;
+        change(live,k,r);
+        const auto got=linkpica::check(k.p,r,k.all.data(),live,nativePlan);
+        if(got!=want){std::fprintf(stderr,"sequence check %s: miss %u, expected %u\n",what,unsigned(got),unsigned(want));assert(false);}
+        ++checks;
+        return live.holds*100+live.konstCalls;
+    };
+    auto none=[](TestLive&,Kept&,CommandRegisters&){};
+    assert(expect(Miss::count,none,"pass")==0);
+    expect(Miss::epoch,[](TestLive& l,Kept&,CommandRegisters&){l.epochKnown=false;},"epoch unknown");
+    expect(Miss::epoch,[](TestLive& l,Kept&,CommandRegisters&){++l.epoch;},"epoch");
+    expect(Miss::geometry,[](TestLive& l,Kept&,CommandRegisters&){++l.cache;},"cache epoch");
+    expect(Miss::geometry,[](TestLive& l,Kept&,CommandRegisters&){++l.index;},"index epoch");
+    expect(Miss::textures,[](TestLive& l,Kept&,CommandRegisters&){++l.storage;},"storage");
+    // A sampled map's register words.
+    auto mapped=[](Kept& k,CommandRegisters& r){
+        for(const unsigned reg:{0x80u,0x84u,0x88u,0x94u}){r.bp[reg]=0x1000u+reg;r.bpValid.set(reg);}
+        linkpica::takeTextureWords(r,{0,0,0},1,k.p.textureWords);
+    };
+    expect(Miss::count,[&](TestLive&,Kept& k,CommandRegisters& r){mapped(k,r);},"texture words kept");
+    expect(Miss::textures,[&](TestLive&,Kept& k,CommandRegisters& r){mapped(k,r);r.bp[0x94]^=1;},"texture words");
+    // A paletted unit: the TLUT load the resolver takes.
+    auto paletted=[&](Kept& k,CommandRegisters& r){
+        r.bp[0x98]=0x40;r.bpValid.set(0x98);mapped(k,r); // the select is one of the map's words
+        r.tluts[2]={0x800043,0x40,8};r.tluts[3]={0x800044,0x40,16};
+        k.p.originalTextures=1;k.p.textureUnits=1;k.p.paletteTokens[0]=0x800044;k.p.paletteColors[0]=16;
+        k.p.mipUses=linkpica::mipUses(r,k.p.material,1);
+    };
+    expect(Miss::count,[&](TestLive&,Kept& k,CommandRegisters& r){paletted(k,r);},"palette kept");
+    expect(Miss::textures,[&](TestLive&,Kept& k,CommandRegisters& r){paletted(k,r);r.tluts[1]={0x800041,0x40,16};},"palette load");
+    assert(expect(Miss::count,[](TestLive& l,Kept&,CommandRegisters&){++l.registration;},"images held")==100);
+    expect(Miss::textures,[](TestLive& l,Kept&,CommandRegisters&){++l.registration;l.hold=false;},"images gone");
+    expect(Miss::textures,[](TestLive&,Kept& k,CommandRegisters&){k.p.mipUses[0]^=1;},"mip uses");
+    expect(Miss::switches,[](TestLive& l,Kept&,CommandRegisters&){l.switchWords^=8;},"switches");
+    expect(Miss::switches,[](TestLive& l,Kept&,CommandRegisters&){l.bias^=1;},"mip bias");
+    expect(Miss::state,[](TestLive& l,Kept&,CommandRegisters&){l.target.logicalWidth=320;},"target");
+    expect(Miss::state,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndex[1]^=1;},"matrix index");
+    expect(Miss::state,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndexValid^=2;},"matrix index valid");
+    expect(Miss::state,[](TestLive& l,Kept&,CommandRegisters&){l.parts[3]^=1;},"state parts");
+    static const int other=0;
+    expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.record=nullptr;},"no record");
+    expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.record=&other;},"another record");
+    expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.batchCount=2;},"batches");
+    expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.partial=true;},"partial record");
+    expect(Miss::count,[](TestLive& l,Kept&,CommandRegisters&){l.rec.partial=true;l.store=true;},"partial record, record store");
+    expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.sameInputs=false;},"record inputs");
+    expect(Miss::texgen,[](TestLive&,Kept& k,CommandRegisters&){k.all[k.p.stateWords]^=1;},"texgen");
+    expect(Miss::rows,[](TestLive& l,Kept&,CommandRegisters&){l.noModel=true;},"model refused");
+    expect(Miss::rows,[](TestLive&,Kept& k,CommandRegisters&){k.p.color.lit^=1;},"colour shape");
+    expect(Miss::rows,[](TestLive&,Kept& k,CommandRegisters&){++k.p.lights;},"lights");
+    expect(Miss::fog,[](TestLive& l,Kept&,CommandRegisters&){l.noFog=true;},"fog refused");
+    expect(Miss::fog,[](TestLive&,Kept& k,CommandRegisters&){k.p.fogEnabled=!k.p.fogEnabled;},"fog enabled");
+    // The fog ramp unit samples the curve it was made for.
+    if(kept.p.fogEnabled){
+        VertexFogPlan fog;assert(planVertexFog(base,fog)&&fog.enabled);
+        expect(Miss::count,[&](TestLive&,Kept& k,CommandRegisters&){k.p.textureUnits=1;k.p.fogRampFunction=std::uint8_t(fog.function);},"fog ramp");
+        expect(Miss::textures,[&](TestLive&,Kept& k,CommandRegisters&){k.p.textureUnits=1;k.p.fogRampFunction=std::uint8_t(fog.function+1);},"fog ramp curve");
+    }else expect(Miss::textures,[](TestLive&,Kept& k,CommandRegisters&){k.p.textureUnits=1;},"fog ramp without fog");
+    expect(Miss::fog,[](TestLive& l,Kept&,CommandRegisters&){l.noFogRows=true;},"fog rows refused");
+    assert(expect(Miss::count,[](TestLive&,Kept& k,CommandRegisters&){k.p.colors.fog^=1;},"colours planned")==1);
+    expect(Miss::konst,[](TestLive& l,Kept& k,CommandRegisters&){k.p.colors.fog^=1;l.konstOk=false;},"colours refused");
+    expect(Miss::palette,[](TestLive&,Kept& k,CommandRegisters&){++k.p.paletteRows.end;},"palette rows");
+    expect(Miss::palette,[](TestLive&,Kept& k,CommandRegisters&){++k.p.rows.end;},"draw rows");
+    expect(Miss::program,[](TestLive& l,Kept&,CommandRegisters&){l.variantOn=true;},"variant program");
+    assert(checks==(kept.p.fogEnabled?39u:38u)); // every check above ran
+}
+// The row cache keys: every input is part of the key.
+void keyChecks(const CommandRegisters& r){
+    const auto key=linkpica::fogRowsKey(400,true,true,true,false,false);
+    assert(key!=linkpica::fogRowsKey(320,true,true,true,false,false)&&key!=linkpica::fogRowsKey(400,false,true,true,false,false)&&
+           key!=linkpica::fogRowsKey(400,true,false,true,false,false)&&key!=linkpica::fogRowsKey(400,true,true,false,false,false)&&
+           key!=linkpica::fogRowsKey(400,true,true,true,true,false)&&key!=linkpica::fogRowsKey(400,true,true,true,false,true));
+    std::array<float,16> projection{};for(unsigned i=0;i<16;++i)projection[i]=float(i)*.5f;
+    linkpica::ModelKey model;linkpica::takeModelKey(r,3,projection,true,model);
+    assert(linkpica::sameModelKey(r,3,projection,true,model));
+    assert(!linkpica::sameModelKey(r,1,projection,true,model)&&!linkpica::sameModelKey(r,3,projection,false,model));
+    {auto moved=projection;moved[5]+=1;assert(!linkpica::sameModelKey(r,3,moved,true,model));}
+    {auto bank=r;bank.xf[0x100e]^=4;bank.xfValid.set(0x100e);assert(!linkpica::sameModelKey(bank,3,projection,true,model));}
 }
 std::uint32_t firstDifference(const std::vector<std::uint32_t>& a,const std::vector<std::uint32_t>& b){
     std::uint32_t at=0;while(at<a.size()&&at<b.size()&&a[at]==b[at])++at;
@@ -429,6 +551,17 @@ void storeChecks(){
     assert(!store.find(wordA,&listA,64,1)); // the old word no longer answers
     a->lastPicture=13;
     assert(!store.claim(0,&listA,8,9,13)); // every slot drawn in this picture
+    // A refusal never takes another shape's slot.
+    {auto& old=entries[3];const auto picture=old.lastPicture;old.lastPicture=1;
+     assert(!store.claim(0,&listA,8,9,13,false));old.lastPicture=picture;}
+    // A tape made again: its shape (word 0) takes back the slot of the same
+    // list it left two pictures ago, not a free or another shape's slot.
+    {const auto evictions=store.stats.evictions;
+     b->lastPicture=11;
+     auto* again=store.claim(0,&listA,64,1,13);assert(again==b&&store.stats.orphans==1&&store.stats.evictions==evictions);
+     again->lastPicture=13;
+     // Drawn in the picture before: another tape's live shape keeps it.
+     again->lastPicture=12;(void)store.claim(0,&listA,64,1,13);assert(store.stats.orphans==1);}
     // Words, in steps of 64: 320+320 kept; 512 more do not fit: the pool is
     // emptied first (every prepared draw goes).
     assert(store.used()==640);
@@ -477,7 +610,7 @@ void reportChecks(){
     auto fill=[](std::uint64_t& v){v=~0ull;};
     fill(s.seen);fill(s.drawn);fill(s.culled);fill(s.captures);fill(s.recaptures);fill(s.wordsCopied);fill(s.rowsMade);fill(s.fogMade);
     fill(s.konstPlanned);fill(s.checked);fill(s.equal);fill(s.different);fill(s.verifySkipped);fill(s.recycles);fill(s.evictions);fill(s.clears);
-    fill(s.surprises);fill(s.textureProofs);
+    fill(s.surprises);fill(s.textureProofs);fill(s.orphans);
     fill(s.equalDrawn);fill(s.equalCulled);fill(s.equalRuns);fill(s.differentWords);fill(s.differentCull);
     for(auto& m:s.misses)fill(m);
     for(auto& f:s.refusals)fill(f);
@@ -496,7 +629,10 @@ void reportChecks(){
     // The verdict: any difference, else a nonempty equal compare.
     s={};assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
     s.equal=s.equalCulled=5;assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
-    s.equal=6;s.equalDrawn=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.equal=6;s.equalDrawn=1;s.checked=6;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    // Compares asked for but not made: nine in ten made still passes, fewer is partial.
+    s.verifySkipped=1;s.checked=9;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.verifySkipped=2;s.checked=9;assert(!std::strcmp(linkpica::verifyVerdict(s),"PARTIAL"));
     s.different=s.differentCull=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"DIFFERENT"));
     assert(linkpica::formatReport(line,sizeof(line),5,linkpica::Mode::verify,s,store,300,{})>0&&std::strstr(line,"verify DIFFERENT"));
 }
@@ -516,7 +652,7 @@ int main(int argc,char** argv){
     benchCases.reserve(256);
     unsigned cases=0,captured=0,selfChecks=0,matrixHits=0,perturbed=0,perturbedHits=0,perturbedRefused=0,wordsChanged=0,konstHits=0;
     unsigned colorCacheChecks=0,refusedToday=0,hitsChanged=0;
-    std::array<unsigned,9> missWhy{};
+    std::array<unsigned,unsigned(linkpica::Miss::count)+1> missWhy{};
     static RigidVertexPlan recorded,today;
     for(unsigned iteration=0;iteration<4000;++iteration){
         rigidConstantFogRamp=chance(80);
@@ -646,13 +782,18 @@ int main(int argc,char** argv){
         p.fogUnit=s.fogEnabled&&!s.primaryAlpha&&!s.primaryRed;
         if(!linkpica::planTexgenInputs(r,s.coordinates(),p.texgen))continue;
         k.texgen.resize(linkpica::texgenWords(p.texgen));linkpica::takeTexgenInputs(r,p.texgen,k.texgen.data());
+        p.matrixIndex=r.matrixIndex;p.matrixIndexValid=std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1);
+        p.mipUses=linkpica::mipUses(r,p.material,p.originalTextures);p.colors=linkpica::liveColors(r);
+        static const int todaysRecord=0;p.record=&todaysRecord; // today's record of the shape (nativeFind's answer)
         assert(linkpica::findKonstPlaces(k.words,p.konst));
         const auto konst1=linkpica::konstValues(s.material);
         for(unsigned st=0;st<s.material.stageCount;++st)assert(p.konst.at[st]>=0&&k.words[p.konst.at[st]]==konst1[st]);
         assert(p.konst.at[6]>=0&&k.words[p.konst.at[6]]==konst1[6]);
         p.konstPatchable=true;p.material=s.material;p.colorMaterial=s.colorMaterial;
         p.stateWords=std::uint32_t(k.words.size());
+        k.all=k.words;k.all.insert(k.all.end(),k.texgen.begin(),k.texgen.end());
         ++captured;
+        if(captured==1){sequenceChecks(r,s,k,konst1);keyChecks(r);}
         // The capture's own bank: the native words are the captured ones.
         {std::vector<std::uint32_t> out;assert(nativeDraw(r,s,k,konst1,out));assert(out==words);}
         linkpica::ColorInputs inputs;linkpica::takeColorInputs(r,inputs);
@@ -661,7 +802,7 @@ int main(int argc,char** argv){
         auto replay=[&](const CommandRegisters& bank,const PicaMaterialPlan& material,bool& hit){
             hit=false;
             const auto konst=linkpica::konstValues(material);
-            std::vector<std::uint32_t> native;int why=0;
+            std::vector<std::uint32_t> native;linkpica::Miss why{};
             if(!nativeDraw(bank,s,k,konst,native,&why)){++missWhy[unsigned(why)];return;}
             hit=true;
             if(!todaysPlan(bank,s,today)||today.matrixOffsets!=recorded.matrixOffsets||today.normalOffsets!=recorded.normalOffsets){
@@ -762,13 +903,15 @@ int main(int argc,char** argv){
     // changes hits with new words, and the checks do refuse some.
     const bool enough=cases>1000&&captured==cases&&selfChecks==captured&&matrixHits==3*captured&&konstHits==captured&&!refusedToday&&
                       perturbedHits>perturbed/2&&hitsChanged>perturbed/4&&perturbedRefused>0&&wordsChanged>0;
-    std::fprintf(stderr,"%s native Link PICA: switch, indexed draw, TEV colour, texgen, store, rest rule and report checks; %u shapes captured of %u planned "
-                 "(%u capture self-checks bit for bit); %u matrix-only replays hit and %u TEV colour changes hit, word for word today's words; "
-                 "%u single-word changes: %u hits word for word today's words (%u of them with words other than the captured ones), %u misses "
-                 "(%u of them change today's words; by check: texgen %u projection %u colour %u shape %u fog %u fogrows %u palette %u rows %u); "
-                 "%u model-row cache keys proven\n",
+    char misses[256]{};
+    for(unsigned m=0,at=0;m<unsigned(linkpica::Miss::count)&&at<sizeof(misses)-24;++m)
+        if(missWhy[m])at+=unsigned(std::snprintf(misses+at,sizeof(misses)-at," %s %u",linkpica::missNames[m],missWhy[m]));
+    std::fprintf(stderr,"%s native Link PICA: switch, indexed draw, TEV colour, texgen, store, rest rule, report, check sequence and cache key checks; "
+                 "%u shapes captured of %u planned (%u capture self-checks bit for bit); %u matrix-only replays hit and %u TEV colour changes hit, "
+                 "word for word today's words; %u single-word changes: %u hits word for word today's words (%u of them with words other than the "
+                 "captured ones), %u misses (%u of them change today's words; by check:%s); %u model-row cache keys proven\n",
                  enough?"PASS":"COUNTS",captured,cases,selfChecks,matrixHits,konstHits,perturbed,perturbedHits,hitsChanged,perturbedRefused,wordsChanged,
-                 missWhy[1],missWhy[2],missWhy[3],missWhy[4],missWhy[5],missWhy[6],missWhy[7],missWhy[8],colorCacheChecks);
+                 misses,colorCacheChecks);
     assert(enough);
     return 0;
 }
