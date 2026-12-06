@@ -647,7 +647,6 @@ RigidProgram rigidProgramFor(const gx::RigidVertexPlan& rigid,bool fogOnly,bool 
 }
 void setVertexVariantsAllowed(bool allowed){variantsAllowed=allowed;}
 unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false));}
-void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept){marked=linkStateMarks;kept=linkStateKept;}
 // Census of the multi-texture program's draws by plan kind
 // (runtime/gx_vertex_variant.hpp): draws and indices per key, reported every
 // 300 pictures with the program changes. The drawing side counts; the game
@@ -1969,6 +1968,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept){marked=linkStateMarks;kept=linkStateKept;}
 
 
 // GPU-resident EFB capture (native render-to-texture): the main colour buffer
