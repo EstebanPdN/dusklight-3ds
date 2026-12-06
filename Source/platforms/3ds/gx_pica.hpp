@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/gx_resident_cull.hpp"
+#include "runtime/gx_vertex_variant.hpp"
 #include <cstdint>
 #include <array>
 namespace dusk::native::gx { struct RasterPlan; struct PicaMaterialPlan; struct GpuGeometryBatch; struct RigidVertexPlan; struct Texture; struct ScreenProjectors; }
