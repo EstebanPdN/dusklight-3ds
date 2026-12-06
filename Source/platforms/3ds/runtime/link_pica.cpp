@@ -6,6 +6,7 @@
 // and a capture checks them again against the rows it sent (gx_command_draw.cpp
 // keepLinkCapture) before it is kept.
 #include "link_pica.hpp"
+#include "gx_world_mips.hpp"
 #include "pica_indexed_packet.hpp"
 #include <algorithm>
 #include <cmath>
@@ -286,6 +287,16 @@ bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept){
     for(unsigned n=0;n<r.tluts.size();++n)
         if(r.tluts[n].token!=kept[3*n]||r.tluts[n].offset!=kept[3*n+1]||r.tluts[n].entries!=kept[3*n+2])return false;
     return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];
+}
+MipUses mipUses(const gx::CommandRegisters& r,const gx::PicaMaterialPlan& material,unsigned originalTextures){
+    MipUses out{};
+    const bool worldDraw=gx::worldMipDraw(r,true);
+    for(unsigned unit=0;unit<originalTextures&&unit<out.size();++unit){
+        const auto use=gx::worldMipUse(r,worldDraw,material.textures[unit].coordinate);
+        out[unit]=0x80000000u|std::uint32_t(use.world)|(std::uint32_t(use.thresholdKnown)<<1)|(std::uint32_t(use.affinePosition)<<2)|
+            (std::uint32_t(use.opaqueDepth)<<3)|(std::uint32_t(use.reference)<<8)|(std::uint32_t(use.why)<<16);
+    }
+    return out;
 }
 
 // ---- the texgen inputs ----

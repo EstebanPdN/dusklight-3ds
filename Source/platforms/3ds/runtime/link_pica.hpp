@@ -273,6 +273,17 @@ constexpr unsigned tlutWords=3*32+1;
 static_assert(std::tuple_size_v<decltype(gx::CommandRegisters::tluts)> ==32);
 void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out);
 bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept);
+// The sampling decision bindGxTexture takes for each of the material's own
+// units (worldMips: whether generated levels may be read, and the alpha
+// threshold they are made under): gx_world_mips.hpp worldMipUse of the
+// unit's coordinate in a static-list draw, as nativeReplay passes it, one
+// word per unit (0 past `originalTextures`). It reads registers the trimmed
+// record key and the texture words do not hold (the indirect stage words
+// 0x10-0x1f, the alpha compare, the depth and blend modes, an affine
+// position texgen's matrix): a prepared draw is used only under the same
+// decision.
+using MipUses=std::array<std::uint32_t,3>;
+MipUses mipUses(const gx::CommandRegisters& r,const gx::PicaMaterialPlan& material,unsigned originalTextures);
 
 // ---- the texgen inputs ----
 // The XF words the unit rows of a capture were made from: each
@@ -339,6 +350,7 @@ struct Prepared {
     std::array<const void*,3> texturePixels{};
     std::array<std::int16_t,3> textureSlots{-1,-1,-1};
     std::array<const void*,3> textureData{};
+    MipUses mipUses{};
     // TEV constant colours: their places, the values the copies get, the
     // colour registers those were planned from, and the plans whose structure
     // a new plan must keep (refreshNativeConstants's checks).

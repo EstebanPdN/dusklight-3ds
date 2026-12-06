@@ -75,6 +75,9 @@ MUTATIONS = {
     # A cull on one side only is a difference.
     'verify-cull': ('    if(nativeCulled||todayCulled)return nativeCulled&&todayCulled?Verdict::equal:Verdict::different;',
                     '    if(nativeCulled||todayCulled)return Verdict::equal;'),
+    # The sampling decision follows the draw's registers (indirect stages).
+    'mip-draw': ('    const bool worldDraw=gx::worldMipDraw(r,true);\n    for(unsigned unit=0;unit<originalTextures',
+                 '    const bool worldDraw=true;(void)r.xf;\n    for(unsigned unit=0;unit<originalTextures'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),

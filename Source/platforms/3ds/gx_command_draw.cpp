@@ -4985,12 +4985,14 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(!tape::materialEpoch(epoch)||epoch!=p->epoch)return miss(linkpica::Miss::epoch,true);
     if(cache->epoch!=p->cacheEpoch||residentIndexEpoch()!=p->indexEpoch)return miss(linkpica::Miss::geometry,true);
     // Textures: the sampled maps' register words and (paletted) the TLUT
-    // loads exactly, the storage serial, and the images again by token when
-    // the registration serial moved (no side effects).
+    // loads exactly, the storage serial, the images again by token when the
+    // registration serial moved (no side effects), and the sampling decision
+    // bindGxTexture took per unit (the generated mip levels).
     const std::uint32_t* kept=store.words(*p);
     const std::uint32_t* tluts=p->paletted?kept+p->stateWords+linkpica::texgenWords(p->texgen):nullptr;
     if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||(tluts&&!linkpica::sameTluts(r,tluts))||
-       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p,tluts)))
+       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p,tluts))||
+       linkpica::mipUses(r,p->material,p->originalTextures)!=p->mipUses)
         return miss(linkpica::Miss::textures,true);
     if(linkSwitches(context)!=p->switches||linkMipBias()!=p->mipBias)return miss(linkpica::Miss::switches,true);
     if(std::memcmp(&p->extent,&gx::currentTargetExtent,sizeof(p->extent))||r.matrixIndex!=p->matrixIndex||
@@ -5258,7 +5260,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.textureUnits=rec.material.textureCount;n.originalTextures=rec.originalTextureCount;
     n.fogRampFunction=std::uint8_t(rec.material.textureCount>rec.originalTextureCount?fog->function:0);
     n.paletted=paletted;n.textureWords=textureWords;n.textureHandles=handles;n.texturePixels=pixels;
-    n.textureSlots=slots;n.textureData=data;
+    n.textureSlots=slots;n.textureData=data;n.mipUses=linkpica::mipUses(r,rec.material,rec.originalTextureCount);
     n.konst=konst;n.konstPatchable=!rec.constantEarlyDepth&&!rec.raster.earlyDepthAlpha;
     n.konstNow=values;n.colors=linkpica::liveColors(r);
     n.material=rec.material;n.colorMaterial=rec.colorMaterial;

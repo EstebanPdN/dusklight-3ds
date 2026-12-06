@@ -321,6 +321,29 @@ void textureChecks(){
     assert(appendAlphaBand(fromCapture,raster.alphaBandUpper)&&appendAlphaBand(fromRefresh,prepared.alphaBandUpper));
     assert(fromRefresh.stages[2].constant[3]==200&&!std::memcmp(&fromRefresh,&fromCapture,sizeof(fromCapture)));
 }
+// The sampling decision of each unit (worldMips) is kept and compared: the
+// record key's trimmed BP part hashes (BP 0x06, BP 0x10) = (0x00042f, 0) and
+// (0x39a869, 1) alike, and the second is an indirect command on stage 0,
+// where bindGxTexture reads the base level only (maxLevel 3 -> 0).
+void mipChecks(){
+    CommandRegisters r{};
+    auto set=[](CommandRegisters& bank,unsigned reg,std::uint32_t value){bank.bp[reg]=value;bank.bpValid.set(reg);};
+    r.xf[0x1026]=0;r.xfValid.set(0x1026);
+    set(r,0x00,0);set(r,0x06,0x00042f);set(r,0x10,0);
+    set(r,0xf3,0x3f0000); // always passes: threshold 0
+    set(r,0x40,0x17);set(r,0x41,0);
+    r.xf[0x1040]=5u<<7;r.xfValid.set(0x1040);r.xf[0x1050]=61;r.xfValid.set(0x1050);
+    PicaMaterialPlan material{};material.textureCount=1;material.textures[0].coordinate=0;
+    const auto kept=linkpica::mipUses(r,material,1);
+    assert(kept[0]&1u&&kept[1]==0&&kept[2]==0);
+    assert(linkpica::mipUses(r,material,1)==kept);
+    {auto changed=r;set(changed,0x06,0x39a869);set(changed,0x10,1);assert(linkpica::mipUses(changed,material,1)!=kept);}
+    {auto changed=r;set(changed,0xf3,0x3e0080);assert(linkpica::mipUses(changed,material,1)!=kept);}  // alpha >= 128
+    {auto changed=r;changed.xf[0x1050]=60;assert(linkpica::mipUses(changed,material,1)!=kept);}       // a post matrix
+    {auto changed=r;changed.xf[0x1026]=1;assert(linkpica::mipUses(changed,material,1)!=kept);}        // orthographic
+    // Units past the material's own hold nothing.
+    assert(linkpica::mipUses(r,material,0)==linkpica::MipUses{});
+}
 void konstChecks(std::mt19937& rng){
     PicaMaterialPlan m{};m.stageCount=3;
     for(unsigned s=0;s<6;++s)for(auto& c:m.stages[s].constant)c=std::uint8_t(rng());
@@ -477,7 +500,7 @@ int main(int argc,char** argv){
     std::mt19937 rng(20261206);
     auto chance=[&](unsigned percent){return rng()%100<percent;};
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};
-    choiceChecks();kickChecks();textureChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
+    choiceChecks();kickChecks();textureChecks();mipChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
     benchCases.reserve(256);
     unsigned cases=0,captured=0,selfChecks=0,matrixHits=0,perturbed=0,perturbedHits=0,perturbedRefused=0,wordsChanged=0,konstHits=0;
     unsigned colorCacheChecks=0,refusedToday=0,hitsChanged=0;
