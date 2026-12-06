@@ -303,14 +303,18 @@ void textureChecks(){
     }
     // Map 1 is not sampled.
     {auto changed=r;changed.bp[0x95]^=1;assert(linkpica::sameTextureWords(changed,kept));}
-    // TLUT loads and the overflow flag.
-    r.tluts[3]={0x800044,0x40,16};
-    std::array<std::uint32_t,linkpica::tlutWords> tluts{};linkpica::takeTluts(r,tluts.data());
-    assert(linkpica::sameTluts(r,tluts.data()));
-    {auto changed=r;changed.tluts[3].token^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tluts[3].offset^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tluts[31].entries=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tlutOverflow=true;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    // The TLUT load the resolver takes: the first with entries at the
+    // select's offset and enough of them; none while the loads overflowed.
+    set(r,0x98,0x40);
+    r.tluts[2]={0x800043,0x40,8};r.tluts[3]={0x800044,0x40,16};r.tluts[5]={0x800045,0x40,16};
+    assert(linkpica::selectedTlut(r,0,16)==0x800044&&linkpica::selectedTlut(r,0,8)==0x800043&&linkpica::selectedTlut(r,0,17)==0);
+    {auto changed=r;changed.tluts[5].token^=1;changed.tluts[9]={0x800049,0x80,16};assert(linkpica::selectedTlut(changed,0,16)==0x800044);}
+    {auto changed=r;changed.tluts[1]={0x800041,0x40,16};assert(linkpica::selectedTlut(changed,0,16)==0x800041);}
+    {auto changed=r;changed.tluts[3].offset^=1;assert(linkpica::selectedTlut(changed,0,16)==0x800045);}
+    {auto changed=r;changed.tlutOverflow=true;assert(!linkpica::selectedTlut(changed,0,16));}
+    {auto changed=r;changed.bp[0x98]=0x80;assert(!linkpica::selectedTlut(changed,0,16));}
+    {auto changed=r;changed.bpValid.reset(0x98);assert(!linkpica::selectedTlut(changed,0,16));}
+    set(r,0xb8,0x40);assert(linkpica::selectedTlut(r,4,16)==0x800044); // map 4's select
     // The alpha band's upper bound is kept as a value (a capture, then a
     // colour refresh that plans the band again from it).
     // (gx_command_draw.cpp planLinkKonst: appendAlphaBand(material,
@@ -320,6 +324,29 @@ void textureChecks(){
     PicaMaterialPlan fromCapture{},fromRefresh{};fromCapture.stageCount=fromRefresh.stageCount=2;
     assert(appendAlphaBand(fromCapture,raster.alphaBandUpper)&&appendAlphaBand(fromRefresh,prepared.alphaBandUpper));
     assert(fromRefresh.stages[2].constant[3]==200&&!std::memcmp(&fromRefresh,&fromCapture,sizeof(fromCapture)));
+}
+// The sampling decision of each unit (worldMips) is kept and compared: the
+// record key's trimmed BP part hashes (BP 0x06, BP 0x10) = (0x00042f, 0) and
+// (0x39a869, 1) alike, and the second is an indirect command on stage 0,
+// where bindGxTexture reads the base level only (maxLevel 3 -> 0).
+void mipChecks(){
+    CommandRegisters r{};
+    auto set=[](CommandRegisters& bank,unsigned reg,std::uint32_t value){bank.bp[reg]=value;bank.bpValid.set(reg);};
+    r.xf[0x1026]=0;r.xfValid.set(0x1026);
+    set(r,0x00,0);set(r,0x06,0x00042f);set(r,0x10,0);
+    set(r,0xf3,0x3f0000); // always passes: threshold 0
+    set(r,0x40,0x17);set(r,0x41,0);
+    r.xf[0x1040]=5u<<7;r.xfValid.set(0x1040);r.xf[0x1050]=61;r.xfValid.set(0x1050);
+    PicaMaterialPlan material{};material.textureCount=1;material.textures[0].coordinate=0;
+    const auto kept=linkpica::mipUses(r,material,1);
+    assert(kept[0]&1u&&kept[1]==0&&kept[2]==0);
+    assert(linkpica::mipUses(r,material,1)==kept);
+    {auto changed=r;set(changed,0x06,0x39a869);set(changed,0x10,1);assert(linkpica::mipUses(changed,material,1)!=kept);}
+    {auto changed=r;set(changed,0xf3,0x3e0080);assert(linkpica::mipUses(changed,material,1)!=kept);}  // alpha >= 128
+    {auto changed=r;changed.xf[0x1050]=60;assert(linkpica::mipUses(changed,material,1)!=kept);}       // a post matrix
+    {auto changed=r;changed.xf[0x1026]=1;assert(linkpica::mipUses(changed,material,1)!=kept);}        // orthographic
+    // Units past the material's own hold nothing.
+    assert(linkpica::mipUses(r,material,0)==linkpica::MipUses{});
 }
 void konstChecks(std::mt19937& rng){
     PicaMaterialPlan m{};m.stageCount=3;
@@ -451,19 +478,27 @@ void reportChecks(){
     fill(s.seen);fill(s.drawn);fill(s.culled);fill(s.captures);fill(s.recaptures);fill(s.wordsCopied);fill(s.rowsMade);fill(s.fogMade);
     fill(s.konstPlanned);fill(s.checked);fill(s.equal);fill(s.different);fill(s.verifySkipped);fill(s.recycles);fill(s.evictions);fill(s.clears);
     fill(s.surprises);fill(s.textureProofs);
+    fill(s.equalDrawn);fill(s.equalCulled);fill(s.equalRuns);fill(s.differentWords);fill(s.differentCull);
     for(auto& m:s.misses)fill(m);
     for(auto& f:s.refusals)fill(f);
     char line[253];
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,{12345.6,99999.9,1e9});
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,
+                                                 linkpica::Timing{{12345.6,99999.9,1e9},{~0ull,~0ull,~0ull}});
         if(length<=0||length>=253||std::strlen(line)>=253)std::fprintf(stderr,"report line %u: %d characters\n",n,length);
         assert(length>0&&length<253&&std::strlen(line)<253);
     }
     s={};s.seen=61*300;s.drawn=58*300;s.culled=3*300;s.misses[0]=12;s.captures=61;
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,{9.5,1.2,3.4});
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,linkpica::Timing{{9.5,1.2,3.4},{580,30,1}});
         assert(length>0&&length<200);
     }
+    // The verdict: any difference, else a nonempty equal compare.
+    s={};assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
+    s.equal=s.equalCulled=5;assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
+    s.equal=6;s.equalDrawn=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.different=s.differentCull=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"DIFFERENT"));
+    assert(linkpica::formatReport(line,sizeof(line),5,linkpica::Mode::verify,s,store,300,{})>0&&std::strstr(line,"verify DIFFERENT"));
 }
 // Host benchmark (argument "bench"): per draw, today's lean planner and the
 // emission model against the native draw (checks, model and fog rows made
@@ -477,7 +512,7 @@ int main(int argc,char** argv){
     std::mt19937 rng(20261206);
     auto chance=[&](unsigned percent){return rng()%100<percent;};
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};
-    choiceChecks();kickChecks();textureChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
+    choiceChecks();kickChecks();textureChecks();mipChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
     benchCases.reserve(256);
     unsigned cases=0,captured=0,selfChecks=0,matrixHits=0,perturbed=0,perturbedHits=0,perturbedRefused=0,wordsChanged=0,konstHits=0;
     unsigned colorCacheChecks=0,refusedToday=0,hitsChanged=0;

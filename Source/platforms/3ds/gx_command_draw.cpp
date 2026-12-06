@@ -4762,14 +4762,15 @@ struct LinkPicaWork {
     // cull left the whole list out, and the places (register and uniform
     // row) already reported as different.
     std::array<std::uint32_t,linkpica::maxStateWords+gx::resident_cull::maxRuns*pica_indexed::count> verifyWords{};unsigned verifyCount{};
-    bool verifyCulled{};
+    bool verifyCulled{};unsigned verifyRuns{};
     std::array<std::uint32_t,16> differencePlaces{};unsigned differencesReported{};
     // The runs of the draw being made or checked (linkPicaRuns).
     gx::resident_cull::Runs runs{};
     // Report: pictures with a Link shape seen, the last one, the report
     // window, the counts at the last report; one shape in 32 is timed, by
-    // its outcome (drawn, culled, missed).
-    std::uint32_t picture{~0u},reportWindow{~0u},drawSerial{};double pictures{};std::uint64_t reportSum{~0ull};
+    // its outcome (drawn, culled, missed), at a phase that moves by 13 every
+    // picture (a picture of 32 shapes would time the same shape forever).
+    std::uint32_t picture{~0u},reportWindow{~0u},drawSerial{},phase{};double pictures{};std::uint64_t reportSum{~0ull};
     std::array<std::uint64_t,3> timedTicks{},timedShapes{};
 };
 LinkPicaWork* linkWork{};
@@ -4781,10 +4782,17 @@ struct LinkCapture {
     std::uint32_t* word{};const void* list{};std::uint32_t listBytes{},generation{};
 };
 LinkCapture linkCapture;
-// While the switch is on, the player's shapes are prepared here and never
-// kept as PICA blocks (pica-blocks.txt): both take the one block capture.
+// A player's shape linkPicaDraw takes in this picture (asked inside the
+// replay of the shape it left to today's path) is prepared here and never
+// kept as a PICA block (pica-blocks.txt): both take the one block capture.
+// The same conditions as linkPicaDraw's first ones: the mode, the owner, the
+// picture's switches (features.txt linkpica and linknative) and a tape
+// shape with a consumer word; any other shape stays with the blocks, as with
+// the switch off (the A/B control).
 bool linkPicaOwnsShape(){
-    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&gxDrawOwnerNow()==linkShapeOwner;
+    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&gxDrawOwnerNow()==linkShapeOwner&&
+        nativeContext&&features::on(features::More::linkPica)&&features::on(features::More::linkNative)&&tape::shapeWord()&&
+        gx::staticCompactCache();
 }
 // The switches the prepared words depend on: the planner's routes and
 // options, today's record lookup and the texture sampling of bindGxTexture.
@@ -4880,16 +4888,16 @@ bool planLinkKonst(linkpica::Prepared& p,const gx::CommandRegisters& r,const Com
 }
 // After the registration serial moved (an image was registered or let go
 // anywhere): the images the words sample are still the captured ones. The
-// register words were compared exactly already (sameTextureWords, sameTluts);
+// register words were compared exactly already (sameTextureWords, selectedTlut);
 // a token names one image for as long as it is registered (gx_state.cpp
 // registerTexture counts handles up and never gives one out again), so the
 // lookup by token (textureFromCommandToken, no side effects: unlike
 // resolveCommandTexture it consumes no frame capture and materialises
 // nothing) proves the image, its pixels and, through gxTextureSlotFor, the
 // cache slot and storage the words name. The fog ramp's image is static
-// (fogRampTexture) and checked by its handle. Paletted images: their TLUT
-// tokens must still be registered.
-bool linkTexturesHold(linkpica::Prepared& p,const std::uint32_t* tluts){
+// (fogRampTexture) and checked by its handle. Paletted images: the token of
+// the TLUT load the resolver takes must still be registered, and immutable.
+bool linkTexturesHold(linkpica::Prepared& p){
     for(unsigned unit=0;unit<p.textureUnits;++unit){
         if(unit<p.originalTextures){
             gx::Texture texture;
@@ -4899,12 +4907,9 @@ bool linkTexturesHold(linkpica::Prepared& p,const std::uint32_t* tluts){
         const void* data{};
         if(gxTextureSlotFor(p.textureHandles[unit],data)!=p.textureSlots[unit]||data!=p.textureData[unit])return false;
     }
-    if(p.paletted&&tluts){
-        for(unsigned n=0;n<32;++n){
-            if(!tluts[3*n+2])continue;
-            gx::Texture palette;
-            if(!gx::textureFromCommandToken(tluts[3*n],palette))return false;
-        }
+    for(const std::uint32_t token:p.paletteTokens){
+        gx::Texture palette;
+        if(token&&(!gx::textureFromCommandToken(token,palette)||!palette.immutablePixels))return false;
     }
     p.registration=gx::textureRegistrationSerial();
     ++linkWork->store.stats.textureProofs;
@@ -4942,11 +4947,11 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     static const auto drawIndex=registerGxNamedProfile("linkpica.draw");GxNamedProfileScope drawScope(drawIndex);
     auto& w=*linkWork;auto& store=w.store;auto& s=store.stats;auto& context=*nativeContext;
     const std::uint32_t picture=gx::textureFrameCounter;
-    if(picture!=w.picture){w.picture=picture;++w.pictures;}
+    if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
     ++s.seen;
     // One shape in 32 is timed, from here to its outcome (drawn, culled,
     // missed), and counted under that outcome: no clock read for the others.
-    const bool sampled=!(++w.drawSerial&31u);
+    const bool sampled=(++w.drawSerial&31u)==w.phase;
     const auto started=sampled?gxProfileTick():0;
     auto timed=[&](LinkTimed outcome){
         if(!sampled)return;
@@ -4985,12 +4990,16 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(!tape::materialEpoch(epoch)||epoch!=p->epoch)return miss(linkpica::Miss::epoch,true);
     if(cache->epoch!=p->cacheEpoch||residentIndexEpoch()!=p->indexEpoch)return miss(linkpica::Miss::geometry,true);
     // Textures: the sampled maps' register words and (paletted) the TLUT
-    // loads exactly, the storage serial, and the images again by token when
-    // the registration serial moved (no side effects).
+    // load the resolver takes exactly, the storage serial, the images again by token when the
+    // registration serial moved (no side effects), and the sampling decision
+    // bindGxTexture took per unit (the generated mip levels).
     const std::uint32_t* kept=store.words(*p);
-    const std::uint32_t* tluts=p->paletted?kept+p->stateWords+linkpica::texgenWords(p->texgen):nullptr;
-    if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||(tluts&&!linkpica::sameTluts(r,tluts))||
-       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p,tluts)))
+    bool palettes=true;
+    for(unsigned unit=0;unit<p->originalTextures;++unit)
+        palettes=palettes&&(!p->paletteTokens[unit]||linkpica::selectedTlut(r,p->textureWords.map[unit],p->paletteColors[unit])==p->paletteTokens[unit]);
+    if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||!palettes||
+       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p))||
+       linkpica::mipUses(r,p->material,p->originalTextures)!=p->mipUses)
         return miss(linkpica::Miss::textures,true);
     if(linkSwitches(context)!=p->switches||linkMipBias()!=p->mipBias)return miss(linkpica::Miss::switches,true);
     if(std::memcmp(&p->extent,&gx::currentTargetExtent,sizeof(p->extent))||r.matrixIndex!=p->matrixIndex||
@@ -5031,7 +5040,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         // capture that keeps the cull, and keepLinkCapture compares.
         auto* v=w.verifyWords.data();
         const bool bounded=linkPicaRuns(p->vertices,p->indices,p->indexCount,plan,w.runs);
-        w.verifyCulled=bounded&&!w.runs.size;
+        w.verifyCulled=bounded&&!w.runs.size;w.verifyRuns=bounded?w.runs.size:1u;
         std::memcpy(v,kept,p->stateWords*sizeof(std::uint32_t));
         linkpica::patchCopy(v,*p,plan,p->konstNow);
         w.verifyCount=w.verifyCulled?0:p->stateWords+linkpica::writeKicks(v+p->stateWords,p->indexAddress,p->indexCount,bounded?&w.runs:nullptr);
@@ -5112,10 +5121,13 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
                                                    {cap.words,culled?0u:cap.count},culled);
         if(verdict==linkpica::Verdict::equal){
             ++s.equal;
+            if(culled)++s.equalCulled;
+            else{++s.equalDrawn;if(w.verifyRuns>1)++s.equalRuns;}
             if(auto* p=store.find(*q.word,q.list,q.listBytes,q.generation))linkpica::noteDrawn(*p);
             return;
         }
         ++s.different;
+        if(culled!=w.verifyCulled)++s.differentCull;else ++s.differentWords;
         if(culled||w.verifyCulled)
             OSReport("Native Link PICA verify DIFFERENT: the cull left %s out whole (native %s, today %s)\n",culled?"today's draw":"the native draw",
                 w.verifyCulled?"culled":"drawn",culled?"culled":"drawn");
@@ -5205,14 +5217,14 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     linkpica::TexgenInputs texgen;
     if(!linkpica::planTexgenInputs(r,coordinates,texgen))return refuse(linkpica::Refusal::texgen);
     // Immutable images of the cache, touched by every native draw; their
-    // register words, handles, pixels and (paletted) the TLUT loads are kept
+    // register words, handles, pixels and (paletted) the TLUT load taken are kept
     // for the exact checks of linkPicaDraw.
     std::array<gx::Texture,3> textures{};
     if(!blockTextures(rec,r,textures))return refuse(linkpica::Refusal::textures);
     std::array<std::int16_t,3> slots{-1,-1,-1};std::array<const void*,3> data{};
     std::array<gx::TextureHandle,3> handles{};std::array<const void*,3> pixels{};
-    bool paletted=false;
     std::array<std::uint8_t,3> maps{};
+    std::array<std::uint32_t,3> paletteTokens{};std::array<std::uint16_t,3> paletteColors{};
     for(unsigned unit=0;unit<rec.material.textureCount;++unit){
         const int slot=gxTextureSlotFor(textures[unit].handle,data[unit]);
         if(slot<0||slot>0x7fff||!data[unit])return refuse(linkpica::Refusal::textures);
@@ -5220,7 +5232,14 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
         if(unit<rec.originalTextureCount){
             if(rec.material.textures[unit].map>7)return refuse(linkpica::Refusal::textures);
             maps[unit]=rec.material.textures[unit].map;
-            paletted=paletted||textures[unit].bti[8];
+            if(textures[unit].bti[8]){
+                // The palette the resolver matched: an immutable image.
+                const unsigned colors=(unsigned(textures[unit].bti[10])<<8)|textures[unit].bti[11];
+                gx::Texture palette;
+                paletteTokens[unit]=linkpica::selectedTlut(r,maps[unit],colors);paletteColors[unit]=std::uint16_t(colors);
+                if(!paletteTokens[unit]||!gx::textureFromCommandToken(paletteTokens[unit],palette)||!palette.immutablePixels)
+                    return refuse(linkpica::Refusal::textures);
+            }
         }
     }
     linkpica::TextureWords textureWords;
@@ -5234,12 +5253,11 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     auto* p=store.claim(*q.word,q.list,q.listBytes,q.generation,picture);
     if(!p)return refuse(linkpica::Refusal::pool);
     const bool again=p->stateWords!=0;
-    const std::uint32_t total=stateWords+linkpica::texgenWords(texgen)+(paletted?linkpica::tlutWords:0u);
+    const std::uint32_t total=stateWords+linkpica::texgenWords(texgen);
     if(!store.reserve(*p,total))return refuse(linkpica::Refusal::pool);
     auto* kept=store.words(*p);
     std::memcpy(kept,cap.words,stateWords*sizeof(std::uint32_t));
     linkpica::takeTexgenInputs(r,texgen,kept+stateWords);
-    if(paletted)linkpica::takeTluts(r,kept+stateWords+linkpica::texgenWords(texgen));
     auto& n=*p;
     n.epoch=epoch;
     (void)nativeStateKey(r,rec.generation,rec.list,&n.parts,true);
@@ -5257,8 +5275,8 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.texgen=texgen;
     n.textureUnits=rec.material.textureCount;n.originalTextures=rec.originalTextureCount;
     n.fogRampFunction=std::uint8_t(rec.material.textureCount>rec.originalTextureCount?fog->function:0);
-    n.paletted=paletted;n.textureWords=textureWords;n.textureHandles=handles;n.texturePixels=pixels;
-    n.textureSlots=slots;n.textureData=data;
+    n.paletteTokens=paletteTokens;n.paletteColors=paletteColors;n.textureWords=textureWords;n.textureHandles=handles;n.texturePixels=pixels;
+    n.textureSlots=slots;n.textureData=data;n.mipUses=linkpica::mipUses(r,rec.material,rec.originalTextureCount);
     n.konst=konst;n.konstPatchable=!rec.constantEarlyDepth&&!rec.raster.earlyDepthAlpha;
     n.konstNow=values;n.colors=linkpica::liveColors(r);
     n.material=rec.material;n.colorMaterial=rec.colorMaterial;
@@ -5280,8 +5298,21 @@ void endLinkCapture(){
     linkRefused(q,linkpica::Refusal::path,gx::textureFrameCounter);
     q.armed=q.requested=false;
 }
-// The report (linkpica::formatReport, four lines) every 300 pictures when a
-// count moved; on the thread that draws (the counts are its own).
+// The report lines (linkpica::formatReport) with this run's timing.
+void printLinkPica(linkpica::Mode mode){
+    const auto& w=*linkWork;
+    constexpr double ticksPerMicrosecond=268.111856;
+    linkpica::Timing time;
+    for(unsigned outcome=0;outcome<3;++outcome){
+        time.shapes[outcome]=w.timedShapes[outcome];
+        time.micro[outcome]=w.timedShapes[outcome]?double(w.timedTicks[outcome])/ticksPerMicrosecond/double(w.timedShapes[outcome]):0.0;
+    }
+    char line[253];
+    for(unsigned n=0;n<linkpica::reportLines;++n)
+        if(linkpica::formatReport(line,sizeof(line),n,mode,w.store.stats,w.store,w.pictures,time)>0)OSReport("%s",line);
+}
+// The report every 300 pictures when a count moved; on the thread that
+// draws (the counts are its own).
 void reportLinkPica(){
     const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
     if(mode==linkpica::Mode::off||!linkWork)return;
@@ -5293,14 +5324,18 @@ void reportLinkPica(){
     const std::uint64_t sum=s.seen+s.captures+s.checked;
     if(sum==w.reportSum)return;
     w.reportSum=sum;
-    constexpr double ticksPerMicrosecond=268.111856;
-    auto average=[&](unsigned outcome){
-        return w.timedShapes[outcome]?double(w.timedTicks[outcome])/ticksPerMicrosecond/double(w.timedShapes[outcome]):0.0;
-    };
-    const linkpica::Timing time{average(linkTimedDrawn),average(linkTimedCulled),average(linkTimedMissed)};
-    char line[253];
-    for(unsigned n=0;n<linkpica::reportLines;++n)
-        if(linkpica::formatReport(line,sizeof(line),n,mode,s,w.store,w.pictures,time)>0)OSReport("%s",line);
+    printLinkPica(mode);
+}
+// The totals at the finished test's end and at shutdown (game_startup.cpp
+// reportNativeLink): every line whatever moved, the verify verdict among
+// them. The worker is drained first: its counts are final and no longer
+// written while they are read.
+void linkPicaTotals(){
+    const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
+    if(mode==linkpica::Mode::off||!linkWork)return;
+    syncGxWorker();
+    OSReport("Native Link PICA totals at the end:\n");
+    printLinkPica(mode);
 }
 // The store and the mode (linkpica::chosen, set at start from link-pica.txt
 // and features.txt), from configurePicaBlocks with the worker idle.
@@ -5328,6 +5363,7 @@ bool linkPicaOwnsShape(){return false;}
 bool linkPicaDraw(const gxworker::QueuedShape&,const gx::CommandRegisters&){return false;}
 bool armLinkCapture(const NativeShapeRecord&,const NativeRigidLevels*){return false;}
 void keepLinkCapture(const NativeShapeRecord&,const gx::CommandRegisters&,const CommandDrawContext&,const gx::RigidVertexPlan&){}
+void linkPicaTotals(){}
 void endLinkCapture(){}
 void reportLinkPica(){}
 void configureLinkPica(){}
@@ -5584,6 +5620,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     return true;
 }
 }
+void reportLinkPicaTotals(){linkPicaTotals();}
 }
 // ---------------------------------------------------------------------------
 // J3D shapes: by their native records, and through the second-core worker

@@ -64,8 +64,10 @@ MUTATIONS = {
     # Every word of a sampled map's texture registers is compared (the 32-bit key collides).
     'texture-words': ('            if(r.bp[textureRegisters[k]+offset]!=kept.words[unit][k])return false;',
                       '            if(k!=0&&k!=5&&r.bp[textureRegisters[k]+offset]!=kept.words[unit][k])return false;'),
-    # The TLUT overflow flag is part of the TLUT snapshot.
-    'tlut-overflow': ('    return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];', '    return true;'),
+    # No TLUT is taken while the loads overflowed.
+    'tlut-overflow': ('    if(r.tlutOverflow||!r.bpValid', '    if(!r.bpValid'),
+    # The first matching load decides, not the last.
+    'tlut-first': ('&&load.entries>=colors){taken=load.token;break;}', '&&load.entries>=colors)taken=load.token;'),
     # Each run's indexed draw starts two bytes an index further.
     'run-address': ('writeKick(out+n*pica_indexed::count,runAddress(address,runs->ranges[n].first),runs->ranges[n].count);',
                     'writeKick(out+n*pica_indexed::count,address,runs->ranges[n].count);'),
@@ -75,6 +77,11 @@ MUTATIONS = {
     # A cull on one side only is a difference.
     'verify-cull': ('    if(nativeCulled||todayCulled)return nativeCulled&&todayCulled?Verdict::equal:Verdict::different;',
                     '    if(nativeCulled||todayCulled)return Verdict::equal;'),
+    # The sampling decision follows the draw's registers (indirect stages).
+    'mip-draw': ('    const bool worldDraw=gx::worldMipDraw(r,true);\n    for(unsigned unit=0;unit<originalTextures',
+                 '    const bool worldDraw=true;(void)r.xf;\n    for(unsigned unit=0;unit<originalTextures'),
+    # Verify passes only with a nonempty equal compare.
+    'verify-coverage': ('"DIFFERENT":!s.equalDrawn?"NO COVERAGE":"PASS"', '"DIFFERENT":!s.equal?"NO COVERAGE":"PASS"'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),

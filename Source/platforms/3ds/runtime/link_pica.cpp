@@ -6,6 +6,7 @@
 // and a capture checks them again against the rows it sent (gx_command_draw.cpp
 // keepLinkCapture) before it is kept.
 #include "link_pica.hpp"
+#include "gx_world_mips.hpp"
 #include "pica_indexed_packet.hpp"
 #include <algorithm>
 #include <cmath>
@@ -278,14 +279,22 @@ bool sameTextureWords(const gx::CommandRegisters& r,const TextureWords& kept){
     }
     return true;
 }
-void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out){
-    for(unsigned n=0;n<r.tluts.size();++n){out[3*n]=r.tluts[n].token;out[3*n+1]=r.tluts[n].offset;out[3*n+2]=r.tluts[n].entries;}
-    out[3*r.tluts.size()]=r.tlutOverflow;
+std::uint32_t selectedTlut(const gx::CommandRegisters& r,unsigned map,unsigned colors){
+    if(r.tlutOverflow||!r.bpValid[0x98+mapOffset(map&7)])return 0;
+    const auto select=r.bp[0x98+mapOffset(map&7)];
+    std::uint32_t taken=0;
+    for(const auto& load:r.tluts)if(load.entries&&load.offset==(select&1023)&&load.entries>=colors){taken=load.token;break;}
+    return taken;
 }
-bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept){
-    for(unsigned n=0;n<r.tluts.size();++n)
-        if(r.tluts[n].token!=kept[3*n]||r.tluts[n].offset!=kept[3*n+1]||r.tluts[n].entries!=kept[3*n+2])return false;
-    return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];
+MipUses mipUses(const gx::CommandRegisters& r,const gx::PicaMaterialPlan& material,unsigned originalTextures){
+    MipUses out{};
+    const bool worldDraw=gx::worldMipDraw(r,true);
+    for(unsigned unit=0;unit<originalTextures&&unit<out.size();++unit){
+        const auto use=gx::worldMipUse(r,worldDraw,material.textures[unit].coordinate);
+        out[unit]=0x80000000u|std::uint32_t(use.world)|(std::uint32_t(use.thresholdKnown)<<1)|(std::uint32_t(use.affinePosition)<<2)|
+            (std::uint32_t(use.opaqueDepth)<<3)|(std::uint32_t(use.reference)<<8)|(std::uint32_t(use.why)<<16);
+    }
+    return out;
 }
 
 // ---- the texgen inputs ----
@@ -432,6 +441,9 @@ struct Rate {
     }
 };
 }
+const char* verifyVerdict(const Statistics& s){
+    return s.different?"DIFFERENT":!s.equalDrawn?"NO COVERAGE":"PASS";
+}
 int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time){
     if(!size)return 0;
     out[0]=0;
@@ -439,21 +451,32 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
     auto rate=[&](std::uint64_t count){return Rate(double(count)/n);};
     auto micro=[](double value){return Rate(value>=0&&value<1e5?value:0);};
     if(line==0){
-        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture, us drawn %s culled %s missed %s;"
+        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture;"
                              " kept %u of %u, pool %lu of %lu KiB, textures proven again %s, lost %s\n",
                              modeName(mode),Count(static_cast<std::uint64_t>(std::min(n,1e18))).text,rate(s.seen).text,rate(s.drawn).text,
-                             rate(s.culled).text,micro(time.drawn).text,micro(time.culled).text,micro(time.missed).text,store.kept(),store.slots(),
+                             rate(s.culled).text,store.kept(),store.slots(),
                              static_cast<unsigned long>(store.used()/256),static_cast<unsigned long>(store.capacity()/256),
                              Count(s.textureProofs).text,Count(s.surprises).text);
     }
     if(line==2){
         const double drawn=s.drawn?double(s.drawn):1;
         return std::snprintf(out,size,"Native Link PICA work: captures %s again %s, %s words a draw, rows %s fog %s konst %s a picture,"
-                             " verify %s equal %s different %s unavail %s, store again %s evict %s clear %s\n",
+                             " store again %s evict %s clear %s\n",
                              Count(s.captures).text,Count(s.recaptures).text,Rate(double(s.wordsCopied)/drawn).text,
                              rate(s.rowsMade).text,rate(s.fogMade).text,rate(s.konstPlanned).text,
-                             Count(s.checked).text,Count(s.equal).text,Count(s.different).text,Count(s.verifySkipped).text,
                              Count(s.recycles).text,Count(s.evictions).text,Count(s.clears).text);
+    }
+    if(line==4){
+        return std::snprintf(out,size,"Native Link PICA timed shapes (one in 32): drawn %s us x%s, culled %s us x%s, today's path %s us x%s\n",
+                             micro(time.micro[0]).text,Count(time.shapes[0]).text,micro(time.micro[1]).text,Count(time.shapes[1]).text,
+                             micro(time.micro[2]).text,Count(time.shapes[2]).text);
+    }
+    if(line==5){
+        return std::snprintf(out,size,"Native Link PICA verify %s: compared %s, equal %s (drawn %s, culled %s, runs>1 %s), different %s"
+                             " (words %s, cull %s), unavailable %s\n",
+                             verifyVerdict(s),Count(s.checked).text,Count(s.equal).text,Count(s.equalDrawn).text,Count(s.equalCulled).text,
+                             Count(s.equalRuns).text,Count(s.different).text,Count(s.differentWords).text,Count(s.differentCull).text,
+                             Count(s.verifySkipped).text);
     }
     // Line 1: today's path a picture by reason; line 3: refused captures.
     int at=std::snprintf(out,size,line==1?"Native Link PICA today's path a picture by reason:":"Native Link PICA captures refused:");
