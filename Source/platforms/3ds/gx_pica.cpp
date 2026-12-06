@@ -1359,7 +1359,12 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
         for (auto& selection : springSelections) selection = {};
         springScratch.reset();
         cullVertexEpoch=vertexEpoch;
-        std::memset(static_cast<void*>(cullEntries),0,cullEntryCapacity*sizeof(CullEntry));  // all-zero is the empty entrycullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
+        // All-zero is the empty entry. The batch-1203 merge (5f4c459) put the
+        // three resets below inside this line's comment: the epoch then never
+        // matched again, so every submit after the first pool refill cleared
+        // the 2048 entries (~80 KB) and found the block arena full (no cull).
+        std::memset(static_cast<void*>(cullEntries),0,cullEntryCapacity*sizeof(CullEntry));
+        cullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
         if(orderedCull){
             std::memset(orderedCull->entries,0,sizeof(orderedCull->entries));
             orderedCullUsed=0;
