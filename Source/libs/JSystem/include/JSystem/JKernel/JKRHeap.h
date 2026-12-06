@@ -125,6 +125,8 @@ public:
     void removeDisposer(JKRDisposer* disposer) { mDisposerList.remove(&disposer->mLink); }
     void lock() const { OSLockMutex(const_cast<OSMutex*>(&mMutex)); }
     void unlock() const { OSUnlockMutex(const_cast<OSMutex*>(&mMutex)); }
+    // 3DS port: the end-of-run dump reads heap totals only when no other thread holds the heap.
+    bool tryLock() const { return OSTryLockMutex(const_cast<OSMutex*>(&mMutex)); }
     u32 getHeapSize() { return mSize; }
 
 protected:

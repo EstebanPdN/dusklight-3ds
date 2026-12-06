@@ -533,7 +533,11 @@ void report(unsigned heartbeat,unsigned stoppedSeconds){
         return;
     }
     screenLine(6,"","freeze.txt written; back to forge.test");flushScreen();
-    if(heap)ft_abort(summary); // writes the forge.test result (fopen)
+    // With a last resort (every forge.test run) the guard never ends the process itself: ft_abort's
+    // exit ran with the GX worker, the GPU and the DSP still live, and in cases 211 and 251
+    // (2026-12-05) that took the whole console down (Luma's exception screen, no network, no
+    // watchdog left). freezeGuardLeaveNow below writes the result and reboots the console instead.
+    if(heap&&!lr)ft_abort(summary); // writes the forge.test result (fopen)
     // The heap is held: leave through the last resort (kernel calls only);
     // without one, for the receiver without the result file as before.
     freezeGuardLeaveNow(summary);

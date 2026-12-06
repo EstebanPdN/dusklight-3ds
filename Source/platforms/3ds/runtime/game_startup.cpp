@@ -942,12 +942,27 @@ void dumpStateReport(std::FILE* file){
         if(auto* link=dComIfGp_getLinkPlayer())std::fprintf(file,"link_demo_type=%d demo_mode=%lu wolf=%d\n",link->mDemo.getDemoType(),
             static_cast<unsigned long>(link->getDemoMode()),int(dComIfGs_getTransformStatus()));
     }else std::fprintf(file,"player=none\n");
+    // L2 (2026-12-05, cases 211 and 251): the end-of-run dump stopped for good inside this report
+    // (info.txt cut at 1024 bytes after heap_zelda) and the freeze guard's exit then took the whole
+    // console down. A heap another thread holds is reported busy, never waited for; each part leaves
+    // a durable step in forge.test runs (exit-steps.txt) so a stop names its part.
     for(const auto& [name,heap]:{std::pair<const char*,JKRHeap*>{"game",mDoExt_getGameHeap()},{"zelda",mDoExt_getZeldaHeap()},
-            {"archive",mDoExt_getArchiveHeap()},{"j2d",mDoExt_getJ2dHeap()},{"command",mDoExt_getCommandHeap()}})
-        if(heap)std::fprintf(file,"heap_%s=size %lu free %lu largest %lu\n",name,static_cast<unsigned long>(heap->getHeapSize()),
-            static_cast<unsigned long>(heap->getTotalFreeSize()),static_cast<unsigned long>(heap->getFreeSize()));
+            {"archive",mDoExt_getArchiveHeap()},{"j2d",mDoExt_getJ2dHeap()},{"command",mDoExt_getCommandHeap()}}){
+        if(!heap)continue;
+        char step[48];std::snprintf(step,sizeof(step),"dump: heap %s",name);freezeGuardExitStep(step);
+        bool held=false;
+        for(unsigned attempt=0;attempt<20&&!(held=heap->tryLock());++attempt)svcSleepThread(5000000LL);
+        if(!held){std::fprintf(file,"heap_%s=size %lu busy (held by another thread)\n",name,static_cast<unsigned long>(heap->getHeapSize()));continue;}
+        const auto total=heap->getTotalFreeSize(),largest=heap->getFreeSize(); // the mutex is recursive
+        heap->unlock();
+        std::fprintf(file,"heap_%s=size %lu free %lu largest %lu\n",name,static_cast<unsigned long>(heap->getHeapSize()),
+            static_cast<unsigned long>(total),static_cast<unsigned long>(largest));
+    }
+    freezeGuardExitStep("dump: linear and VRAM space");
     std::fprintf(file,"linear_free=%lu vram_free=%lu\n",static_cast<unsigned long>(linearSpaceFree()),static_cast<unsigned long>(vramSpaceFree()));
+    freezeGuardExitStep("dump: developer report");
     developerReport(file);
+    freezeGuardExitStep("dump: actor list and measures");
     // Every actor: profile number (d_procname.h), room and position.
     static std::FILE* out;static unsigned listed;out=file;listed=0;
     std::fprintf(file,"\n[actors] profile room x y z\n");
