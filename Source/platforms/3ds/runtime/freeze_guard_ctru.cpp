@@ -37,7 +37,6 @@ extern "C" void ft_abort(const char* detail) __attribute__((weak));
 namespace dusk::native {
 namespace {
 constexpr unsigned stopSeconds=20;
-constexpr unsigned closeRebootSeconds=20;
 // In the exit (after the frame loop, forge.test runs) the report waits 30 s:
 // the exit's own deadline (exitSeconds) bounds it, and a slow but healthy
 // shutdown (SD writes) is not a freeze.
@@ -777,10 +776,12 @@ void freezeGuardExitStep(const char* step){
     last_resort::put(line,n,sizeof(line),"\n");
     durableAppendText("/3ds/forge.test/out/exit-steps.txt",line);
 }
-// The Mac's close order (forge.test heartbeat): ft_abort gets closeRebootSeconds to return to
-// the receiver; after that the last resort writes the record and reboots.
+// The Mac's close order (forge.test heartbeat) and the port's time limit: the last resort writes
+// the record and reboots at once. ft_abort's exit (aptExit, svcExitProcess) is no longer given
+// time first: with the GX worker, the GPU and the DSP live it crashed the ARM11 kernel in this
+// process (Luma crash_dump_00000129: DuskBoot, SVC mode, prefetch abort at pc 0, 2026-12-05).
 void freezeGuardCloseOrder(const char* reason){
-    armLastResort(last_resort::causeNow,closeRebootSeconds,reason);
+    freezeGuardLeaveNow(reason);
 }
 void freezeGuardLeaveNow(const char* reason){
     if(!lr)return;
@@ -832,9 +833,9 @@ void freezeGuardStop(){
 // forge.test 1.3.0 heartbeat (the port's device/port.c, linked into forge.test builds only):
 // every 5 s the port sends the Mac this progress number (the logic tick count, frozen when the
 // frame loop stops), and when the Mac answers "close" (no new tick for 3 minutes, or past the
-// run's limit) the port calls ft_close_hook before its normal ft_abort. The hook arms the lock-
-// free last resort first: if ft_abort cannot return to the receiver (a stuck thread holds the
-// GPU or APT), the console still does its normal reboot instead of staying frozen (P68).
+// run's limit) the port calls ft_close_hook before its normal ft_abort; since 2026-12-05 also its
+// time limit. The hook leaves through the lock-free last resort (result, then reboot); ft_abort
+// runs only when no last resort is armed or the reboot never came.
 extern "C" unsigned ft_game_progress(void){return dusk::native::freezeHeartbeat;}
 extern "C" int ft_close_hook(const char* why){
     dusk::native::freezeGuardCloseOrder(why);
