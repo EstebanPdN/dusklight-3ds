@@ -150,8 +150,9 @@ namespace {
 // The native Link's lines that the worker's report does not carry (Build/pica/
 // NATIVE-LINK-M1.md section 10): the direct notes' when that report does not
 // run (worker off, packet-tape.txt 0), and the kept diff's. Every picture's
-// end, before the worker's report; at the start of the finished test's hold
-// and at shutdown (`always`: what is left, verify totals included).
+// end, before the worker's report; at the finished test's end (endTour,
+// DevGameHooks::nativeLinkReport) and at shutdown (`always`: what is left,
+// verify totals included).
 void reportNativeLink(bool always){
     tape::reportDirectAlone(always,+[](const char* line){OSReport("%s",line);});
     if(J3DNativeLinkDiffReport)J3DNativeLinkDiffReport(always?1:0);
@@ -1592,6 +1593,7 @@ int runOriginalGame(){
          return link && dComIfGp_getDoStatus()==BUTTON_STATUS_OPEN &&
                 link->mAttList && link->mAttList->mType==fopAc_attn_DOOR_e;
      };
+     hooks.nativeLinkReport=+[]{reportNativeLink(true);};
      hooks.secondCore=+[](SecondCoreTest state){wantGxWorker(state!=SecondCoreTest::off,state==SecondCoreTest::measured);};
      hooks.logRoomPose=+[](const char* phase,const DevGameStatus& status){
          logTourRoomPose(phase,status.frame,status.position[0],status.position[1],status.position[2]);
@@ -2302,8 +2304,6 @@ int runOriginalGame(){
         startupMs(discReady,machineBegin),startupMs(machineBegin,machineReady),startupMs(machineReady,graphicsReady),
         startupMs(graphicsReady,telemetryBegin),startupMs(telemetryBegin,telemetryReady),startupMs(telemetryReady,svcGetSystemTick()));
     entry::markGameThread();
-    // reportNativeLink(true) said what was left at the start of this hold.
-    bool nativeLinkHeld=false;
     try{
         freezeGuardStart();
         while(aptMainLoop()){
@@ -2373,9 +2373,6 @@ int runOriginalGame(){
             // The automatic test finished: the game stands still on that
             // screen until an input or its power-off (dev_console.hpp).
             if(devConsoleHolding()){
-                // The test's end: what the native Link's lines have not said
-                // yet goes into the log before the hold (once a hold).
-                if(!nativeLinkHeld){nativeLinkHeld=true;reportNativeLink(true);}
                 finishTourVisualPicture();
                 finishBenchmarkPicture();
                 if(developerExitRequested(frame)){OSReport("Native developer exit after frame %llu\n",static_cast<unsigned long long>(frame));break;}
@@ -2388,7 +2385,6 @@ int runOriginalGame(){
                 ++frame;setDeveloperFrame(frame);
                 continue;
             }
-            nativeLinkHeld=false;
             if(developerExitRequested(frame)){OSReport("Native developer exit after frame %llu\n",static_cast<unsigned long long>(frame));break;}
             // Reported frame numbers start at 1 after the first completed frame.
             setDeveloperFrame(frame+1);

@@ -175,6 +175,11 @@ struct DevGameHooks {
     // at most N ticks a picture, `debtN` drops owed ticks after N pictures
     // (tick-pace.txt words; logic_pace.hpp). false: the session value again.
     bool (*paceSwitch)(const char* name,bool flipped){};
+    // The test's end (every zone run): the native Link's lines the game has
+    // not said yet, verify totals included, into the log. endTour calls it
+    // before it flushes the log and before the core probe, so the SD log
+    // holds them whatever the finished screen does next.
+    void (*nativeLinkReport)(){};
 };
 // One logic tick of a room case, sampled right after the tick ran
 // (game_startup.cpp). The test's steering reads it for the next tick's

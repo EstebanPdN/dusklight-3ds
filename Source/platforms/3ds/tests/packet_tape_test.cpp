@@ -126,6 +126,9 @@ unsigned linkPlantPicture{};     // verify's control: from this picture on, one 
 // now" by the cause queue.
 unsigned linkQueueClosedFrom{},linkQueueClosedTo{};
 bool linkQueueClosed{};
+// The test's own count of the packets offered to directBegin while the
+// queue is closed, independent of the production counters it checks.
+std::uint64_t linkClosedOffers{};
 // The direct notes' own report (tape::reportDirectAlone) at every picture's
 // end, before report(), and at the end, as game_startup.cpp calls it; its
 // lines. link-tapes-off: packet-tape.txt 0, so report() says nothing.
@@ -613,6 +616,7 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             bool done=false;
             if(admitted){
                 bool wantsState=false;
+                if(linkQueueClosed)++linkClosedOffers;
                 if(auto* notes=tape::directBegin(&m,m.slot,frameNumber,wantsState)){
                     CHECK(wantsState==(linkMode==linknative::Mode::verify||tapeMode==tape::Mode::verify));
                     NoteCalls out{*notes};
@@ -759,13 +763,17 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
         if(linkQueueClosedTo){
             // While the queue is closed every packet offered is "not now" for
             // the queue and nothing else: between the window's two edges the
-            // queue's count moves by exactly the packets offered, every other
-            // count stays. Before and after, packets ship.
-            const std::uint64_t offered=atOpen.admitted-atClose.admitted;
+            // production counts admitted, not now and not now for the queue
+            // each move by exactly the packets this test offered (counted
+            // here, before directBegin), every other count stays. Before and
+            // after, packets ship.
+            const std::uint64_t offered=linkClosedOffers;
             const unsigned queueCause=unsigned(tape::NotNow::queue);
-            std::printf("  queue closed for pictures %u to %u: offered %llu, not now for the queue %llu\n",linkQueueClosedFrom,linkQueueClosedTo-1,
-                (unsigned long long)offered,(unsigned long long)(atOpen.notNowBy[queueCause]-atClose.notNowBy[queueCause]));
+            std::printf("  queue closed for pictures %u to %u: offered %llu, admitted %llu, not now for the queue %llu\n",linkQueueClosedFrom,
+                linkQueueClosedTo-1,(unsigned long long)offered,(unsigned long long)(atOpen.admitted-atClose.admitted),
+                (unsigned long long)(atOpen.notNowBy[queueCause]-atClose.notNowBy[queueCause]));
             CHECK(offered>0);
+            CHECK(atOpen.admitted-atClose.admitted==offered);
             CHECK(atOpen.notNowBy[queueCause]-atClose.notNowBy[queueCause]==offered&&atOpen.notNow-atClose.notNow==offered);
             for(unsigned i=0;i<unsigned(tape::NotNow::count);++i)if(i!=queueCause)CHECK(atOpen.notNowBy[i]==atClose.notNowBy[i]);
             CHECK(atOpen.hits==atClose.hits&&atOpen.noTape==atClose.noTape&&atOpen.rested==atClose.rested);
