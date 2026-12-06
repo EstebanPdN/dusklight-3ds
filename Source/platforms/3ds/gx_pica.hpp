@@ -148,8 +148,24 @@ unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
 // Native Link draws after which Citro3D's state was marked changed, and those
 // that followed another native draw directly (its marks still set).
 void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept);
+// The indices a prepared draw sends in this picture: submitNativeRigid's
+// choice for the player's shapes, levels of detail included. The full list
+// after the resident cull (linkPicaRuns); with a scene level, the plain cull
+// decides as today: the level's list when it has fewer indices than the
+// culled full list (drawn whole, at its own index buffer word), else the
+// full list's runs (the ordered ones where they are no longer). The shadow
+// caster's list as today's draw remembers it, and the level counts it adds.
+struct LinkPicaList {
+    const std::uint16_t* indices{};unsigned count{};std::uint32_t address{};
+    bool bounded{};gx::resident_cull::Runs runs{};
+    const std::uint16_t* caster{};unsigned casterCount{};
+    bool levels{};unsigned reduced{},saved{},shadowReduced{},shadowSaved{};
+};
+// False: a level's list has no index buffer word (the draw is left to today's path).
+bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,
+                  const gx::RigidVertexPlan& plan,const NativeRigidLevels* levels,unsigned caster,LinkPicaList& out);
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
-                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch
 // pica-probe.txt = draws a picture, default 32; "N mt" uses the multi-texture
 // program). Once a picture, on the game thread with the GPU owned, a prepared

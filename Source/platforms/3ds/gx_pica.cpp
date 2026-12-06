@@ -1659,7 +1659,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const unsigned owner=gxDrawOwnerNow();
     const bool mirrorGeometry=features::mirrorChamber&&features::on(features::Id::modelLod)&&
         (owner==roomModelOwner||owner==mirrorChainOwner)&&p.depth.enabled&&p.depth.write&&indexCount>=3072;
-    const bool chooseLevel=levels&&levels->scene&&!capturing;
+    // A capture that keeps the cull (the player's shapes, gx_command_draw.cpp
+    // keepLinkCapture) chooses the level as the draw would: its draws are
+    // the ones a native draw sends; a block capture keeps the full list.
+    const bool chooseLevel=levels&&levels->scene&&(!capturing||blockCapture.keepCull);
     const bool compactFoliage=features::on(features::Id::roomFoliage)&&p.alpha.comparison!=7&&
         p.depth.enabled&&p.depth.write&&gxDrawOwnerNow()==roomModelOwner&&!chooseLevel;
     if(!chooseLevel&&mt&&rigid.compact&&!rigid.wideRecord){
@@ -1890,17 +1893,65 @@ bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned ind
     if(!bounded){runs.size=runs.indices=0;bounded=cullRuns(plan,true,*entry,runs);}
     return bounded;
 }
+bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,
+                  const gx::RigidVertexPlan& plan,const NativeRigidLevels* levels,unsigned caster,LinkPicaList& out){
+    out.indices=indices;out.count=indexCount;out.address=address;out.bounded=false;out.runs.size=out.runs.indices=0;
+    out.levels=levels!=nullptr;out.reduced=out.saved=out.shadowReduced=out.shadowSaved=0;
+    if(!(levels&&levels->scene))out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
+    else{
+        // As submitNativeRigid with a scene level: the plain cull decides,
+        // the ordered runs refine the full list only when it wins.
+        unsigned submitted=indexCount;
+        if(cullOn&&indices&&indexCount>=3&&indexCount%3==0){
+            static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+            if(auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
+                out.bounded=cullRuns(plan,true,*entry,out.runs);
+                submitted=out.bounded?out.runs.indices:indexCount;
+                const bool wantOrdered=features::on(features::Id::worldCull)&&!cullRefine;
+                if(wantOrdered&&levels->sceneCount>=submitted&&submitted>=residentCull::minOrderedIndices){
+                    residentCull::Runs ordered;
+                    if(cullOrderedRuns(plan,true,*entry,ordered)&&ordered.indices<=submitted){
+                        std::copy_n(ordered.ranges,ordered.size,out.runs.ranges);
+                        out.runs.size=ordered.size;out.runs.indices=ordered.indices;out.bounded=true;
+                    }
+                }
+            }
+        }
+        if(levels->sceneCount<submitted){
+            std::uint32_t word{};
+            if(!gxIndexBufferWord(levels->scene,word))return false;
+            out.reduced=1;out.saved=submitted-levels->sceneCount;
+            out.indices=levels->scene;out.count=levels->sceneCount;out.address=word;out.bounded=false;
+            out.runs.size=out.runs.indices=0;
+        }
+    }
+    out.caster=out.indices;out.casterCount=out.count;
+    if(levels){
+        if(levels->caster&&levels->casterCount<out.casterCount){out.caster=levels->caster;out.casterCount=levels->casterCount;}
+        if(caster&&out.casterCount<indexCount){out.shadowReduced=1;out.shadowSaved=indexCount-out.casterCount;}
+    }
+    return true;
+}
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
-                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices){
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices){
     GxProfileScope profile(GxProfilePart::submit);
     indices=0;
-    if(!ready||!words||!p.stateWords||!p.indices||!p.indexCount||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
-    residentCull::Runs runs;
-    const bool bounded=linkPicaRuns(p.vertices,p.indices,p.indexCount,plan,runs);
+    if(!ready||!words||!p.stateWords||!list.indices||!list.count||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
+    const auto& runs=list.runs;
+    const bool bounded=list.bounded;
+    // The levels of detail it draws, counted as submitNativeRigid counts them.
+    auto countLevels=[&]{
+        if(!list.levels)return;
+        model_lod::DrawCounters counted;
+        counted.reduced=list.reduced;counted.indicesSaved=list.saved;
+        counted.shadowReduced=list.shadowReduced;counted.shadowIndicesSaved=list.shadowSaved;
+        model_lod::countDraw(counted);
+    };
     if(bounded&&!runs.size){
-        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
-        cullIndicesCut.fetch_add(p.indexCount,std::memory_order_relaxed);cullDrawsWhole.fetch_add(1,std::memory_order_relaxed);
-        if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(list.count,std::memory_order_relaxed);cullDrawsWhole.fetch_add(1,std::memory_order_relaxed);
+        countLevels();
+        if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
         ++drawCount;return 1;
     }
     if(!platformPrepareGpuDraw())return -1;
@@ -1939,20 +1990,21 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     const auto chosen=rigidProgramFor(plan,false,!p.programVariant);
     const std::uint32_t lostBefore=linkKicksLost;
     auto kick=[&](unsigned first,unsigned count){
-        linkKickAddress=linkpica::runAddress(p.indexAddress,first);
-        if(raw){gxCountOwnerDraw(int(count));emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first);}
-        else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first,emitLinkKick);
+        linkKickAddress=linkpica::runAddress(list.address,first);
+        if(raw){gxCountOwnerDraw(int(count));emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first);}
+        else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first,emitLinkKick);
         indices+=count;
     };
     if(bounded){
         for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);
-        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
-        cullIndicesCut.fetch_add(p.indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
-        countVertexPlan(chosen,plan,runs.indices,p.vertices,p.indices+runs.ranges[0].first,false);
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(list.count-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
+        countVertexPlan(chosen,plan,runs.indices,p.vertices,list.indices+runs.ranges[0].first,false);
     }else{
-        kick(0,p.indexCount);
-        countVertexPlan(chosen,plan,p.indexCount,p.vertices,p.indices,false);
+        kick(0,list.count);
+        countVertexPlan(chosen,plan,list.count,p.vertices,list.indices,false);
     }
+    countLevels();
     // Draws the guard did not see one by one: counted, their words parsed
     // with the next guarded draw's or when the list is submitted.
     if(raw)gpuCanaryCountRawDraws(kicks);
@@ -1965,7 +2017,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     invalidatePicaCommandState();
     {u32* end{};u32 endSize{},endOffset{};GPUCMD_GetBuffer(&end,&endSize,&endOffset);
      linkTail={end,endOffset,platformGpuSpanSerial(),end!=nullptr};}
-    if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
+    if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
 void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept){marked=linkStateMarks;kept=linkStateKept;}

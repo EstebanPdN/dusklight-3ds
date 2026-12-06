@@ -4766,6 +4766,8 @@ struct LinkPicaWork {
     std::array<std::uint32_t,16> differencePlaces{};unsigned differencesReported{};
     // The runs of the draw being made or checked (linkPicaRuns).
     gx::resident_cull::Runs runs{};
+    // The indices of the draw being made or checked, levels included (linkPicaList).
+    LinkPicaList list{};
     // Report: pictures with a Link shape seen, the last one, the report
     // window, the counts at the last report; one shape in 32 is timed, by
     // its outcome (drawn, culled, missed), at a phase that moves by 13 every
@@ -4774,6 +4776,8 @@ struct LinkPicaWork {
     std::array<std::uint64_t,3> timedTicks{},timedShapes{};
     // State misses by the first key part that moved (bp, texture, cp, xf, matrix, target).
     std::array<std::uint64_t,6> partMisses{};
+    // Native draws (and verify comparisons) that sent a level of detail's list.
+    std::uint64_t levelDraws{},verifyLevels{};
 };
 LinkPicaWork* linkWork{};
 // Verify mode only: the BP words of the trimmed key (gx_record_key.hpp, its
@@ -4826,6 +4830,8 @@ void noteLinkBpMiss(unsigned slot,const gx::CommandRegisters& r,const void* list
 struct LinkCapture {
     bool armed{},requested{},verify{};
     std::uint32_t* word{};const void* list{};std::uint32_t listBytes{},generation{};
+    // The levels of detail today's submit was given (its kicks choose by them).
+    bool hasLevels{};NativeRigidLevels levels{};
 };
 LinkCapture linkCapture;
 // A player's shape linkPicaDraw takes in this picture (asked inside the
@@ -4983,6 +4989,8 @@ void reportLinkDifference(const std::uint32_t* now,unsigned count){
 // False: today's path draws it (drawRecordedShape), under a capture when
 // linkCapture is armed.
 enum LinkTimed:unsigned {linkTimedDrawn,linkTimedCulled,linkTimedMissed};
+NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned caster,
+                               const NativeShapeRecord& rec,model_lod::DrawCounters& counted);
 bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters& r){
     const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
     if(mode==linkpica::Mode::off||shape.owner!=linkShapeOwner||!shape.generation||!nativeContext)return false;
@@ -5005,18 +5013,14 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     };
     auto* p=store.find(*word,shape.list,shape.listBytes,shape.generation);
     // What this picture draws, before anything about the shape: a faded draw
-    // sets the blend constant, levels of detail draw other lists. Today's
-    // path draws it; no capture is armed and the rest rule does not count it
-    // (a fade of a few pictures must not leave the shape on today's path).
-    {
-        auto why=linkpica::Miss::count;
-        if(gxDrawFade()!=255)why=linkpica::Miss::fade;
-        else if(shape.lodGroup&&((shape.lodLevels&15u)|(shape.casterSlot?(shape.lodLevels>>4)&15u:0u)))why=linkpica::Miss::levels;
-        if(why!=linkpica::Miss::count){
-            ++s.misses[unsigned(why)];
-            if(p)p->lastPicture=picture;
-            timed(linkTimedMissed);return false;
-        }
+    // sets the blend constant. Today's path draws it; no capture is armed and
+    // the rest rule does not count it (a fade of a few pictures must not
+    // leave the shape on today's path). Levels of detail are chosen below,
+    // as today's submit chooses them (linkPicaList).
+    if(gxDrawFade()!=255){
+        ++s.misses[unsigned(linkpica::Miss::fade)];
+        if(p)p->lastPicture=picture;
+        timed(linkTimedMissed);return false;
     }
     // Today's path draws the shape; a capture prepares it again where `capture`.
     // Three misses in a row (no native draw between them) rest the shape.
@@ -5078,22 +5082,36 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         if(why==linkpica::Miss::state&&part<w.partMisses.size()){++w.partMisses[part];if(part==0)noteLinkBpMiss((store.wordOf(*p)&0xffu)-1u,r,shape.list);}
         if(why!=linkpica::Miss::count)return miss(why,true);
     }
+    // The lists of this picture: the levels of detail today's replay would
+    // give its submit (recordLevels, the same group and selection), then
+    // the list and runs that submit would send (linkPicaList).
+    NativeRigidLevels levels{};
+    bool hasLevels=false;
+    if(shape.lodGroup&&(shape.lodLevels&0xffu)){
+        model_lod::DrawCounters counted;
+        levels=recordLevels(shape.lodGroup,shape.lodLevels,shape.casterSlot,*static_cast<const NativeShapeRecord*>(p->record),counted);
+        hasLevels=levels.scene||levels.caster||levels.foliage;
+    }
+    auto& list=w.list;
+    if(!linkPicaList(p->vertices,p->indices,p->indexCount,p->indexAddress,plan,hasLevels?&levels:nullptr,shape.casterSlot,list))
+        return miss(linkpica::Miss::levels,false);
     if(mode==linkpica::Mode::verify){
         // The words the production draw would send, its runs included (the
         // cull of submitLinkPica, shared); today's path then draws under a
         // capture that keeps the cull, and keepLinkCapture compares.
         auto* v=w.verifyWords.data();
-        const bool bounded=linkPicaRuns(p->vertices,p->indices,p->indexCount,plan,w.runs);
-        w.verifyCulled=bounded&&!w.runs.size;w.verifyRuns=bounded?w.runs.size:1u;
+        w.verifyCulled=list.bounded&&!list.runs.size;w.verifyRuns=list.bounded?list.runs.size:1u;
+        if(list.reduced)++w.verifyLevels;
         std::memcpy(v,kept,p->stateWords*sizeof(std::uint32_t));
         linkpica::patchCopy(v,*p,plan,p->konstNow);
-        w.verifyCount=w.verifyCulled?0:p->stateWords+linkpica::writeKicks(v+p->stateWords,p->indexAddress,p->indexCount,bounded?&w.runs:nullptr);
+        w.verifyCount=w.verifyCulled?0:p->stateWords+linkpica::writeKicks(v+p->stateWords,list.address,list.count,list.bounded?&list.runs:nullptr);
         linkCapture={true,false,true,word,shape.list,shape.listBytes,shape.generation};
         timed(linkTimedMissed);
         return false;
     }
     unsigned indices=0;
-    const int drawn=submitLinkPica(*p,kept,plan,p->konstNow,shape.casterSlot,linkPicaParse,indices);
+    const int drawn=submitLinkPica(*p,kept,plan,p->konstNow,shape.casterSlot,linkPicaParse,list,indices);
+    if(drawn>=0&&list.reduced)++w.levelDraws;
     if(drawn<0)return miss(linkpica::Miss::room,false);
     // The images the words read count as used in this picture (no bind ran).
     for(unsigned unit=0;unit<p->textureUnits;++unit)gxTextureTouchSlot(p->textureSlots[unit],p->textureData[unit]);
@@ -5122,8 +5140,9 @@ bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels
     q.armed=false;
     auto why=linkpica::Refusal::count;
     if(rec.list!=q.list||rec.generation!=q.generation||rec.batch!=1){why=linkpica::Refusal::path;++linkPathWhy[0];}
-    // A fade or levels of detail at the submit: this picture's, not the shape's.
-    else if(levels||gxDrawFade()!=255)why=linkpica::Refusal::passing;
+    // A fade at the submit: this picture's, not the shape's. Levels of
+    // detail are kept with the capture (its kicks choose by them).
+    else if(gxDrawFade()!=255||(levels&&levels->foliage))why=linkpica::Refusal::passing;
     else if(!rec.multiTexture)why=linkpica::Refusal::single;
     else if(rec.batchCount!=1)why=linkpica::Refusal::batches;
     else if(rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.standIn.kind||rec.raster.alphaUnion||
@@ -5136,6 +5155,7 @@ bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels
     resetPicaBlendConstant();
     requestPicaBlockCapture(true);
     q.requested=true;
+    q.hasLevels=levels!=nullptr;q.levels=levels?*levels:NativeRigidLevels{};
     return true;
 }
 // After a submitNativeRigid that armLinkCapture asked to capture.
@@ -5244,13 +5264,16 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     std::uint32_t address{};
     if(!gxIndexBufferWord(rec.indices,address))return refuse(linkpica::Refusal::kick);
     {
-        const bool bounded=linkPicaRuns(rec.vertices,rec.indices,rec.indexCount,plan,w.runs);
-        if(bounded&&!w.runs.size)return refuse(linkpica::Refusal::kick); // today drew what the native cull leaves out
-        const unsigned expected=bounded?w.runs.size:1u;
+        auto& list=w.list;
+        if(!linkPicaList(rec.vertices,rec.indices,rec.indexCount,address,plan,q.hasLevels?&q.levels:nullptr,0,list))
+            return refuse(linkpica::Refusal::kick);
+        const bool bounded=list.bounded;
+        if(bounded&&!list.runs.size)return refuse(linkpica::Refusal::kick); // today drew what the native cull leaves out
+        const unsigned expected=bounded?list.runs.size:1u;
         if(kicks!=expected)return refuse(linkpica::Refusal::kick);
         for(unsigned n=0;n<expected;++n){
-            const std::uint32_t first=bounded?w.runs.ranges[n].first:0,count=bounded?w.runs.ranges[n].count:rec.indexCount;
-            if(linkpica::kickAddress({cap.words,cap.count},stateWords,n)!=linkpica::runAddress(address,first)||
+            const std::uint32_t first=bounded?list.runs.ranges[n].first:0,count=bounded?list.runs.ranges[n].count:list.count;
+            if(linkpica::kickAddress({cap.words,cap.count},stateWords,n)!=linkpica::runAddress(list.address,first)||
                linkpica::kickCount({cap.words,cap.count},stateWords,n)!=count)return refuse(linkpica::Refusal::kick);
         }
     }
@@ -5387,6 +5410,8 @@ void printLinkPica(linkpica::Mode mode){
      }
      if(m[0]|m[1]|m[2]|m[3])OSReport("Native Link PICA path refusals: other record %llu, no epoch %llu, never asked %llu, asked not kept %llu\n",
         static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
+    if(w.levelDraws|w.verifyLevels)OSReport("Native Link PICA levels of detail: %llu native draws and %llu verify comparisons sent a level's list\n",
+        static_cast<unsigned long long>(w.levelDraws),static_cast<unsigned long long>(w.verifyLevels));
     std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
     if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another)\n",
         static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept));
