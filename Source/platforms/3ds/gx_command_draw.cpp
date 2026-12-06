@@ -4785,6 +4785,8 @@ std::array<std::uint64_t,256> linkBpRegMisses{};
 unsigned linkBpLines=12;
 // Path refusals by cause: 0 another record or batch, 1 no material epoch, 2 armed and never asked, 3 asked and not kept.
 std::array<std::uint64_t,4> linkPathWhy{};
+// Never asked, by the list's last record outcome (key-miss-detail.txt keeps them; 14: unknown).
+std::array<std::uint64_t,15> linkNeverAsked{};
 void linkBpWords(const gx::CommandRegisters& r,LinkBpSnap& out){
     out.count=0;
     auto word=[&](unsigned reg,std::uint32_t mask=0xffffffu){
@@ -5345,6 +5347,10 @@ void endLinkCapture(){
     if(!q.armed&&!q.requested)return;
     if(q.requested)cancelPicaBlockCapture();
     ++linkPathWhy[q.requested?3:2];
+    if(!q.requested&&missDetails){
+        const auto* e=missDetailOf(q.list);
+        ++linkNeverAsked[e&&e->list==q.list&&e->outcome<=13?e->outcome:14];
+    }
     linkRefused(q,linkpica::Refusal::path,gx::textureFrameCounter);
     q.armed=q.requested=false;
 }
@@ -5371,6 +5377,14 @@ void printLinkPica(linkpica::Mode mode){
         if(at)OSReport("Native Link PICA bp misses by first register:%s\n",text);
     }
     {const auto& m=linkPathWhy;
+     if(missDetails){
+        static constexpr const char* outcomes[15]{"recorded","batch-limit","not-compact","not-resident","projected","carrier-fallback","indirect",
+            "special-route","clip-disabled","fog-substituted","expanded","pool","cpu-vertex","palette-split","unknown"};
+        char text[220];unsigned at=0;
+        for(unsigned o=0;o<15&&at+32<sizeof(text);++o)if(linkNeverAsked[o])
+            at+=unsigned(std::snprintf(text+at,sizeof(text)-at," %s %llu",outcomes[o],static_cast<unsigned long long>(linkNeverAsked[o])));
+        if(at)OSReport("Native Link PICA never asked, by today's record outcome:%s\n",text);
+     }
      if(m[0]|m[1]|m[2]|m[3])OSReport("Native Link PICA path refusals: other record %llu, no epoch %llu, never asked %llu, asked not kept %llu\n",
         static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
     std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
