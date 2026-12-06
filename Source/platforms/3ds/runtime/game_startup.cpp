@@ -1927,10 +1927,27 @@ int runOriginalGame(){
             char letter[4]{};keptVerify=std::fscanf(file,"%3s",letter)==1&&letter[0]=='v';std::fclose(file);
         }
         processor.setKeptListVerify(keptVerify);
-        OSReport("Native improvements (more): pktskip=%d selskin=%d keytrim=%d recstore=%d%s\n",
+        OSReport("Native improvements (more): pktskip=%d selskin=%d keytrim=%d recstore=%d linknative=%d%s\n",
             int(features::moreChosen[unsigned(features::More::packetSkip)]),int(features::moreChosen[unsigned(features::More::selectorSkin)]),
             int(features::moreChosen[unsigned(features::More::keyTrim)]),int(features::moreChosen[unsigned(features::More::recordStore)]),
+            int(features::moreChosen[unsigned(features::More::linkNative)]),
             keptVerify?"; pktskip verifies every kept answer against the list's run (pktskip.txt v)":"");
+    }
+    // The native Link (link_native.hpp; features.txt linknative=1). SD file
+    // link-native.txt: `v` verify mode (the direct notes are built and
+    // compared with the walk's, nothing is shipped), `nohandoff` each direct
+    // record is applied to the game thread's bank at once.
+    {
+        char text[48]{};
+        if(auto* file=options.open("link-native.txt")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
+        const bool chosen=features::moreChosen[unsigned(features::More::linkNative)],verify=text[0]=='v',handoff=!std::strstr(text,"nohandoff");
+        const auto mode=!chosen?linknative::Mode::off:verify?linknative::Mode::verify:linknative::Mode::on;
+        tape::configureDirect(mode,handoff);
+        OSReport("Native Link: %s%s%s\n",mode==linknative::Mode::off?"off":mode==linknative::Mode::verify?"verify":"on",
+            mode==linknative::Mode::off?" (features.txt linknative=1 turns it on)":
+            mode==linknative::Mode::verify?" (link-native.txt v: direct notes compared with the walk's, nothing shipped)":
+            " (the player's packets from their tapes without the J3D walk)",
+            mode==linknative::Mode::on?handoff?", hand-off on (link-native.txt: v verify, nohandoff)":", hand-off off (link-native.txt nohandoff)":"");
     }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.

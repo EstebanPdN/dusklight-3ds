@@ -19,6 +19,9 @@ class J3DShape;
 class J3DTexMtx;
 class J3DTexMtxObj;
 class J3DTexture;
+#if defined(DUSK_TARGET_3DS)
+namespace dusk::native::linknative { struct Notes; }
+#endif
 
 enum J3DDiffFlag {
     J3DDiffFlag_MatColor         = 0x1,
@@ -270,6 +273,9 @@ public:
     void drawFast();
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
     int drawNativeDirect(); // drawFast as a direct record (J3DPacket.cpp): a J3DShape::NativeDirect
+    // drawFast as direct notes (the native Link, J3DPacket.cpp): 0, or a
+    // linknative::Fallback.
+    unsigned drawNativeLink(dusk::native::linknative::Notes* notes);
 #endif
 
     virtual ~J3DShapePacket();
@@ -354,6 +360,11 @@ public:
 #endif
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
     bool drawNativeDirect(int kind);
+    // The native Link (platforms/3ds/runtime/link_native.hpp): the packet's
+    // notes written from J3D's data instead of captured from its GX calls.
+    // A linknative::End; anything but `shipped` leaves J3D's state as it was.
+    int drawNativeLink();
+    unsigned nativeLinkNotes(dusk::native::linknative::Notes* notes);
 #endif
 
 public:

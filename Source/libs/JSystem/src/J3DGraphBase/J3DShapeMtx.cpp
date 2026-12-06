@@ -646,6 +646,56 @@ void J3DShapeMtxYBBoardConcatView::load() const {
     }
 }
 
+#if defined(DUSK_TARGET_3DS)
+// ---- the native Link (platforms/3ds/runtime/link_native.hpp) ----
+#include "../../../../platforms/3ds/runtime/link_native.hpp"
+#include "J3DNativeLinkMatrices.h"
+
+namespace {
+// The calls of a matrix load as the notes of a packet tape's capture:
+// j3dSys.setModelDrawMtx is the member it sets and GXSETARRAY's binding of
+// the position matrix array (slot GX_POS_MTX_ARRAY - GX_VA_POS, little
+// endian), GXNativeLoadXf is an XF note.
+struct LinkNoteOut {
+    dusk::native::linknative::Notes& notes;
+    void bind(MtxP table, unsigned count) {
+        j3dSys.mModelDrawMtx = reinterpret_cast<Mtx*>(table);
+        notes.bind(GX_POS_MTX_ARRAY - GX_VA_POS, table, count * sizeof(Mtx), sizeof(Mtx), true);
+    }
+    void xf(u16 address, const u32* words, u32 count) { notes.xf(address, words, count); }
+    void differed(MtxP) {}  // never: such a shape takes the walk
+};
+}
+
+bool J3DNativeLinkMtxLoad(const J3DShapeMtx* mtx, dusk::native::linknative::Notes* notes) {
+    const u32 type = mtx->getType();
+    if ((type != 'SMCV' && type != 'SMMC') || J3DShapeMtx::sCurrentPipeline != 0 || J3DShapeMtx::sNBTFlag ||
+        J3DShapeMtx::sLODFlag || J3DDifferedTexMtx::sTexGenBlock != NULL)
+        return false;
+    // load(), both types: the tables first.
+    J3DModel* model = j3dSys.getModel();
+    J3DShapeMtxConcatView::sMtxPtrTbl[0] = model->getMtxBuffer()->getUserAnmMtx(0);
+    J3DShapeMtxConcatView::sMtxPtrTbl[1] = model->getWeightAnmMtx(0);
+    const LinkMatrixInputs in = {
+        J3DShapeMtx::sCurrentScaleFlag,
+        *j3dSys.getShapePacket()->getBaseMtxPtr(),
+        model->getModelData(),
+        {J3DShapeMtxConcatView::sMtxPtrTbl[0], J3DShapeMtxConcatView::sMtxPtrTbl[1]},
+        !dusk::native::features::on(dusk::native::features::Id::packetPaint),
+        J3DShapeMtx::sTexMtxLoadType == 0x2000,
+        skinMatrixRunsEnabled(),
+    };
+    LinkNoteOut out = {*notes};
+    if (type == 'SMCV') {
+        linkLoadConcatView(out, mtx->getUseMtxIndex(0), in);
+    } else {
+        const J3DShapeMtxMultiConcatView* multi = static_cast<const J3DShapeMtxMultiConcatView*>(mtx);
+        linkLoadMultiConcatView(out, multi->nativeIndexTable(), multi->getUseMtxNum(), in);
+    }
+    return true;
+}
+#endif
+
 static void dummy() {
 
 }

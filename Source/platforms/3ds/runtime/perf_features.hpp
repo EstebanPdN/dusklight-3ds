@@ -519,9 +519,21 @@ inline void setStage(const char* stage,bool everywhere){
 //   batch, the original list drawing the rest, instead of dropping them and
 //   recording them again in every picture. retained-verify.txt compares a
 //   re-recorded split with its records. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false});
+// - linkNative (`linknative`; runtime/packet_tape.hpp "direct notes",
+//   J3DPacket.cpp J3DMatPacket::drawNativeLink; Build/pica/NATIVE-LINK-M1.md):
+//   a material packet of the player actor's models that has a packet tape is
+//   not walked through J3D and GX on the game thread: its notes (the tape
+//   capture's format) are written straight from J3D's data, its matrices
+//   worked out without GX, and the tape's own comparison, record and banks do
+//   the rest. Such packets use full tapes whatever packet-tape.txt chose for
+//   the others (the default there is the material inputs mode); the switch
+//   `tape` must be on. Anything the direct notes do not cover, and every
+//   miss, takes the captured walk in the same picture. link-native.txt `v`
+//   builds the direct notes, ships nothing, and compares them with the
+//   walk's. Off until a console A/B.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,false});
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

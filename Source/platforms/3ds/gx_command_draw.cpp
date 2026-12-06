@@ -43,6 +43,7 @@
 #if defined(__3DS__)
 #include "runtime/native_packets.hpp"
 #include "runtime/packet_tape.hpp"
+#include "runtime/gx_transform_commands.hpp"
 #include "runtime/gpu_canary.hpp"
 #include "runtime/gx_mist_batch.hpp"
 #endif
@@ -5931,6 +5932,22 @@ bool nativeFrontAllowed(bool idle){
     return true;
 }
 }
+#if defined(__3DS__)
+namespace dusk::native {
+namespace {
+// A shape as J3D issues it now, for a packet tape's notes: what
+// drawShapeNormal would queue, under this thread's values (the owner label,
+// the shadow caster, the levels of detail, the fade). One function for the
+// capture (duskNativeDrawShape) and for the direct notes (duskNativeLinkShape).
+gxworker::QueuedShape tapeNotedShape(std::uint32_t generation,const void* list,std::uint32_t size){
+    gxworker::QueuedShape shape;
+    shape.list=list;shape.listBytes=size;shape.generation=generation;shape.casterSlot=gxShadowCasterSlot();shape.owner=gxPaintOwner;
+    shape.lodGroup=nativeLodGroup;shape.lodLevels=nativeLodLevels;shape.fade=gxDrawFade();
+    return shape;
+}
+}
+}
+#endif
 extern "C" bool duskNativeDrawShape(std::uint32_t generation,const void* list,std::uint32_t size){
     using namespace dusk::native;
 #if defined(__3DS__)
@@ -5938,9 +5955,7 @@ extern "C" bool duskNativeDrawShape(std::uint32_t generation,const void* list,st
     // drawShapeNormal would queue it; where the capture ended instead, the
     // shape goes the usual way below.
     if(tape::capturing())[[unlikely]]{
-        gxworker::QueuedShape shape;
-        shape.list=list;shape.listBytes=size;shape.generation=generation;shape.casterSlot=gxShadowCasterSlot();shape.owner=gxPaintOwner;
-        shape.lodGroup=nativeLodGroup;shape.lodLevels=nativeLodLevels;shape.fade=gxDrawFade();
+        const gxworker::QueuedShape shape=tapeNotedShape(generation,list,size);
         if(tape::captureShape(shape))return true;
     }
 #endif
@@ -5984,6 +5999,46 @@ extern "C" bool duskNativeTapeEnd(const void* packet,std::uint32_t* slot,std::ui
 }
 extern "C" void duskNativeTapeVerified(std::uint32_t stateHash){dusk::native::tape::verified(stateHash);}
 extern "C" void duskNativeTapeDifferential(int on){dusk::native::tape::differential(on!=0);}
+// The native Link (runtime/link_native.hpp), J3DMatPacket::draw: a packet's
+// notes written from J3D's data instead of captured from its GX calls.
+// 0 off, 1 on, 2 verify (linknative::Mode), for this picture.
+extern "C" int duskNativeLinkMode(void){return int(dusk::native::tape::directMode());}
+// The notes to write, or null: the captured walk. `wantsState`: the end asks
+// for the J3D state hash (the verify modes).
+extern "C" dusk::native::linknative::Notes* duskNativeLinkBegin(const void* packet,std::uint32_t* slot,std::uint32_t picture,int* wantsState){
+    bool wants=false;
+    auto* notes=dusk::native::tape::directBegin(packet,*slot,picture,wants);
+    *wantsState=wants;
+    // GXCallDisplayList's own note (the HUD's change detection): a packet
+    // calls at least its material list.
+    if(notes)dusk::native::hudchange::noteGxDraw();
+    return notes;
+}
+// A linknative::End.
+extern "C" int duskNativeLinkEnd(const void* packet,std::uint32_t* slot,std::uint32_t stateHash){
+    return int(dusk::native::tape::directEnd(packet,*slot,stateHash));
+}
+// A linknative::Fallback: the notes were given up.
+extern "C" void duskNativeLinkFallback(unsigned why){dusk::native::tape::directFallback(dusk::native::linknative::Fallback(why));}
+// duskNativeTapeBegin for an admitted packet: a full tape in every mode.
+extern "C" int duskNativeLinkTapeBegin(const void* packet,std::uint32_t* slot,std::uint32_t picture){
+    return dusk::native::tape::begin(packet,*slot,picture,true);
+}
+// duskNativeDrawShape's note of a shape while a tape captures, into the
+// direct notes: the same fields from the same per-thread values.
+extern "C" void duskNativeLinkShape(dusk::native::linknative::Notes* notes,std::uint32_t generation,const void* list,std::uint32_t size){
+    const dusk::native::gxworker::QueuedShape shape=dusk::native::tapeNotedShape(generation,list,size);
+    notes->shape(&shape,sizeof(shape));
+}
+// GXLoadTexObj into the direct notes (J3DTexture::loadGX): the unit's binding
+// as the call makes it and its five register writes. False: not covered (a
+// palette texture, an unavailable one); the packet takes the captured walk.
+extern "C" bool duskNativeLinkTexture(dusk::native::linknative::Notes* notes,void* object,unsigned unit){
+    std::uint32_t writes[10];
+    if(!dusk::native::gx::directTextureBinding(object,unit,writes))return false;
+    for(unsigned i=0;i<10;i+=2)notes->bp(writes[i],writes[i+1]);
+    return true;
+}
 // The mode is set once (configureFromSd) when the first room is created.
 extern "C" bool duskNativePacketsOn(void){return dusk::native::packets::mode()!=dusk::native::packets::Mode::off;}
 extern "C" void duskNativePacketEnd(void){dusk::native::packets::end();}

@@ -10,6 +10,14 @@ allowed), the queue's verify mode, a store too small for every tape (tapes
 are evicted and made again), random register traffic, a consumer thread
 (also under ThreadSanitizer), and the queue's record hashes with the tapes
 on and off (each picture's must be the hash of the original path's shapes).
+The native Link (runtime/link_native.hpp, scenarios link-*): the packets of
+two models write their notes directly instead of having them captured, with
+the switch on, off and in verify (skinned multi-matrix shapes, differential
+lists that change every picture, hidden shapes, texture swaps, evicted
+tapes); notes of another form must never ship, and verify must report one
+planted wrong matrix word as its only difference. link-switch: the switch
+`linknative` is off by default, chosen by its features.txt word, and held
+off by an A/B mask and by a reference picture.
 The runtime sources are also compiled for the ARM11."""
 import argparse
 import hashlib
@@ -21,7 +29,10 @@ import subprocess
 ROOT=Path(__file__).resolve().parents[2]
 OUT=ROOT/'Diagnostics/alpha27/packet-tape'
 SCENARIOS=['ordon-colors','on','off','census','verify','queue-verify','small-store','hash-on','hash-off','fuzz','fuzz-verify','threads','threads-verify',
-           'threads-fuzz','threads-small','handoff','threads-handoff']
+           'threads-fuzz','threads-small','handoff','threads-handoff',
+           'link-switch','link-off','link-on','link-on-tapes','link-runs','link-nohandoff','link-verify','link-verify-tapes','link-verify-plant',
+           'link-tape-verify','link-queue-verify','link-small-store','link-hash-on','link-hash-off',
+           'threads-link','threads-link-runs','threads-link-verify']
 
 def main():
     global OUT
@@ -35,7 +46,8 @@ def main():
               aurora/'lib/gx/dl.cpp',aurora/'lib/gx/attr_fmt.cpp']
     inputs=[*compiled,Path(__file__).resolve(),native/'runtime/packet_tape.hpp',native/'runtime/native_packets.hpp',
             native/'runtime/gx_stream.hpp',native/'runtime/gx_worker.hpp',native/'runtime/gx_bank_delta.hpp',
-            native/'runtime/gx_commands.hpp',native/'runtime/gx_target_extent.hpp',native/'runtime/perf_features.hpp']
+            native/'runtime/gx_commands.hpp',native/'runtime/gx_target_extent.hpp',native/'runtime/perf_features.hpp',
+            native/'runtime/link_native.hpp']
     common=['-std=c++20','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1','-I'+str(aurora/'include'),'-Wall','-Wextra','-Werror',
             '-fno-strict-aliasing']
     devkit=Path(os.environ.get('DEVKITARM',Path.home()/'devkitpro/devkitARM'))
@@ -47,7 +59,7 @@ def main():
               [*arm,'-c',str(native/'runtime/packet_tape.cpp'),'-o',str(OUT/'packet-tape-arm.o')],
               [*arm,'-c',str(native/'runtime/gx_stream.cpp'),'-o',str(OUT/'gx-stream-arm.o')],
               [*arm,'-c',str(native/'runtime/gx_worker.cpp'),'-o',str(OUT/'gx-worker-arm.o')]]
-    runs=[[str(OUT/'test'),name] for name in SCENARIOS]+[[str(OUT/'test-tsan'),name] for name in ('threads','threads-fuzz','threads-small','threads-handoff')]
+    runs=[[str(OUT/'test'),name] for name in SCENARIOS]+[[str(OUT/'test-tsan'),name] for name in ('threads','threads-fuzz','threads-small','threads-handoff','threads-link','threads-link-runs','threads-link-verify')]
     hashes={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     report={'status':'running','origin':'synthetic host execution (ASan/UBSan, ThreadSanitizer) and ARM compilation only',
             'input_sha256':hashes,'commands':commands,'runs':runs,

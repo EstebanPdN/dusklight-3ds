@@ -14,7 +14,10 @@
 #include "../../../../platforms/3ds/runtime/model_lod.hpp"
 #include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #include "../../../../include/d/d_native_lod.h"
+#include "../../../../include/f_pc/f_pc_name.h"
+#include "../../../../platforms/3ds/runtime/link_native.hpp"
 #include "JSystem/J3DGraphBase/J3DNativeInstances.h"
+#include "JSystem/J3DGraphBase/J3DTexture.h"
 #if defined(DUSK_TARGET_3DS)
 // The label of what is drawn next, on this thread and on the second
 // painter's front thread (platforms/3ds/runtime/gx_front_wrap.cpp).
@@ -49,6 +52,19 @@ extern "C" bool duskNativeTapeEnd(const void* packet, u32* slot, u32 stateHash);
 extern "C" void duskNativeTapeVerified(u32 stateHash);
 extern "C" void duskNativeTapeDifferential(int on);
 extern "C" void duskNativeDrawFade(unsigned fade);
+// The native Link (platforms/3ds/runtime/link_native.hpp): the notes of a
+// packet of the player actor's models are written from J3D's data instead of
+// captured from its GX calls (J3DMatPacket::drawNativeLink below).
+extern "C" int duskNativeLinkMode(void);
+extern "C" dusk::native::linknative::Notes* duskNativeLinkBegin(const void* packet, u32* slot, u32 picture, int* wantsState);
+extern "C" int duskNativeLinkEnd(const void* packet, u32* slot, u32 stateHash);
+extern "C" void duskNativeLinkFallback(unsigned why);
+extern "C" int duskNativeLinkTapeBegin(const void* packet, u32* slot, u32 picture);
+extern "C" bool duskNativeLinkTexture(dusk::native::linknative::Notes* notes, void* object, unsigned unit);
+// J3DModel::entry labels a model with the profile name of the actor that
+// entered it, plus one (gx_profile.hpp gxEntryOwner). Link, the wolf and what
+// they hold are entered by the player actor, profile ALINK.
+static const unsigned nativeLinkOwner = unsigned(fpcNm_ALINK_e) + 1;
 // Rule "fade" (include/d/d_native_lod.h): the opacity the packet's model was
 // entered with in the latest draw phase, given to the draws of its shape
 // (255, the original draw, asks nothing of the native layer).
@@ -508,9 +524,31 @@ void J3DMatPacket::draw() {
         return;
     const bool nativePacket = nativePackets && duskNativePacketBegin(nativeKind);
     kindSpan.stop();
+    // The native Link: a packet of the player actor's models. With a tape it
+    // is not walked at all (drawNativeLink); else, or where its notes cannot
+    // stand for the walk, the walk below is noted for a full tape, whatever
+    // the tapes' own mode.
+    int linkMode = 0;
+    if (!nativePacket && (linkMode = duskNativeLinkMode()) != 0) {
+        const J3DShapePacket* first = getShapePacket();
+        if (first == NULL || first->mpModel == NULL || first->mpModel->mNativeOwner != nativeLinkOwner)
+            linkMode = 0;
+    }
+    int linkEnd = int(dusk::native::linknative::End::walk);
+    if (linkMode != 0) {
+        linkEnd = drawNativeLink();
+        if (linkEnd == int(dusk::native::linknative::End::shipped))
+            return;
+    }
+    const bool linkTapeVerify = linkEnd == int(dusk::native::linknative::End::tapeVerify);
     // 1: the packet's GX calls are noted; 2: the same in the tapes' verify
     // mode, which runs the packet a second time on the original path.
-    const int tape = nativePacket ? 0 : duskNativeTapeBegin(this, &mNativeTape, dNativeLod::drawPhase);
+    const int tape = nativePacket || linkTapeVerify ? 0 :
+                     linkMode != 0 ? duskNativeLinkTapeBegin(this, &mNativeTape, dNativeLod::drawPhase) :
+                                     duskNativeTapeBegin(this, &mNativeTape, dNativeLod::drawPhase);
+    // The J3D state hash goes with the end of a noted walk in the tapes'
+    // verify mode and where direct notes wait to be compared with it.
+    const bool tapeState = tape == 2 || linkEnd == int(dusk::native::linknative::End::kept);
     NativeJ3DState tapeBefore;
     if (tape == 2)
         tapeBefore.save();
@@ -529,9 +567,15 @@ void J3DMatPacket::draw() {
             duskNativeDirectRealState(NativeJ3DState().save().hash());
         duskNativePacketEnd();
     }
+    if (linkTapeVerify) {
+        // The tapes' verify mode: the direct record ran on the scratch bank
+        // and J3D's state is the one the packet began with. The original
+        // code above ran on the real bank; the two are compared.
+        duskNativeTapeVerified(NativeJ3DState().save().hash());
+    }
     if (tape != 0) {
         NATIVE_J3D_PROFILE("j3d.tapeEnd");
-        if (duskNativeTapeEnd(this, &mNativeTape, tape == 2 ? NativeJ3DState().save().hash() : 0)) {
+        if (duskNativeTapeEnd(this, &mNativeTape, tapeState ? NativeJ3DState().save().hash() : 0)) {
             // Verify mode: the packet was applied from its tape to a scratch
             // bank. The original code now runs on the real one, from the J3D
             // state the packet began with, and the two are compared.
@@ -707,6 +751,127 @@ int J3DShapePacket::drawNativeDirect() {
     if (casterSlot != 0)
         duskNativeShadowCaster(0);
     return result;
+}
+#endif
+
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned casterSlot);
+
+// ---- the native Link (platforms/3ds/runtime/link_native.hpp) ----
+// J3DMatPacket::draw for a packet of the player actor's models that has a
+// tape: its notes are written from J3D's data, in the order and with the
+// values the tape's capture of the walk would note them, and the tape ships
+// its record from them. No GX call is made and the stream is not touched.
+// J3D's own state moves exactly as the walk moves it (the same assignments in
+// the same order), so after a shipped packet it is the walk's. Anything else
+// (no tape, a case the notes do not cover, a miss, a refusal, verify mode)
+// puts that state and the diagnostic counts back: the caller's walk then
+// starts where the packet started.
+int J3DMatPacket::drawNativeLink() {
+    NATIVE_J3D_PROFILE("linknative.build");
+    using dusk::native::linknative::End;
+    int wantsState = 0;
+    dusk::native::linknative::Notes* notes = duskNativeLinkBegin(this, &mNativeTape, dNativeLod::drawPhase, &wantsState);
+    if (notes == NULL)
+        return int(End::walk);
+    NativeJ3DState before;
+    before.save();
+    const J3DShape::NativeLinkCounts shapeCounts = J3DShape::nativeLinkCounts();
+    dusk::native::model_lod::Counters& lodCounts = dusk::native::model_lod::counters();
+    const u32 shadowShapes = lodCounts.shadowShapes, shadowReduced = lodCounts.shadowReduced;
+    const u16 paintOwner = dusk::native::gxPaintOwner;
+    int end = int(End::walk);
+    if (const unsigned why = nativeLinkNotes(notes)) {
+        duskNativeLinkFallback(why);
+    } else {
+        end = duskNativeLinkEnd(this, &mNativeTape, wantsState ? NativeJ3DState().save().hash() : 0);
+    }
+    if (end != int(End::shipped)) {
+        before.restore();
+        J3DShape::setNativeLinkCounts(shapeCounts);
+        lodCounts.shadowShapes = shadowShapes;
+        lodCounts.shadowReduced = shadowReduced;
+        // The label of what is drawn next: the walk's shapes set it again,
+        // and what it issues before its first shape keeps the label it had.
+        dusk::native::gxPaintOwner = paintOwner;
+    }
+    return end;
+}
+
+// draw's `mpMaterial->load()` and drawAfterLoad as notes. 0, or the
+// linknative::Fallback that stopped them.
+unsigned J3DMatPacket::nativeLinkNotes(dusk::native::linknative::Notes* notes) {
+    using dusk::native::linknative::Fallback;
+    J3DShapePacket* packet = getShapePacket();
+    if (mpMaterial == NULL || mpDisplayListObj == NULL || packet == NULL || packet->getShape() == NULL ||
+        packet->mpModel == NULL)
+        return unsigned(Fallback::packetData);
+    j3dSys.setTexture(mpTexture);
+    // The material's own load: J3D's code, with its texture loads written
+    // into the notes (J3DTexture::loadGX).
+    j3dNativeLinkTextures.notes = notes;
+    j3dNativeLinkTextures.load = duskNativeLinkTexture;
+    j3dNativeLinkTextures.refused = false;
+    mpMaterial->load();
+    j3dNativeLinkTextures.notes = NULL;
+    if (j3dNativeLinkTextures.refused)
+        return unsigned(Fallback::texture);
+
+    // drawAfterLoad: the material list, the first shape's vertex setup and
+    // current matrix, then every shape packet: its differential list (this
+    // picture's bytes are read when the notes are compared and shipped) and
+    // its shape.
+    notes->list(mpDisplayListObj->mpDisplayList[0], mpDisplayListObj->mSize, false);
+    packet->mpModel->getVertexBuffer()->setArray();
+    if (const unsigned why = packet->getShape()->nativeLinkPreDraw(notes))
+        return why;
+    for (unsigned count = 0; packet != NULL; packet = static_cast<J3DShapePacket*>(packet->getNextPacket())) {
+        if (++count > 1024)
+            return unsigned(Fallback::packetData);
+        if (J3DDisplayListObj* list = packet->getDisplayListObj())
+            notes->list(list->mpDisplayList[0], list->mSize, true);
+        if (const unsigned why = packet->drawNativeLink(notes))
+            return why;
+    }
+    J3DShape::resetVcdVatCache();
+    return 0;
+}
+
+// J3DShapePacket::drawFast as notes.
+unsigned J3DShapePacket::drawNativeLink(dusk::native::linknative::Notes* notes) {
+    using dusk::native::linknative::Fallback;
+    if (checkFlag(J3DShpFlag_Hidden) || mpShape == NULL)
+        return 0;
+    // Another actor's model in the chain (packets of one material may be
+    // joined when they are entered) is not admitted.
+    if (mpModel == NULL || mpMtxBuffer == NULL || mpBaseMtxPtr == NULL || mpModel->mNativeOwner != nativeLinkOwner)
+        return unsigned(Fallback::packetData);
+    prepareDraw();
+
+    if (mpTexMtxObj != NULL) {
+        J3DDifferedTexMtx::sTexGenBlock = mpShape->getMaterial()->getTexGenBlock();
+        J3DDifferedTexMtx::sTexMtxObj = getTexMtxObj();
+    } else {
+        J3DDifferedTexMtx::sTexGenBlock = NULL;
+    }
+
+    const NativeFadeScope fadeScope(*this);
+    if (J3DNativeInstancesOf(mpModel) != NULL)
+        return unsigned(Fallback::instances);
+    const unsigned casterSlot =
+        mpModel != NULL && mpBaseMtxPtr == (Mtx*)j3dSys.getViewMtx() ? mpModel->mNativeShadowSlot : 0;
+    if (casterSlot != 0) {
+        duskNativeShadowCaster(casterSlot);
+    }
+    J3DShape::sNativeLod = nativeLodOf(*this, casterSlot);
+    // The far sheen level of detail changes the material with GX calls of
+    // its own around the shape (NativeFarSheenScope).
+    const unsigned why = hasFarSheenLod(*this) ? unsigned(Fallback::farSheen) : mpShape->nativeLinkDrawFast(notes);
+    J3DShape::sNativeLod = J3DShape::NativeLod();
+    if (casterSlot != 0) {
+        duskNativeShadowCaster(0);
+    }
+    return why;
 }
 #endif
 

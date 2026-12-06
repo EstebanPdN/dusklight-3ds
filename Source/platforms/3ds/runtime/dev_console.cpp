@@ -1162,7 +1162,8 @@ bool abApply(unsigned sw,bool flipped){
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
     if(!std::strncmp(name,"logic:",6))return hooks.logicSwitch&&hooks.logicSwitch(name+6,flipped);
     if(!std::strncmp(name,"pace:",5))return hooks.paceSwitch&&hooks.paceSwitch(name+5,flipped);
-    // A paint switch of `More` (pktskip, selskin, keytrim, recstore): held off
+    // A paint switch of `More` (pktskip, selskin, keytrim, recstore,
+    // linknative): held off
     // through moreWithout, as paint-ab.txt's STATS button does.
     if(const unsigned more=features::moreMaskOf(name)){
         if(!abWasChosen)return false;

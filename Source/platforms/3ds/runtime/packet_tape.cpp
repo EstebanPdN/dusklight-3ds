@@ -26,6 +26,11 @@ constexpr unsigned templateEntries=1024,scratchBindings=64;
 constexpr std::uint32_t defaultStoreWords=96*1024,defaultBuilds=24;
 constexpr std::size_t shapeWords=(sizeof(QueuedShape)+3)/4;
 static_assert(std::is_trivially_copyable_v<QueuedShape>&&sizeof(QueuedShape)%4==0);
+// Direct notes (link_native.hpp) are written in the capture's own numbers.
+static_assert(linknative::opBp==std::uint32_t(PacketOp::bp)&&linknative::opCp==std::uint32_t(PacketOp::cp)&&
+              linknative::opXf==std::uint32_t(PacketOp::xf)&&linknative::opList==std::uint32_t(PacketOp::list)&&
+              linknative::opBind==std::uint32_t(PacketOp::bind)&&linknative::opDiff==std::uint32_t(PacketOp::diff)&&
+              linknative::opShape==std::uint32_t(PacketOp::tapeShape));
 // Items of a record's body behind its two header words (the tape's place in
 // the store, its serial): `kind | words << 8`, then
 //   segment  first entry | entries << 16      entries of the tape, as kept
@@ -134,7 +139,14 @@ struct Tape {
     std::uint32_t skipUntil{};   // a packet that keeps missing is left alone until this picture
     std::uint32_t registry{},liveEpoch{}; // what its resolved bindings were proven under
     std::uint32_t changedHash{};
-    std::uint8_t missStreak{},changedSame{};
+    // The form (formOf) of the notes of the walk this tape was made from or
+    // last matched, for an admitted packet (begin's `full`); 0: none yet.
+    std::uint32_t form{};
+    // Direct notes given up in a row (a case they do not cover, another form
+    // than the walk's); from three on the packet rests until `directRest`:
+    // its notes are not tried, the noted walk takes it at once.
+    std::uint32_t directRest{};
+    std::uint8_t missStreak{},changedSame{},directStreak{};
     bool refresh{},live{};       // live: a binding of it names a live array (proven again when the heap epoch moves)
 };
 
@@ -165,6 +177,17 @@ struct Game {
     CommandProcessor* scratch{};Seen* expected{};Seen* real{};unsigned expectedCount{},realCount{};
     std::uint32_t verifyState{};bool verifying{},verifyApplied{};
     Statistics stats{},reported{};
+    // Direct notes (link_native.hpp).
+    bool full{}; // the open capture is an admitted packet's
+    linknative::Mode directMode=linknative::Mode::off;bool directHandoff{true};
+    linknative::Notes notes{};std::uint32_t* directWords{};
+    CommandStream* directStream{};const void* directPacket{};bool directOpen{};
+    Tape* directTape{}; // the tape of the open direct notes (directBegin .. their end)
+    // Their verify mode: the notes above and the body they came to, kept
+    // until the walk's end().
+    bool kept{},keptForm{};const void* keptPacket{};Miss keptMiss{};
+    std::uint32_t* keptBody{};std::uint32_t keptWords{},keptState{};
+    DirectStatistics direct{},directReported{};
 } game;
 // Written by the consumer, read by the report.
 std::atomic<std::uint64_t> consumerFailures{};
@@ -203,6 +226,26 @@ std::uint32_t bankSum(const CommandRegisters& bank){return mix(0x811C9DC5u,&bank
 // them would miss by the neighbour's doing.
 bool valueOp(PacketOp kind,const std::uint32_t* a){
     return kind==PacketOp::xf||kind==PacketOp::bytes||kind==PacketOp::indexed||(kind==PacketOp::cp&&(a[1]==0x30||a[1]==0x40));
+}
+// The form of a packet's notes: its operations in their order with their
+// sizes, and of each what the picture's values do not move (a register, an
+// XF address, an array slot and stride, a list's size). The comparison
+// below does not look at the operations that travel as values (a matrix
+// load is not held against the tape), so direct notes are held against the
+// form of the walk the tape last saw: of another form they never ship.
+std::uint32_t formOf(const std::uint32_t* words,std::uint32_t used){
+    std::uint32_t h=0x811C9DC5u;
+    Reader r{words,words+used};
+    while(r.next()){
+        const std::uint32_t* a=r.op;std::uint32_t detail=0;
+        switch(r.kind){
+        case PacketOp::bp:case PacketOp::bpMasked:case PacketOp::cp:case PacketOp::xf:case PacketOp::bind:detail=a[1];break;
+        case PacketOp::list:case PacketOp::diff:detail=a[3];break;
+        default:break;
+        }
+        h=(h^a[0])*16777619u;h=(h^detail)*16777619u;
+    }
+    return h?h:1;
 }
 
 bool storage(){
@@ -280,7 +323,7 @@ void freeTape(Tape& t){
         }
         game.store.release(t.block);--game.stats.tapes;
     }
-    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;
+    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;t.form=0;
 }
 Tape* tapeOf(const void* packet,std::uint32_t slot){
     if(!slot||slot>tapeCapacity||!game.tapes)return nullptr;
@@ -402,7 +445,7 @@ bool build(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,bool& fu
     }
     if(block->entryCount!=entryCount||block->bindingCount!=bindingCount)return fail(false);
     t.registry=p.memoryRegistry().generation();t.liveEpoch=p.liveEpoch();t.live=live;
-    t.refresh=false;t.changedHash=0;t.changedSame=0;
+    t.refresh=false;t.changedHash=0;t.changedSame=0;t.form=0;
     ++game.stats.built;
     return true;
 }
@@ -709,6 +752,139 @@ void seeReal(const CommandRegisters& bank,const CommandProcessor::ArrayBindings&
 void hashTapeShape(void* context,const QueuedShape& shape,const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays){
     static_cast<gxworker::Queue*>(context)->hashTapeShape(bank,arrays,gx::currentTargetExtent,shape);
 }
+// A hit's record (game.body), from a capture's notes or from direct ones:
+// queued in the packet's place, and on the game thread's own bank by the
+// tapes' rules (applied now, or the worker's until the bank is next needed).
+// verify: the tapes' verify mode applied it to the scratch bank instead (the
+// caller has the original code run and calls verified()). unverifiable: that
+// mode found no memory. refused: the ring would not take the record.
+enum class Ship:std::uint8_t {done,verify,unverifiable,refused};
+Ship ship(Tape& t,CommandStream& s,std::uint32_t words,unsigned shapes,std::uint32_t stateHash,bool handoffChosen){
+    auto& st=game.stats;
+    auto& p=s.nativeProcessor();
+    static const auto pushIndex=registerGxNamedProfile("tape.push"),applyIndex=registerGxNamedProfile("tape.apply");
+    if(game.mode==Mode::verify){
+        // The record on a scratch processor that starts from this bank,
+        // then the original code (the caller runs it), compared in
+        // verified().
+        if(!game.scratch){
+            game.scratch=new(std::nothrow)CommandProcessor(p.memoryRegistry());
+            game.expected=new(std::nothrow)Seen[seenCapacity];game.real=new(std::nothrow)Seen[seenCapacity];
+            if(game.scratch)game.scratch->setLiveArrayResolver(p.liveResolver());
+        }
+        if(!game.scratch||!game.expected||!game.real||!game.scratch->adopt(p.registers(),p.arrayBindings()))return Ship::unverifiable;
+        game.expectedCount=0;game.realCount=0;
+        game.verifyApplied=apply(game.body,words,*game.scratch,seeExpected,nullptr,true);
+        game.verifyState=stateHash;game.verifying=true;game.stream=&s;
+        touch(t);
+        gxworker::Queue::shapeObserver=seeReal;
+        return Ship::verify;
+    }
+    auto& queue=gxworker::queue();
+    bool handoff=handoffChosen&&game.endsWithFullMask&&!queue.hashing();
+    if(handoff&&!game.pendingBodies){
+        game.pendingBodies=new(std::nothrow)std::uint32_t[pendingCapacity];
+        if(!game.pendingBodies){game.handoff=game.directHandoff=handoff=false;}
+    }
+    if(game.pendingStream&&(!handoff||1+words>pendingCapacity-game.pendingWords||game.pendingPublication!=queue.publication()))
+        materialize();
+    GxNamedProfileSpan pushSpan(pushIndex);
+    Lap pushLap(st.ticksPush);
+    const bool pushed=game.pendingStream
+        ?queue.continueTape(game.pendingPublication,gx::currentTargetExtent,game.body,words,shapes)
+        :queue.pushTape(p.registers(),p.bankStores(),p.currentArrayBindings(),gx::currentTargetExtent,game.body,words,shapes,handoff);
+    pushLap.stop();
+    pushSpan.stop();
+    if(!pushed)return Ship::refused;
+    p.restartBankLog();
+    if(handoff){
+        game.pendingBodies[game.pendingWords++]=words;
+        std::memcpy(game.pendingBodies+game.pendingWords,game.body,words*sizeof(std::uint32_t));
+        game.pendingWords+=words;
+        ++game.pendingPackets;
+        game.pendingPublication=queue.publication();
+        game.pendingStream=&s;
+        s.setNativePending(true);
+        p.onTapeRead(materialize);
+        ++st.hits;touch(t);
+        return Ship::done;
+    }
+    // The same record on this thread's own bank; the worker has its
+    // writes already, so the log takes none of them.
+    GxNamedProfileScope scope(applyIndex);
+    Lap applyLap(st.ticksApply);
+    const auto saved=p.tapeLogOff();
+    const bool ok=apply(game.body,words,p,queue.hashing()?hashTapeShape:nullptr,&queue,true);
+    p.tapeLogOn(saved);
+    applyLap.stop();
+    if(!ok){++st.applyFailures;s.nativeReject();}
+    ++st.hits;touch(t);
+    return Ship::done;
+}
+// Direct notes that did not stand for the walk for a reason of their own (a
+// case they do not cover, another form). A packet whose notes keep ending so
+// would pay for them and for the walk in every picture: after three in a row
+// it rests for a second, and after that one more failure rests it again.
+constexpr std::uint32_t directRestPictures=30;
+void directGaveUp(Tape* t){
+    if(!t)return;
+    if(t->directStreak<3)++t->directStreak;
+    if(t->directStreak>=3)t->directRest=game.picture+directRestPictures;
+}
+// A new picture: the tapes' own count of them, and the sweep.
+void turnPicture(std::uint32_t picture){
+    if(picture==game.picture)return;
+    game.picture=picture;game.builds=0;++game.stats.pictures;
+    // A tape nothing asked for in twenty seconds: its packet is gone.
+    Tape& old=game.tapes[game.sweep++%tapeCapacity];
+    if(old.packet&&picture-old.lastPicture>600){freeTape(old);old={};}
+}
+// Verify mode of the direct notes (link-native.txt v): the notes kept by
+// directEnd against the walk's notes `c` (null: the walk's capture ended
+// inside the packet), the two record bodies and the two J3D states.
+void checkKept(const gx::PacketCapture* c,Miss walkMiss,std::uint32_t walkWords,std::uint32_t walkState){
+    auto& ds=game.direct;
+    game.kept=false;
+    ++ds.verifyChecked;
+    char line[sizeof(ds.firstDifference)];line[0]=0;
+    const auto& n=game.notes;
+    if(!c)std::snprintf(line,sizeof(line),"walk: its capture ended inside the packet (%s)",game.stats.firstEnd?game.stats.firstEnd:"?");
+    else if(n.used!=c->used||std::memcmp(n.words,c->words,std::size_t(n.used)*4)){
+        Reader a{n.words,n.words+n.used},b{c->words,c->words+c->used};
+        for(unsigned op=0;;++op){
+            const bool more=a.next(),other=b.next();
+            if(!more||!other){
+                std::snprintf(line,sizeof(line),"notes op %u: direct %s, walk %s",op,more?"goes on":"ends",other?"goes on":"ends");
+                break;
+            }
+            if(a.words==b.words&&!std::memcmp(a.op,b.op,std::size_t(a.words)*4))continue;
+            std::uint32_t word=0;
+            while(word<a.words&&word<b.words&&a.op[word]==b.op[word])++word;
+            std::snprintf(line,sizeof(line),"notes op %u kind %u/%u word %lu: direct %08lx walk %08lx",op,unsigned(a.kind),unsigned(b.kind),
+                static_cast<unsigned long>(word),static_cast<unsigned long>(word<a.words?a.op[word]:0),
+                static_cast<unsigned long>(word<b.words?b.op[word]:0));
+            break;
+        }
+    }else if(game.keptMiss!=walkMiss)
+        std::snprintf(line,sizeof(line),"outcome: direct miss %u, walk miss %u",unsigned(game.keptMiss),unsigned(walkMiss));
+    else if(walkMiss==Miss::none&&(game.keptWords!=walkWords||std::memcmp(game.keptBody,game.body,std::size_t(walkWords)*4))){
+        // The item of the walk's body the first other word lies in.
+        std::uint32_t word=0;
+        while(word<walkWords&&word<game.keptWords&&game.keptBody[word]==game.body[word])++word;
+        std::uint32_t at=2,item=0;
+        while(at<walkWords&&at+(game.body[at]>>8)<=word&&(game.body[at]>>8)){at+=game.body[at]>>8;++item;}
+        std::snprintf(line,sizeof(line),"body item %lu kind %lu entry %lu word %lu: direct %08lx walk %08lx (words %lu/%lu)",
+            static_cast<unsigned long>(item),static_cast<unsigned long>(at<walkWords?game.body[at]&0xff:0),
+            static_cast<unsigned long>(at+1<walkWords?game.body[at+1]&0xffff:0),static_cast<unsigned long>(word>=at?word-at:word),
+            static_cast<unsigned long>(word<game.keptWords?game.keptBody[word]:0),static_cast<unsigned long>(word<walkWords?game.body[word]:0),
+            static_cast<unsigned long>(game.keptWords),static_cast<unsigned long>(walkWords));
+    }else if(game.keptState!=walkState)
+        std::snprintf(line,sizeof(line),"J3D state: direct %08lx walk %08lx",static_cast<unsigned long>(game.keptState),
+            static_cast<unsigned long>(walkState));
+    if(!line[0]){++ds.verifyEqual;return;}
+    ++ds.verifyDifferent;
+    if(!ds.firstDifference[0])std::memcpy(ds.firstDifference,line,sizeof(line));
+}
 }
 
 bool install(const Hooks& hooks){
@@ -752,37 +928,36 @@ void configureFromSd(){
 Mode mode(){return game.mode;}
 bool capturing(){return captureOpen;}
 
-int begin(const void* packet,std::uint32_t& slot,std::uint32_t picture){
+int begin(const void* packet,std::uint32_t& slot,std::uint32_t picture,bool full){
     if(!game.installed||!features::on(features::Id::packetTape))return 0;
     if(!game.configured)configureFromSd();
     if(game.mode==Mode::off||packets::mode()!=packets::Mode::off)return 0;
     auto& st=game.stats;
     auto* s=gx::commandStream();
-    if(game.mode==Mode::materialInputs){
+    if(game.mode==Mode::materialInputs&&!full){
+        // A run of direct packets the worker holds ends at the first packet
+        // that is not one of them.
+        if(game.pendingStream)materialize();
         if(!s||game.materialProcessor||s->capturing()||s->nativePendingRun())return 0;
         game.materialProcessor=&s->nativeProcessor();
         game.materialProcessor->useMaterialInputs(&game.materialInputs);
         return 3;
     }
     if(game.pendingStream&&(s!=game.pendingStream||picture!=game.picture))materialize();
-    if(!s||game.open||game.verifying||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||!s->nativeCaptureReady()||gx::materialMemoRecording()){
+    if(!s||game.open||game.verifying||game.materialProcessor||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||
+       !s->nativeCaptureReady()||gx::materialMemoRecording()){
         ++st.refusedStream;return 0;
     }
     if(!game.hooks.canQueue()){++st.refusedQueue;return 0;}
     if(!storage()){++st.refusedStore;return 0;}
-    if(picture!=game.picture){
-        game.picture=picture;game.builds=0;++st.pictures;
-        // A tape nothing asked for in twenty seconds: its packet is gone.
-        Tape& old=game.tapes[game.sweep++%tapeCapacity];
-        if(old.packet&&picture-old.lastPicture>600){freeTape(old);old={};}
-    }
+    turnPicture(picture);
     Tape* t=tapeOf(packet,slot);
     if(t){
         if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture){++st.refusedBackoff;return 0;}
     }else if(game.builds>=game.buildLimit){++st.refusedBudget;return 0;}
     auto& c=game.capture;
     c={};c.words=game.captureWords;c.capacity=captureCapacity;c.tape=true;
-    game.stream=s;game.packet=packet;game.open=true;captureOpen=true;
+    game.stream=s;game.packet=packet;game.open=true;captureOpen=true;game.full=full;
     s->setPacketCapture(&c);
     return game.mode==Mode::verify?2:1;
 }
@@ -824,11 +999,14 @@ bool end(const void* packet,std::uint32_t& slot,std::uint32_t stateHash){
     }
     auto& st=game.stats;
     Tape* t=tapeOf(packet,slot);
+    const bool fullTape=game.full;game.full=false;
+    const bool kept=game.kept&&game.keptPacket==packet;
     if(!game.open){
         // The capture ended inside the packet (settle): its notes ran, the
         // rest of the packet went the original way. A packet that does this
         // (CPU-skinned arrays, an immediate draw inside it) is left alone
         // for a while.
+        if(kept)checkKept(nullptr,Miss::first,0,stateHash);
         if(!t&&game.builds<game.buildLimit){t=newTape(packet,slot);++game.builds;}
         if(t){
             if(t->lastPicture!=game.picture)freeTape(*t);
@@ -844,70 +1022,19 @@ bool end(const void* packet,std::uint32_t& slot,std::uint32_t stateHash){
     ++st.packets;st.shapes+=c.shapes;st.captureWords+=c.used;
     Miss miss=Miss::first;std::uint32_t words=0;
     // Profiled pictures: where the end of a noted packet goes.
-    static const auto compareIndex=registerGxNamedProfile("tape.compare"),pushIndex=registerGxNamedProfile("tape.push"),
-        applyIndex=registerGxNamedProfile("tape.apply"),flushIndex=registerGxNamedProfile("tape.flush"),buildIndex=registerGxNamedProfile("tape.build");
+    static const auto compareIndex=registerGxNamedProfile("tape.compare"),flushIndex=registerGxNamedProfile("tape.flush"),
+        buildIndex=registerGxNamedProfile("tape.build");
     if(t&&t->block){GxNamedProfileScope scope(compareIndex);Lap lap(st.ticksCompare);miss=compare(*t,c,p,words);lap.stop();}
+    if(kept)checkKept(&c,miss,words,stateHash);
     if(miss==Miss::none){
+        // An admitted packet's tape follows the form of the walk it matches.
+        if(fullTape)t->form=formOf(c.words,c.used);
         if(game.mode==Mode::census){++st.census;touch(*t);GxNamedProfileScope scope(flushIndex);Lap lap(st.ticksFlush);(void)flush(s,c);lap.stop();return false;}
-        if(game.mode==Mode::verify){
-            // The record on a scratch processor that starts from this bank,
-            // then the original code (the caller runs it), compared in
-            // verified().
-            if(!game.scratch){
-                game.scratch=new(std::nothrow)CommandProcessor(p.memoryRegistry());
-                game.expected=new(std::nothrow)Seen[seenCapacity];game.real=new(std::nothrow)Seen[seenCapacity];
-                if(game.scratch)game.scratch->setLiveArrayResolver(p.liveResolver());
-            }
-            if(!game.scratch||!game.expected||!game.real||!game.scratch->adopt(p.registers(),p.arrayBindings())){
-                (void)flush(s,c);return false;
-            }
-            game.expectedCount=0;game.realCount=0;
-            game.verifyApplied=apply(game.body,words,*game.scratch,seeExpected,nullptr,true);
-            game.verifyState=stateHash;game.verifying=true;
-            touch(*t);
-            gxworker::Queue::shapeObserver=seeReal;
-            return true;
-        }
-        auto& queue=gxworker::queue();
-        bool handoff=game.handoff&&game.endsWithFullMask&&!queue.hashing();
-        if(handoff&&!game.pendingBodies){
-            game.pendingBodies=new(std::nothrow)std::uint32_t[pendingCapacity];
-            if(!game.pendingBodies){game.handoff=handoff=false;}
-        }
-        if(game.pendingStream&&(!handoff||1+words>pendingCapacity-game.pendingWords||game.pendingPublication!=queue.publication()))
-            materialize();
-        GxNamedProfileSpan pushSpan(pushIndex);
-        Lap pushLap(st.ticksPush);
-        const bool pushed=game.pendingStream
-            ?queue.continueTape(game.pendingPublication,gx::currentTargetExtent,game.body,words,c.shapes)
-            :queue.pushTape(p.registers(),p.bankStores(),p.currentArrayBindings(),gx::currentTargetExtent,game.body,words,c.shapes,handoff);
-        pushLap.stop();
-        pushSpan.stop();
-        if(pushed){
-            p.restartBankLog();
-            if(handoff){
-                game.pendingBodies[game.pendingWords++]=words;
-                std::memcpy(game.pendingBodies+game.pendingWords,game.body,words*sizeof(std::uint32_t));
-                game.pendingWords+=words;
-                ++game.pendingPackets;
-                game.pendingPublication=queue.publication();
-                game.pendingStream=&s;
-                s.setNativePending(true);
-                p.onTapeRead(materialize);
-                ++st.hits;touch(*t);
-                return false;
-            }
-            // The same record on this thread's own bank; the worker has its
-            // writes already, so the log takes none of them.
-            GxNamedProfileScope scope(applyIndex);
-            Lap applyLap(st.ticksApply);
-            const auto saved=p.tapeLogOff();
-            const bool ok=apply(game.body,words,p,queue.hashing()?hashTapeShape:nullptr,&queue,true);
-            p.tapeLogOn(saved);
-            applyLap.stop();
-            if(!ok){++st.applyFailures;s.nativeReject();}
-            ++st.hits;touch(*t);
-            return false;
+        switch(ship(*t,s,words,c.shapes,stateHash,game.handoff)){
+        case Ship::verify:return true;
+        case Ship::done:return false;
+        case Ship::unverifiable:(void)flush(s,c);return false;
+        case Ship::refused:break;
         }
         // The ring would not take it now: the original path, the tape stays.
         ++st.pushRefused;touch(*t);
@@ -942,6 +1069,7 @@ bool end(const void* packet,std::uint32_t& slot,std::uint32_t stateHash){
         return false;
     }
     t->lastPicture=game.picture;
+    if(fullTape)t->form=formOf(c.words,c.used);
     // A packet whose calls differ in shape from picture to picture would be
     // made again every time: after three misses in a row it rests.
     t->missStreak=miss==Miss::first?0:std::uint8_t(streak<8?streak+1:8);
@@ -980,6 +1108,111 @@ void verified(std::uint32_t stateHash){
     if(stateHash!=game.verifyState){++st.verifyStateMismatches;describe("J3D state",0,game.verifyState,stateHash);}
 }
 
+// ---- direct notes (link_native.hpp) ----
+void configureDirect(linknative::Mode mode,bool handoff){
+    materialize();
+    game.directMode=mode;game.directHandoff=handoff;
+    game.directOpen=false;game.kept=false;game.directTape=nullptr;
+}
+linknative::Mode directMode(){
+    return features::on(features::More::linkNative)?game.directMode:linknative::Mode::off;
+}
+const DirectStatistics& directStatistics(){return game.direct;}
+linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32_t picture,bool& wantsState){
+    auto& ds=game.direct;
+    wantsState=false;
+    ++ds.admitted;
+    // Verify mode: the walk the notes of the last packet waited for did not come.
+    if(game.kept){game.kept=false;++ds.verifySkipped;}
+    game.directOpen=false;
+    if(!game.installed||!features::on(features::Id::packetTape)){++ds.notNow;return nullptr;}
+    if(!game.configured)configureFromSd();
+    // Census ships nothing; with the native packets on the tapes stand aside.
+    if(game.mode==Mode::off||game.mode==Mode::census||packets::mode()!=packets::Mode::off){++ds.notNow;return nullptr;}
+    // From here as begin(): the same stream, queue and tape conditions, so a
+    // packet refused here is refused there too, or walked and noted.
+    auto* s=gx::commandStream();
+    if(game.pendingStream&&(s!=game.pendingStream||picture!=game.picture))materialize();
+    if(!s||game.open||game.verifying||game.materialProcessor||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||
+       !s->nativeCaptureReady()||gx::materialMemoRecording()||!game.hooks.canQueue()||!storage()){
+        ++ds.notNow;return nullptr;
+    }
+    turnPicture(picture);
+    Tape* t=tapeOf(packet,slot);
+    // No tape, or one no admitted walk has matched yet: the walk makes it.
+    if(!t||!t->block||!t->form){++ds.noTape;return nullptr;}
+    if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture){++ds.notNow;return nullptr;}
+    if(t->directRest-picture<0x80000000u&&t->directRest!=picture){++ds.rested;return nullptr;}
+    if(!game.directWords){
+        game.directWords=new(std::nothrow)std::uint32_t[captureCapacity];
+        if(!game.directWords){++ds.notNow;return nullptr;}
+    }
+    if(game.directMode==linknative::Mode::verify&&!game.keptBody){
+        game.keptBody=new(std::nothrow)std::uint32_t[bodyCapacity];
+        if(!game.keptBody){++ds.notNow;return nullptr;}
+    }
+    game.notes={};game.notes.words=game.directWords;game.notes.capacity=captureCapacity;
+    game.directStream=s;game.directPacket=packet;game.directOpen=true;game.directTape=t;
+    wantsState=game.directMode==linknative::Mode::verify||game.mode==Mode::verify;
+    return &game.notes;
+}
+void directFallback(linknative::Fallback why){
+    if(game.directOpen)directGaveUp(game.directTape);
+    game.directOpen=false;game.directTape=nullptr;
+    ++game.direct.fallbackBy[unsigned(why)<unsigned(linknative::Fallback::count)?unsigned(why):0];
+}
+linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t stateHash){
+    using linknative::End;
+    auto& ds=game.direct;
+    if(!game.directOpen||game.directPacket!=packet)return End::walk;
+    game.directOpen=false;game.directTape=nullptr;
+    const auto& n=game.notes;
+    Tape* t=tapeOf(packet,slot);
+    if(n.full){directGaveUp(t);++ds.fallbackBy[unsigned(linknative::Fallback::notesFull)];return End::walk;}
+    if(!t||!t->block||!t->form){++ds.noTape;return End::walk;}
+    auto& s=*game.directStream;auto& p=s.nativeProcessor();
+    // The notes as a capture's: the comparison reads nothing else of it.
+    gx::PacketCapture c{};
+    c.words=n.words;c.capacity=n.capacity;c.used=n.used;c.ops=n.ops;c.shapes=n.shapes;c.tape=true;
+    const bool sameForm=formOf(n.words,n.used)==t->form;
+    static const auto compareIndex=registerGxNamedProfile("tape.compare");
+    // What a hit's comparison moves in the tape (the count towards keeping
+    // changed values again): put back unless this record ships, so that the
+    // walk that follows finds the tape as this call did.
+    const std::uint32_t changedHash=t->changedHash;const std::uint8_t changedSame=t->changedSame;const bool refresh=t->refresh;
+    const auto unmoved=[&]{t->changedHash=changedHash;t->changedSame=changedSame;t->refresh=refresh;};
+    if(game.directMode==linknative::Mode::verify){
+        // Built, compared, kept, not shipped: the walk's end() checks it.
+        const Statistics before=game.stats;
+        std::uint32_t words=0;
+        game.keptMiss=compare(*t,c,p,words);
+        game.stats=before;unmoved();
+        game.keptWords=game.keptMiss==Miss::none?words:0;
+        if(game.keptWords)std::memcpy(game.keptBody,game.body,std::size_t(words)*4);
+        game.keptForm=sameForm;game.keptState=stateHash;game.keptPacket=packet;game.kept=true;
+        if(!sameForm){++ds.formMisses;directGaveUp(t);}else t->directStreak=0;
+        return End::kept;
+    }
+    if(!sameForm){++ds.formMisses;directGaveUp(t);return End::walk;}
+    Miss miss;std::uint32_t words=0;
+    // A miss here is found again, and counted, by the walk that follows.
+    const Statistics before=game.stats;
+    {GxNamedProfileScope scope(compareIndex);Lap lap(game.stats.ticksCompare);miss=compare(*t,c,p,words);lap.stop();}
+    if(miss!=Miss::none){game.stats=before;unmoved();++ds.missBy[unsigned(miss)];return End::walk;}
+    switch(ship(*t,s,words,n.shapes,stateHash,game.directHandoff)){
+    case Ship::done:
+        t->directStreak=0;
+        ++game.stats.packets;game.stats.shapes+=n.shapes;game.stats.captureWords+=n.used;
+        ++ds.hits;ds.noteWords+=n.used;
+        return End::shipped;
+    case Ship::verify:return End::tapeVerify;
+    case Ship::unverifiable:unmoved();++ds.notNow;return End::walk;
+    case Ship::refused:break;
+    }
+    unmoved();++ds.ringRefused;
+    return End::walk;
+}
+
 bool consume(const std::uint32_t* body,std::size_t words,CommandProcessor& processor,const gx::TargetExtent& extent,DrawShape draw){
     struct Context {DrawShape draw;const gx::TargetExtent* extent;} context{draw,&extent};
     const bool ok=apply(body,words,processor,+[](void* c,const QueuedShape& shape,const CommandRegisters& bank,
@@ -1002,8 +1235,51 @@ const Statistics& statistics(){
     st.storeUsedWords=game.store.used;st.storePeakWords=game.store.peak;
     return st;
 }
+namespace {
+// The direct notes' lines of the periodic report (link_native.hpp).
+void reportDirect(unsigned pictures){
+    const DirectStatistics& ds=game.direct;const DirectStatistics& was=game.directReported;
+    if(game.directMode==linknative::Mode::off||ds.admitted==was.admitted)return;
+    const double n=pictures?double(pictures):1.0;
+    auto per=[&](std::uint64_t now,std::uint64_t before){return double(now-before)/n;};
+    char line[512];
+    auto say=[&](int length){
+        if(length<0)return;
+        if(length>253){line[252]='\n';line[253]=0;}
+        game.hooks.report(line);
+    };
+    std::uint64_t misses=0,fallbacks=0;
+    for(unsigned i=0;i<unsigned(Miss::count);++i)misses+=ds.missBy[i]-was.missBy[i];
+    for(unsigned i=0;i<unsigned(linknative::Fallback::count);++i)fallbacks+=ds.fallbackBy[i]-was.fallbackBy[i];
+    const std::uint64_t hits=ds.hits-was.hits,admitted=ds.admitted-was.admitted;
+    say(std::snprintf(line,sizeof(line),"Native Link %s, last %u pictures, per picture: admitted %.1f, direct %.1f (%.1f %%), no tape %.2f, not now %.2f, "
+        "rest %.2f, fallbacks %.2f, misses: form %.2f compare %.2f ring %.2f; notes %.0f words a packet, hand-off %s\n",
+        game.directMode==linknative::Mode::verify?"verify":"on",pictures,double(admitted)/n,double(hits)/n,
+        admitted?100.0*double(hits)/double(admitted):0.0,per(ds.noTape,was.noTape),per(ds.notNow,was.notNow),per(ds.rested,was.rested),double(fallbacks)/n,
+        per(ds.formMisses,was.formMisses),double(misses)/n,per(ds.ringRefused,was.ringRefused),
+        hits?double(ds.noteWords-was.noteWords)/double(hits):0.0,game.directHandoff?"on":"off"));
+    if(fallbacks||misses){
+        // Only the reasons that happened: the line stays short.
+        int at=std::snprintf(line,sizeof(line),"Native Link walked instead, per picture:");
+        for(unsigned i=1;i<unsigned(linknative::Fallback::count)&&at>0&&at<200;++i)if(ds.fallbackBy[i]!=was.fallbackBy[i])
+            at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," %s %.2f",linknative::fallbackNames[i],per(ds.fallbackBy[i],was.fallbackBy[i]));
+        static constexpr const char* missNames[unsigned(Miss::count)]{"none","first sight","calls","call kind","list size","list shape","list arrays",
+            "shapes","record full","array proof","registry","kept again"};
+        for(unsigned i=1;i<unsigned(Miss::count)&&at>0&&at<200;++i)if(ds.missBy[i]!=was.missBy[i])
+            at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," miss(%s) %.2f",missNames[i],per(ds.missBy[i],was.missBy[i]));
+        if(at>0&&at<250){line[at]='\n';line[at+1]=0;say(at+1);}
+    }
+    if(game.directMode==linknative::Mode::verify||ds.verifyChecked)
+        say(std::snprintf(line,sizeof(line),"Native Link verify (all so far): checked %llu equal %llu different %llu, walk did not come %llu%s%s\n",
+            static_cast<unsigned long long>(ds.verifyChecked),static_cast<unsigned long long>(ds.verifyEqual),
+            static_cast<unsigned long long>(ds.verifyDifferent),static_cast<unsigned long long>(ds.verifySkipped),
+            ds.firstDifference[0]?"; first: ":"",ds.firstDifference));
+    game.directReported=ds;
+}
+}
 void report(unsigned pictures){
     if(!game.hooks.report||game.mode==Mode::off||!game.configured)return;
+    reportDirect(pictures);
     if(game.mode==Mode::materialInputs){
         const auto& inputs=game.materialInputs;
         char line[192];
@@ -1012,7 +1288,9 @@ void report(unsigned pictures){
             static_cast<unsigned long long>(inputs.colorHits),static_cast<unsigned long long>(inputs.colorRuns),
             static_cast<unsigned long>(sizeof(inputs)));
         game.hooks.report(line);
-        return;
+        // Admitted packets of the direct notes use full tapes in this mode:
+        // their lines below, when there were any.
+        if(game.stats.packets==game.reported.packets)return;
     }
     const Statistics st=statistics();const Statistics& was=game.reported;
     if(st.packets==was.packets&&st.refusedStream==was.refusedStream&&st.refusedQueue==was.refusedQueue&&st.refusedBudget==was.refusedBudget&&
@@ -1055,7 +1333,7 @@ void report(unsigned pictures){
         say(std::snprintf(line,sizeof(line),"Native packet list transitions per picture: reused %.1f, interpreted %.1f, allocated %u, identical differential lists %.1f\n",
             per(st.transitionHits,was.transitionHits),per(st.transitionMisses,was.transitionMisses),game.transitionCount,
             per(st.referencedDiffs,was.referencedDiffs)));
-    if(game.handoff)
+    if(game.handoff||(game.directHandoff&&game.directMode==linknative::Mode::on))
         say(std::snprintf(line,sizeof(line),"Native packet bank per picture: acquired %.1f packets from worker, %.1f finished locally\n",
             per(st.acquiredPackets,was.acquiredPackets),per(st.localPackets,was.localPackets)));
     if(game.mode==Mode::verify||st.applyFailures||st.consumerFailures){

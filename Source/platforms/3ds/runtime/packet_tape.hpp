@@ -73,8 +73,15 @@
 // `m` reuses decoded material inputs during the original packet draw,
 // then optional words: `kb=N` the store's size, `builds=N` tapes made per
 // picture at most.
+//
+// Direct notes (link_native.hpp, the switch `linknative`): for an admitted
+// packet that has a tape the notes are not captured from a walk but written
+// from J3D's data (directBegin .. directEnd). They are compared, shipped and
+// applied by the same code as a capture's. Admitted packets use full tapes
+// in the material inputs mode too (begin's `full`).
 #include "gx_stream.hpp"
 #include "gx_worker.hpp"
+#include "link_native.hpp"
 #include <cstdint>
 
 namespace dusk::native::tape {
@@ -103,7 +110,9 @@ Mode mode();
 // state first). 3 runs the original packet with the input cache attached
 // until end(). `slot` is the packet's own word (its tape's place + 1).
 // `picture`: a number that moves once per painted picture.
-int begin(const void* packet,std::uint32_t& slot,std::uint32_t picture);
+// `full`: a packet the direct notes admit (link_native.hpp): its calls are
+// noted for a full tape in the material inputs mode as well.
+int begin(const void* packet,std::uint32_t& slot,std::uint32_t picture,bool full=false);
 // The packet's calls are complete. True (verify mode only): the caller puts
 // J3D's state back, runs the original code again and calls verified().
 // `stateHash`: the J3D state the noted walk left (verify mode).
@@ -122,6 +131,22 @@ bool captureShape(const gxworker::QueuedShape& shape);
 void endCapture();
 // PacketSettle of the stream (gx_stream.hpp), in front of native packets'.
 bool settle(gx::CommandStream& stream);
+
+// ---- direct notes (link_native.hpp; J3DMatPacket::drawNativeLink) ----
+// `handoff`: a run of direct packets is the worker's until the game thread
+// next needs its bank (the rule of packet-tape.txt `handoff`, on for these
+// packets unless link-native.txt says `nohandoff`).
+void configureDirect(linknative::Mode mode,bool handoff);
+// The mode of this picture: `off` while the switch `linknative` is.
+linknative::Mode directMode();
+// The notes of `packet` may be written now: it has a tape made from a walk,
+// and everything begin() asks for holds. Null: the captured walk (counted).
+// `wantsState`: directEnd compares or keeps the J3D state hash.
+linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32_t picture,bool& wantsState);
+// The notes are complete. `stateHash`: the J3D state they left (when asked).
+linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t stateHash);
+// The notes were given up (a case they do not cover): nothing happened.
+void directFallback(linknative::Fallback why);
 
 // ---- consumer (Adapter::tape) ----
 using DrawShape=void(*)(const gxworker::QueuedShape&,const gx::CommandRegisters&,const gx::CommandProcessor::ArrayBindings&,
@@ -156,6 +181,24 @@ struct Statistics {
     char firstMismatch[80]{};
 };
 const Statistics& statistics();
+// The direct notes' own counters (game thread).
+struct DirectStatistics {
+    // admitted: packets offered (directBegin). Then one of: hits (shipped),
+    // noTape (no tape made from a walk yet, or evicted), notNow (begin()'s
+    // refusals: stream, queue, back-off), rested (its notes were given up
+    // three times in a row: left to the walk for thirty pictures), a
+    // fallback by its reason, a miss: form (the notes' shape is not the kept
+    // walk's), by the comparison's reason, ring (the queue would not take
+    // the record).
+    std::uint64_t admitted{},hits{},noTape{},notNow{},rested{},formMisses{},ringRefused{},noteWords{};
+    std::uint64_t missBy[unsigned(Miss::count)]{};
+    std::uint64_t fallbackBy[unsigned(linknative::Fallback::count)]{};
+    // Verify mode (link-native.txt v): packets whose direct notes met the
+    // walk's; skipped: the walk did not come (the tape path refused it).
+    std::uint64_t verifyChecked{},verifyEqual{},verifyDifferent{},verifySkipped{};
+    char firstDifference[112]{};
+};
+const DirectStatistics& directStatistics();
 // Host bench: time the parts of end() with Hooks::now.
 void timing(bool on);
 // The periodic report (a few log lines over the pictures since the last).

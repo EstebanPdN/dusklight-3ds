@@ -11,6 +11,10 @@
 #include "../../../../platforms/3ds/runtime/gx_state.hpp"
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+thread_local J3DNativeLinkTextures j3dNativeLinkTextures;
+#endif
+
 J3DTexture::~J3DTexture() {
 #if defined(DUSK_TARGET_3DS)
     releaseNativeTextures();
@@ -123,6 +127,16 @@ void J3DTexture::loadGX(u16 idx, GXTexMapID texMapID) const {
         OSReport("J3DTexture::loadGX: idx %d out of bounds (mNum=%d)!\n", idx, mNum);
         return;
     }
+#if defined(DUSK_TARGET_3DS)
+    if (J3DNativeLinkTextures& direct = j3dNativeLinkTextures; direct.notes != NULL) {
+        // A palette texture loads its palette and three more registers:
+        // left to the walk.
+        if (timg->indexTexture ||
+            !direct.load(direct.notes, static_cast<GXTexObj*>(&mpTexObj[idx]), unsigned(texMapID)))
+            direct.refused = true;
+        return;
+    }
+#endif
     if (timg->indexTexture) {
         GXLoadTlut(&mpTlutObj[idx], (GXTlut)texMapID);
         GXInitTexObjTlut(&mpTexObj[idx], (GXTlut)texMapID);
