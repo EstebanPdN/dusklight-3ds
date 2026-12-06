@@ -11,7 +11,9 @@ without stage 0's colour word (BP 0xc0) and without the blend word (BP 0x41)
 must each fail RK-1 with a counterexample.
 
 It also checks by text that gx_command_draw.cpp asks for the trimmed parts
-only through keytrim and only for recorded shapes (the four shape call sites).
+only through keytrim and only for recorded shapes (the shape call sites: five
+of today's path, and two of native Link PICA, which compares the parts its
+capture kept with the parts of the live registers made the same way).
 """
 import json
 import os
@@ -42,8 +44,9 @@ def wiring():
     ]
     problems = [f'missing: {fragment}' for fragment in needed if fragment not in text]
     shapes = len(re.findall(r'nativeStateKey\([^;]*,true\);', text))
-    if shapes != 5:
-        problems.append(f'{shapes} shape key call sites, expected 5 (record, recstore split record, translated miss, queued batch, recorded shape)')
+    if shapes != 7:
+        problems.append(f'{shapes} shape key call sites, expected 7 (record, recstore split record, translated miss, queued batch, '
+                        'recorded shape, native Link PICA draw and capture)')
     if 'nativeStateKey(r,0x494d4d00u,nullptr);' not in text:
         problems.append('the immediate records no longer take the full key')
     return problems

@@ -106,6 +106,23 @@ bool takePicaBlockCapture(PicaBlockCapture& out);
 // marks Citro3D's record of the state changed. False: nothing was sent.
 bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture,const gx::RigidVertexPlan& palette,
                      const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster);
+// Native Link PICA (runtime/link_pica.hpp): a prepared draw of one of the
+// player's shapes. The multi-texture program is bound in Citro3D (a pending
+// code upload or framebuffer change is sent first through it), the prepared
+// state words are copied into the command buffer and the draw's rows and
+// colours written into the copy (linkpica::patchCopy), then one indexed draw
+// per run of the resident cull is appended (through the GPU guard unless it
+// watches nothing per draw and `parse` is off). Citro3D's record and this
+// file's filters are invalidated after the words. `plan` holds the rows the
+// copy gets (the cull and the shadow caster pass read them). Result: 0 drawn,
+// 1 left out whole by the cull, -1 nothing sent (no room, or the context
+// cannot take words it did not send), 2 the words went out but an indexed
+// draw found no room after them (never expected: the room for the words and
+// every draw is checked first; the shape is missing from this picture);
+// `indices`: indices drawn.
+namespace linkpica {struct Prepared;}
+int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch
 // pica-probe.txt = draws a picture, default 32; "N mt" uses the multi-texture
 // program). Once a picture, on the game thread with the GPU owned, a prepared

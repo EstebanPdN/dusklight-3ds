@@ -32,6 +32,9 @@
 #include "runtime/gx_vertex_variant.hpp"
 #include "runtime/perf_features.hpp"
 #include "runtime/tape_context.hpp"
+#include "runtime/link_pica.hpp"
+#include "runtime/pica_indexed_packet.hpp"
+#include "runtime/guarded_draw_ctru.hpp"
 #include <3ds.h>
 #include <citro3d.h>
 #include <atomic>
@@ -1809,6 +1812,97 @@ bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture
     multiProjectedDraw=false;
     if(caster)rememberCaster(palette,vertices,indices,indexCount,caster);
     ++drawCount;return true;
+}
+namespace {
+// The index buffer word of the native Link draw being emitted (emitLinkKick).
+std::uint32_t linkKickAddress{};
+// Kicks that found no room after their words (never expected: the room for
+// the words and every kick is checked first).
+std::uint32_t linkKicksLost{};
+// The indexed draw Citro3D appends after its context update (drawElements.c),
+// with the index buffer word of this run. The GPU guard calls it in place of
+// the library's draw (and again when it isolates the draw).
+void emitLinkKick(GPU_Primitive_t,int count,int,const void*){
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(!buffer||offset>size||size-offset<pica_indexed::count){++linkKicksLost;return;}
+    linkpica::writeKick(buffer+offset,linkKickAddress,u32(count));
+    GPUCMD_SetBufferOffset(offset+pica_indexed::count);
+    __C3D_Context.flags|=c3dDrawUsed; // as C3D_DrawElements
+}
+}
+int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices){
+    GxProfileScope profile(GxProfilePart::submit);
+    indices=0;
+    if(!ready||!words||!p.stateWords||!p.indices||!p.indexCount||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
+    // The resident cull of submitNativeRigid as it runs for these shapes: a
+    // prepared draw is never a level, foliage, mirror-chamber or spring room
+    // shape (gx_command_draw.cpp keepLinkCapture), so only the ordered and
+    // the plain runs apply, from the same rows.
+    residentCull::Runs runs;
+    bool bounded=false;
+    if(cullOn&&p.indexCount>=3&&p.indexCount%3==0){
+        static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+        if(auto* entry=cullEntry(p.vertices,p.indices,p.indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
+            if(features::on(features::Id::worldCull)&&!cullRefine)bounded=cullOrderedRuns(plan,true,*entry,runs,nullptr);
+            if(!bounded)bounded=cullRuns(plan,true,*entry,runs);
+        }
+    }
+    if(bounded&&!runs.size){
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(p.indexCount,std::memory_order_relaxed);cullDrawsWhole.fetch_add(1,std::memory_order_relaxed);
+        if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
+        ++drawCount;return 1;
+    }
+    if(!platformPrepareGpuDraw())return -1;
+    // platformPrepareGpuDraw leaves at least 8192 words; Citro3D's own flush,
+    // invalidate and end commands need a few more after the draw.
+    constexpr u32 margin=1024;
+    const u32 kicks=bounded?runs.size:1u;
+    const u32 need=p.stateWords+kicks*pica_indexed::count+margin;
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(!buffer||offset>size||size-offset<need)return -1;
+    // The words configure the general multi-texture program: its code must
+    // be on the PICA, and the framebuffer the draw goes to must be set.
+    shaderProgram_s* const bound=&rigidMtProgram;
+    if(contextProgram()!=bound)C3D_BindProgram(bound);
+    boundProgram=bound;
+    if(__C3D_Context.flags&(c3dFrameBuf|c3dVshCode|c3dGshCode)){
+        C3Di_UpdateContext();
+        GPUCMD_GetBuffer(&buffer,&size,&offset);
+        if(!buffer||offset>size||size-offset<need)return -1;
+    }
+    // Copied (never a jump into the CPU heap), then the copy gets this
+    // draw's rows and colours: the prepared words stay as captured. The
+    // command buffer is flushed when the list is submitted, after this.
+    std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
+    linkpica::patchCopy(buffer+offset,p,plan,konst);
+    GPUCMD_SetBufferOffset(offset+p.stateWords);
+    const bool raw=!parse&&!gpuCanaryWatchesDraws();
+    const auto chosen=rigidProgramFor(plan,false,true);
+    const std::uint32_t lostBefore=linkKicksLost;
+    auto kick=[&](unsigned first,unsigned count){
+        linkKickAddress=p.indexAddress+2u*first;
+        if(raw){gxCountOwnerDraw(int(count));emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first);}
+        else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first,emitLinkKick);
+        indices+=count;
+    };
+    if(bounded){
+        for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(p.indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
+        countVertexPlan(chosen,plan,runs.indices,p.vertices,p.indices+runs.ranges[0].first);
+    }else{
+        kick(0,p.indexCount);
+        countVertexPlan(chosen,plan,p.indexCount,p.vertices,p.indices);
+    }
+    // Citro3D did not send these words: every group, uniform row and this
+    // file's filters are sent again by the next draw through it (once).
+    blockReplayed();
+    invalidatePicaCommandState();
+    multiProjectedDraw=false;
+    if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
+    ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
 
 

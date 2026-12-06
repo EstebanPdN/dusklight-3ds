@@ -755,6 +755,7 @@ extern "C" void __wrap_C3D_DrawElements(GPU_Primitive_t primitive,int count,int 
     dusk::native::guardedDrawElements(primitive,count,type,indices,__real_C3D_DrawElements);
 }
 namespace dusk::native {
+bool gpuCanaryWatchesDraws(){return enabled&&(tracing||canaries||skipCount||skipFormatCount);}
 // gpu_sync_ctru.cpp: every command list about to be queued.
 void gpuCanaryListSubmitted(const u32* list,u32 bytes){
     if(!enabled||platformGpuOwner()!=OSGetCurrentThread())return;

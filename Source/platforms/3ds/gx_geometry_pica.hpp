@@ -115,6 +115,10 @@ bool submitGxCompactFogGeometry(const gx::GpuGeometryBatch&,const gx::RigidVerte
 void redrawGxGeometry(std::span<const std::uint16_t>);
 // Native engine resident draws: persistent vertices/indices, no frame arena.
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained=false);
+// The index buffer word C3D_DrawElements writes for `indices` under the
+// buffer context the last draw set ((physical address - base) | 1 << 31, 16-bit
+// indices). False without one (the host, an address below the base).
+bool gxIndexBufferWord(const void* indices,std::uint32_t& word);
 // Optional index-only copy into the current frame arena. Capacity failure
 // leaves the ordinary resident draw available and never waits for the GPU.
 const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs);

@@ -546,6 +546,7 @@ bool makeRoom(std::size_t bytes){
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
 void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
+float gxWorldMipBias(){return worldMipLodBias;}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist,bool enableFusedColorCopy){
     if(!bytes||bytes>12*1024*1024||!images||images>cache.size()||allocated||drawScope||idleTexture.data||halfResolutionAllowlist.size()>halfAllowlist.size())
@@ -566,6 +567,12 @@ bool gxTextureStorageRetiredSince(std::uint32_t serial,void (*visit)(const void*
 unsigned gxTextureSlotCount(){return cacheSlots;}
 const void* gxTextureSlotData(unsigned slot){
     return slot<cacheSlots&&cache[slot].handle?cache[slot].texture.data:nullptr;
+}
+int gxTextureSlotFor(gx::TextureHandle handle,const void*& data){
+    const auto* entry=handle?findCached(handle):nullptr;
+    if(!entry||!entry->texture.data){data=nullptr;return -1;}
+    data=entry->texture.data;
+    return int(entry-cache.data());
 }
 void gxTextureTouchSlot(int slot,const void* data){
     if(slot<0||unsigned(slot)>=cacheSlots||!data)return;

@@ -871,6 +871,17 @@ void emitRetainedTriangles(GPU_Primitive_t primitive,int count,int type,const vo
 }
 }
 #endif
+bool gxIndexBufferWord(const void* indices,std::uint32_t& word){
+#ifdef __3DS__
+    const u32 pa=indices?osConvertVirtToPhys(indices):0;
+    if(!pa||!bufferContext||pa<bufferContext->base_paddr)return false;
+    word=(pa-bufferContext->base_paddr)|0x80000000u;
+    return true;
+#else
+    (void)indices;(void)word;
+    return false;
+#endif
+}
 // Native engine: draw persistent resident vertices/indices (no frame arena).
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained){
     if(!vertices||!indices||!indexCount||indexCount%3)return reject("GX resident rigid draw invalid");

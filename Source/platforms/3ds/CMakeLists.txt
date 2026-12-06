@@ -200,6 +200,7 @@ add_library(dusk_native_display_list OBJECT
     runtime/native_packets.cpp
     runtime/packet_tape.cpp
     runtime/pica_blocks.cpp
+    runtime/link_pica.cpp
     runtime/gx_stream.cpp
     runtime/gx_transform_commands.cpp
     runtime/gx_vertex_commands.cpp
