@@ -5057,6 +5057,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
             return {rec,rec->batchCount,rec->partial,sameRecordInputs(*rec,parts,shape.generation,cache)};
         }
         const linkpica::ModelRows* modelRows(std::uint8_t required)override{
+            static const auto rowsIndex=registerGxNamedProfile("linkpica.rows");GxNamedProfileScope rowsScope(rowsIndex);
             const auto& projection=nativeProjection(r);
             return projection.ok?linkModelRows(r,required,projection.projection):nullptr;
         }
@@ -5093,8 +5094,10 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         hasLevels=levels.scene||levels.caster||levels.foliage;
     }
     auto& list=w.list;
+    static const auto listIndex=registerGxNamedProfile("linkpica.list");GxNamedProfileSpan listSpan(listIndex);
     if(!linkPicaList(p->vertices,p->indices,p->indexCount,p->indexAddress,plan,hasLevels?&levels:nullptr,shape.casterSlot,list))
         return miss(linkpica::Miss::levels,false);
+    listSpan.stop();
     if(mode==linkpica::Mode::verify){
         // The words the production draw would send, its runs included (the
         // cull of submitLinkPica, shared); today's path then draws under a

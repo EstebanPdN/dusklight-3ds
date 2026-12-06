@@ -1935,6 +1935,7 @@ bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned ind
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices){
     GxProfileScope profile(GxProfilePart::submit);
+    static const auto submitIndex=registerGxNamedProfile("linkpica.submit");GxNamedProfileScope submitScope(submitIndex);
     indices=0;
     if(!ready||!words||!p.stateWords||!list.indices||!list.count||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
     const auto& runs=list.runs;
