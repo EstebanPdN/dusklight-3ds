@@ -4781,10 +4781,17 @@ struct LinkCapture {
     std::uint32_t* word{};const void* list{};std::uint32_t listBytes{},generation{};
 };
 LinkCapture linkCapture;
-// While the switch is on, the player's shapes are prepared here and never
-// kept as PICA blocks (pica-blocks.txt): both take the one block capture.
+// A player's shape linkPicaDraw takes in this picture (asked inside the
+// replay of the shape it left to today's path) is prepared here and never
+// kept as a PICA block (pica-blocks.txt): both take the one block capture.
+// The same conditions as linkPicaDraw's first ones: the mode, the owner, the
+// picture's switches (features.txt linkpica and linknative) and a tape
+// shape with a consumer word; any other shape stays with the blocks, as with
+// the switch off (the A/B control).
 bool linkPicaOwnsShape(){
-    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&gxDrawOwnerNow()==linkShapeOwner;
+    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&gxDrawOwnerNow()==linkShapeOwner&&
+        nativeContext&&features::on(features::More::linkPica)&&features::on(features::More::linkNative)&&tape::shapeWord()&&
+        gx::staticCompactCache();
 }
 // The switches the prepared words depend on: the planner's routes and
 // options, today's record lookup and the texture sampling of bindGxTexture.
