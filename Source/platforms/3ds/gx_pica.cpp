@@ -679,8 +679,12 @@ void recordVertexPlan(std::uint32_t key,const gx::RigidVertexPlan& rigid,const v
     vertexPlanRecorded.store(at+1,std::memory_order_relaxed);
 }
 // A multi-texture draw of `drawn` indices was sent with this plan (key) by
-// program `variant` (0 the general one).
-void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigid,unsigned drawn,const void* vertices,const std::uint16_t* indices){
+// program `variant` (0 the general one). `recordable`: the plan holds every
+// row the draw sent (a native Link draw's plan holds only the rows it
+// patches; the texgen and fixed rows stay in its prepared words), so it may
+// go into vertex-plans.bin.
+void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigid,unsigned drawn,const void* vertices,const std::uint16_t* indices,
+                     bool recordable=true){
     const std::uint32_t key=program.key;
     programIndices[program.variant].fetch_add(drawn,std::memory_order_relaxed);
     unsigned slot=(key*0x9E3779B1u)>>26;
@@ -694,7 +698,7 @@ void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigi
     }
     if(!counted)vertexPlanOverflow.fetch_add(drawn,std::memory_order_relaxed);
     // Acquire: the buffer the game thread allocated before raising the flag.
-    if(vertexPlanRecording.load(std::memory_order_acquire))recordVertexPlan(key,rigid,vertices,indices,drawn);
+    if(recordable&&vertexPlanRecording.load(std::memory_order_acquire))recordVertexPlan(key,rigid,vertices,indices,drawn);
 }
 }
 void reportVertexPlans(){
@@ -1923,10 +1927,10 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(p.indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
-        countVertexPlan(chosen,plan,runs.indices,p.vertices,p.indices+runs.ranges[0].first);
+        countVertexPlan(chosen,plan,runs.indices,p.vertices,p.indices+runs.ranges[0].first,false);
     }else{
         kick(0,p.indexCount);
-        countVertexPlan(chosen,plan,p.indexCount,p.vertices,p.indices);
+        countVertexPlan(chosen,plan,p.indexCount,p.vertices,p.indices,false);
     }
     // Draws the guard did not see one by one: counted, their words parsed
     // with the next guarded draw's or when the list is submitted.

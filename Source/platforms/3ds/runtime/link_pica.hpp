@@ -377,7 +377,12 @@ struct Statistics {
     std::uint64_t seen{},drawn{},culled{},captures{},recaptures{},wordsCopied{},rowsMade{},fogMade{},konstPlanned{};
     std::array<std::uint64_t,unsigned(Miss::count)> misses{};
     std::array<std::uint64_t,unsigned(Refusal::count)> refusals{};
+    // Verify: compares made, their verdicts, and the coverage of the equal
+    // ones (both drew: nonempty; both culled whole; nonempty with more than
+    // one run) and of the different ones (by words, or a whole cull on one
+    // side only).
     std::uint64_t checked{},equal{},different{},verifySkipped{};
+    std::uint64_t equalDrawn{},equalCulled{},equalRuns{},differentWords{},differentCull{};
     // Store: captures written over their slot's words, slots taken from
     // another shape, pools emptied whole.
     std::uint64_t recycles{},evictions{},clears{};
@@ -443,14 +448,21 @@ void noteRefusal(Prepared& p,Refusal why,std::uint32_t picture);
 // equal) ends the run of misses.
 inline void noteDrawn(Prepared& p){p.missStreak=0;}
 // Report line `line` (0 draws and store, 1 today's path by reason, 2
-// captures, work, verify and store, 3 refused captures), each under 253
-// characters with a buffer of that size, whatever the counts (counts in at
-// most six characters: 12345, 123k, 12M...). `pictures`: pictures counted;
-// `time`: the average microseconds of the timed shapes by outcome (one in 32
-// of each outcome is timed, from linkPicaDraw's start to its end): drawn
-// from the prepared words, left out whole by the cull, left to today's path
-// (the checks only; today's draw is not part of it). 0 when none was timed.
-struct Timing { double drawn{},culled{},missed{}; };
-constexpr unsigned reportLines=4;
+// captures, work and store, 3 refused captures, 4 timing, 5 verify), each
+// under 253 characters with a buffer of that size, whatever the counts
+// (counts in at most six characters: 12345, 123k, 12M...). `pictures`:
+// pictures counted; `time`: the average microseconds of the timed shapes by
+// outcome and how many were timed (one shape in 32, at a phase that moves
+// every picture, from linkPicaDraw's start to its end): drawn from the
+// prepared words, left out whole by the cull, left to today's path (the
+// checks only; today's draw is not part of it).
+struct Timing {
+    std::array<double,3> micro{};          // drawn, culled, missed; 0 when none was timed
+    std::array<std::uint64_t,3> shapes{};
+};
+constexpr unsigned reportLines=6;
+// Verify's verdict over a whole run: "DIFFERENT" when any compare differed,
+// "NO COVERAGE" when no nonempty draw was compared equal, else "PASS".
+const char* verifyVerdict(const Statistics& s);
 int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time);
 }

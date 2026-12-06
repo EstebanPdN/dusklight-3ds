@@ -80,6 +80,8 @@ MUTATIONS = {
     # The sampling decision follows the draw's registers (indirect stages).
     'mip-draw': ('    const bool worldDraw=gx::worldMipDraw(r,true);\n    for(unsigned unit=0;unit<originalTextures',
                  '    const bool worldDraw=true;(void)r.xf;\n    for(unsigned unit=0;unit<originalTextures'),
+    # Verify passes only with a nonempty equal compare.
+    'verify-coverage': ('"DIFFERENT":!s.equalDrawn?"NO COVERAGE":"PASS"', '"DIFFERENT":!s.equal?"NO COVERAGE":"PASS"'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),

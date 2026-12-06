@@ -4762,14 +4762,15 @@ struct LinkPicaWork {
     // cull left the whole list out, and the places (register and uniform
     // row) already reported as different.
     std::array<std::uint32_t,linkpica::maxStateWords+gx::resident_cull::maxRuns*pica_indexed::count> verifyWords{};unsigned verifyCount{};
-    bool verifyCulled{};
+    bool verifyCulled{};unsigned verifyRuns{};
     std::array<std::uint32_t,16> differencePlaces{};unsigned differencesReported{};
     // The runs of the draw being made or checked (linkPicaRuns).
     gx::resident_cull::Runs runs{};
     // Report: pictures with a Link shape seen, the last one, the report
     // window, the counts at the last report; one shape in 32 is timed, by
-    // its outcome (drawn, culled, missed).
-    std::uint32_t picture{~0u},reportWindow{~0u},drawSerial{};double pictures{};std::uint64_t reportSum{~0ull};
+    // its outcome (drawn, culled, missed), at a phase that moves by 13 every
+    // picture (a picture of 32 shapes would time the same shape forever).
+    std::uint32_t picture{~0u},reportWindow{~0u},drawSerial{},phase{};double pictures{};std::uint64_t reportSum{~0ull};
     std::array<std::uint64_t,3> timedTicks{},timedShapes{};
 };
 LinkPicaWork* linkWork{};
@@ -4946,11 +4947,11 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     static const auto drawIndex=registerGxNamedProfile("linkpica.draw");GxNamedProfileScope drawScope(drawIndex);
     auto& w=*linkWork;auto& store=w.store;auto& s=store.stats;auto& context=*nativeContext;
     const std::uint32_t picture=gx::textureFrameCounter;
-    if(picture!=w.picture){w.picture=picture;++w.pictures;}
+    if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
     ++s.seen;
     // One shape in 32 is timed, from here to its outcome (drawn, culled,
     // missed), and counted under that outcome: no clock read for the others.
-    const bool sampled=!(++w.drawSerial&31u);
+    const bool sampled=(++w.drawSerial&31u)==w.phase;
     const auto started=sampled?gxProfileTick():0;
     auto timed=[&](LinkTimed outcome){
         if(!sampled)return;
@@ -5039,7 +5040,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         // capture that keeps the cull, and keepLinkCapture compares.
         auto* v=w.verifyWords.data();
         const bool bounded=linkPicaRuns(p->vertices,p->indices,p->indexCount,plan,w.runs);
-        w.verifyCulled=bounded&&!w.runs.size;
+        w.verifyCulled=bounded&&!w.runs.size;w.verifyRuns=bounded?w.runs.size:1u;
         std::memcpy(v,kept,p->stateWords*sizeof(std::uint32_t));
         linkpica::patchCopy(v,*p,plan,p->konstNow);
         w.verifyCount=w.verifyCulled?0:p->stateWords+linkpica::writeKicks(v+p->stateWords,p->indexAddress,p->indexCount,bounded?&w.runs:nullptr);
@@ -5120,10 +5121,13 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
                                                    {cap.words,culled?0u:cap.count},culled);
         if(verdict==linkpica::Verdict::equal){
             ++s.equal;
+            if(culled)++s.equalCulled;
+            else{++s.equalDrawn;if(w.verifyRuns>1)++s.equalRuns;}
             if(auto* p=store.find(*q.word,q.list,q.listBytes,q.generation))linkpica::noteDrawn(*p);
             return;
         }
         ++s.different;
+        if(culled!=w.verifyCulled)++s.differentCull;else ++s.differentWords;
         if(culled||w.verifyCulled)
             OSReport("Native Link PICA verify DIFFERENT: the cull left %s out whole (native %s, today %s)\n",culled?"today's draw":"the native draw",
                 w.verifyCulled?"culled":"drawn",culled?"culled":"drawn");
@@ -5294,8 +5298,21 @@ void endLinkCapture(){
     linkRefused(q,linkpica::Refusal::path,gx::textureFrameCounter);
     q.armed=q.requested=false;
 }
-// The report (linkpica::formatReport, four lines) every 300 pictures when a
-// count moved; on the thread that draws (the counts are its own).
+// The report lines (linkpica::formatReport) with this run's timing.
+void printLinkPica(linkpica::Mode mode){
+    const auto& w=*linkWork;
+    constexpr double ticksPerMicrosecond=268.111856;
+    linkpica::Timing time;
+    for(unsigned outcome=0;outcome<3;++outcome){
+        time.shapes[outcome]=w.timedShapes[outcome];
+        time.micro[outcome]=w.timedShapes[outcome]?double(w.timedTicks[outcome])/ticksPerMicrosecond/double(w.timedShapes[outcome]):0.0;
+    }
+    char line[253];
+    for(unsigned n=0;n<linkpica::reportLines;++n)
+        if(linkpica::formatReport(line,sizeof(line),n,mode,w.store.stats,w.store,w.pictures,time)>0)OSReport("%s",line);
+}
+// The report every 300 pictures when a count moved; on the thread that
+// draws (the counts are its own).
 void reportLinkPica(){
     const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
     if(mode==linkpica::Mode::off||!linkWork)return;
@@ -5307,14 +5324,18 @@ void reportLinkPica(){
     const std::uint64_t sum=s.seen+s.captures+s.checked;
     if(sum==w.reportSum)return;
     w.reportSum=sum;
-    constexpr double ticksPerMicrosecond=268.111856;
-    auto average=[&](unsigned outcome){
-        return w.timedShapes[outcome]?double(w.timedTicks[outcome])/ticksPerMicrosecond/double(w.timedShapes[outcome]):0.0;
-    };
-    const linkpica::Timing time{average(linkTimedDrawn),average(linkTimedCulled),average(linkTimedMissed)};
-    char line[253];
-    for(unsigned n=0;n<linkpica::reportLines;++n)
-        if(linkpica::formatReport(line,sizeof(line),n,mode,s,w.store,w.pictures,time)>0)OSReport("%s",line);
+    printLinkPica(mode);
+}
+// The totals at the finished test's end and at shutdown (game_startup.cpp
+// reportNativeLink): every line whatever moved, the verify verdict among
+// them. The worker is drained first: its counts are final and no longer
+// written while they are read.
+void linkPicaTotals(){
+    const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
+    if(mode==linkpica::Mode::off||!linkWork)return;
+    syncGxWorker();
+    OSReport("Native Link PICA totals at the end:\n");
+    printLinkPica(mode);
 }
 // The store and the mode (linkpica::chosen, set at start from link-pica.txt
 // and features.txt), from configurePicaBlocks with the worker idle.
@@ -5342,6 +5363,7 @@ bool linkPicaOwnsShape(){return false;}
 bool linkPicaDraw(const gxworker::QueuedShape&,const gx::CommandRegisters&){return false;}
 bool armLinkCapture(const NativeShapeRecord&,const NativeRigidLevels*){return false;}
 void keepLinkCapture(const NativeShapeRecord&,const gx::CommandRegisters&,const CommandDrawContext&,const gx::RigidVertexPlan&){}
+void linkPicaTotals(){}
 void endLinkCapture(){}
 void reportLinkPica(){}
 void configureLinkPica(){}
@@ -5598,6 +5620,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     return true;
 }
 }
+void reportLinkPicaTotals(){linkPicaTotals();}
 }
 // ---------------------------------------------------------------------------
 // J3D shapes: by their native records, and through the second-core worker

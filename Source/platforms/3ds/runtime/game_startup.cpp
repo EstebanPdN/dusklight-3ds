@@ -153,10 +153,11 @@ namespace {
 // run (worker off, packet-tape.txt 0), and the kept diff's. Every picture's
 // end, before the worker's report; at the finished test's end (endTour,
 // DevGameHooks::nativeLinkReport) and at shutdown (`always`: what is left,
-// verify totals included).
+// verify totals included), with the native draws' totals (link-pica.txt).
 void reportNativeLink(bool always){
     tape::reportDirectAlone(always,+[](const char* line){OSReport("%s",line);});
     if(J3DNativeLinkDiffReport)J3DNativeLinkDiffReport(always?1:0);
+    if(always)reportLinkPicaTotals();
 }
 }
 // A forge.test run: the port's ft_abort is linked and its output folder exists

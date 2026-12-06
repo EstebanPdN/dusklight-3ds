@@ -478,19 +478,27 @@ void reportChecks(){
     fill(s.seen);fill(s.drawn);fill(s.culled);fill(s.captures);fill(s.recaptures);fill(s.wordsCopied);fill(s.rowsMade);fill(s.fogMade);
     fill(s.konstPlanned);fill(s.checked);fill(s.equal);fill(s.different);fill(s.verifySkipped);fill(s.recycles);fill(s.evictions);fill(s.clears);
     fill(s.surprises);fill(s.textureProofs);
+    fill(s.equalDrawn);fill(s.equalCulled);fill(s.equalRuns);fill(s.differentWords);fill(s.differentCull);
     for(auto& m:s.misses)fill(m);
     for(auto& f:s.refusals)fill(f);
     char line[253];
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,{12345.6,99999.9,1e9});
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,
+                                                 linkpica::Timing{{12345.6,99999.9,1e9},{~0ull,~0ull,~0ull}});
         if(length<=0||length>=253||std::strlen(line)>=253)std::fprintf(stderr,"report line %u: %d characters\n",n,length);
         assert(length>0&&length<253&&std::strlen(line)<253);
     }
     s={};s.seen=61*300;s.drawn=58*300;s.culled=3*300;s.misses[0]=12;s.captures=61;
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,{9.5,1.2,3.4});
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,linkpica::Timing{{9.5,1.2,3.4},{580,30,1}});
         assert(length>0&&length<200);
     }
+    // The verdict: any difference, else a nonempty equal compare.
+    s={};assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
+    s.equal=s.equalCulled=5;assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
+    s.equal=6;s.equalDrawn=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.different=s.differentCull=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"DIFFERENT"));
+    assert(linkpica::formatReport(line,sizeof(line),5,linkpica::Mode::verify,s,store,300,{})>0&&std::strstr(line,"verify DIFFERENT"));
 }
 // Host benchmark (argument "bench"): per draw, today's lean planner and the
 // emission model against the native draw (checks, model and fog rows made

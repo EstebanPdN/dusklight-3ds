@@ -223,6 +223,10 @@ struct CommandDrawContext {
 // context. Requires an open indexed GPU frame and registered typed GX map
 // bindings. Raw BP image-address resources remain explicit rejection.
 bool drawGxCommand(const gx::CommandDraw&,void* context);
+// Native Link PICA (link-pica.txt): every report line, the verify verdict
+// among them, after draining the worker; at the finished test's end and at
+// shutdown (game_startup.cpp reportNativeLink).
+void reportLinkPicaTotals();
 void preparedDrawStatistics(std::uint64_t& hits,std::uint64_t& misses,std::uint64_t& stores,std::uint64_t& fallbacks);
 void nativeShapeStatistics(std::uint64_t& hits,std::uint64_t& misses,std::uint64_t& records,std::uint64_t& keyMisses);
 // Constant refreshes/refusals of recorded materials and, for key misses on
