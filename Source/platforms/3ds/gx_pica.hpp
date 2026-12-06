@@ -100,7 +100,9 @@ void setVertexVariantsAllowed(bool allowed);
 // in the command buffer: takePicaBlockCapture gives them (valid until the
 // next PICA command) when they are one unbroken run. An alpha-union draw is
 // never captured. cancel: no capture pending any more.
-struct PicaBlockCapture {const std::uint32_t* words{};unsigned count{};unsigned uniformBase{};bool multiTexture{};};
+// `variant`: the vertex variant program the captured draw ran (0: the
+// general program; only a capture that keeps the cull runs a variant).
+struct PicaBlockCapture {const std::uint32_t* words{};unsigned count{};unsigned uniformBase{};bool multiTexture{};unsigned variant{};};
 // `keepCull`: the captured draw keeps the resident cull (its runs end the
 // words); otherwise the whole list is drawn.
 void requestPicaBlockCapture(bool keepCull=false);
@@ -137,11 +139,15 @@ namespace linkpica {struct Prepared;}
 // check and verify mode. Thread that draws.
 bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
                   gx::resident_cull::Runs& runs);
-// Today's uncaptured draw of a multi-texture plan with these rows and light
-// loop count runs a vertex variant (vertexVariants on and the plan's key
-// accepted): a prepared draw, made under the general program, is not that
-// draw. Thread that draws.
-bool linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
+// The vertex variant program today's draw of a multi-texture plan with these
+// rows and light loop count runs (0: the general program; a variant while
+// vertexVariants is on and the plan's key is accepted). A prepared draw is
+// captured under the program today's draw runs and is drawn only under that
+// one. Thread that draws.
+unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
+// Native Link draws after which Citro3D's state was marked changed, and those
+// that followed another native draw directly (its marks still set).
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept);
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch

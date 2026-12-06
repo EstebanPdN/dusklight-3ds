@@ -86,7 +86,7 @@ enum class Miss : std::uint8_t {
     fog,       // the fog rows: the planner would refuse them
     palette,   // the palette placement refused or laid the rows out differently
     konst,     // the TEV colours moved and could not be planned again
-    program,   // today's draw runs a vertex variant program (vertexVariants), not the captured general one
+    program,   // today's draw runs another vertex program (a variant or the general one) than the one captured
     fade,      // a faded draw (blend constant): today's path, no capture (temporary)
     levels,    // levels of detail chosen for this shape: today's path, no capture (temporary)
     room,      // no room in the command buffer, or the context cannot take the words
@@ -341,7 +341,10 @@ struct Prepared {
     // The colour and fog of the capture.
     // `programLights`: the light loop count of the capture's plan (the
     // vertex variant key reads it).
-    ColorShape color{};std::uint8_t required{},lights{},programLights{};
+    // `programVariant`: the vertex variant program the capture ran (0: the
+    // general program); the draw binds it and is made only while today's
+    // draw would run the same one.
+    ColorShape color{};std::uint8_t required{},lights{},programLights{},programVariant{};
     bool fogPrimaryAlpha{},fogPrimaryRed{},fogUnit{},fogEnabled{};
     // Texgen inputs (their snapshot follows the state words).
     TexgenInputs texgen{};
@@ -476,9 +479,9 @@ public:
     // The TEV colours planned again (planLinkKonst: sets p.konstNow and
     // p.colors); false where that refuses.
     virtual bool planKonst(Prepared& p,const gx::VertexFogPlan& fog)=0;
-    // True where today's draw of these rows would run a vertex variant
-    // program (linkPicaVariant), not the captured general one.
-    virtual bool variant(const gx::RigidVertexPlan& plan,unsigned lights)=0;
+    // The vertex program today's draw of these rows would run
+    // (linkPicaVariant: 0 the general program, else a variant).
+    virtual unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)=0;
 protected:
     ~Live()=default;
 };

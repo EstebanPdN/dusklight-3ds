@@ -203,7 +203,7 @@ gx::RigidVertexPlan nativePlan,nativeScratch;
 struct TestLive final:linkpica::Live {
     const CommandRegisters& r;const Shape& s;
     std::array<std::uint32_t,7> konst{};
-    bool epochKnown=true,hold=true,store=false,noModel=false,noFog=false,noFogRows=false,konstOk=true,variantOn=false;
+    bool epochKnown=true,hold=true,store=false,noModel=false,noFog=false,noFogRows=false,konstOk=true;unsigned program=0;
     std::uint32_t epoch{},cache{},index{},storage{},switchWords{},bias{};std::uint64_t registration{};
     gx::TargetExtent target{};std::array<std::uint32_t,6> parts{};linkpica::RecordFacts rec{};
     unsigned holds=0,konstCalls=0;
@@ -236,7 +236,7 @@ struct TestLive final:linkpica::Live {
         return linkpica::makeFogRows(f,primaryAlpha,primaryRed,f.enabled&&!primaryAlpha&&!primaryRed,s.width,rigidConstantFogRamp,rows)?&rows:nullptr;
     }
     bool planKonst(linkpica::Prepared& p,const VertexFogPlan&)override{++konstCalls;if(!konstOk)return false;p.konstNow=konst;p.colors=linkpica::liveColors(r);return true;}
-    bool variant(const gx::RigidVertexPlan&,unsigned)override{return variantOn;}
+    unsigned variant(const gx::RigidVertexPlan&,unsigned)override{return program;}
 };
 // The native draw of linkPicaDraw for bank `r`: the real checks
 // (linkpica::check), then the copy, the patch and the indexed draw. False: a
@@ -329,8 +329,10 @@ void sequenceChecks(const CommandRegisters& base,const Shape& s,const Kept& kept
     expect(Miss::konst,[](TestLive& l,Kept& k,CommandRegisters&){k.p.colors.fog^=1;l.konstOk=false;},"colours refused");
     expect(Miss::palette,[](TestLive&,Kept& k,CommandRegisters&){++k.p.paletteRows.end;},"palette rows");
     expect(Miss::palette,[](TestLive&,Kept& k,CommandRegisters&){++k.p.rows.end;},"draw rows");
-    expect(Miss::program,[](TestLive& l,Kept&,CommandRegisters&){l.variantOn=true;},"variant program");
-    assert(checks==(kept.p.fogEnabled?39u:38u)); // every check above ran
+    expect(Miss::program,[](TestLive& l,Kept&,CommandRegisters&){l.program=2;},"variant program");
+    expect(Miss::count,[](TestLive& l,Kept& k,CommandRegisters&){l.program=2;k.p.programVariant=2;},"captured variant");
+    expect(Miss::program,[](TestLive&,Kept& k,CommandRegisters&){k.p.programVariant=2;},"general program now");
+    assert(checks==(kept.p.fogEnabled?41u:40u)); // every check above ran
 }
 // The row cache keys: every input is part of the key.
 void keyChecks(const CommandRegisters& r){

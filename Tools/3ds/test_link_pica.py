@@ -105,7 +105,7 @@ MUTATIONS = {
     'check-record-inputs': ('        if(!rec.sameInputs)return Miss::record;\n', ''),
     'check-fog-ramp': ('    if(p.textureUnits>p.originalTextures&&(!fog->enabled||fog->function!=p.fogRampFunction))return Miss::textures;\n', ''),
     'check-konst': ('    if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;\n', ''),
-    'check-variant': ('    if(live.variant(plan,p.programLights))return Miss::program;\n', ''),
+    'check-variant': ('    if(live.variant(plan,p.programLights)!=p.programVariant)return Miss::program;\n', ''),
     'fog-key-width': ('    return (std::uint32_t(logicalWidth)<<5)|', '    return (std::uint32_t(logicalWidth&0)<<5)|'),
     'model-key-lit-alpha': ('    if(kept.litAlpha!=litAlpha)return false;\n', '    (void)litAlpha;\n'),
     'model-key-projection': ('    if(std::memcmp(kept.projection.data(),projection.data(),sizeof(projection)))return false;\n', '    (void)projection;\n'),
