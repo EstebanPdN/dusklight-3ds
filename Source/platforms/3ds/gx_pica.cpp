@@ -646,7 +646,7 @@ RigidProgram rigidProgramFor(const gx::RigidVertexPlan& rigid,bool fogOnly,bool 
 }
 }
 void setVertexVariantsAllowed(bool allowed){variantsAllowed=allowed;}
-bool linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false))!=0;}
+unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false));}
 // Census of the multi-texture program's draws by plan kind
 // (runtime/gx_vertex_variant.hpp): draws and indices per key, reported every
 // 300 pictures with the program changes. The drawing side counts; the game
@@ -1124,7 +1124,7 @@ struct BlockCapture {
     // only the state words and cuts its own runs); culledWhole: the cull left
     // the captured draw out whole (no words).
     bool requested{},active{},held{},done{},multiTexture{},foreignUnits{},keepCull{},culledWhole{};
-    u32* buffer{};u32 start{},end{};std::uint32_t span{};unsigned uniformBase{};
+    u32* buffer{};u32 start{},end{};std::uint32_t span{};unsigned uniformBase{},variant{};
 };
 BlockCapture blockCapture;
 // Before the words of a block: whatever Citro3D still has to send goes out
@@ -1178,7 +1178,7 @@ void blockReplayed(){
 }
 void requestPicaBlockCapture(bool keepCull){
     auto& c=blockCapture;
-    c.requested=true;c.done=c.foreignUnits=c.culledWhole=false;c.keepCull=keepCull;
+    c.requested=true;c.done=c.foreignUnits=c.culledWhole=false;c.keepCull=keepCull;c.variant=0;
 }
 void cancelPicaBlockCapture(){
     auto& c=blockCapture;
@@ -1192,7 +1192,7 @@ bool takePicaBlockCapture(PicaBlockCapture& out){
     c.done=false;
     u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
     if(buffer!=c.buffer||offset<c.end||platformGpuSpanSerial()!=c.span)return false;
-    out={c.buffer+c.start,c.end-c.start,c.uniformBase,c.multiTexture};
+    out={c.buffer+c.start,c.end-c.start,c.uniformBase,c.multiTexture,c.variant};
     return true;
 }
 // Off-screen culling (gx_pica.hpp setGxCulling). Drawing-side state: only
@@ -1643,7 +1643,11 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const bool mt=rigid.multiTexture;
     if(mt&&!rigid.compact)return reject("PICA multi-texture requires compact records");
     // A block capture keeps the general program: kept blocks replay its words.
-    const auto chosen=rigidProgramFor(rigid,false,capturing);
+    // A capture that keeps the cull (Native Link PICA) runs the program
+    // today's draw runs, a variant included: its words carry that program's
+    // configuration and its prepared draw is drawn only under it.
+    const auto chosen=rigidProgramFor(rigid,false,capturing&&!captureCulls);
+    if(capturing)blockCapture.variant=chosen.variant;
     shaderProgram_s* const bound=chosen.program;
     const int uniforms=mt?rigidMtUniforms:rigidUniforms,loop=mt?rigidMtLoop:rigidLoop;
     const unsigned count=rigid.uniformCount();
@@ -1898,9 +1902,12 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     const u32 need=p.stateWords+kicks*pica_indexed::count+margin;
     u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
     if(!buffer||offset>size||size-offset<need)return -1;
-    // The words configure the general multi-texture program: its code must
-    // be on the PICA, and the framebuffer the draw goes to must be set.
-    shaderProgram_s* const bound=&rigidMtProgram;
+    // The words configure the multi-texture program they were captured under
+    // (the general one or a variant: one binary, so its code is the general
+    // program's): the code must be on the PICA, and the framebuffer the draw
+    // goes to must be set.
+    if(p.programVariant&&(!variantsReady||p.programVariant>=variantProgramsCreated))return -1;
+    shaderProgram_s* const bound=p.programVariant?&variantPrograms[p.programVariant]:&rigidMtProgram;
     if(contextProgram()!=bound)C3D_BindProgram(bound);
     boundProgram=bound;
     if(__C3D_Context.flags&(c3dFrameBuf|c3dVshCode|c3dGshCode)){
@@ -1919,7 +1926,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     linkpica::patchCopy(buffer+offset,p,plan,konst);
     GPUCMD_SetBufferOffset(offset+p.stateWords);
     const bool raw=!parse&&!gpuCanaryWatchesDraws();
-    const auto chosen=rigidProgramFor(plan,false,true);
+    const auto chosen=rigidProgramFor(plan,false,!p.programVariant);
     const std::uint32_t lostBefore=linkKicksLost;
     auto kick=[&](unsigned first,unsigned count){
         linkKickAddress=linkpica::runAddress(p.indexAddress,first);

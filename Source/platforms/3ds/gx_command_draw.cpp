@@ -5020,7 +5020,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
             return linkFogRows(fog,context.allowVertexFog,primaryAlpha,primaryRed);
         }
         bool planKonst(linkpica::Prepared& p,const gx::VertexFogPlan& fog)override{return planLinkKonst(p,r,context,fog);}
-        bool variant(const gx::RigidVertexPlan& plan,unsigned lights)override{return linkPicaVariant(plan.uniforms,lights);}
+        unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)override{return linkPicaVariant(plan.uniforms,lights);}
     };
     const std::uint32_t* kept=store.words(*p);
     auto& plan=w.plan;
@@ -5028,7 +5028,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         static const auto checkIndex=registerGxNamedProfile("linkpica.check");GxNamedProfileSpan checkSpan(checkIndex);
         DrawLive live(r,shape,*cache,context);
         const auto why=linkpica::check(*p,r,kept,live,plan);
-        if(why!=linkpica::Miss::count)return miss(why,why!=linkpica::Miss::program);
+        if(why!=linkpica::Miss::count)return miss(why,true);
     }
     if(mode==linkpica::Mode::verify){
         // The words the production draw would send, its runs included (the
@@ -5271,7 +5271,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.vertices=rec.vertices;n.indices=rec.indices;n.indexCount=rec.indexCount;n.vertexCount=rec.vertexCount;n.indexAddress=address;
     n.stateWords=stateWords;n.layout=layout;n.uniformBase=std::uint16_t(cap.uniformBase);
     n.palette=palette;n.paletteRows=paletteRows;n.rows=rows;n.firstMatrix=firstMatrix;n.fixedRows=fixed;
-    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.programLights=std::uint8_t(rigid.lights);
+    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.programLights=std::uint8_t(rigid.lights);n.programVariant=std::uint8_t(cap.variant);
     n.fogPrimaryAlpha=rec.fogPrimaryAlpha;n.fogPrimaryRed=rec.fogPrimaryRed;n.fogEnabled=rec.fogEnabled;
     n.fogUnit=rec.fogEnabled&&!rec.fogPrimaryAlpha&&!rec.fogPrimaryRed;
     n.texgen=texgen;

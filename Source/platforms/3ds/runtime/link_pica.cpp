@@ -397,8 +397,8 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     if(!blocks::placePalette(r,position,p.palette,plan)||!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;
     placeRows(plan,*model,*fogRows,p.fixedRows);
     if(!(drawRows(plan)==p.rows))return Miss::palette;
-    // The program: today's draw of these rows may run a vertex variant.
-    if(live.variant(plan,p.programLights))return Miss::program;
+    // The program: today's draw of these rows runs the one captured.
+    if(live.variant(plan,p.programLights)!=p.programVariant)return Miss::program;
     return Miss::count;
 }
 void takeModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,ModelKey& out){
