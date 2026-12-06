@@ -1997,9 +1997,19 @@ int runOriginalGame(){
         if(!linkNative)choice.mode=linkpica::Mode::off;
         linkpica::chosen=choice;
         features::moreChosen[unsigned(features::More::linkPica)]=choice.mode!=linkpica::Mode::off;
-        OSReport("Native Link PICA chosen: %s%s%s\n",linkpica::modeName(choice.mode),
+        // A prepared draw is proven by the record key's parts: under the full
+        // key, BP words no planner reads (left by an earlier draw) moved the
+        // bp part for about one shape in ten in every picture, so the shape
+        // missed and rested (verify, cases 90 and 82: 38 of 61 shapes a
+        // picture compared, 53 with the trimmed key). The trimmed key holds
+        // the words the record's plans read (gx_record_key.hpp, its property
+        // test), so the native draw takes it with it.
+        const bool trimmed=choice.mode!=linkpica::Mode::off&&!features::moreChosen[unsigned(features::More::keyTrim)];
+        if(trimmed)features::moreChosen[unsigned(features::More::keyTrim)]=true;
+        OSReport("Native Link PICA chosen: %s%s%s%s\n",linkpica::modeName(choice.mode),
             !linkNative?" (needs linknative=1 in features.txt)":file?" (SD file link-pica.txt)":" (features.txt linkpica)",
-            choice.mode==linkpica::Mode::off?"":choice.parse?", GPU guard parses each native draw":", GPU guard parses native draws later");
+            choice.mode==linkpica::Mode::off?"":choice.parse?", GPU guard parses each native draw":", GPU guard parses native draws later",
+            trimmed?"; keytrim on with it":"");
     }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.
