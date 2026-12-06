@@ -303,14 +303,18 @@ void textureChecks(){
     }
     // Map 1 is not sampled.
     {auto changed=r;changed.bp[0x95]^=1;assert(linkpica::sameTextureWords(changed,kept));}
-    // TLUT loads and the overflow flag.
-    r.tluts[3]={0x800044,0x40,16};
-    std::array<std::uint32_t,linkpica::tlutWords> tluts{};linkpica::takeTluts(r,tluts.data());
-    assert(linkpica::sameTluts(r,tluts.data()));
-    {auto changed=r;changed.tluts[3].token^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tluts[3].offset^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tluts[31].entries=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
-    {auto changed=r;changed.tlutOverflow=true;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    // The TLUT load the resolver takes: the first with entries at the
+    // select's offset and enough of them; none while the loads overflowed.
+    set(r,0x98,0x40);
+    r.tluts[2]={0x800043,0x40,8};r.tluts[3]={0x800044,0x40,16};r.tluts[5]={0x800045,0x40,16};
+    assert(linkpica::selectedTlut(r,0,16)==0x800044&&linkpica::selectedTlut(r,0,8)==0x800043&&linkpica::selectedTlut(r,0,17)==0);
+    {auto changed=r;changed.tluts[5].token^=1;changed.tluts[9]={0x800049,0x80,16};assert(linkpica::selectedTlut(changed,0,16)==0x800044);}
+    {auto changed=r;changed.tluts[1]={0x800041,0x40,16};assert(linkpica::selectedTlut(changed,0,16)==0x800041);}
+    {auto changed=r;changed.tluts[3].offset^=1;assert(linkpica::selectedTlut(changed,0,16)==0x800045);}
+    {auto changed=r;changed.tlutOverflow=true;assert(!linkpica::selectedTlut(changed,0,16));}
+    {auto changed=r;changed.bp[0x98]=0x80;assert(!linkpica::selectedTlut(changed,0,16));}
+    {auto changed=r;changed.bpValid.reset(0x98);assert(!linkpica::selectedTlut(changed,0,16));}
+    set(r,0xb8,0x40);assert(linkpica::selectedTlut(r,4,16)==0x800044); // map 4's select
     // The alpha band's upper bound is kept as a value (a capture, then a
     // colour refresh that plans the band again from it).
     // (gx_command_draw.cpp planLinkKonst: appendAlphaBand(material,

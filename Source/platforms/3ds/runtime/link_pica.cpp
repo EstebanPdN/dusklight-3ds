@@ -279,14 +279,12 @@ bool sameTextureWords(const gx::CommandRegisters& r,const TextureWords& kept){
     }
     return true;
 }
-void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out){
-    for(unsigned n=0;n<r.tluts.size();++n){out[3*n]=r.tluts[n].token;out[3*n+1]=r.tluts[n].offset;out[3*n+2]=r.tluts[n].entries;}
-    out[3*r.tluts.size()]=r.tlutOverflow;
-}
-bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept){
-    for(unsigned n=0;n<r.tluts.size();++n)
-        if(r.tluts[n].token!=kept[3*n]||r.tluts[n].offset!=kept[3*n+1]||r.tluts[n].entries!=kept[3*n+2])return false;
-    return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];
+std::uint32_t selectedTlut(const gx::CommandRegisters& r,unsigned map,unsigned colors){
+    if(r.tlutOverflow||!r.bpValid[0x98+mapOffset(map&7)])return 0;
+    const auto select=r.bp[0x98+mapOffset(map&7)];
+    std::uint32_t taken=0;
+    for(const auto& load:r.tluts)if(load.entries&&load.offset==(select&1023)&&load.entries>=colors){taken=load.token;break;}
+    return taken;
 }
 MipUses mipUses(const gx::CommandRegisters& r,const gx::PicaMaterialPlan& material,unsigned originalTextures){
     MipUses out{};

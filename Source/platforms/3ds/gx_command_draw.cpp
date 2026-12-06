@@ -4880,16 +4880,16 @@ bool planLinkKonst(linkpica::Prepared& p,const gx::CommandRegisters& r,const Com
 }
 // After the registration serial moved (an image was registered or let go
 // anywhere): the images the words sample are still the captured ones. The
-// register words were compared exactly already (sameTextureWords, sameTluts);
+// register words were compared exactly already (sameTextureWords, selectedTlut);
 // a token names one image for as long as it is registered (gx_state.cpp
 // registerTexture counts handles up and never gives one out again), so the
 // lookup by token (textureFromCommandToken, no side effects: unlike
 // resolveCommandTexture it consumes no frame capture and materialises
 // nothing) proves the image, its pixels and, through gxTextureSlotFor, the
 // cache slot and storage the words name. The fog ramp's image is static
-// (fogRampTexture) and checked by its handle. Paletted images: their TLUT
-// tokens must still be registered.
-bool linkTexturesHold(linkpica::Prepared& p,const std::uint32_t* tluts){
+// (fogRampTexture) and checked by its handle. Paletted images: the token of
+// the TLUT load the resolver takes must still be registered, and immutable.
+bool linkTexturesHold(linkpica::Prepared& p){
     for(unsigned unit=0;unit<p.textureUnits;++unit){
         if(unit<p.originalTextures){
             gx::Texture texture;
@@ -4899,12 +4899,9 @@ bool linkTexturesHold(linkpica::Prepared& p,const std::uint32_t* tluts){
         const void* data{};
         if(gxTextureSlotFor(p.textureHandles[unit],data)!=p.textureSlots[unit]||data!=p.textureData[unit])return false;
     }
-    if(p.paletted&&tluts){
-        for(unsigned n=0;n<32;++n){
-            if(!tluts[3*n+2])continue;
-            gx::Texture palette;
-            if(!gx::textureFromCommandToken(tluts[3*n],palette))return false;
-        }
+    for(const std::uint32_t token:p.paletteTokens){
+        gx::Texture palette;
+        if(token&&(!gx::textureFromCommandToken(token,palette)||!palette.immutablePixels))return false;
     }
     p.registration=gx::textureRegistrationSerial();
     ++linkWork->store.stats.textureProofs;
@@ -4985,13 +4982,15 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(!tape::materialEpoch(epoch)||epoch!=p->epoch)return miss(linkpica::Miss::epoch,true);
     if(cache->epoch!=p->cacheEpoch||residentIndexEpoch()!=p->indexEpoch)return miss(linkpica::Miss::geometry,true);
     // Textures: the sampled maps' register words and (paletted) the TLUT
-    // loads exactly, the storage serial, the images again by token when the
+    // load the resolver takes exactly, the storage serial, the images again by token when the
     // registration serial moved (no side effects), and the sampling decision
     // bindGxTexture took per unit (the generated mip levels).
     const std::uint32_t* kept=store.words(*p);
-    const std::uint32_t* tluts=p->paletted?kept+p->stateWords+linkpica::texgenWords(p->texgen):nullptr;
-    if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||(tluts&&!linkpica::sameTluts(r,tluts))||
-       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p,tluts))||
+    bool palettes=true;
+    for(unsigned unit=0;unit<p->originalTextures;++unit)
+        palettes=palettes&&(!p->paletteTokens[unit]||linkpica::selectedTlut(r,p->textureWords.map[unit],p->paletteColors[unit])==p->paletteTokens[unit]);
+    if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||!palettes||
+       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p))||
        linkpica::mipUses(r,p->material,p->originalTextures)!=p->mipUses)
         return miss(linkpica::Miss::textures,true);
     if(linkSwitches(context)!=p->switches||linkMipBias()!=p->mipBias)return miss(linkpica::Miss::switches,true);
@@ -5207,14 +5206,14 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     linkpica::TexgenInputs texgen;
     if(!linkpica::planTexgenInputs(r,coordinates,texgen))return refuse(linkpica::Refusal::texgen);
     // Immutable images of the cache, touched by every native draw; their
-    // register words, handles, pixels and (paletted) the TLUT loads are kept
+    // register words, handles, pixels and (paletted) the TLUT load taken are kept
     // for the exact checks of linkPicaDraw.
     std::array<gx::Texture,3> textures{};
     if(!blockTextures(rec,r,textures))return refuse(linkpica::Refusal::textures);
     std::array<std::int16_t,3> slots{-1,-1,-1};std::array<const void*,3> data{};
     std::array<gx::TextureHandle,3> handles{};std::array<const void*,3> pixels{};
-    bool paletted=false;
     std::array<std::uint8_t,3> maps{};
+    std::array<std::uint32_t,3> paletteTokens{};std::array<std::uint16_t,3> paletteColors{};
     for(unsigned unit=0;unit<rec.material.textureCount;++unit){
         const int slot=gxTextureSlotFor(textures[unit].handle,data[unit]);
         if(slot<0||slot>0x7fff||!data[unit])return refuse(linkpica::Refusal::textures);
@@ -5222,7 +5221,14 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
         if(unit<rec.originalTextureCount){
             if(rec.material.textures[unit].map>7)return refuse(linkpica::Refusal::textures);
             maps[unit]=rec.material.textures[unit].map;
-            paletted=paletted||textures[unit].bti[8];
+            if(textures[unit].bti[8]){
+                // The palette the resolver matched: an immutable image.
+                const unsigned colors=(unsigned(textures[unit].bti[10])<<8)|textures[unit].bti[11];
+                gx::Texture palette;
+                paletteTokens[unit]=linkpica::selectedTlut(r,maps[unit],colors);paletteColors[unit]=std::uint16_t(colors);
+                if(!paletteTokens[unit]||!gx::textureFromCommandToken(paletteTokens[unit],palette)||!palette.immutablePixels)
+                    return refuse(linkpica::Refusal::textures);
+            }
         }
     }
     linkpica::TextureWords textureWords;
@@ -5236,12 +5242,11 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     auto* p=store.claim(*q.word,q.list,q.listBytes,q.generation,picture);
     if(!p)return refuse(linkpica::Refusal::pool);
     const bool again=p->stateWords!=0;
-    const std::uint32_t total=stateWords+linkpica::texgenWords(texgen)+(paletted?linkpica::tlutWords:0u);
+    const std::uint32_t total=stateWords+linkpica::texgenWords(texgen);
     if(!store.reserve(*p,total))return refuse(linkpica::Refusal::pool);
     auto* kept=store.words(*p);
     std::memcpy(kept,cap.words,stateWords*sizeof(std::uint32_t));
     linkpica::takeTexgenInputs(r,texgen,kept+stateWords);
-    if(paletted)linkpica::takeTluts(r,kept+stateWords+linkpica::texgenWords(texgen));
     auto& n=*p;
     n.epoch=epoch;
     (void)nativeStateKey(r,rec.generation,rec.list,&n.parts,true);
@@ -5259,7 +5264,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.texgen=texgen;
     n.textureUnits=rec.material.textureCount;n.originalTextures=rec.originalTextureCount;
     n.fogRampFunction=std::uint8_t(rec.material.textureCount>rec.originalTextureCount?fog->function:0);
-    n.paletted=paletted;n.textureWords=textureWords;n.textureHandles=handles;n.texturePixels=pixels;
+    n.paletteTokens=paletteTokens;n.paletteColors=paletteColors;n.textureWords=textureWords;n.textureHandles=handles;n.texturePixels=pixels;
     n.textureSlots=slots;n.textureData=data;n.mipUses=linkpica::mipUses(r,rec.material,rec.originalTextureCount);
     n.konst=konst;n.konstPatchable=!rec.constantEarlyDepth&&!rec.raster.earlyDepthAlpha;
     n.konstNow=values;n.colors=linkpica::liveColors(r);

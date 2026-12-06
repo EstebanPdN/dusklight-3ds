@@ -266,13 +266,15 @@ struct TextureWords {
 };
 void takeTextureWords(const gx::CommandRegisters& r,const std::array<std::uint8_t,3>& maps,unsigned count,TextureWords& out);
 bool sameTextureWords(const gx::CommandRegisters& r,const TextureWords& kept);
-// A paletted image's TLUT (resolveCommandTexture matches the first load at
-// the select's offset with enough entries): every load (token, offset,
-// entries) and the overflow flag, `tlutWords` words.
-constexpr unsigned tlutWords=3*32+1;
-static_assert(std::tuple_size_v<decltype(gx::CommandRegisters::tluts)> ==32);
-void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out);
-bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept);
+// The TLUT load resolveCommandTexture takes for a paletted image of `colors`
+// entries on `map` (gx_texture_commands.cpp: the first load with entries at
+// the select's offset and enough of them decides; none while the loads
+// overflowed): its token, 0 for none. A draw takes the same token as the
+// capture or misses; that token's image must be immutable (a copy image's
+// palette is rewritten in place, gx_copy_execution.cpp), so the resolver's
+// palette match (texturePaletteMatches) holds while it is registered. Loads
+// the resolver does not take may change freely.
+std::uint32_t selectedTlut(const gx::CommandRegisters& r,unsigned map,unsigned colors);
 // The sampling decision bindGxTexture takes for each of the material's own
 // units (worldMips: whether generated levels may be read, and the alpha
 // threshold they are made under): gx_world_mips.hpp worldMipUse of the
@@ -322,8 +324,7 @@ struct Prepared {
     // Geometry: the record's resident vertices and indices.
     const void* vertices{};const std::uint16_t* indices{};
     std::uint32_t indexCount{},vertexCount{},indexAddress{};
-    // Words in the store: the state words, the texgen snapshot, then (a
-    // paletted image) the TLUT snapshot (tlutWords).
+    // Words in the store: the state words, then the texgen snapshot.
     std::uint32_t wordsAt{},stateWords{},capacity{};
     blocks::UniformLayout layout{};std::uint16_t uniformBase{};
     // The palette as the record places it, the rows it took and the rows a
@@ -339,18 +340,22 @@ struct Prepared {
     TexgenInputs texgen{};
     // Textures: the cache slot and storage of each unit, touched per draw;
     // the material's own units (the rest is the fog ramp of fogRampFunction).
-    // Every draw compares the sampled maps' register words (TextureWords) and,
-    // for a paletted image, the TLUT loads (their snapshot follows the texgen
-    // snapshot) exactly; when the registration serial moved, the images are
-    // looked up again by token without side effects (gx_command_draw.cpp
-    // linkTexturesHold): handle, pixels and cache slot as captured.
-    std::uint8_t textureUnits{},originalTextures{},fogRampFunction{};bool paletted{};
+    // Every draw compares the sampled maps' register words (TextureWords),
+    // the TLUT load a paletted image takes (selectedTlut) and the sampling
+    // decision (mipUses) exactly; when the registration serial moved, the
+    // images are looked up again by token without side effects
+    // (gx_command_draw.cpp linkTexturesHold): handle, pixels and cache slot
+    // as captured, the palettes still registered and immutable.
+    std::uint8_t textureUnits{},originalTextures{},fogRampFunction{};
     TextureWords textureWords{};
     std::array<gx::TextureHandle,3> textureHandles{};
     std::array<const void*,3> texturePixels{};
     std::array<std::int16_t,3> textureSlots{-1,-1,-1};
     std::array<const void*,3> textureData{};
     MipUses mipUses{};
+    // Paletted units: the TLUT token the resolver takes and the image's
+    // colour count (0: not paletted).
+    std::array<std::uint32_t,3> paletteTokens{};std::array<std::uint16_t,3> paletteColors{};
     // TEV constant colours: their places, the values the copies get, the
     // colour registers those were planned from, and the plans whose structure
     // a new plan must keep (refreshNativeConstants's checks).
