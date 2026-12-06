@@ -141,6 +141,9 @@ extern "C" std::uint32_t duskNativeHeapEpoch;
 extern "C" int duskNativeSceneExit;
 extern "C" const void* duskNativeSceneCaller;
 extern "C" void ft_abort(const char* detail) __attribute__((weak)); // forge.test runs only (the port links it)
+// J3DMaterial.cpp (J3DNativeLinkDiff.h): the native Link's kept diff; absent
+// in the native model renderer build.
+extern "C" void J3DNativeLinkDiffConfigure(int mode) __attribute__((weak));
 namespace dusk::native {
 // A forge.test run: the port's ft_abort is linked and its output folder exists
 // (as freeze_guard_ctru.cpp tells). A test must measure the build as it was
@@ -1948,6 +1951,19 @@ int runOriginalGame(){
             mode==linknative::Mode::verify?" (link-native.txt v: direct notes compared with the walk's, nothing shipped)":
             " (the player's packets from their tapes without the J3D walk)",
             mode==linknative::Mode::on?handoff?", hand-off on (link-native.txt: v verify, nohandoff)":", hand-off off (link-native.txt nohandoff)":"");
+        // Milestone 1.5, independent of linknative=1: the word `diff` keeps
+        // the unchanged parts of the player's differential lists, `diffv`
+        // also compares each list with the original's (J3DNativeLinkDiff.h).
+        const auto word=[&text](const char* name){
+            const std::size_t length=std::strlen(name);
+            for(const char* at=text;(at=std::strstr(at,name))!=nullptr;at+=length){
+                const char before=at==text?' ':at[-1],after=at[length];
+                if((before==' '||before=='\n'||before=='\r'||before=='\t'||before==',')&&
+                   (after==0||after==' '||after=='\n'||after=='\r'||after=='\t'||after==','))return true;
+            }
+            return false;
+        };
+        if(J3DNativeLinkDiffConfigure)J3DNativeLinkDiffConfigure(word("diffv")?2:word("diff")?1:0);
     }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.

@@ -13,6 +13,16 @@
 #else
 #define J3D_MAT_PROFILE(var, name)
 #endif
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+#define J3D_NATIVE_LINK_DIFF 1
+#include <new>
+#include "J3DNativeLinkDiff.h"
+#include "../../../../include/d/d_native_lod.h"
+#include "../../../../include/f_pc/f_pc_name.h"
+#include "../../../../platforms/3ds/runtime/gx_profile.hpp"
+#else
+#define J3D_NATIVE_LINK_DIFF 0
+#endif
 
 J3DColorBlock* J3DMaterial::createColorBlock(u32 flags) {
     J3DColorBlock* rv = NULL;
@@ -256,29 +266,361 @@ void J3DMaterial::patch() {
     j3dSys.getMatPacket()->endPatch();
 }
 
+// The list J3DMaterial::diff writes between beginDiff and endDiff.
+static void writeDiffList(J3DMaterial* material, u32 diffFlags) {
+    {
+        J3D_MAT_PROFILE(tev_profile, "j3d.diff.tev");
+        material->mTevBlock->diff(diffFlags);
+        material->mIndBlock->diff(diffFlags);
+        material->mPEBlock->diff(diffFlags);
+    }
+    if (diffFlags & J3DDiffFlag_KonstColor) {
+        J3DGDSetGenMode_3Param(material->mTexGenBlock->getTexGenNum(), material->mTevBlock->getTevStageNum(), material->mIndBlock->getIndTexStageNum());
+        J3DGDSetNumTexGens(material->mTexGenBlock->getTexGenNum());
+    }
+    {
+        J3D_MAT_PROFILE(texgen_profile, "j3d.diff.texGen");
+        material->mTexGenBlock->diff(diffFlags);
+    }
+    {
+        J3D_MAT_PROFILE(color_profile, "j3d.diff.color");
+        material->mColorBlock->diff(diffFlags);
+    }
+}
+
+#if J3D_NATIVE_LINK_DIFF
+// The native Link's kept diff (J3DNativeLinkDiff.h, Build/pica/NATIVE-LINK-M1.md
+// section 10). Game thread only: J3DModel::diff runs in the actors' draw.
+namespace {
+namespace linkdiff = dusk::native::linkdiff;
+
+// J3DModel::entry labels the player actor's models with this owner
+// (J3DPacket.cpp nativeLinkOwner); diff runs in the same draw scope.
+const unsigned linkDiffOwner = unsigned(fpcNm_ALINK_e) + 1;
+constexpr unsigned linkDiffRecords = 48;
+constexpr unsigned linkDiffReportPictures = 300;
+constexpr unsigned linkDiffLights = 8;
+
+struct LinkDiffStorage {
+    linkdiff::Record records[linkDiffRecords];
+    linkdiff::LightSets<linkDiffLights, sizeof(J3DLightInfo), 4> lightSets;
+};
+
+struct LinkDiff {
+    linkdiff::Mode mode = linkdiff::Mode::off;
+    // True inside J3DModel::diff of a model the player actor draws.
+    bool admitted = false;
+    LinkDiffStorage* storage = nullptr;
+    u32 use = 0;
+    linkdiff::Counters counters;
+    // The lights of the latest colour part of this J3DModel::diff. Nothing
+    // writes a light during one model's diff: equal pointers, equal contents.
+    J3DLightObj* lights[linkDiffLights];
+    u32 lightCount = 0;
+    std::uint64_t lightSerial = 0;
+    // Verify mode: the original list of the latest material.
+    u8* scratch = nullptr;
+    u32 scratchSize = 0;
+    unsigned reportPhase = 0;
+    bool reportStarted = false;
+};
+LinkDiff linkDiff;
+
+// The record of `packet`'s lists, made when it has none (the least recently
+// used one is taken when all are in use).
+linkdiff::Record* linkDiffRecord(J3DMatPacket* packet, J3DDisplayListObj* list) {
+    LinkDiff& d = linkDiff;
+    linkdiff::Record* records = d.storage->records;
+    const u32 place = packet->mNativeDiff;
+    if (place != 0 && place <= linkDiffRecords && records[place - 1].packet == packet) {
+        linkdiff::Record& record = records[place - 1];
+        if (record.list != list) {
+            record.forget();
+            record.list = list;
+        }
+        record.lastUse = ++d.use;
+        return &record;
+    }
+    unsigned pick = 0;
+    for (unsigned i = 0; i < linkDiffRecords; ++i) {
+        if (records[i].packet == nullptr) {
+            pick = i;
+            break;
+        }
+        if (d.use - records[i].lastUse > d.use - records[pick].lastUse)
+            pick = i;
+    }
+    linkdiff::Record& record = records[pick];
+    if (record.packet != nullptr)
+        ++d.counters.evicted;
+    record.forget();
+    record.packet = packet;
+    record.list = list;
+    record.lastUse = ++d.use;
+    packet->mNativeDiff = pick + 1;
+    return &record;
+}
+
+// The serial number of the contents of the `count` lights a colour block
+// writes (0: more than a light set holds).
+std::uint64_t linkDiffLightSerial(J3DLightObj* const* lights, u32 count) {
+    LinkDiff& d = linkDiff;
+    if (count > linkDiffLights)
+        return 0;
+    if (d.lightSerial != 0 && d.lightCount == count && std::memcmp(d.lights, lights, count * sizeof(lights[0])) == 0)
+        return d.lightSerial;
+    const void* info[linkDiffLights];
+    for (u32 i = 0; i < count; ++i)
+        info[i] = lights[i] != NULL ? &lights[i]->mInfo : nullptr;
+    d.lightSerial = d.storage->lightSets.serialOf(info, count);
+    d.lightCount = count;
+    std::memcpy(d.lights, lights, count * sizeof(lights[0]));
+    return d.lightSerial;
+}
+
+bool tevWritesColors(u32 type) { return type == 'TVPT' || type == 'TVB2' || type == 'TVB4' || type == 'TV16'; }
+
+// What each part of `material`'s list is written from: for each block type
+// below, the members its diff code reads under `flags`. Another block type,
+// or a flag whose code reads more (texture numbers, TEV stages, texture
+// matrices), and the part is always written.
+void linkDiffInputs(J3DMaterial* material, u32 flags, linkdiff::Inputs (&inputs)[linkdiff::parts]) {
+    using namespace linkdiff;
+    for (unsigned p = 0; p < parts; ++p) {
+        inputs[p].clear(Part(p));
+        inputs[p].add(flags);
+    }
+    // The head: J3DTevBlock::diff, J3DIndBlock*::diff, J3DPEBlock*::diff and
+    // the gen mode.
+    Inputs& head = inputs[linkdiff::head];
+    J3DTevBlock* tev = material->mTevBlock;
+    J3DIndBlock* ind = material->mIndBlock;
+    J3DPEBlock* pe = material->mPEBlock;
+    const u32 tevType = tev->getType(), indType = ind->getType(), peType = pe->getType();
+    head.add(tevType);
+    head.add(indType);
+    head.add(peType);
+    if (flags & (J3D_DIFF_TEXNONUM(0xF) | J3DDiffFlag_TexCoordScale | J3D_DIFF_TEVSTAGENUM(0xF) | J3DDiffFlag_TevStageIndirect))
+        head.refuse();
+    if (!tevWritesColors(tevType) && tevType != 'TVB1' && tevType != 'TVNL')
+        head.refuse();
+    if (indType != 'IBLF' && indType != 'IBLN')
+        head.refuse();
+    if ((flags & J3DDiffFlag_TevReg) && tevWritesColors(tevType)) {
+        for (u32 i = 0; i < 3; ++i)
+            head.add(*static_cast<const GXColorS10*>(tev->getTevColor(i)));
+        for (u32 i = 0; i < 4; ++i)
+            head.add(*static_cast<const GXColor*>(tev->getTevKColor(i)));
+    }
+    if (peType == 'PEFL' && (flags & J3DDiffFlag_Fog))
+        head.add(*static_cast<const J3DFogInfo*>(pe->getFog()));
+    if ((peType == 'PEFL' || peType == 'PEFG') && (flags & J3DDiffFlag_Blend)) {
+        head.add(*static_cast<const J3DBlendInfo*>(pe->getBlend()));
+        head.add(pe->getDither());
+        head.add(pe->getZMode()->mZModeID);
+    } else if (peType != 'PEFL' && peType != 'PEFG' && peType != 'PEOP' && peType != 'PEED' && peType != 'PEXL' &&
+               peType != 'PENL') {
+        head.refuse();
+    }
+    if (flags & J3DDiffFlag_KonstColor) {
+        head.add(material->mTexGenBlock->getTexGenNum());
+        head.add(tev->getTevStageNum());
+        head.add(ind->getIndTexStageNum());
+    }
+    // The texgen block: J3DTexGenBlockPatched::diff loads texture matrices
+    // when the flags name any.
+    Inputs& texgen = inputs[linkdiff::texgen];
+    const u32 texgenType = material->mTexGenBlock->getType();
+    texgen.add(texgenType);
+    if (texgenType == 'TGPT' || texgenType == 'TGB4' || texgenType == 'TGBC') {
+        if (getDiffFlag_TexGenNum(flags) != 0)
+            texgen.refuse();
+    } else if (texgenType != 'TGNL') {
+        texgen.refuse();
+    }
+    // The colour block. J3DColorBlockAmbientOn has J3DColorBlockLightOff's
+    // diff (no ambient colours).
+    Inputs& colour = inputs[linkdiff::colour];
+    const u32 colourType = material->mColorBlock->getType();
+    colour.add(colourType);
+    if (colourType == 'CLON') {
+        J3DColorBlockLightOn* block = static_cast<J3DColorBlockLightOn*>(material->mColorBlock);
+        if (flags & J3DDiffFlag_AmbColor)
+            colour.add(block->mAmbColor);
+        if (flags & J3DDiffFlag_MatColor)
+            colour.add(block->mMatColor);
+        if (flags & J3DDiffFlag_ColorChan)
+            colour.add(block->mColorChan);
+        if (const u32 count = getDiffFlag_LightObjNum(flags)) {
+            const std::uint64_t serial = linkDiffLightSerial(block->mLight, count);
+            if (serial == 0)
+                colour.refuse();
+            colour.add(serial);
+        }
+    } else if (colourType == 'CLOF' || colourType == 'CLAB') {
+        J3DColorBlockLightOff* block = static_cast<J3DColorBlockLightOff*>(material->mColorBlock);
+        if (flags & J3DDiffFlag_MatColor)
+            colour.add(block->mMatColor);
+        if (flags & J3DDiffFlag_ColorChan)
+            colour.add(block->mColorChan);
+    } else if (colourType != 'CLNL') {
+        colour.refuse();
+    }
+}
+
+// J3DMaterial::diff's calls, one part at a time (J3DNativeLinkDiff.h write).
+struct LinkDiffList {
+    J3DDisplayListObj* list;
+    J3DMaterial* material;
+    u32 flags;
+    const void* begin() {
+        list->beginDL();
+        return list->mpDisplayList[0];
+    }
+    u32 offset() const { return GDGetCurrOffset(); }
+    void setOffset(u32 offset) { GDSetCurrOffset(offset); }
+    void write(linkdiff::Part part) {
+        J3DMaterial* m = material;
+        if (part == linkdiff::head) {
+            m->mTevBlock->diff(flags);
+            m->mIndBlock->diff(flags);
+            m->mPEBlock->diff(flags);
+            if (flags & J3DDiffFlag_KonstColor) {
+                J3DGDSetGenMode_3Param(m->mTexGenBlock->getTexGenNum(), m->mTevBlock->getTevStageNum(), m->mIndBlock->getIndTexStageNum());
+                J3DGDSetNumTexGens(m->mTexGenBlock->getTexGenNum());
+            }
+        } else if (part == linkdiff::texgen) {
+            m->mTexGenBlock->diff(flags);
+        } else {
+            m->mColorBlock->diff(flags);
+        }
+    }
+    void end() { list->endDL(); }
+};
+
+// Verify mode: the original list into a scratch buffer of the same size,
+// compared with the one just written.
+void linkDiffVerify(J3DMaterial* material, u32 flags, J3DMatPacket* packet, J3DDisplayListObj* list) {
+    LinkDiff& d = linkDiff;
+    const u32 capacity = list->mMaxSize;
+    if (capacity > d.scratchSize) {
+        if (d.scratch != NULL)
+            ::operator delete(d.scratch, std::align_val_t(32));
+        d.scratch = static_cast<u8*>(::operator new(capacity, std::align_val_t(32), std::nothrow));
+        d.scratchSize = d.scratch != NULL ? capacity : 0;
+    }
+    if (d.scratch == NULL || capacity == 0 || capacity % 32 != 0) {
+        ++d.counters.verifySkipped;
+        return;
+    }
+    GDLObj original;
+    GDInitGDLObj(&original, d.scratch, capacity);
+    GDSetCurrent(&original);
+    writeDiffList(material, flags);
+    GDPadCurr32();
+    const u32 size = GDGetGDLObjOffset(&original);
+    GDSetCurrent(NULL);
+    ++d.counters.verifyChecked;
+    const u8* kept = static_cast<const u8*>(list->mpDisplayList[0]);
+    if (size == list->mSize && std::memcmp(kept, d.scratch, size) == 0) {
+        ++d.counters.verifyEqual;
+    } else {
+        ++d.counters.verifyDifferent;
+        linkdiff::describe(d.counters, packet, list->mSize, size, kept, d.scratch);
+    }
+}
+
+// One line every 300 pictures, per picture.
+void linkDiffReport() {
+    LinkDiff& d = linkDiff;
+    const unsigned phase = dNativeLod::drawPhase;
+    if (!d.reportStarted) {
+        d.reportStarted = true;
+        d.reportPhase = phase;
+    }
+    const unsigned pictures = phase - d.reportPhase;
+    if (pictures < linkDiffReportPictures)
+        return;
+    linkdiff::Counters& c = d.counters;
+    const float n = float(pictures);
+    OSReport("Native Link diff %s, last %u pictures, per picture: lists %.1f, all kept %.1f; kept head %.1f texgen %.1f "
+             "colour %.1f; written head %.1f texgen %.1f colour %.1f; original %.2f, no record %.2f, evicted %.2f\n",
+             d.mode == linkdiff::Mode::verify ? "verify" : "on", pictures, c.lists / n, c.whole / n, c.kept[0] / n,
+             c.kept[1] / n, c.kept[2] / n, c.written[0] / n, c.written[1] / n, c.written[2] / n, c.original / n,
+             c.noRecord / n, c.evicted / n);
+    if (d.mode == linkdiff::Mode::verify)
+        OSReport("Native Link diff verify, last %u pictures: checked %lu, equal %lu, different %lu, skipped %lu%s%s\n",
+                 pictures, (unsigned long)c.verifyChecked, (unsigned long)c.verifyEqual, (unsigned long)c.verifyDifferent,
+                 (unsigned long)c.verifySkipped, c.firstDifference[0] ? "; first: " : "", c.firstDifference);
+    c = linkdiff::Counters{};
+    d.reportPhase = phase;
+}
+}  // namespace
+
+// game_startup.cpp: link-native.txt `diff` (1) or `diffv` (2); 0 off.
+extern "C" void J3DNativeLinkDiffConfigure(int mode) {
+    LinkDiff& d = linkDiff;
+    d.mode = mode == 2 ? linkdiff::Mode::verify : mode == 1 ? linkdiff::Mode::on : linkdiff::Mode::off;
+    if (d.mode != linkdiff::Mode::off && d.storage == nullptr)
+        d.storage = new (std::nothrow) LinkDiffStorage();
+    if (d.mode != linkdiff::Mode::off && d.storage == nullptr) {
+        d.mode = linkdiff::Mode::off;
+        OSReport("Native Link diff: off, its %u bytes of records could not be allocated\n", unsigned(sizeof(LinkDiffStorage)));
+        return;
+    }
+    OSReport("Native Link diff: %s%s\n", d.mode == linkdiff::Mode::off ? "off" : d.mode == linkdiff::Mode::verify ? "verify" : "on",
+             d.mode == linkdiff::Mode::off ? " (link-native.txt: diff, diffv)" :
+             d.mode == linkdiff::Mode::verify ? " (link-native.txt diffv: every kept list compared with the original's)" :
+             " (link-native.txt diff: J3DModel::diff of the player's models keeps unchanged parts)");
+}
+
+// J3DModel::diff: true when the model's materials go through the kept diff
+// (J3DNativeLinkDiffLeave follows).
+bool J3DNativeLinkDiffEnter() {
+    LinkDiff& d = linkDiff;
+    if (d.mode == linkdiff::Mode::off || dusk::native::gxEntryOwner != linkDiffOwner)
+        return false;
+    d.admitted = true;
+    d.lightSerial = 0;
+    linkDiffReport();
+    return true;
+}
+
+void J3DNativeLinkDiffLeave() {
+    linkDiff.admitted = false;
+}
+
+// J3DMatPacket::beginDiff: the original diff writes `packet`'s lists.
+void J3DNativeLinkDiffForget(J3DMatPacket* packet) {
+    LinkDiff& d = linkDiff;
+    const u32 place = packet->mNativeDiff;
+    if (d.storage == nullptr || place == 0 || place > linkDiffRecords)
+        return;
+    linkdiff::Record& record = d.storage->records[place - 1];
+    if (record.packet != packet)
+        return;
+    record.forget();
+    ++d.counters.original;
+}
+#endif
+
 void J3DMaterial::diff(u32 diffFlags) {
     if (j3dSys.getMatPacket()->isEnabled_Diff()) {
+#if J3D_NATIVE_LINK_DIFF
+        if (linkDiff.admitted) {
+            J3DMatPacket* packet = j3dSys.getMatPacket();
+            J3DDisplayListObj* list = packet->mpInitShapePacket->getDisplayListObj();
+            linkdiff::Inputs inputs[linkdiff::parts];
+            linkDiffInputs(this, diffFlags, inputs);
+            LinkDiffList writer{list, this, diffFlags};
+            linkdiff::write(*linkDiffRecord(packet, list), inputs, writer, linkDiff.counters);
+            if (linkDiff.mode == linkdiff::Mode::verify)
+                linkDiffVerify(this, diffFlags, packet, list);
+            return;
+        }
+#endif
         j3dSys.getMatPacket()->beginDiff();
-
-        {
-            J3D_MAT_PROFILE(tev_profile, "j3d.diff.tev");
-            mTevBlock->diff(diffFlags);
-            mIndBlock->diff(diffFlags);
-            mPEBlock->diff(diffFlags);
-        }
-        if (diffFlags & J3DDiffFlag_KonstColor) {
-            J3DGDSetGenMode_3Param(mTexGenBlock->getTexGenNum(), mTevBlock->getTevStageNum(), mIndBlock->getIndTexStageNum());
-            J3DGDSetNumTexGens(mTexGenBlock->getTexGenNum());
-        }
-        {
-            J3D_MAT_PROFILE(texgen_profile, "j3d.diff.texGen");
-            mTexGenBlock->diff(diffFlags);
-        }
-        {
-            J3D_MAT_PROFILE(color_profile, "j3d.diff.color");
-            mColorBlock->diff(diffFlags);
-        }
-
+        writeDiffList(this, diffFlags);
         j3dSys.getMatPacket()->endDiff();
     }
 }

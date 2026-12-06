@@ -463,13 +463,29 @@ void J3DModel::calcDiffTexMtx() {
     }
 }
 
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+// J3DMaterial.cpp: the native Link's kept diff (J3DNativeLinkDiff.h). Enter
+// is true for a model the player actor draws with link-native.txt `diff`;
+// its materials then keep the parts of their lists whose values are those
+// the parts were written from.
+bool J3DNativeLinkDiffEnter();
+void J3DNativeLinkDiffLeave();
+#endif
+
 void J3DModel::diff() {
     J3D_TICK_PROFILE(tick_profile, "j3d.diff");
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+    const bool linkDiff = J3DNativeLinkDiffEnter();
+#endif
     u16 matNum = mModelData->getMaterialNum();
     for (u16 i = 0; i < matNum; i++) {
         j3dSys.setMatPacket(&mMatPacket[i]);
         mModelData->getMaterialNodePointer(i)->diff(mDiffFlag);
     }
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+    if (linkDiff)
+        J3DNativeLinkDiffLeave();
+#endif
 }
 
 s32 J3DModel::setDeformData(J3DDeformData* p_deformData, u32 param_1) {

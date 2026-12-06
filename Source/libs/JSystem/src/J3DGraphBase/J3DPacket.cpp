@@ -398,6 +398,7 @@ J3DDrawPacket::J3DDrawPacket() {
 #if defined(DUSK_TARGET_3DS)
     mNativeFlags = 0;
     mNativeTape = 0;
+    mNativeDiff = 0;
 #endif
     mpDisplayListObj = NULL;
     mpTexMtxObj = NULL;
@@ -460,7 +461,18 @@ void J3DMatPacket::addShapePacket(J3DShapePacket* pShape) {
     }
 }
 
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+// J3DMaterial.cpp: the native Link's kept diff (J3DNativeLinkDiff.h).
+void J3DNativeLinkDiffForget(J3DMatPacket* packet);
+#endif
+
 void J3DMatPacket::beginDiff() {
+#if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
+    // The original diff writes these lists: the record of what the kept
+    // diff wrote in them no longer holds.
+    if (mNativeDiff != 0)
+        J3DNativeLinkDiffForget(this);
+#endif
     mpInitShapePacket->beginDL();
 }
 
