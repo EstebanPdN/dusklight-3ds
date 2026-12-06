@@ -496,7 +496,10 @@ void reportChecks(){
     // The verdict: any difference, else a nonempty equal compare.
     s={};assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
     s.equal=s.equalCulled=5;assert(!std::strcmp(linkpica::verifyVerdict(s),"NO COVERAGE"));
-    s.equal=6;s.equalDrawn=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.equal=6;s.equalDrawn=1;s.checked=6;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    // Compares asked for but not made: nine in ten made still passes, fewer is partial.
+    s.verifySkipped=1;s.checked=9;assert(!std::strcmp(linkpica::verifyVerdict(s),"PASS"));
+    s.verifySkipped=2;s.checked=9;assert(!std::strcmp(linkpica::verifyVerdict(s),"PARTIAL"));
     s.different=s.differentCull=1;assert(!std::strcmp(linkpica::verifyVerdict(s),"DIFFERENT"));
     assert(linkpica::formatReport(line,sizeof(line),5,linkpica::Mode::verify,s,store,300,{})>0&&std::strstr(line,"verify DIFFERENT"));
 }

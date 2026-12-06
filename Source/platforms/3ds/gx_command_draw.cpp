@@ -20,6 +20,7 @@
 #include "runtime/gx_raster_color.hpp"
 #include "runtime/gx_texture_commands.hpp"
 #include "runtime/gx_world_mips.hpp"
+#include "runtime/gx_vertex_variant.hpp"
 #include "runtime/gx_fog.hpp"
 #include "runtime/gx_fog_pass.hpp"
 #include "runtime/gx_indirect.hpp"
@@ -5006,8 +5007,16 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
        (std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p->matrixIndexValid)
         return miss(linkpica::Miss::state,true);
     {std::array<std::uint32_t,6> parts;
-    (void)nativeStateKey(r,p->generation,p->list,&parts,true);
-    if(parts!=p->parts)return miss(linkpica::Miss::state,true);}
+    const auto key=nativeStateKey(r,p->generation,p->list,&parts,true);
+    if(parts!=p->parts)return miss(linkpica::Miss::state,true);
+    // Today's path replays the shape from the record its lookup finds and
+    // accepts (drawRecordedShape: one batch, kept whole unless recstore,
+    // the same inputs); when it would not, neither do the words captured
+    // from that record.
+    const auto* rec=nativeFind(shape.list,key,1);
+    if(!rec||rec!=p->record||rec->batchCount!=1||(rec->partial&&!features::on(features::More::recordStore))||
+       !sameRecordInputs(*rec,parts,shape.generation,*cache))
+        return miss(linkpica::Miss::record,true);}
     if(!linkpica::sameTexgenInputs(r,p->texgen,kept+p->stateWords))return miss(linkpica::Miss::texgen,true);
     // The rows of this picture.
     static const auto rowsIndex=registerGxNamedProfile("linkpica.rows");GxNamedProfileSpan rowsSpan(rowsIndex);
@@ -5033,6 +5042,8 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(!blocks::placePalette(r,position,p->palette,plan)||!(blocks::paletteRows(plan)==p->paletteRows))return miss(linkpica::Miss::palette,true);
     linkpica::placeRows(plan,*model,*fogRows,p->fixedRows);
     if(!(linkpica::drawRows(plan)==p->rows))return miss(linkpica::Miss::palette,true);
+    // The program: today's draw of these rows may run a vertex variant.
+    if(linkPicaVariant(plan.uniforms,p->programLights))return miss(linkpica::Miss::program,false);
     rowsSpan.stop();
     if(mode==linkpica::Mode::verify){
         // The words the production draw would send, its runs included (the
@@ -5189,6 +5200,10 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     for(const auto [first,end]:{std::pair<unsigned,unsigned>{0,rows.firstEnd},std::pair<unsigned,unsigned>{rows.second,rows.end}})
         for(unsigned row=first;row<end;++row)
             if(std::memcmp(plan.uniforms[row].data(),rigid.uniforms[row].data(),sizeof(rigid.uniforms[row])))return refuse(linkpica::Refusal::rows);
+    // The vertex variant key of the rows a native draw holds is today's key
+    // (linkPicaDraw asks it of them).
+    if(gx::vertexPlanKey(plan.uniforms,rigid.lights,false)!=gx::vertexPlanKey(rigid.uniforms,rigid.lights,false))
+        return refuse(linkpica::Refusal::rows);
     // The draws: exactly the runs the production draw sends under these rows
     // (linkPicaRuns, the cull of submitLinkPica), at the addresses it writes.
     std::uint32_t address{};
@@ -5259,7 +5274,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     std::memcpy(kept,cap.words,stateWords*sizeof(std::uint32_t));
     linkpica::takeTexgenInputs(r,texgen,kept+stateWords);
     auto& n=*p;
-    n.epoch=epoch;
+    n.epoch=epoch;n.record=&rec;
     (void)nativeStateKey(r,rec.generation,rec.list,&n.parts,true);
     n.matrixIndex=r.matrixIndex;n.matrixIndexValid=std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1);
     n.extent=gx::currentTargetExtent;
@@ -5269,7 +5284,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.vertices=rec.vertices;n.indices=rec.indices;n.indexCount=rec.indexCount;n.vertexCount=rec.vertexCount;n.indexAddress=address;
     n.stateWords=stateWords;n.layout=layout;n.uniformBase=std::uint16_t(cap.uniformBase);
     n.palette=palette;n.paletteRows=paletteRows;n.rows=rows;n.firstMatrix=firstMatrix;n.fixedRows=fixed;
-    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);
+    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.programLights=std::uint8_t(rigid.lights);
     n.fogPrimaryAlpha=rec.fogPrimaryAlpha;n.fogPrimaryRed=rec.fogPrimaryRed;n.fogEnabled=rec.fogEnabled;
     n.fogUnit=rec.fogEnabled&&!rec.fogPrimaryAlpha&&!rec.fogPrimaryRed;
     n.texgen=texgen;
@@ -5334,6 +5349,9 @@ void linkPicaTotals(){
     const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
     if(mode==linkpica::Mode::off||!linkWork)return;
     syncGxWorker();
+    // Verify compares the words a native draw writes; the program bind,
+    // the context update, the room check and a lost indexed draw of
+    // submitLinkPica run only in production (counted as room and lost).
     OSReport("Native Link PICA totals at the end:\n");
     printLinkPica(mode);
 }

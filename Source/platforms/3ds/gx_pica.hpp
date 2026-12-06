@@ -136,6 +136,11 @@ namespace linkpica {struct Prepared;}
 // check and verify mode. Thread that draws.
 bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
                   gx::resident_cull::Runs& runs);
+// Today's uncaptured draw of a multi-texture plan with these rows and light
+// loop count runs a vertex variant (vertexVariants on and the plan's key
+// accepted): a prepared draw, made under the general program, is not that
+// draw. Thread that draws.
+bool linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch

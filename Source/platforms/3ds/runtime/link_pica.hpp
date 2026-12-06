@@ -78,6 +78,7 @@ enum class Miss : std::uint8_t {
     epoch,     // the packet's material epoch moved
     state,     // a register part of the state key, the matrix selectors or the target moved
     geometry,  // the resident vertices or indices were filled again (cache epochs)
+    record,    // today's record of the shape is gone, another or no longer accepted (today's path would not replay it)
     textures,  // a texture register word, a TLUT load, the storage or (images gone) the registration moved
     switches,  // the switches the words were made under changed
     texgen,    // a texture or post matrix a texgen reads moved
@@ -85,6 +86,7 @@ enum class Miss : std::uint8_t {
     fog,       // the fog rows: the planner would refuse them
     palette,   // the palette placement refused or laid the rows out differently
     konst,     // the TEV colours moved and could not be planned again
+    program,   // today's draw runs a vertex variant program (vertexVariants), not the captured general one
     fade,      // a faded draw (blend constant): today's path, no capture (temporary)
     levels,    // levels of detail chosen for this shape: today's path, no capture (temporary)
     room,      // no room in the command buffer, or the context cannot take the words
@@ -92,7 +94,7 @@ enum class Miss : std::uint8_t {
     count
 };
 inline constexpr const char* missNames[unsigned(Miss::count)]{
-    "new","epoch","state","geom","tex","switch","texgen","rows","fog","pal","konst","fade","lod","room","rest"};
+    "new","epoch","state","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest"};
 // A miss for what this picture draws, not for what the shape is (a fade, a
 // level of detail): checked before anything else, it arms no capture and does
 // not count towards the rest rule (a fade of a few pictures must not leave
@@ -318,6 +320,9 @@ struct Prepared {
     // with `shape`: the trimmed bp and texture parts while keytrim is on).
     std::array<std::uint32_t,6> parts{};
     std::array<std::uint32_t,2> matrixIndex{};std::uint32_t matrixIndexValid{};
+    // Today's record the words were captured from (gx_command_draw.cpp
+    // NativeShapeRecord): the lookup must still find this one and accept it.
+    const void* record{};
     gx::TargetExtent extent{};
     std::uint64_t registration{};
     std::uint32_t storage{},switches{},mipBias{},cacheEpoch{},indexEpoch{};
@@ -334,7 +339,9 @@ struct Prepared {
     // Rows 11-18 as captured (FogRows writes x, y and z).
     std::array<std::array<float,4>,8> fixedRows{};
     // The colour and fog of the capture.
-    ColorShape color{};std::uint8_t required{},lights{};
+    // `programLights`: the light loop count of the capture's plan (the
+    // vertex variant key reads it).
+    ColorShape color{};std::uint8_t required{},lights{},programLights{};
     bool fogPrimaryAlpha{},fogPrimaryRed{},fogUnit{},fogEnabled{};
     // Texgen inputs (their snapshot follows the state words).
     TexgenInputs texgen{};
@@ -462,7 +469,10 @@ struct Timing {
 };
 constexpr unsigned reportLines=6;
 // Verify's verdict over a whole run: "DIFFERENT" when any compare differed,
-// "NO COVERAGE" when no nonempty draw was compared equal, else "PASS".
+// "NO COVERAGE" when no nonempty draw was compared equal, "PARTIAL" when
+// fewer than nine in ten of the compares asked for could be made
+// (verifyCoverage: made / (made + unavailable)), else "PASS".
 const char* verifyVerdict(const Statistics& s);
+double verifyCoverage(const Statistics& s);
 int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time);
 }

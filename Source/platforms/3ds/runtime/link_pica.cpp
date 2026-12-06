@@ -442,7 +442,15 @@ struct Rate {
 };
 }
 const char* verifyVerdict(const Statistics& s){
-    return s.different?"DIFFERENT":!s.equalDrawn?"NO COVERAGE":"PASS";
+    if(s.different)return "DIFFERENT";
+    if(!s.equalDrawn)return "NO COVERAGE";
+    // Compares that could not be made (unavailable) hide what they would
+    // have found: below nine in ten made, the pass is partial.
+    return verifyCoverage(s)<0.9?"PARTIAL":"PASS";
+}
+double verifyCoverage(const Statistics& s){
+    const std::uint64_t asked=s.checked+s.verifySkipped;
+    return asked?double(s.checked)/double(asked):0.0;
 }
 int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time){
     if(!size)return 0;
@@ -472,9 +480,9 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
                              micro(time.micro[2]).text,Count(time.shapes[2]).text);
     }
     if(line==5){
-        return std::snprintf(out,size,"Native Link PICA verify %s: compared %s, equal %s (drawn %s, culled %s, runs>1 %s), different %s"
+        return std::snprintf(out,size,"Native Link PICA verify %s: compared %s (%u%%), equal %s (drawn %s, culled %s, runs>1 %s), different %s"
                              " (words %s, cull %s), unavailable %s\n",
-                             verifyVerdict(s),Count(s.checked).text,Count(s.equal).text,Count(s.equalDrawn).text,Count(s.equalCulled).text,
+                             verifyVerdict(s),Count(s.checked).text,unsigned(verifyCoverage(s)*100.0),Count(s.equal).text,Count(s.equalDrawn).text,Count(s.equalCulled).text,
                              Count(s.equalRuns).text,Count(s.different).text,Count(s.differentWords).text,Count(s.differentCull).text,
                              Count(s.verifySkipped).text);
     }
