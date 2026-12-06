@@ -4772,6 +4772,8 @@ struct LinkPicaWork {
     // picture (a picture of 32 shapes would time the same shape forever).
     std::uint32_t picture{~0u},reportWindow{~0u},drawSerial{},phase{};double pictures{};std::uint64_t reportSum{~0ull};
     std::array<std::uint64_t,3> timedTicks{},timedShapes{};
+    // State misses by the first key part that moved (bp, texture, cp, xf, matrix, target).
+    std::array<std::uint64_t,6> partMisses{};
 };
 LinkPicaWork* linkWork{};
 // The capture linkPicaDraw armed for the shape it left to today's path:
@@ -5027,7 +5029,9 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     {
         static const auto checkIndex=registerGxNamedProfile("linkpica.check");GxNamedProfileSpan checkSpan(checkIndex);
         DrawLive live(r,shape,*cache,context);
-        const auto why=linkpica::check(*p,r,kept,live,plan);
+        unsigned part=0;
+        const auto why=linkpica::check(*p,r,kept,live,plan,&part);
+        if(why==linkpica::Miss::state&&part<w.partMisses.size())++w.partMisses[part];
         if(why!=linkpica::Miss::count)return miss(why,true);
     }
     if(mode==linkpica::Mode::verify){
@@ -5312,6 +5316,10 @@ void printLinkPica(linkpica::Mode mode){
     char line[253];
     for(unsigned n=0;n<linkpica::reportLines;++n)
         if(linkpica::formatReport(line,sizeof(line),n,mode,w.store.stats,w.store,w.pictures,time)>0)OSReport("%s",line);
+    {const auto& m=w.partMisses;
+     if(m[0]|m[1]|m[2]|m[3]|m[4]|m[5])OSReport("Native Link PICA state misses by key part: bp %llu texture %llu cp %llu xf %llu matrix %llu target %llu\n",
+        static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),
+        static_cast<unsigned long long>(m[3]),static_cast<unsigned long long>(m[4]),static_cast<unsigned long long>(m[5]));}
     std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
     if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another)\n",
         static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept));

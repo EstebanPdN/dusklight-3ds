@@ -95,8 +95,8 @@ MUTATIONS = {
     # The checks of a native draw (linkpica::check) and the row cache keys.
     'check-mip-bias': ('    if(live.mipBias()!=p.mipBias)return Miss::switches;\n', ''),
     'check-mip-uses': ('    if(mipUses(r,p.material,p.originalTextures)!=p.mipUses)return Miss::textures;\n', ''),
-    'check-target': ('    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::state;\n', ''),
-    'check-matrix-valid': ('    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::state;\n', ''),
+    'check-target': ('    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::target;\n', ''),
+    'check-matrix-valid': ('    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::selectors;\n', ''),
     'check-registration': ('    if(live.registrationSerial()!=p.registration&&!live.texturesHold(p))return Miss::textures;\n', ''),
     'check-palette-load': ('        if(p.paletteTokens[unit]&&selectedTlut(r,p.textureWords.map[unit],p.paletteColors[unit])!=p.paletteTokens[unit])return Miss::textures;\n',
                            '        (void)unit;\n'),

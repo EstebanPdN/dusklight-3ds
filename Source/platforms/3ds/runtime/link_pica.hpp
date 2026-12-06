@@ -76,7 +76,9 @@ const char* modeName(Mode mode);
 enum class Miss : std::uint8_t {
     none,      // no prepared draw for this shape yet (today's path drew it under a capture)
     epoch,     // the packet's material epoch moved
-    state,     // a register part of the state key, the matrix selectors or the target moved
+    state,     // a register part of the state key moved (checkPart says which)
+    target,    // the render target's extent moved
+    selectors, // the matrix index registers (or their validity) moved
     geometry,  // the resident vertices or indices were filled again (cache epochs)
     record,    // today's record of the shape is gone, another or no longer accepted (today's path would not replay it)
     textures,  // a texture register word, a TLUT load, the storage or (images gone) the registration moved
@@ -94,7 +96,7 @@ enum class Miss : std::uint8_t {
     count
 };
 inline constexpr const char* missNames[unsigned(Miss::count)]{
-    "new","epoch","state","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest"};
+    "new","epoch","state","tgt","mtx","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest"};
 // A miss for what this picture draws, not for what the shape is (a fade, a
 // level of detail): checked before anything else, it arms no capture and does
 // not count towards the rest rule (a fade of a few pictures must not leave
@@ -495,7 +497,9 @@ protected:
 // the TEV colours, the palette and the draw's rows, and the program.
 // Miss::count when every check passed: `plan` then holds this draw's rows
 // and p.konstNow its TEV colours.
-Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan);
+// `part`: on a Miss::state, the first part of the state key that moved (the
+// order of nativeStateKey: bp, texture, cp, xf, matrix, target).
+Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan,unsigned* part=nullptr);
 // The cache keys of the rows linkPicaDraw keeps between draws. Model rows:
 // equal inputs (the colour registers, the projection, the required
 // channels, the lit-alpha switch) give equal rows.
