@@ -564,6 +564,8 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
                              micro(time.micro[2]).text,Count(time.shapes[2]).text);
     }
     if(line==5){
+        // No verdict without verify: a run that drew natively compared nothing.
+        if(mode!=Mode::verify)return std::snprintf(out,size,"Native Link PICA verify: not run (mode %s)\n",modeName(mode));
         return std::snprintf(out,size,"Native Link PICA verify %s: compared %s (%u%%), equal %s (drawn %s, culled %s, runs>1 %s), different %s"
                              " (words %s, cull %s), unavailable %s\n",
                              verifyVerdict(s),Count(s.checked).text,unsigned(verifyCoverage(s)*100.0),Count(s.equal).text,Count(s.equalDrawn).text,Count(s.equalCulled).text,

@@ -61,7 +61,7 @@ struct GxProfileScope {
 // Sparse native painter attribution. Entries are static call sites, not assets.
 struct GxNamedProfileEntry {const char* name{};std::uint64_t ticks{},calls{};};
 // 192: 125 names were in use (Alpha 14 m3 logs) and logic.txt split adds 12.
-inline std::array<GxNamedProfileEntry,192> gxNamedProfiles{};
+inline std::array<GxNamedProfileEntry,256> gxNamedProfiles{};
 // Draw classification on sparse frames: 0 static rigid GPU, 1 dynamic rigid
 // GPU, 2 orthographic CPU (2D), 3 perspective CPU, 4 culled/rejected/other.
 inline std::array<std::uint64_t,5> gxDrawClassTicks{},gxDrawClassCount{};
