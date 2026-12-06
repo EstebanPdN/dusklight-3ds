@@ -115,7 +115,7 @@ struct State {
     std::array<std::array<std::uint32_t,gxProcessProfileCapacity>,gxProcessKinds> processTicks{};
     std::array<std::array<std::uint16_t,gxProcessProfileCapacity>,gxProcessKinds> processCalls{};
     // Named sections and renderer parts of the `sections` stage.
-    std::array<GxNamedProfileEntry,192> named{};
+    std::array<GxNamedProfileEntry,256> named{};
     // The same tick sections by the process method they ran in (gx_profile.hpp).
     std::array<GxOwnedSection,gxOwnedSectionCapacity> ownedSections{};
     unsigned ownedSectionsRefused{};
