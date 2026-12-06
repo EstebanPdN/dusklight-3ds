@@ -8,12 +8,6 @@
 #include "link_pica.hpp"
 #include "gx_world_mips.hpp"
 #include "pica_indexed_packet.hpp"
-#if defined(__3DS__)
-#include "gx_profile.hpp"
-#define LINKPICA_SECTION(var,name) static const auto var##Index=registerGxNamedProfile(name);GxNamedProfileScope var##Scope(var##Index)
-#else
-#define LINKPICA_SECTION(var,name) do{}while(false)
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -363,15 +357,12 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     // (paletted) the TLUT load the resolver takes exactly, the images again
     // by token when the registration serial moved (no side effects), and the
     // sampling decision bindGxTexture took per unit (the generated mip levels).
-    {
-    LINKPICA_SECTION(tex,"linkpica.ck.tex");
     if(live.storageSerial()!=p.storage)return Miss::textures;
     if(!sameTextureWords(r,p.textureWords))return Miss::textures;
     for(unsigned unit=0;unit<p.originalTextures&&unit<p.paletteTokens.size();++unit)
         if(p.paletteTokens[unit]&&selectedTlut(r,p.textureWords.map[unit],p.paletteColors[unit])!=p.paletteTokens[unit])return Miss::textures;
     if(live.registrationSerial()!=p.registration&&!live.texturesHold(p))return Miss::textures;
     if(mipUses(r,p.material,p.originalTextures)!=p.mipUses)return Miss::textures;
-    }
     if(live.switches()!=p.switches)return Miss::switches;
     if(live.mipBias()!=p.mipBias)return Miss::switches;
     if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::target;
@@ -393,9 +384,7 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
         if(rec.partial&&!live.recordStore())return Miss::record;
         if(!rec.sameInputs)return Miss::record;
     }
-    {LINKPICA_SECTION(texgen,"linkpica.ck.texgen");
     if(!sameTexgenInputs(r,p.texgen,kept+p.stateWords))return Miss::texgen;
-    }
     // The rows of this picture.
     const ModelRows* model=live.modelRows(p.required);
     if(!model||!(model->shape==p.color)||model->lightCount!=p.lights)return Miss::rows;
@@ -405,16 +394,12 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     if(p.textureUnits>p.originalTextures&&(!fog->enabled||fog->function!=p.fogRampFunction))return Miss::textures;
     const FogRows* fogRows=live.fogRows(*fog,p.fogPrimaryAlpha,p.fogPrimaryRed);
     if(!fogRows)return Miss::fog;
-    {LINKPICA_SECTION(konst,"linkpica.ck.konst");
     if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;
-    }
     plan.skinEntries=0;
     const unsigned position=p.firstMatrix!=0xff?p.firstMatrix:r.matrixIndex[0]&63;
-    {LINKPICA_SECTION(palette,"linkpica.ck.palette");
-    if(!blocks::placePalette(r,position,p.palette,plan)||!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;}
-    {LINKPICA_SECTION(place,"linkpica.ck.place");
+    if(!blocks::placePalette(r,position,p.palette,plan)||!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;
     placeRows(plan,*model,*fogRows,p.fixedRows);
-    if(!(drawRows(plan)==p.rows))return Miss::palette;}
+    if(!(drawRows(plan)==p.rows))return Miss::palette;
     // The program: today's draw of these rows runs the one captured.
     if(live.variant(plan,p.programLights)!=p.programVariant)return Miss::program;
     return Miss::count;
