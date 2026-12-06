@@ -18,6 +18,12 @@ tapes); notes of another form must never ship, and verify must report one
 planted wrong matrix word as its only difference. link-switch: the switch
 `linknative` is off by default, chosen by its features.txt word, and held
 off by an A/B mask and by a reference picture.
+Material epochs (tape::materialEpoch, native Link PICA's proof), in every
+scenario: each tape shape is drawn with one, nothing else has one, and one
+epoch never covers two different material lists or texture calls of its
+packet. link-epoch: TEV and fog colour calls that change every picture leave
+the epochs where they are; link-epoch-control: a constant alpha call that
+changes every picture moves them.
 The runtime sources are also compiled for the ARM11."""
 import argparse
 import hashlib
@@ -32,6 +38,7 @@ SCENARIOS=['ordon-colors','on','off','census','verify','queue-verify','small-sto
            'threads-fuzz','threads-small','handoff','threads-handoff',
            'link-switch','link-off','link-on','link-on-tapes','link-runs','link-nohandoff','link-verify','link-verify-tapes','link-verify-plant',
            'link-tape-verify','link-queue-verify','link-small-store','link-hash-on','link-hash-off',
+           'link-epoch','link-epoch-control',
            'threads-link','threads-link-runs','threads-link-verify']
 
 def main():
