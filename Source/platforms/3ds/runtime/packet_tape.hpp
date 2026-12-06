@@ -213,4 +213,10 @@ const DirectStatistics& directStatistics();
 void timing(bool on);
 // The periodic report (a few log lines over the pictures since the last).
 void report(unsigned pictures);
+// The direct notes' lines on their own, through `print` (game thread): called
+// at every picture's end before the worker's report, and at the end
+// (`always`: what is left). They are said when report() did not say them for
+// 450 pictures (packet-tape.txt 0, the worker off). Once it is called, both
+// divide by the pictures it counted.
+void reportDirectAlone(bool always,void (*print)(const char*));
 }

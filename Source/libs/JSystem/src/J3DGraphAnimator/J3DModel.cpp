@@ -99,6 +99,7 @@ void J3DModel::initialize() {
     mNativeJointState = 0;
     mNativeJointIndex = 0;
     mNativeCalcSerial = 0;
+    mNativeDiffOwners = 0;
 #endif
 
     mBaseScale.x = 1.0f;
@@ -250,6 +251,10 @@ s32 J3DModel::createShapePacket(J3DModelData* pModelData) {
 s32 J3DModel::createMatPacket(J3DModelData* pModelData, u32 mdlFlags) {
     J3D_ASSERTMSG(207, pModelData != NULL, "Error : null pointer.");
     s32 ret = 0;
+#if defined(DUSK_TARGET_3DS)
+    // New material packets: the kept diff looks at their shape packets again.
+    mNativeDiffOwners = 0;
+#endif
 
     if (pModelData->getMaterialNum() != 0) {
         mMatPacket = JKR_NEW_ARRAY(J3DMatPacket, pModelData->getMaterialNum());
@@ -465,17 +470,18 @@ void J3DModel::calcDiffTexMtx() {
 
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
 // J3DMaterial.cpp: the native Link's kept diff (J3DNativeLinkDiff.h). Enter
-// is true for a model the player actor draws with link-native.txt `diff`;
-// its materials then keep the parts of their lists whose values are those
-// the parts were written from.
-bool J3DNativeLinkDiffEnter();
+// is true for a model the player actor draws with link-native.txt `diff`,
+// outside a reference picture, whose material packets each have a first
+// shape packet of their own; its materials then keep the parts of their
+// lists whose values are those the parts were written from.
+bool J3DNativeLinkDiffEnter(J3DModel* model);
 void J3DNativeLinkDiffLeave();
 #endif
 
 void J3DModel::diff() {
     J3D_TICK_PROFILE(tick_profile, "j3d.diff");
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
-    const bool linkDiff = J3DNativeLinkDiffEnter();
+    const bool linkDiff = J3DNativeLinkDiffEnter(this);
 #endif
     u16 matNum = mModelData->getMaterialNum();
     for (u16 i = 0; i < matNum; i++) {

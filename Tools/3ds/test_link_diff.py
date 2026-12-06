@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the native Link's kept diff (J3DNativeLinkDiff.h) against the original lists, with planted faults."""
+"""Verify the native Link's kept diff (J3DNativeLinkDiff.h) against the original lists, with planted faults and a shape packet several materials share."""
 import argparse, hashlib, json, os, subprocess
 from pathlib import Path
 

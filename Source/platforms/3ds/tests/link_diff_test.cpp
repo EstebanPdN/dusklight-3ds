@@ -5,7 +5,11 @@
 // changes, original-path writes, remade lists and evicted records. Then the
 // checks must catch planted faults: a wrong byte left in a kept part, a part
 // whose writer reads a value its inputs leave out, a light set whose serial
-// is reused for other contents.
+// is reused for other contents. Last, a model whose materials share one
+// shape packet (one pair of buffers): records kept per material packet over
+// it go wrong (the control), and J3DNativeLinkDiff.h ownersDistinct keeps
+// such a model on the original path, byte for byte, over pictures of
+// alternating values.
 #include "../../../libs/JSystem/src/J3DGraphBase/J3DNativeLinkDiff.h"
 
 #include <cassert>
@@ -13,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace linkdiff = dusk::native::linkdiff;
@@ -118,6 +123,116 @@ void inputsOf(const Material& m, std::uint64_t lightSerial, linkdiff::Inputs (&i
 
 using Sets = linkdiff::LightSets<8, 52, 4>;
 
+// A model as J3DModel::diff sees it: material packets, each with the index
+// of its first shape packet (createMatPacket's mpInitShapePacket), the shape
+// packets' pairs of buffers, a record per material packet (mNativeDiff), and
+// the model's verdict (mNativeDiffOwners: 0 not looked at, 1 distinct, 2
+// shared).
+struct Model {
+    std::vector<unsigned> shapeOf;
+    std::vector<Lists> shapes;
+    std::vector<linkdiff::Record> records;
+    unsigned owners = 0;
+    explicit Model(std::vector<unsigned> shapeOfMaterial, unsigned shapeCount)
+        : shapeOf(std::move(shapeOfMaterial)), shapes(shapeCount), records(shapeOf.size()) {}
+};
+
+// J3DModel::diff through J3DNativeLinkDiffEnter (J3DMaterial.cpp): an
+// admitted model's materials write through their records; a model refused
+// (two material packets on one shape packet, or a reference picture) takes
+// J3D's own diff, whose J3DMatPacket::beginDiff forgets each record.
+// `checkOwners` false is the code before the check (the control). Returns
+// true when the model was admitted.
+bool diffKept(Model& model, const std::vector<Material>& materials, bool referencePicture, bool checkOwners,
+              linkdiff::Counters& counters) {
+    if (checkOwners && model.owners == 0) {
+        unsigned first = 0, second = 0;
+        model.owners = linkdiff::ownersDistinct(
+                           unsigned(model.shapeOf.size()),
+                           [&model](unsigned i) -> const void* { return &model.shapes[model.shapeOf[i]]; }, first,
+                           second)
+                           ? 1
+                           : 2;
+    }
+    const bool admitted = !referencePicture && (!checkOwners || model.owners == 1);
+    if (!admitted) {
+        counters.shared += !referencePicture;
+        counters.reference += referencePicture;
+    }
+    for (unsigned i = 0; i < model.shapeOf.size(); ++i) {
+        Lists& lists = model.shapes[model.shapeOf[i]];
+        if (!admitted) {
+            model.records[i].forget();
+            original(lists, materials[i]);
+            continue;
+        }
+        linkdiff::Inputs in[linkdiff::parts];
+        inputsOf(materials[i], 0, in);
+        Writer writer{lists, materials[i]};
+        linkdiff::write(model.records[i], in, writer, counters);
+    }
+    return admitted;
+}
+
+// The original J3DModel::diff into the reference model's buffers.
+void diffOriginal(Model& model, const std::vector<Material>& materials) {
+    for (unsigned i = 0; i < model.shapeOf.size(); ++i)
+        original(model.shapes[model.shapeOf[i]], materials[i]);
+}
+
+// Pictures of a model: material i's TEV colours alternate with a period of
+// i + 1 pictures (`alternate` false: constant, each material its own). Every
+// `referenceEvery`-th picture is a reference picture (0: none). Returns the
+// number of pictures after which a shape packet's current list (the one
+// callDL draws: size and bytes) differs from the original's; `whole` also
+// compares both buffers of each pair, past the lists' ends too.
+struct Pictures {
+    unsigned pictures = 0, different = 0, firstDifferent = 0, admitted = 0;
+    linkdiff::Counters counters;
+};
+Pictures pictures(const std::vector<unsigned>& shapeOf, unsigned shapeCount, unsigned count, bool alternate,
+                  unsigned referenceEvery, bool checkOwners, bool whole) {
+    Model kept(shapeOf, shapeCount), reference(shapeOf, shapeCount);
+    std::vector<Material> materials(shapeOf.size());
+    for (unsigned i = 0; i < materials.size(); ++i) {
+        Material& m = materials[i];
+        m = Material{};
+        for (unsigned b = 0; b < sizeof(m.tev); ++b)
+            m.tev[b] = std::uint8_t(0x10 * (i + 1) + b);
+        m.fog = false;
+        m.lights = 2;
+        for (unsigned l = 0; l < 8; ++l)
+            for (unsigned b = 0; b < 52; ++b)
+                m.light[l][b] = std::uint8_t(l * 52 + b);
+    }
+    Pictures result;
+    for (unsigned picture = 1; picture <= count; ++picture) {
+        if (alternate) {
+            for (unsigned i = 0; i < materials.size(); ++i)
+                materials[i].tev[0] = std::uint8_t(0x10 * (i + 1) + ((picture / (i + 1)) % 2 != 0 ? 0x80 : 0));
+        }
+        const bool referencePicture = referenceEvery != 0 && picture % referenceEvery == 0;
+        result.admitted += diffKept(kept, materials, referencePicture, checkOwners, result.counters);
+        diffOriginal(reference, materials);
+        ++result.pictures;
+        bool same = true;
+        for (unsigned s = 0; s < shapeCount; ++s) {
+            Lists& a = kept.shapes[s];
+            Lists& b = reference.shapes[s];
+            same = same && a.current == b.current && a.size == b.size &&
+                   std::memcmp(a.now().data(), b.now().data(), a.size) == 0;
+            if (whole)
+                same = same && a.buffer[0] == b.buffer[0] && a.buffer[1] == b.buffer[1];
+        }
+        if (!same) {
+            ++result.different;
+            if (result.firstDifferent == 0)
+                result.firstDifferent = picture;
+        }
+    }
+    return result;
+}
+
 std::uint64_t serialOf(Sets& sets, const Material& m) {
     const void* info[8]{};
     for (unsigned i = 0; i < m.lights; ++i)
@@ -128,6 +243,7 @@ std::uint64_t serialOf(Sets& sets, const Material& m) {
 struct Run {
     unsigned lists = 0, compared = 0, different = 0;
     linkdiff::Counters counters;
+    char first[160]{};
 };
 
 // One model: kept lists against original lists. `mutate` changes the
@@ -163,7 +279,7 @@ Run run(std::mt19937& random, unsigned count, Mutate mutate, bool plantByte, boo
         linkdiff::Inputs in[linkdiff::parts];
         inputsOf(m, serial, in);
         Writer writer{kept, m};
-        linkdiff::write(record, in, writer, result.counters);
+        const unsigned keptParts = linkdiff::write(record, in, writer, result.counters);
         original(reference, m);
         ++result.lists;
         ++result.compared;
@@ -172,10 +288,14 @@ Run run(std::mt19937& random, unsigned count, Mutate mutate, bool plantByte, boo
         // The whole buffer, past the list's end too: the same memory, where
         // both pairs have the same history of writes.
         assert(!wholeBuffer || kept.now() == reference.now());
+        char text[sizeof(result.first)];
+        const bool described = linkdiff::describe(text, sizeof(text), &record, record.slot[record.current], keptParts,
+                                                  kept.size, reference.size, kept.now().data(), reference.now().data());
+        assert(described == !equal);
         if (!equal) {
             ++result.different;
-            linkdiff::describe(result.counters, &record, kept.size, reference.size, kept.now().data(),
-                               reference.now().data());
+            if (result.first[0] == 0)
+                std::memcpy(result.first, text, sizeof(text));
         }
         // Planted fault 1: a wrong byte in a kept head, as if something else
         // wrote the buffer behind the record's back.
@@ -265,8 +385,9 @@ int main() {
                 m.ambient[r() % 8] ^= 0x08;
         };
         const Run r = run(random, 200, mutate, true, false, false);
-        std::printf("planted byte: different %u, first: %s\n", r.different, r.counters.firstDifference);
-        assert(r.different > 0 && r.counters.firstDifference[0] != 0);
+        std::printf("planted byte: different %u, first: %s\n", r.different, r.first);
+        // The byte lies in a head that was kept: the line says so.
+        assert(r.different > 0 && std::strstr(r.first, "(head, kept)") != nullptr);
     }
     // 4. Planted missing input: the head's writer reads a value its inputs
     //    leave out. The compare must catch the first change of that value.
@@ -276,8 +397,8 @@ int main() {
                 m.hidden = std::uint8_t(m.hidden + 1 + r() % 3);
         };
         const Run r = run(random, 400, mutate, false, true, false);
-        std::printf("planted missing input: different %u, first: %s\n", r.different, r.counters.firstDifference);
-        assert(r.different > 0 && r.counters.firstDifference[0] != 0);
+        std::printf("planted missing input: different %u, first: %s\n", r.different, r.first);
+        assert(r.different > 0 && std::strstr(r.first, "(head, kept)") != nullptr);
     }
     // 5. Light sets: equal serials are equal contents; contents that come
     //    back may keep their serial; more lights than a set holds give 0.
@@ -305,6 +426,61 @@ int main() {
         assert(changed != sa);
         std::printf("light sets: lookups %llu, inserted %llu\n", (unsigned long long)sets.lookups,
                     (unsigned long long)sets.inserted);
+    }
+    // 6. One shape packet, several material packets (J3DJointTree::makeHierarchy
+    //    lets one shape follow two materials).
+    {
+        // The check: the first pair that shares, a null owner, distinct owners.
+        const int shapes[4] = {};
+        unsigned first = 9, second = 9;
+        const unsigned same[3] = {0, 0, 0}, apart[3] = {0, 1, 2}, late[4] = {2, 0, 1, 0};
+        auto ownerIn = [&shapes](const unsigned* of) {
+            return [&shapes, of](unsigned i) -> const void* { return &shapes[of[i]]; };
+        };
+        assert(!linkdiff::ownersDistinct(3, ownerIn(same), first, second) && first == 0 && second == 1);
+        assert(linkdiff::ownersDistinct(3, ownerIn(apart), first, second));
+        assert(!linkdiff::ownersDistinct(4, ownerIn(late), first, second) && first == 1 && second == 3);
+        assert(linkdiff::ownersDistinct(0, ownerIn(same), first, second));
+        static const int one = 1;
+        assert(!linkdiff::ownersDistinct(2, [](unsigned i) -> const void* { return i == 1 ? nullptr : &one; }, first,
+                                         second) &&
+               first == 1 && second == 1);
+        // The control: three materials with their own constant TEV colours on
+        // one shape packet, records kept per material packet (the code before
+        // the check). The third picture finds each buffer described by a
+        // record of the material that wrote it two writes ago: all three
+        // keep, and the drawn list is the second material's, where the
+        // original's is the third's.
+        const std::vector<unsigned> shared = {0, 0, 0};
+        const Pictures control = pictures(shared, 1, 3, false, 0, false, false);
+        std::printf("one shape packet, three materials, records per material without the check: different after "
+                    "picture %u (%u of %u pictures)\n",
+                    control.firstDifferent, control.different, control.pictures);
+        assert(control.firstDifferent == 3);
+        const Pictures controlAlternating = pictures(shared, 1, 60, true, 0, false, false);
+        assert(controlAlternating.different > 0);
+        // With the check the model is never admitted: J3D's own diff writes
+        // it, byte for byte and buffer for buffer, constant values or not,
+        // with reference pictures between.
+        for (const bool alternate : {false, true}) {
+            const Pictures p = pictures(shared, 1, 60, alternate, 7, true, true);
+            assert(p.different == 0 && p.admitted == 0 && p.counters.lists == 0);
+            assert(p.counters.shared + p.counters.reference == 60 && p.counters.reference == 8);
+        }
+        // A model where only two of four materials share: refused as a whole.
+        const std::vector<unsigned> some = {0, 1, 2, 1};
+        const Pictures mixed = pictures(some, 3, 60, true, 0, true, true);
+        assert(mixed.different == 0 && mixed.admitted == 0 && mixed.counters.shared == 60);
+        // Distinct shape packets: admitted (reference pictures aside), parts
+        // kept, every list still the original's.
+        const std::vector<unsigned> distinct = {0, 1, 2};
+        const Pictures own = pictures(distinct, 3, 60, true, 7, true, true);
+        std::printf("three materials on their own shape packets, alternating colours, a reference picture in seven: "
+                    "admitted %u of %u pictures, kept head %llu written head %llu, different %u\n",
+                    own.admitted, own.pictures, (unsigned long long)own.counters.kept[linkdiff::head],
+                    (unsigned long long)own.counters.written[linkdiff::head], own.different);
+        assert(own.different == 0 && own.admitted == 52 && own.counters.reference == 8);
+        assert(own.counters.kept[linkdiff::head] > 0 && own.counters.written[linkdiff::head] > 0);
     }
     std::printf("link diff test: pass\n");
     return 0;

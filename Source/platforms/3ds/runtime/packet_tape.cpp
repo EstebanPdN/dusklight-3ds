@@ -188,6 +188,10 @@ struct Game {
     bool kept{},keptForm{};const void* keptPacket{};Miss keptMiss{};
     std::uint32_t* keptBody{};std::uint32_t keptWords{},keptState{};
     DirectStatistics direct{},directReported{};
+    // Pictures since their lines were last reported, counted by
+    // reportDirectAlone once it is called (directTicking): either report
+    // then divides by them.
+    unsigned directPictures{};bool directTicking{};
 } game;
 // Written by the consumer, read by the report.
 std::atomic<std::uint64_t> consumerFailures{};
@@ -1240,8 +1244,18 @@ const Statistics& statistics(){
     return st;
 }
 namespace {
-// The direct notes' lines of the periodic report (link_native.hpp).
-void reportDirect(unsigned pictures){
+// reportDirectAlone speaks after this many pictures without a report: half as
+// many again as the worker's report period (300), so that while that report
+// runs it never does.
+constexpr unsigned directAlonePictures=450;
+// The direct notes' lines (link_native.hpp), through `print`, over the last
+// `pictures` pictures: from report() with the tapes' lines, or on their own
+// (reportDirectAlone). Nothing when no packet was admitted since the last
+// (every count moves with `admitted`); the pictures are counted again from
+// here either way.
+void reportDirect(unsigned pictures,void (*print)(const char*)){
+    if(!print)return;
+    game.directPictures=0;
     const DirectStatistics& ds=game.direct;const DirectStatistics& was=game.directReported;
     if(game.directMode==linknative::Mode::off||ds.admitted==was.admitted)return;
     const double n=pictures?double(pictures):1.0;
@@ -1250,7 +1264,7 @@ void reportDirect(unsigned pictures){
     auto say=[&](int length){
         if(length<0)return;
         if(length>253){line[252]='\n';line[253]=0;}
-        game.hooks.report(line);
+        print(line);
     };
     std::uint64_t misses=0,fallbacks=0;
     for(unsigned i=0;i<unsigned(Miss::count);++i)misses+=ds.missBy[i]-was.missBy[i];
@@ -1287,9 +1301,20 @@ void reportDirect(unsigned pictures){
     game.directReported=ds;
 }
 }
+// Every picture's end before the worker's report, and at the end (`always`):
+// the direct notes' lines when report() has not carried them for
+// directAlonePictures pictures. report() returns early with packet-tape.txt
+// 0, and the worker's report that calls it does not run while the worker is
+// off; the direct notes are counted all the same ("not now" by the cause off
+// or queue).
+void reportDirectAlone(bool always,void (*print)(const char*)){
+    game.directTicking=true;
+    if(!always)++game.directPictures;
+    if(always||game.directPictures>=directAlonePictures)reportDirect(game.directPictures,print);
+}
 void report(unsigned pictures){
     if(!game.hooks.report||game.mode==Mode::off||!game.configured)return;
-    reportDirect(pictures);
+    reportDirect(game.directTicking?game.directPictures:pictures,game.hooks.report);
     if(game.mode==Mode::materialInputs){
         const auto& inputs=game.materialInputs;
         char line[192];

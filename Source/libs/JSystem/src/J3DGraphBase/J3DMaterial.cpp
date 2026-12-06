@@ -17,9 +17,10 @@
 #define J3D_NATIVE_LINK_DIFF 1
 #include <new>
 #include "J3DNativeLinkDiff.h"
-#include "../../../../include/d/d_native_lod.h"
+#include "JSystem/J3DGraphAnimator/J3DModel.h"
 #include "../../../../include/f_pc/f_pc_name.h"
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
+#include "../../../../platforms/3ds/runtime/perf_features.hpp"
 #else
 #define J3D_NATIVE_LINK_DIFF 0
 #endif
@@ -306,6 +307,9 @@ struct LinkDiffStorage {
     linkdiff::LightSets<linkDiffLights, sizeof(J3DLightInfo), 4> lightSets;
 };
 
+// Verify mode: the first differences each get a line at once.
+constexpr unsigned linkDiffDifferencesSaid = 4;
+
 struct LinkDiff {
     linkdiff::Mode mode = linkdiff::Mode::off;
     // True inside J3DModel::diff of a model the player actor draws.
@@ -318,11 +322,14 @@ struct LinkDiff {
     J3DLightObj* lights[linkDiffLights];
     u32 lightCount = 0;
     std::uint64_t lightSerial = 0;
-    // Verify mode: the original list of the latest material.
+    // Verify mode: the original list of the latest material, and the totals.
     u8* scratch = nullptr;
     u32 scratchSize = 0;
-    unsigned reportPhase = 0;
-    bool reportStarted = false;
+    linkdiff::Verify verify;
+    unsigned differencesSaid = 0;
+    // Pictures since the last report (J3DNativeLinkDiffReport counts them).
+    unsigned pictures = 0;
+    bool sharedSaid = false;
 };
 LinkDiff linkDiff;
 
@@ -499,9 +506,13 @@ struct LinkDiffList {
 };
 
 // Verify mode: the original list into a scratch buffer of the same size,
-// compared with the one just written.
-void linkDiffVerify(J3DMaterial* material, u32 flags, J3DMatPacket* packet, J3DDisplayListObj* list) {
+// compared with the one just written (`record`'s current slot lays it out,
+// `keptParts` is what write() kept). The first differences get a line at
+// once, with what differed.
+void linkDiffVerify(J3DMaterial* material, u32 flags, J3DMatPacket* packet, J3DDisplayListObj* list,
+                    const linkdiff::Record& record, unsigned keptParts) {
     LinkDiff& d = linkDiff;
+    linkdiff::Verify& v = d.verify;
     const u32 capacity = list->mMaxSize;
     if (capacity > d.scratchSize) {
         if (d.scratch != NULL)
@@ -510,7 +521,7 @@ void linkDiffVerify(J3DMaterial* material, u32 flags, J3DMatPacket* packet, J3DD
         d.scratchSize = d.scratch != NULL ? capacity : 0;
     }
     if (d.scratch == NULL || capacity == 0 || capacity % 32 != 0) {
-        ++d.counters.verifySkipped;
+        ++v.skipped;
         return;
     }
     GDLObj original;
@@ -520,40 +531,62 @@ void linkDiffVerify(J3DMaterial* material, u32 flags, J3DMatPacket* packet, J3DD
     GDPadCurr32();
     const u32 size = GDGetGDLObjOffset(&original);
     GDSetCurrent(NULL);
-    ++d.counters.verifyChecked;
+    ++v.checked;
     const u8* kept = static_cast<const u8*>(list->mpDisplayList[0]);
-    if (size == list->mSize && std::memcmp(kept, d.scratch, size) == 0) {
-        ++d.counters.verifyEqual;
-    } else {
-        ++d.counters.verifyDifferent;
-        linkdiff::describe(d.counters, packet, list->mSize, size, kept, d.scratch);
+    char text[sizeof(v.first)];
+    if (!linkdiff::describe(text, sizeof(text), packet, record.slot[record.current], keptParts, list->mSize, size, kept,
+                            d.scratch)) {
+        ++v.equal;
+        return;
+    }
+    ++v.different;
+    if (v.first[0] == 0)
+        std::memcpy(v.first, text, sizeof(v.first));
+    if (d.differencesSaid < linkDiffDifferencesSaid) {
+        ++d.differencesSaid;
+        OSReport("Native Link diff verify: list %llu differs from the original's (material %u, flags %08lx): %s\n",
+                 (unsigned long long)v.checked, unsigned(material->getIndex()), (unsigned long)flags, text);
     }
 }
 
-// One line every 300 pictures, per picture.
-void linkDiffReport() {
+// The lines of a report over the last `pictures` pictures: the counts per
+// picture (none when nothing came through), then verify mode's totals.
+void linkDiffSay(unsigned pictures, bool counts) {
     LinkDiff& d = linkDiff;
-    const unsigned phase = dNativeLod::drawPhase;
-    if (!d.reportStarted) {
-        d.reportStarted = true;
-        d.reportPhase = phase;
-    }
-    const unsigned pictures = phase - d.reportPhase;
-    if (pictures < linkDiffReportPictures)
-        return;
-    linkdiff::Counters& c = d.counters;
-    const float n = float(pictures);
-    OSReport("Native Link diff %s, last %u pictures, per picture: lists %.1f, all kept %.1f; kept head %.1f texgen %.1f "
-             "colour %.1f; written head %.1f texgen %.1f colour %.1f; original %.2f, no record %.2f, evicted %.2f\n",
-             d.mode == linkdiff::Mode::verify ? "verify" : "on", pictures, c.lists / n, c.whole / n, c.kept[0] / n,
-             c.kept[1] / n, c.kept[2] / n, c.written[0] / n, c.written[1] / n, c.written[2] / n, c.original / n,
-             c.noRecord / n, c.evicted / n);
+    const linkdiff::Counters& c = d.counters;
+    const float n = pictures != 0 ? float(pictures) : 1.0f;
+    if (counts)
+        OSReport("Native Link diff %s, last %u pictures, per picture: lists %.1f, all kept %.1f; kept head/texgen/colour "
+                 "%.1f/%.1f/%.1f, written %.1f/%.1f/%.1f; original %.2f, evicted %.2f; left to J3D: reference %.2f, "
+                 "shared shape %.2f\n",
+                 d.mode == linkdiff::Mode::verify ? "verify" : "on", pictures, c.lists / n, c.whole / n, c.kept[0] / n,
+                 c.kept[1] / n, c.kept[2] / n, c.written[0] / n, c.written[1] / n, c.written[2] / n, c.original / n,
+                 c.evicted / n, c.reference / n, c.shared / n);
+    const linkdiff::Verify& v = d.verify;
     if (d.mode == linkdiff::Mode::verify)
-        OSReport("Native Link diff verify, last %u pictures: checked %lu, equal %lu, different %lu, skipped %lu%s%s\n",
-                 pictures, (unsigned long)c.verifyChecked, (unsigned long)c.verifyEqual, (unsigned long)c.verifyDifferent,
-                 (unsigned long)c.verifySkipped, c.firstDifference[0] ? "; first: " : "", c.firstDifference);
-    c = linkdiff::Counters{};
-    d.reportPhase = phase;
+        OSReport("Native Link diff verify (all so far): checked %llu, equal %llu, different %llu, skipped %llu%s%s\n",
+                 (unsigned long long)v.checked, (unsigned long long)v.equal, (unsigned long long)v.different,
+                 (unsigned long long)v.skipped, v.first[0] != 0 ? "; first: " : "", v.first);
+}
+
+// J3DModel::mNativeDiffOwners for `model` (J3DNativeLinkDiff.h
+// ownersDistinct): 1 each material packet has a first shape packet of its
+// own, 2 two share one (said once).
+u8 linkDiffOwners(J3DModel* model) {
+    J3DMatPacket* const packets = model->mMatPacket;
+    const unsigned count = model->getModelData()->getMaterialNum();
+    unsigned first = 0, second = 0;
+    if (linkdiff::ownersDistinct(
+            count, [packets](unsigned i) -> const void* { return packets[i].mpInitShapePacket; }, first, second))
+        return 1;
+    LinkDiff& d = linkDiff;
+    if (!d.sharedSaid) {
+        d.sharedSaid = true;
+        OSReport("Native Link diff: a model of the player's (%p, %u materials) has material packets %u and %u on one "
+                 "shape packet; J3D's own diff writes it\n",
+                 static_cast<void*>(model), count, first, second);
+    }
+    return 2;
 }
 }  // namespace
 
@@ -574,15 +607,46 @@ extern "C" void J3DNativeLinkDiffConfigure(int mode) {
              " (link-native.txt diff: J3DModel::diff of the player's models keeps unchanged parts)");
 }
 
+// game_startup.cpp: every picture's end on the game thread (`always` 0), the
+// end of a tour and shutdown (1). A line every 300 pictures when the
+// player's models came through here, at the end whatever is left; verify
+// mode's totals beside it, so that nothing it found stays unsaid when the
+// player is no longer drawn.
+extern "C" void J3DNativeLinkDiffReport(int always) {
+    LinkDiff& d = linkDiff;
+    if (d.mode == linkdiff::Mode::off)
+        return;
+    if (always == 0 && ++d.pictures < linkDiffReportPictures)
+        return;
+    const linkdiff::Counters& c = d.counters;
+    const bool counts = c.lists != 0 || c.original != 0 || c.reference != 0 || c.shared != 0 || c.evicted != 0;
+    if (counts || (always != 0 && d.verify.checked + d.verify.skipped != 0))
+        linkDiffSay(d.pictures, counts);
+    d.counters = linkdiff::Counters{};
+    d.pictures = 0;
+}
+
 // J3DModel::diff: true when the model's materials go through the kept diff
-// (J3DNativeLinkDiffLeave follows).
-bool J3DNativeLinkDiffEnter() {
+// (J3DNativeLinkDiffLeave follows). Not in a reference picture (the
+// automatic test's, the STATS page's improvements button), whatever
+// linknative says, and not for a model two of whose material packets share
+// a shape packet.
+bool J3DNativeLinkDiffEnter(J3DModel* model) {
     LinkDiff& d = linkDiff;
     if (d.mode == linkdiff::Mode::off || dusk::native::gxEntryOwner != linkDiffOwner)
         return false;
+    if (dusk::native::features::reference || dusk::native::features::manualReference) {
+        ++d.counters.reference;
+        return false;
+    }
+    if (model->mNativeDiffOwners == 0)
+        model->mNativeDiffOwners = linkDiffOwners(model);
+    if (model->mNativeDiffOwners != 1) {
+        ++d.counters.shared;
+        return false;
+    }
     d.admitted = true;
     d.lightSerial = 0;
-    linkDiffReport();
     return true;
 }
 
@@ -613,9 +677,10 @@ void J3DMaterial::diff(u32 diffFlags) {
             linkdiff::Inputs inputs[linkdiff::parts];
             linkDiffInputs(this, diffFlags, inputs);
             LinkDiffList writer{list, this, diffFlags};
-            linkdiff::write(*linkDiffRecord(packet, list), inputs, writer, linkDiff.counters);
+            linkdiff::Record& record = *linkDiffRecord(packet, list);
+            const unsigned keptParts = linkdiff::write(record, inputs, writer, linkDiff.counters);
             if (linkDiff.mode == linkdiff::Mode::verify)
-                linkDiffVerify(this, diffFlags, packet, list);
+                linkDiffVerify(this, diffFlags, packet, list, record, keptParts);
             return;
         }
 #endif

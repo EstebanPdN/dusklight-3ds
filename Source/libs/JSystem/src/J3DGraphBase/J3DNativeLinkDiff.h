@@ -19,8 +19,10 @@
 // Exact under three conditions, each held by the caller (J3DMaterial.cpp):
 // - a part's values are all its writer reads (parts whose writers read more,
 //   texture numbers, TEV stages, texture matrices, are never kept);
-// - nothing else writes these buffers (J3DMatPacket::beginDiff, the original
-//   path, forgets a record; a new packet starts without one);
+// - nothing else writes these buffers: J3DMatPacket::beginDiff, the original
+//   path, forgets a record; a new packet starts without one; a model two of
+//   whose material packets share their first shape packet, the owner of the
+//   buffers, is not admitted (ownersDistinct);
 // - a part is kept only where it was written: at the same offset, after parts
 //   of the same sizes.
 // The verify mode (link-native.txt `diffv`) checks it: after every list it
@@ -38,6 +40,7 @@ namespace dusk::native::linkdiff {
 enum class Mode : std::uint8_t { off, on, verify };
 // The parts of one list, in the order J3DMaterial::diff writes them.
 enum Part : unsigned { head, texgen, colour, parts };
+constexpr const char* partNames[parts] = {"head", "texgen", "colour"};
 constexpr unsigned inputCapacity[parts] = {128, 16, 48};
 constexpr unsigned inputOffset[parts] = {0, 128, 144};
 constexpr unsigned inputTotal = 192;
@@ -89,6 +92,9 @@ struct Record {
     const void* list{};
     std::uint32_t lastUse{};
     Slot slot[2];
+    // The slot the latest write() used: its parts lay out the list just
+    // written (describe).
+    std::uint8_t current{};
     void forget() {
         slot[0].forget();
         slot[1].forget();
@@ -114,23 +120,36 @@ struct Record {
     }
 };
 
+// One report's counts (J3DMaterial.cpp): lists written through here, those
+// whose parts were all kept, parts kept and written; lists the original path
+// wrote over a record (J3DMatPacket::beginDiff); the player's models left to
+// J3D's own diff, in a reference picture (features::reference,
+// manualReference) or because two of their material packets share a shape
+// packet (ownersDistinct); records taken over from another packet.
 struct Counters {
     std::uint64_t lists{}, whole{}, kept[parts]{}, written[parts]{};
-    std::uint64_t original{}, noRecord{}, evicted{};
-    std::uint64_t verifyChecked{}, verifyEqual{}, verifyDifferent{}, verifySkipped{};
-    char firstDifference[96]{};
+    std::uint64_t original{}, reference{}, shared{}, evicted{};
+};
+// Verify mode's totals since the start, never reset: lists compared with
+// the original's, equal, different, not compared (no scratch buffer), and
+// the first difference (describe).
+struct Verify {
+    std::uint64_t checked{}, equal{}, different{}, skipped{};
+    char first[160]{};
 };
 
 // One list as J3DMaterial::diff writes it, with `List` the caller's J3D
 // calls: begin() (beginDL: swap and start; returns the buffer now current),
 // offset(), setOffset(o), write(part) (J3D's block code for that part),
-// end() (endDL). Returns true when every part was kept.
+// end() (endDL). Returns the parts kept (bit p for part p); the slot used is
+// record.slot[record.current].
 template <class List>
-bool write(Record& record, const Inputs (&inputs)[parts], List& list, Counters& counters) {
+unsigned write(Record& record, const Inputs (&inputs)[parts], List& list, Counters& counters) {
     const void* buffer = list.begin();
     Slot& s = record.slotFor(buffer);
+    record.current = static_cast<std::uint8_t>(&s - record.slot);
     ++counters.lists;
-    bool all = true;
+    unsigned keptParts = 0;
     std::uint32_t at = 0;
     for (unsigned p = 0; p < parts; ++p) {
         const Inputs& in = inputs[p];
@@ -142,9 +161,9 @@ bool write(Record& record, const Inputs (&inputs)[parts], List& list, Counters& 
             list.setOffset(s.end[p]);
             at = s.end[p];
             ++counters.kept[p];
+            keptParts |= 1u << p;
             continue;
         }
-        all = false;
         list.write(static_cast<Part>(p));
         const std::uint32_t end = list.offset();
         s.start[p] = at;
@@ -157,8 +176,38 @@ bool write(Record& record, const Inputs (&inputs)[parts], List& list, Counters& 
         ++counters.written[p];
     }
     list.end();
-    counters.whole += all;
-    return all;
+    counters.whole += keptParts == (1u << parts) - 1u;
+    return keptParts;
+}
+
+// The buffers a material's list is written into belong to its first shape
+// packet (J3DMatPacket::mpInitShapePacket's J3DDisplayListObj), the records
+// to the material packets. J3DJointTree::makeHierarchy gives a material the
+// shape that follows it in the model's hierarchy, and nothing stops one shape
+// from following two materials; J3DModel::createMatPacket then gives both
+// packets the same shape packet. Their diffs write the same pair of buffers
+// in turn, and each record would describe what its own material wrote last,
+// not what the buffer holds. Such a model is not admitted: J3D's own diff
+// writes it. True when the `count` owners `ownerOf(i)` are distinct and none
+// is null; otherwise false with the first pair that shares one in `first` <
+// `second` (equal: owner `first` is null). Looked at once per model.
+template <class OwnerOf>
+bool ownersDistinct(unsigned count, OwnerOf ownerOf, unsigned& first, unsigned& second) {
+    for (unsigned i = 0; i < count; ++i) {
+        const void* const owner = ownerOf(i);
+        if (owner == nullptr) {
+            first = second = i;
+            return false;
+        }
+        for (unsigned j = 0; j < i; ++j) {
+            if (ownerOf(j) == owner) {
+                first = j;
+                second = i;
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // The contents of the lights a colour part reads, named by serial numbers:
@@ -207,21 +256,34 @@ struct LightSets {
     }
 };
 
-// The first difference between a kept list and the original one, as text.
-inline void describe(Counters& counters, const void* packet, std::uint32_t keptSize, std::uint32_t originalSize,
-                     const std::uint8_t* kept, const std::uint8_t* original) {
-    if (counters.firstDifference[0] != 0)
-        return;
+// The first difference between a kept list and the original one, as text in
+// `text`: the byte, the part of the kept list it lies in (by `slot`, the one
+// write() just used) and whether write() kept that part (`keptParts`, its
+// result) or wrote it, and the two bytes (100: past that list's end). False
+// when the lists are equal.
+inline bool describe(char* text, std::size_t size, const void* packet, const Slot& slot, unsigned keptParts,
+                     std::uint32_t keptSize, std::uint32_t originalSize, const std::uint8_t* kept,
+                     const std::uint8_t* original) {
     const std::uint32_t n = keptSize < originalSize ? keptSize : originalSize;
     std::uint32_t at = 0;
     while (at < n && kept[at] == original[at])
         ++at;
     if (at == n && keptSize == originalSize)
-        return;
+        return false;
+    const char* part = "padding";
+    const char* how = "";
+    for (unsigned p = 0; p < parts; ++p) {
+        if (at >= slot.start[p] && at < slot.end[p]) {
+            part = partNames[p];
+            how = (keptParts >> p & 1u) != 0 ? ", kept" : ", written";
+            break;
+        }
+    }
     const unsigned a = at < keptSize ? kept[at] : 0x100u, b = at < originalSize ? original[at] : 0x100u;
-    std::snprintf(counters.firstDifference, sizeof(counters.firstDifference),
-                  "packet %p size %lu/%lu byte %lu: kept %03x original %03x", packet, static_cast<unsigned long>(keptSize),
-                  static_cast<unsigned long>(originalSize), static_cast<unsigned long>(at), a, b);
+    std::snprintf(text, size, "packet %p size %lu/%lu byte %lu (%s%s): kept %03x original %03x", packet,
+                  static_cast<unsigned long>(keptSize), static_cast<unsigned long>(originalSize),
+                  static_cast<unsigned long>(at), part, how, a, b);
+    return true;
 }
 
 }  // namespace dusk::native::linkdiff
