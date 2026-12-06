@@ -71,7 +71,7 @@ extern "C" void C3D_SetViewport(u32, u32, u32, u32) {}
 extern "C" void C3D_SetScissor(GPU_SCISSORMODE, u32, u32, u32, u32) {}
 
 namespace dusk::native {
-void pruneUnusedGxTextureUnits(unsigned) {}
+bool pruneUnusedGxTextureUnits(unsigned) { return true; }
 namespace {
 void disableStencil() {}
 constexpr GPU_TESTFUNC comparisons[8] = {GPU_NEVER, GPU_LESS, GPU_EQUAL, GPU_LEQUAL, GPU_GREATER, GPU_NOTEQUAL, GPU_GEQUAL, GPU_ALWAYS};

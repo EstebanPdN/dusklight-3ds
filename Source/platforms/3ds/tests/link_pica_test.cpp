@@ -240,16 +240,86 @@ void choiceChecks(){
     assert(!std::strcmp(linkpica::modeName(Mode::verify),"verify")&&!std::strcmp(linkpica::modeName(Mode::on),"on"));
 }
 void kickChecks(){
-    std::vector<std::uint32_t> words(10,0x12345678u);
-    words.resize(10+pica_indexed::count);
-    linkpica::writeKick(words.data()+10,0x80001234u,96);
-    assert(pica_indexed::matches(words.data()+10));
-    assert(words[10+pica_indexed::addressWord]==0x80001234u&&words[10+pica_indexed::countWord]==96);
-    assert(linkpica::findKick(words,0x80001234u,96)==10);
-    assert(linkpica::findKick(words,0x80001236u,96)<0&&linkpica::findKick(words,0x80001234u,93)<0);
-    assert(linkpica::findKick(std::span(words).first(words.size()-1),0x80001234u,96)<0);
-    auto broken=words;broken[10+pica_indexed::triggerHeader]^=1;assert(linkpica::findKick(broken,0x80001234u,96)<0);
-    assert(linkpica::findKick(std::span(words).first(5),0x80001234u,96)<0);
+    // A state of whole commands, then the draws.
+    Emitter e;e.write(0x100,7);{const std::uint32_t v[3]{1,2,3};e.incremental(0x110,v,3);}e.write(0x2c0,0x80000000u);
+    const unsigned state=unsigned(e.words.size());
+    std::vector<std::uint32_t> words=e.words;
+    words.resize(state+pica_indexed::count);
+    linkpica::writeKick(words.data()+state,0x80001234u,96);
+    assert(pica_indexed::matches(words.data()+state));
+    assert(words[state+pica_indexed::addressWord]==0x80001234u&&words[state+pica_indexed::countWord]==96);
+    unsigned kicks=0;
+    assert(linkpica::splitCapture(words,kicks)==int(state)&&kicks==1);
+    assert(linkpica::kickAddress(words,state,0)==0x80001234u&&linkpica::kickCount(words,state,0)==96);
+    // Runs: one indexed draw a run, its address two bytes an index further.
+    gx::resident_cull::Runs runs{};runs.add(0,12);runs.add(30,45);runs.add(90,96);
+    assert(runs.size==3&&linkpica::kickWords(&runs)==3*pica_indexed::count&&linkpica::kickWords(nullptr)==pica_indexed::count);
+    auto culled=e.words;culled.resize(state+linkpica::kickWords(&runs));
+    assert(linkpica::writeKicks(culled.data()+state,0x80001234u,96,&runs)==3*pica_indexed::count);
+    assert(linkpica::splitCapture(culled,kicks)==int(state)&&kicks==3);
+    for(unsigned n=0;n<3;++n){
+        assert(linkpica::kickAddress(culled,state,n)==linkpica::runAddress(0x80001234u,runs.ranges[n].first));
+        assert(linkpica::kickCount(culled,state,n)==runs.ranges[n].count);
+    }
+    assert(linkpica::runAddress(0x80001234u,30)==0x80001234u+60);
+    // No draw, a word after the draws, a broken draw, a command cut short, a word left over: refused.
+    assert(linkpica::splitCapture(e.words,kicks)<0);
+    auto extra=words;extra.push_back(0);extra.push_back(0x000f0100u);assert(linkpica::splitCapture(extra,kicks)<0);
+    auto broken=words;broken[state+pica_indexed::triggerHeader]^=1;assert(linkpica::splitCapture(broken,kicks)<0);
+    assert(linkpica::splitCapture(std::span(words).first(words.size()-1),kicks)<0);
+    assert(linkpica::splitCapture(std::span(words).first(5),kicks)<0);
+    std::vector<std::uint32_t> orphan{0x1u};assert(linkpica::splitCapture(orphan,kicks)<0);
+    // Verify verdicts: equal words; any other word (the draws included) differs;
+    // a cull on one side only differs; both culled is equal; no capture is unavailable.
+    using linkpica::Verdict;
+    assert(linkpica::compareVerify(culled,false,true,culled,false)==Verdict::equal);
+    assert(linkpica::compareVerify(culled,false,true,words,false)==Verdict::different);
+    auto otherRun=culled;otherRun[state+pica_indexed::count+pica_indexed::countWord]+=3;
+    assert(linkpica::compareVerify(culled,false,true,otherRun,false)==Verdict::different);
+    assert(linkpica::compareVerify(culled,true,true,culled,false)==Verdict::different);
+    assert(linkpica::compareVerify({},false,true,{},true)==Verdict::different);
+    assert(linkpica::compareVerify({},true,true,{},true)==Verdict::equal);
+    assert(linkpica::compareVerify(culled,false,false,culled,false)==Verdict::unavailable);
+}
+// The sampled maps' texture registers are compared word for word: a pair of
+// words the 32-bit texture key cannot tell apart (gx_commands.cpp, the
+// incremental state hash: BP 0x80 = 0x001905 / BP 0x94 = 0x8001B1 and BP 0x80
+// = 0x000380 / BP 0x94 = 0x8002FD give one key), validity, another map's
+// words (not sampled) and the TLUT loads.
+void textureChecks(){
+    CommandRegisters r{};
+    auto set=[](CommandRegisters& bank,unsigned reg,std::uint32_t value){bank.bp[reg]=value;bank.bpValid.set(reg);};
+    for(const unsigned reg:{0x80u,0x84u,0x88u,0x94u})set(r,reg,0);
+    set(r,0x80,0x001905);set(r,0x94,0x8001B1);set(r,0x88,0x1f8ff);
+    set(r,0x81,0x10);set(r,0x95,0x800010);set(r,0xa0,0x10);set(r,0xb4,0x800020); // maps 1 and 4
+    linkpica::TextureWords kept;
+    linkpica::takeTextureWords(r,{0,4,0},2,kept);
+    assert(kept.count==2&&kept.map[0]==0&&kept.map[1]==4&&linkpica::sameTextureWords(r,kept));
+    auto collision=r;collision.bp[0x80]=0x000380;collision.bp[0x94]=0x8002FD;
+    assert(!linkpica::sameTextureWords(collision,kept));
+    for(const unsigned reg:{0x80u,0x84u,0x88u,0x8cu,0x90u,0x94u,0x98u,0xa0u,0xb4u}){
+        auto changed=r;changed.bp[reg]^=1;assert(!linkpica::sameTextureWords(changed,kept));
+        changed=r;changed.bpValid.flip(reg);assert(!linkpica::sameTextureWords(changed,kept));
+    }
+    // Map 1 is not sampled.
+    {auto changed=r;changed.bp[0x95]^=1;assert(linkpica::sameTextureWords(changed,kept));}
+    // TLUT loads and the overflow flag.
+    r.tluts[3]={0x800044,0x40,16};
+    std::array<std::uint32_t,linkpica::tlutWords> tluts{};linkpica::takeTluts(r,tluts.data());
+    assert(linkpica::sameTluts(r,tluts.data()));
+    {auto changed=r;changed.tluts[3].token^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    {auto changed=r;changed.tluts[3].offset^=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    {auto changed=r;changed.tluts[31].entries=1;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    {auto changed=r;changed.tlutOverflow=true;assert(!linkpica::sameTluts(changed,tluts.data()));}
+    // The alpha band's upper bound is kept as a value (a capture, then a
+    // colour refresh that plans the band again from it).
+    // (gx_command_draw.cpp planLinkKonst: appendAlphaBand(material,
+    // p.alphaBandUpper); the band's constant alpha is upper + 1.)
+    RasterPlan raster{};raster.alphaBand=true;raster.alphaBandUpper=199;
+    linkpica::Prepared prepared{};prepared.alphaBand=raster.alphaBand;prepared.alphaBandUpper=raster.alphaBandUpper;
+    PicaMaterialPlan fromCapture{},fromRefresh{};fromCapture.stageCount=fromRefresh.stageCount=2;
+    assert(appendAlphaBand(fromCapture,raster.alphaBandUpper)&&appendAlphaBand(fromRefresh,prepared.alphaBandUpper));
+    assert(fromRefresh.stages[2].constant[3]==200&&!std::memcmp(&fromRefresh,&fromCapture,sizeof(fromCapture)));
 }
 void konstChecks(std::mt19937& rng){
     PicaMaterialPlan m{};m.stageCount=3;
@@ -280,8 +350,10 @@ void konstChecks(std::mt19937& rng){
     // A colour register written twice, or through a byte mask: refused.
     Emitter twice;twice.write(0x0c3,1);twice.write(0x0c3,2);assert(!linkpica::findKonstPlaces(twice.words,places));
     Emitter masked;masked.masked(0x0fd,0x7,1);assert(!linkpica::findKonstPlaces(masked.words,places));
-    // A truncated run is refused; a missing buffer colour cannot be patched.
-    assert(!linkpica::findKonstPlaces(std::span(state).first(state.size()-1),places)||true);
+    // A command cut short or a word left over is refused; a missing buffer
+    // colour cannot be patched.
+    assert(!linkpica::findKonstPlaces(std::span(state).first(state.size()-1),places));
+    {auto orphan=state;orphan.push_back(0x0c3);assert(!linkpica::findKonstPlaces(orphan,places));}
     linkpica::KonstPlaces none;assert(!linkpica::patchKonst(patched.data(),none,values,1));
 }
 void texgenChecks(std::mt19937& rng){
@@ -363,7 +435,8 @@ void restChecks(){
     assert(linkpica::noteMiss(nullptr,at,true)&&!linkpica::noteMiss(nullptr,at,false));
     for(unsigned why=0;why<unsigned(Refusal::count);++why){
         linkpica::Prepared q{};q.missStreak=2;q.restUntil=at;
-        const bool structural=Refusal(why)!=Refusal::span&&Refusal(why)!=Refusal::pool&&Refusal(why)!=Refusal::path;
+        const bool structural=Refusal(why)!=Refusal::span&&Refusal(why)!=Refusal::pool&&Refusal(why)!=Refusal::path&&
+            Refusal(why)!=Refusal::passing&&Refusal(why)!=Refusal::units&&Refusal(why)!=Refusal::culled;
         assert(linkpica::structural(Refusal(why))==structural);
         linkpica::noteRefusal(q,Refusal(why),at);
         if(structural)assert(q.missStreak==0&&linkpica::resting(q,at+linkpica::restStructural-1)&&!linkpica::resting(q,at+linkpica::restStructural));
@@ -382,13 +455,13 @@ void reportChecks(){
     for(auto& f:s.refusals)fill(f);
     char line[253];
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,12345.6);
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::verify,s,store,1.0,{12345.6,99999.9,1e9});
         if(length<=0||length>=253||std::strlen(line)>=253)std::fprintf(stderr,"report line %u: %d characters\n",n,length);
         assert(length>0&&length<253&&std::strlen(line)<253);
     }
     s={};s.seen=61*300;s.drawn=58*300;s.culled=3*300;s.misses[0]=12;s.captures=61;
     for(unsigned n=0;n<linkpica::reportLines;++n){
-        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,9.5);
+        const int length=linkpica::formatReport(line,sizeof(line),n,linkpica::Mode::on,s,store,300,{9.5,1.2,3.4});
         assert(length>0&&length<200);
     }
 }
@@ -404,7 +477,7 @@ int main(int argc,char** argv){
     std::mt19937 rng(20261206);
     auto chance=[&](unsigned percent){return rng()%100<percent;};
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};
-    choiceChecks();kickChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
+    choiceChecks();kickChecks();textureChecks();konstChecks(rng);texgenChecks(rng);storeChecks();restChecks();reportChecks();
     benchCases.reserve(256);
     unsigned cases=0,captured=0,selfChecks=0,matrixHits=0,perturbed=0,perturbedHits=0,perturbedRefused=0,wordsChanged=0,konstHits=0;
     unsigned colorCacheChecks=0,refusedToday=0,hitsChanged=0;
@@ -496,8 +569,10 @@ int main(int argc,char** argv){
         const auto state=statePrefix(rng,s.material,noise);
         const std::uint32_t address=0x80000000u|(2u*(rng()%4096)),count=3u*(1+rng()%500);
         const auto words=emitCapture(recorded,state,address,count);
-        const int kick=linkpica::findKick(words,address,count);
-        assert(kick>0&&unsigned(kick)+pica_indexed::count==words.size());
+        unsigned kicks=0;
+        const int kick=linkpica::splitCapture(words,kicks);
+        assert(kick>0&&kicks==1&&unsigned(kick)+pica_indexed::count==words.size());
+        assert(linkpica::kickAddress(words,unsigned(kick),0)==address&&linkpica::kickCount(words,unsigned(kick),0)==count);
         Kept k;k.words.assign(words.begin(),words.begin()+kick);k.address=address;k.count=count;
         auto& p=k.p;
         assert(blocks::findUniformWords(k.words,p.layout));p.uniformBase=0;

@@ -168,12 +168,13 @@ std::uint32_t pack(const std::array<std::uint8_t,4>& c){
 }
 bool findKonstPlaces(std::span<const std::uint32_t> words,KonstPlaces& out){
     out={};
-    for(std::size_t i=0;i+1<words.size();){
+    for(std::size_t i=0;i<words.size();){
+        if(words.size()-i<2)return false; // a word left over after the last command
         const std::uint32_t header=words[i+1];
         const std::uint32_t reg=header&0xffff,extra=(header>>20)&0xff,mask=(header>>16)&0xf;
         const bool consecutive=header>>31;
         const std::size_t span=(2+extra+1)&~std::size_t(1);
-        if(i+span>words.size())return false;
+        if(span>words.size()-i)return false; // a command cut short
         for(std::uint32_t k=0;k<=extra;++k){
             const std::size_t at=k==0?i:i+1+k;
             const std::uint32_t target=consecutive?reg+k:reg;
@@ -207,16 +208,84 @@ LiveColors liveColors(const gx::CommandRegisters& r){
     return c;
 }
 
-// ---- the indexed draw ----
+// ---- the indexed draws ----
 void writeKick(std::uint32_t* out,std::uint32_t address,std::uint32_t count){
     std::memcpy(out,pica_indexed::words,sizeof(pica_indexed::words));
     out[pica_indexed::addressWord]=address;out[pica_indexed::countWord]=count;
 }
-int findKick(std::span<const std::uint32_t> words,std::uint32_t address,std::uint32_t count){
-    if(words.size()<pica_indexed::count)return -1;
-    const std::size_t at=words.size()-pica_indexed::count;
-    if(!pica_indexed::matches(words.data()+at)||words[at+pica_indexed::addressWord]!=address||words[at+pica_indexed::countWord]!=count)return -1;
-    return int(at);
+unsigned writeKicks(std::uint32_t* out,std::uint32_t address,std::uint32_t count,const gx::resident_cull::Runs* runs){
+    if(!runs){writeKick(out,address,count);return pica_indexed::count;}
+    for(unsigned n=0;n<runs->size;++n)
+        writeKick(out+n*pica_indexed::count,runAddress(address,runs->ranges[n].first),runs->ranges[n].count);
+    return runs->size*pica_indexed::count;
+}
+int splitCapture(std::span<const std::uint32_t> words,unsigned& kicks){
+    kicks=0;
+    // Whole commands up to the first indexed draw (a parameter, the header,
+    // its further parameters, padded to an even count).
+    std::size_t i=0;
+    for(;;){
+        if(i==words.size())return -1; // no draw
+        if(words.size()-i<2)return -1; // a word left over
+        if(words.size()-i>=pica_indexed::count&&pica_indexed::matches(words.data()+i))break;
+        const std::uint32_t extra=(words[i+1]>>20)&0xff;
+        const std::size_t span=(2+extra+1)&~std::size_t(1);
+        if(span>words.size()-i)return -1; // a command cut short
+        i+=span;
+    }
+    if(i>0x7fffffff)return -1;
+    // Then indexed draws only, to the last word.
+    for(std::size_t at=i;at<words.size();at+=pica_indexed::count){
+        if(words.size()-at<pica_indexed::count||!pica_indexed::matches(words.data()+at))return -1;
+        ++kicks;
+    }
+    return int(i);
+}
+Verdict compareVerify(std::span<const std::uint32_t> native,bool nativeCulled,bool available,
+                      std::span<const std::uint32_t> today,bool todayCulled){
+    if(!available)return Verdict::unavailable;
+    if(nativeCulled||todayCulled)return nativeCulled&&todayCulled?Verdict::equal:Verdict::different;
+    return native.size()==today.size()&&std::equal(native.begin(),native.end(),today.begin())?Verdict::equal:Verdict::different;
+}
+
+// ---- the texture registers a draw samples through ----
+namespace {
+constexpr std::array<unsigned,7> textureRegisters{0x80,0x84,0x88,0x8c,0x90,0x94,0x98};
+unsigned mapOffset(unsigned map){return (map/4)*32+map%4;}
+}
+void takeTextureWords(const gx::CommandRegisters& r,const std::array<std::uint8_t,3>& maps,unsigned count,TextureWords& out){
+    out={};out.count=std::uint8_t(std::min(count,3u));
+    for(unsigned unit=0;unit<out.count;++unit){
+        out.map[unit]=maps[unit];
+        const unsigned offset=mapOffset(maps[unit]&7);
+        std::uint8_t valid=0;
+        for(unsigned k=0;k<textureRegisters.size();++k){
+            out.words[unit][k]=r.bp[textureRegisters[k]+offset];
+            valid|=std::uint8_t(unsigned(r.bpValid[textureRegisters[k]+offset])<<k);
+        }
+        out.valid[unit]=valid;
+    }
+}
+bool sameTextureWords(const gx::CommandRegisters& r,const TextureWords& kept){
+    for(unsigned unit=0;unit<kept.count;++unit){
+        const unsigned offset=mapOffset(kept.map[unit]&7);
+        std::uint8_t valid=0;
+        for(unsigned k=0;k<textureRegisters.size();++k){
+            if(r.bp[textureRegisters[k]+offset]!=kept.words[unit][k])return false;
+            valid|=std::uint8_t(unsigned(r.bpValid[textureRegisters[k]+offset])<<k);
+        }
+        if(valid!=kept.valid[unit])return false;
+    }
+    return true;
+}
+void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out){
+    for(unsigned n=0;n<r.tluts.size();++n){out[3*n]=r.tluts[n].token;out[3*n+1]=r.tluts[n].offset;out[3*n+2]=r.tluts[n].entries;}
+    out[3*r.tluts.size()]=r.tlutOverflow;
+}
+bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept){
+    for(unsigned n=0;n<r.tluts.size();++n)
+        if(r.tluts[n].token!=kept[3*n]||r.tluts[n].offset!=kept[3*n+1]||r.tluts[n].entries!=kept[3*n+2])return false;
+    return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];
 }
 
 // ---- the texgen inputs ----
@@ -363,24 +432,24 @@ struct Rate {
     }
 };
 }
-int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,double drawMicroseconds){
+int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time){
     if(!size)return 0;
     out[0]=0;
     const double n=pictures>=1?pictures:1;
     auto rate=[&](std::uint64_t count){return Rate(double(count)/n);};
-    if(!(drawMicroseconds>=0&&drawMicroseconds<1e5))drawMicroseconds=0;
+    auto micro=[](double value){return Rate(value>=0&&value<1e5?value:0);};
     if(line==0){
-        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture, %.1f us a draw;"
+        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture, us drawn %s culled %s missed %s;"
                              " kept %u of %u, pool %lu of %lu KiB, textures proven again %s, lost %s\n",
                              modeName(mode),Count(static_cast<std::uint64_t>(std::min(n,1e18))).text,rate(s.seen).text,rate(s.drawn).text,
-                             rate(s.culled).text,drawMicroseconds,store.kept(),store.slots(),
+                             rate(s.culled).text,micro(time.drawn).text,micro(time.culled).text,micro(time.missed).text,store.kept(),store.slots(),
                              static_cast<unsigned long>(store.used()/256),static_cast<unsigned long>(store.capacity()/256),
                              Count(s.textureProofs).text,Count(s.surprises).text);
     }
     if(line==2){
         const double drawn=s.drawn?double(s.drawn):1;
         return std::snprintf(out,size,"Native Link PICA work: captures %s again %s, %s words a draw, rows %s fog %s konst %s a picture,"
-                             " verify %s equal %s different %s skipped %s, store again %s evict %s clear %s\n",
+                             " verify %s equal %s different %s unavail %s, store again %s evict %s clear %s\n",
                              Count(s.captures).text,Count(s.recaptures).text,Rate(double(s.wordsCopied)/drawn).text,
                              rate(s.rowsMade).text,rate(s.fogMade).text,rate(s.konstPlanned).text,
                              Count(s.checked).text,Count(s.equal).text,Count(s.different).text,Count(s.verifySkipped).text,

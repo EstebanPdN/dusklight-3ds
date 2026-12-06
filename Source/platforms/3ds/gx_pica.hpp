@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/gx_resident_cull.hpp"
 #include <cstdint>
 #include <array>
 namespace dusk::native::gx { struct RasterPlan; struct PicaMaterialPlan; struct GpuGeometryBatch; struct RigidVertexPlan; struct Texture; struct ScreenProjectors; }
@@ -99,9 +100,17 @@ void setVertexVariantsAllowed(bool allowed);
 // next PICA command) when they are one unbroken run. An alpha-union draw is
 // never captured. cancel: no capture pending any more.
 struct PicaBlockCapture {const std::uint32_t* words{};unsigned count{};unsigned uniformBase{};bool multiTexture{};};
-void requestPicaBlockCapture();
+// `keepCull`: the captured draw keeps the resident cull (its runs end the
+// words); otherwise the whole list is drawn.
+void requestPicaBlockCapture(bool keepCull=false);
 void cancelPicaBlockCapture();
 bool takePicaBlockCapture(PicaBlockCapture& out);
+// The last requested capture did not start: a texture unit the material does
+// not sample held another renderer's image (never emptied by a null bind).
+bool picaBlockCaptureForeignUnits();
+// The last requested capture that keeps the cull drew nothing: the cull left
+// the whole list out.
+bool picaBlockCaptureCulledWhole();
 // Copies a kept block into the command buffer (never a jump into it) and
 // marks Citro3D's record of the state changed. False: nothing was sent.
 bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture,const gx::RigidVertexPlan& palette,
@@ -121,6 +130,12 @@ bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture
 // every draw is checked first; the shape is missing from this picture);
 // `indices`: indices drawn.
 namespace linkpica {struct Prepared;}
+// The runs of the resident cull a prepared draw of `indices` sends under the
+// rows of `plan` (the ones submitNativeRigid computes for the same shape);
+// false: the whole list (no cull). Shared by submitLinkPica, its capture
+// check and verify mode. Thread that draws.
+bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
+                  gx::resident_cull::Runs& runs);
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices);
 // Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch

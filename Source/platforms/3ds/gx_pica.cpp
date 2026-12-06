@@ -445,7 +445,7 @@ void applyFadedState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& materia
     }
 }
 void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material){
-    if(pruneCommandTextureUnits)pruneUnusedGxTextureUnits(material.textureCount);
+    if(pruneCommandTextureUnits)(void)pruneUnusedGxTextureUnits(material.textureCount);
     auto& a=appliedState;
     const unsigned fade=drawFade;
     if(a.valid&&a.fade==fade&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
@@ -1112,7 +1112,10 @@ const shaderProgram_s* contextProgram(){
     return *reinterpret_cast<const shaderProgram_s* const*>(at);
 }
 struct BlockCapture {
-    bool requested{},active{},held{},done{},multiTexture{};
+    // keepCull: the capture keeps the resident cull (Native Link PICA keeps
+    // only the state words and cuts its own runs); culledWhole: the cull left
+    // the captured draw out whole (no words).
+    bool requested{},active{},held{},done{},multiTexture{},foreignUnits{},keepCull{},culledWhole{};
     u32* buffer{};u32 start{},end{};std::uint32_t span{};unsigned uniformBase{};
 };
 BlockCapture blockCapture;
@@ -1121,15 +1124,18 @@ BlockCapture blockCapture;
 // every group the draw uses is marked changed, the program's constants and
 // int/bool uniforms reloaded, and this file's filters forgotten, so that the
 // draw sends its whole state. Texture units the material does not sample are
-// switched off: a block names no image it does not read.
+// switched off: a block names no image it does not read. Never through
+// C3D_TexBind(unit, nullptr): Citro3D 1.7.1 reads through the null pointer
+// for units 1 and 2 (texture.c, C3D_TexGetType). A unit that holds another
+// renderer's image cannot be emptied safely: no capture (foreignUnits).
 void beginBlockCapture(shaderProgram_s* bound,const gx::PicaMaterialPlan& material){
     auto& c=blockCapture;
-    c.active=c.done=false;
+    c.active=c.done=c.foreignUnits=false;
     if(!tapeContextUsable())return;
     if(contextProgram()!=bound)C3D_BindProgram(bound);
     boundProgram=bound;
     C3Di_UpdateContext();
-    for(unsigned unit=material.textureCount;unit<3;++unit)C3D_TexBind(int(unit),nullptr);
+    if(!pruneUnusedGxTextureUnits(material.textureCount)){c.foreignUnits=true;return;}
     invalidateGxTextureBindings();
     u32 size{};GPUCMD_GetBuffer(&c.buffer,&size,&c.start);
     c.span=platformGpuSpanSerial();
@@ -1162,8 +1168,16 @@ void blockReplayed(){
     ++gxPicaStateSerial;
 }
 }
-void requestPicaBlockCapture(){blockCapture.requested=true;blockCapture.done=false;}
-void cancelPicaBlockCapture(){blockCapture.requested=false;blockCapture.done=false;}
+void requestPicaBlockCapture(bool keepCull){
+    auto& c=blockCapture;
+    c.requested=true;c.done=c.foreignUnits=c.culledWhole=false;c.keepCull=keepCull;
+}
+void cancelPicaBlockCapture(){
+    auto& c=blockCapture;
+    c.requested=c.done=c.foreignUnits=c.culledWhole=c.keepCull=false;
+}
+bool picaBlockCaptureForeignUnits(){return blockCapture.foreignUnits;}
+bool picaBlockCaptureCulledWhole(){return blockCapture.culledWhole;}
 bool takePicaBlockCapture(PicaBlockCapture& out){
     auto& c=blockCapture;
     if(!c.done)return false;
@@ -1611,7 +1625,11 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     // A block capture sends the whole state (the same state a continuation
     // runs under) and is never an alpha union (two draws).
     const bool capturing=blockCapture.requested&&!unionMesh&&drawFade==255;
-    blockCapture.requested=false;blockCapture.done=false;
+    // A capture that keeps the cull (Native Link PICA) sends the runs a
+    // native draw sends; the others keep the whole list (replayed under
+    // other cameras).
+    const bool captureCulls=capturing&&blockCapture.keepCull;
+    blockCapture.requested=false;blockCapture.done=false;blockCapture.culledWhole=false;
     if(!chained)++gxPicaStateSerial;
     if(!ready||(p.alphaUnion&&!unionMesh)||p.alphaInterval.enabled||!alphaIntervalCopySafe()||!rigid.lights||rigid.lights>8)return reject("PICA rigid state invalid");
     const bool mt=rigid.multiTexture;
@@ -1648,7 +1666,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     unsigned submittedForLevel=indexCount;
     // Block recording must retain the full list for replay under other cameras.
     // Alpha unions use the full list twice under different tests.
-    if(cullOn&&rigid.compact&&!unionMesh&&!capturing&&indices&&indexCount>=3&&indexCount%3==0){
+    if(cullOn&&rigid.compact&&!unionMesh&&(!capturing||captureCulls)&&indices&&indexCount>=3&&indexCount%3==0){
         static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
         auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
         if(entry) {
@@ -1727,6 +1745,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         if(!chained)appliedState.valid=false;
         // The light may still see a caster outside the scene camera.
         if(caster)rememberCaster(rigid,vertices,casterIndices,casterIndexCount,caster);
+        if(capturing)blockCapture.culledWhole=true;
         ++drawCount;return true;
     }
     {static const auto i=registerGxNamedProfile("submit.prepare");GxNamedProfileScope scope(i);
@@ -1770,6 +1789,8 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             const auto& run=runs.ranges[r];
             if(!drawResidentRigid(vertices,indices+run.first,run.count,mt,retained))return reject(gxGeometryFailure());
         }
+        // A capture reaches the runs only when it keeps the cull (the others draw the whole list).
+        captureEnd.drawn=true;
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,runs.indices,vertices,indices+runs.ranges[0].first);
@@ -1830,24 +1851,31 @@ void emitLinkKick(GPU_Primitive_t,int count,int,const void*){
     __C3D_Context.flags|=c3dDrawUsed; // as C3D_DrawElements
 }
 }
+bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
+                  residentCull::Runs& runs){
+    // The resident cull of submitNativeRigid as it runs for the player's
+    // shapes: a prepared draw is never a level, an alpha union, foliage, a
+    // mirror-chamber or a spring room shape (those need the room's owner or
+    // are refused by gx_command_draw.cpp armLinkCapture), so only the ordered
+    // and the plain runs apply, from the same rows. No counters: the caller
+    // counts what it draws.
+    runs.size=runs.indices=0;
+    if(!cullOn||!indices||indexCount<3||indexCount%3)return false;
+    static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+    auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
+    if(!entry)return false;
+    bool bounded=false;
+    if(features::on(features::Id::worldCull)&&!cullRefine)bounded=cullOrderedRuns(plan,true,*entry,runs,nullptr);
+    if(!bounded){runs.size=runs.indices=0;bounded=cullRuns(plan,true,*entry,runs);}
+    return bounded;
+}
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,unsigned& indices){
     GxProfileScope profile(GxProfilePart::submit);
     indices=0;
     if(!ready||!words||!p.stateWords||!p.indices||!p.indexCount||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
-    // The resident cull of submitNativeRigid as it runs for these shapes: a
-    // prepared draw is never a level, foliage, mirror-chamber or spring room
-    // shape (gx_command_draw.cpp keepLinkCapture), so only the ordered and
-    // the plain runs apply, from the same rows.
     residentCull::Runs runs;
-    bool bounded=false;
-    if(cullOn&&p.indexCount>=3&&p.indexCount%3==0){
-        static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
-        if(auto* entry=cullEntry(p.vertices,p.indices,p.indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
-            if(features::on(features::Id::worldCull)&&!cullRefine)bounded=cullOrderedRuns(plan,true,*entry,runs,nullptr);
-            if(!bounded)bounded=cullRuns(plan,true,*entry,runs);
-        }
-    }
+    const bool bounded=linkPicaRuns(p.vertices,p.indices,p.indexCount,plan,runs);
     if(bounded&&!runs.size){
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(p.indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(p.indexCount,std::memory_order_relaxed);cullDrawsWhole.fetch_add(1,std::memory_order_relaxed);
@@ -1872,6 +1900,10 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         GPUCMD_GetBuffer(&buffer,&size,&offset);
         if(!buffer||offset>size||size-offset<need)return -1;
     }
+    // The GPU guard reads the projected mode during each guarded kick: this
+    // draw is never a projected one (its record kind is refused), and the
+    // flag of the draw before it must not be blamed on it.
+    multiProjectedDraw=false;
     // Copied (never a jump into the CPU heap), then the copy gets this
     // draw's rows and colours: the prepared words stay as captured. The
     // command buffer is flushed when the list is submitted, after this.
@@ -1882,7 +1914,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     const auto chosen=rigidProgramFor(plan,false,true);
     const std::uint32_t lostBefore=linkKicksLost;
     auto kick=[&](unsigned first,unsigned count){
-        linkKickAddress=p.indexAddress+2u*first;
+        linkKickAddress=linkpica::runAddress(p.indexAddress,first);
         if(raw){gxCountOwnerDraw(int(count));emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first);}
         else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,p.indices+first,emitLinkKick);
         indices+=count;
@@ -1896,11 +1928,13 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         kick(0,p.indexCount);
         countVertexPlan(chosen,plan,p.indexCount,p.vertices,p.indices);
     }
+    // Draws the guard did not see one by one: counted, their words parsed
+    // with the next guarded draw's or when the list is submitted.
+    if(raw)gpuCanaryCountRawDraws(kicks);
     // Citro3D did not send these words: every group, uniform row and this
     // file's filters are sent again by the next draw through it (once).
     blockReplayed();
     invalidatePicaCommandState();
-    multiProjectedDraw=false;
     if(caster)rememberCaster(plan,p.vertices,p.indices,p.indexCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }

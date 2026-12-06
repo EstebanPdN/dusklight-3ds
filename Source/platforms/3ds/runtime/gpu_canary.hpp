@@ -92,6 +92,9 @@ void gpuCanaryTraceNextPicture();
 // emitted past it; its words are parsed with the next guarded draw's, or
 // when the list is submitted (gpuCanaryListSubmitted). Thread that draws.
 bool gpuCanaryWatchesDraws();
+// Draws emitted past the guard while it watches nothing per draw (Native Link
+// PICA): counted as the guard counts its own. Thread that draws.
+void gpuCanaryCountRawDraws(unsigned draws);
 // Main thread, after the game loop ended normally.
 void gpuCanarySessionEnd();
 // A fatal error or CPU exception ends this start (any thread, never fails):
