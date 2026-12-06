@@ -147,7 +147,7 @@ bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned ind
 unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
 // Native Link draws after which Citro3D's state was marked changed, and those
 // that followed another native draw directly (its marks still set).
-void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept);
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept,std::uint64_t& guarded);
 // The indices a prepared draw sends in this picture: submitNativeRigid's
 // choice for the player's shapes, levels of detail included. The full list
 // after the resident cull (linkPicaRuns); with a scene level, the plain cull

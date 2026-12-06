@@ -1863,7 +1863,7 @@ std::uint32_t linkKicksLost{};
 // when it sends that state, into the command buffer).
 struct LinkTail {const u32* buffer{};u32 offset{};std::uint32_t span{};bool valid{};};
 LinkTail linkTail;
-std::uint64_t linkStateMarks{},linkStateKept{};
+std::uint64_t linkStateMarks{},linkStateKept{},linkGuardedDraws{};
 // The indexed draw Citro3D appends after its context update (drawElements.c),
 // with the index buffer word of this run. The GPU guard calls it in place of
 // the library's draw (and again when it isolates the draw).
@@ -1984,8 +1984,11 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     // draw's rows and colours: the prepared words stay as captured. The
     // command buffer is flushed when the list is submitted, after this.
     const bool follows=linkTail.valid&&linkTail.buffer==buffer&&linkTail.offset==offset&&linkTail.span==platformGpuSpanSerial();
-    std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
-    linkpica::patchCopy(buffer+offset,p,plan,konst);
+    {
+        static const auto copyIndex=registerGxNamedProfile("linkpica.copy");GxNamedProfileScope copyScope(copyIndex);
+        std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
+        linkpica::patchCopy(buffer+offset,p,plan,konst);
+    }
     GPUCMD_SetBufferOffset(offset+p.stateWords);
     const bool raw=!parse&&!gpuCanaryWatchesDraws();
     const auto chosen=rigidProgramFor(plan,false,!p.programVariant);
@@ -2008,7 +2011,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     countLevels();
     // Draws the guard did not see one by one: counted, their words parsed
     // with the next guarded draw's or when the list is submitted.
-    if(raw)gpuCanaryCountRawDraws(kicks);
+    if(raw)gpuCanaryCountRawDraws(kicks);else ++linkGuardedDraws;
     // Citro3D did not send these words: every group, uniform row and this
     // file's filters are sent again by the next draw through it (once). After
     // another native draw with nothing in between, Citro3D's marks are still
@@ -2021,7 +2024,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
-void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept){marked=linkStateMarks;kept=linkStateKept;}
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept,std::uint64_t& guarded){marked=linkStateMarks;kept=linkStateKept;guarded=linkGuardedDraws;}
 
 
 // GPU-resident EFB capture (native render-to-texture): the main colour buffer

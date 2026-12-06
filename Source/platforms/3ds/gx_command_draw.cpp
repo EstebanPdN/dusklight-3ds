@@ -5044,12 +5044,16 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         std::uint32_t indexEpoch()override{return residentIndexEpoch();}
         std::uint32_t storageSerial()override{return gxTextureStorageSerial;}
         std::uint64_t registrationSerial()override{return gx::textureRegistrationSerial();}
-        bool texturesHold(linkpica::Prepared& p)override{return linkTexturesHold(p);}
+        bool texturesHold(linkpica::Prepared& p)override{
+            static const auto holdIndex=registerGxNamedProfile("linkpica.hold");GxNamedProfileScope holdScope(holdIndex);
+            return linkTexturesHold(p);
+        }
         std::uint32_t switches()override{return linkSwitches(context);}
         std::uint32_t mipBias()override{return linkMipBias();}
         const gx::TargetExtent& extent()override{return gx::currentTargetExtent;}
         bool recordStore()override{return features::on(features::More::recordStore);}
         linkpica::RecordFacts record(const linkpica::Prepared& p,std::array<std::uint32_t,6>& parts)override{
+            static const auto recordIndex=registerGxNamedProfile("linkpica.record");GxNamedProfileScope recordScope(recordIndex);
             const auto key=nativeStateKey(r,p.generation,p.list,&parts,true);
             if(parts!=p.parts)return {};
             const auto* rec=nativeFind(shape.list,key,1);
@@ -5062,6 +5066,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
             return projection.ok?linkModelRows(r,required,projection.projection):nullptr;
         }
         const gx::VertexFogPlan* fog()override{
+            static const auto fogIndex=registerGxNamedProfile("linkpica.fog");GxNamedProfileScope fogScope(fogIndex);
             static const gx::VertexFogPlan noFog{};
             if(!context.allowVertexFog)return &noFog;
             const auto& planned=nativeFog(r);
@@ -5071,7 +5076,10 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
             return linkFogRows(fog,context.allowVertexFog,primaryAlpha,primaryRed);
         }
         bool planKonst(linkpica::Prepared& p,const gx::VertexFogPlan& fog)override{return planLinkKonst(p,r,context,fog);}
-        unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)override{return linkPicaVariant(plan.uniforms,lights);}
+        unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)override{
+            static const auto variantIndex=registerGxNamedProfile("linkpica.variant");GxNamedProfileScope variantScope(variantIndex);
+            return linkPicaVariant(plan.uniforms,lights);
+        }
     };
     const std::uint32_t* kept=store.words(*p);
     auto& plan=w.plan;
@@ -5415,9 +5423,9 @@ void printLinkPica(linkpica::Mode mode){
         static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
     if(w.levelDraws|w.verifyLevels)OSReport("Native Link PICA levels of detail: %llu native draws and %llu verify comparisons sent a level's list\n",
         static_cast<unsigned long long>(w.levelDraws),static_cast<unsigned long long>(w.verifyLevels));
-    std::uint64_t marked=0,kept=0;linkPicaStateMarks(marked,kept);
-    if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another)\n",
-        static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept));
+    std::uint64_t marked=0,kept=0,guarded=0;linkPicaStateMarks(marked,kept,guarded);
+    if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another); %llu went through the GPU guard\n",
+        static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept),static_cast<unsigned long long>(guarded));
 }
 // The report every 300 pictures when a count moved; on the thread that
 // draws (the counts are its own).
