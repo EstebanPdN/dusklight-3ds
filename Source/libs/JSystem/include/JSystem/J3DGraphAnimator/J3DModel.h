@@ -181,6 +181,11 @@ public:
     // logic.txt calcwait (include/d/d_native_logic.h): sNativePaintSerial when
     // calc() last ran; the painter of every picture advances the serial.
     u32 mNativeCalcSerial;
+    // The native Link's kept diff (J3DMaterial.cpp, J3DNativeLinkDiff.h
+    // ownersDistinct): 0 not looked at since createMatPacket made the material
+    // packets, 1 each has a first shape packet of its own, 2 two share one
+    // (the model is left to J3D's own diff).
+    u8 mNativeDiffOwners;
     static u32 sNativePaintSerial;
     // logic.txt rdjoints (d_a_e_rd.cpp): calc() for the joints of `visit`
     // (bit = joint number, closed under parents) of a model without CPU-written

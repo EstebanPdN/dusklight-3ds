@@ -193,15 +193,25 @@ struct Statistics {
 };
 const Statistics& statistics();
 // The direct notes' own counters (game thread).
+// Why directBegin left a packet to the walk "not now" (DirectStatistics
+// notNowBy): off (no tapes installed, census, native packets on), stream (the
+// command stream is busy: capturing, verifying, a pending run, not ready),
+// queue (the second-core worker's queue does not take records: worker off or
+// resting, painter closed, the second painter's front thread owns the front
+// end), backoff (the tape's skip window after a refusal), memory (scratch
+// could not be allocated, or verify mode's copy of the registers).
+enum class NotNow:std::uint8_t {off,stream,queue,backoff,memory,count};
+inline constexpr const char* notNowNames[unsigned(NotNow::count)]{"off","stream","queue","back-off","memory"};
 struct DirectStatistics {
     // admitted: packets offered (directBegin). Then one of: hits (shipped),
     // noTape (no tape made from a walk yet, or evicted), notNow (begin()'s
-    // refusals: stream, queue, back-off), rested (its notes were given up
+    // refusals, by cause in notNowBy), rested (its notes were given up
     // three times in a row: left to the walk for thirty pictures), a
     // fallback by its reason, a miss: form (the notes' shape is not the kept
     // walk's), by the comparison's reason, ring (the queue would not take
     // the record).
     std::uint64_t admitted{},hits{},noTape{},notNow{},rested{},formMisses{},ringRefused{},noteWords{};
+    std::uint64_t notNowBy[unsigned(NotNow::count)]{};
     std::uint64_t missBy[unsigned(Miss::count)]{};
     std::uint64_t fallbackBy[unsigned(linknative::Fallback::count)]{};
     // Verify mode (link-native.txt v): packets whose direct notes met the
@@ -214,4 +224,10 @@ const DirectStatistics& directStatistics();
 void timing(bool on);
 // The periodic report (a few log lines over the pictures since the last).
 void report(unsigned pictures);
+// The direct notes' lines on their own, through `print` (game thread): called
+// at every picture's end before the worker's report, and at the end
+// (`always`: what is left). They are said when report() did not say them for
+// 450 pictures (packet-tape.txt 0, the worker off). Once it is called, both
+// divide by the pictures it counted.
+void reportDirectAlone(bool always,void (*print)(const char*));
 }

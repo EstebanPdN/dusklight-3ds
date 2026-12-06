@@ -142,7 +142,23 @@ extern "C" std::uint32_t duskNativeHeapEpoch;
 extern "C" int duskNativeSceneExit;
 extern "C" const void* duskNativeSceneCaller;
 extern "C" void ft_abort(const char* detail) __attribute__((weak)); // forge.test runs only (the port links it)
+// J3DMaterial.cpp (J3DNativeLinkDiff.h): the native Link's kept diff; absent
+// in the native model renderer build.
+extern "C" void J3DNativeLinkDiffConfigure(int mode) __attribute__((weak));
+extern "C" void J3DNativeLinkDiffReport(int always) __attribute__((weak));
 namespace dusk::native {
+namespace {
+// The native Link's lines that the worker's report does not carry (Build/pica/
+// NATIVE-LINK-M1.md section 10): the direct notes' when that report does not
+// run (worker off, packet-tape.txt 0), and the kept diff's. Every picture's
+// end, before the worker's report; at the finished test's end (endTour,
+// DevGameHooks::nativeLinkReport) and at shutdown (`always`: what is left,
+// verify totals included).
+void reportNativeLink(bool always){
+    tape::reportDirectAlone(always,+[](const char* line){OSReport("%s",line);});
+    if(J3DNativeLinkDiffReport)J3DNativeLinkDiffReport(always?1:0);
+}
+}
 // A forge.test run: the port's ft_abort is linked and its output folder exists
 // (as freeze_guard_ctru.cpp tells). A test must measure the build as it was
 // built, so the strikes the worker and the second painter learn on the SD are
@@ -1578,6 +1594,7 @@ int runOriginalGame(){
          return link && dComIfGp_getDoStatus()==BUTTON_STATUS_OPEN &&
                 link->mAttList && link->mAttList->mType==fopAc_attn_DOOR_e;
      };
+     hooks.nativeLinkReport=+[]{reportNativeLink(true);};
      hooks.secondCore=+[](SecondCoreTest state){wantGxWorker(state!=SecondCoreTest::off,state==SecondCoreTest::measured);};
      hooks.logRoomPose=+[](const char* phase,const DevGameStatus& status){
          logTourRoomPose(phase,status.frame,status.position[0],status.position[1],status.position[2]);
@@ -1949,6 +1966,19 @@ int runOriginalGame(){
             mode==linknative::Mode::verify?" (link-native.txt v: direct notes compared with the walk's, nothing shipped)":
             " (the player's packets from their tapes without the J3D walk)",
             mode==linknative::Mode::on?handoff?", hand-off on (link-native.txt: v verify, nohandoff)":", hand-off off (link-native.txt nohandoff)":"");
+        // Milestone 1.5, independent of linknative=1: the word `diff` keeps
+        // the unchanged parts of the player's differential lists, `diffv`
+        // also compares each list with the original's (J3DNativeLinkDiff.h).
+        const auto word=[&text](const char* name){
+            const std::size_t length=std::strlen(name);
+            for(const char* at=text;(at=std::strstr(at,name))!=nullptr;at+=length){
+                const char before=at==text?' ':at[-1],after=at[length];
+                if((before==' '||before=='\n'||before=='\r'||before=='\t'||before==',')&&
+                   (after==0||after==' '||after=='\n'||after=='\r'||after=='\t'||after==','))return true;
+            }
+            return false;
+        };
+        if(J3DNativeLinkDiffConfigure)J3DNativeLinkDiffConfigure(word("diffv")?2:word("diff")?1:0);
     }
     // Native Link PICA (link_pica.hpp; features.txt linkpica=1, which needs
     // linknative=1). SD file link-pica.txt: `0` off, `1` on, `v` verify (the
@@ -2557,6 +2587,7 @@ int runOriginalGame(){
                 fatal("Native GPU frame completion unavailable");
             observeDeveloperRetainedDepth(RetainedDepthStage::afterFrameEnd);
             entry::entryMark(entry::segGpuEnd);
+            reportNativeLink(false);
             reportGxWorker(false);reportGxFront(false);gxFrontPictureEnd();reportGxCulling();reportGxFade();reportVertexPlans();
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
             if((frame+1)%300==0)reportPicturePace();
@@ -3045,6 +3076,7 @@ int runOriginalGame(){
     drainBenchmarkInput(incompleteInputPicture,false);
     freezeGuardExitStep("GX front and worker stop");
     reportGxFront(true);stopGxFront();reportGxWorker(true);stopGxWorker();
+    reportNativeLink(true);
     entry::finishEntryOnShutdown();
     freezeGuardExitStep("GPU completion");
     OSReport("Native shutdown phase=GPU completion\n");
