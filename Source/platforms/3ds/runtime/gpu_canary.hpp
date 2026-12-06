@@ -86,6 +86,12 @@ void gpuCanaryShadowState(const std::uint32_t*& registers,std::size_t& registerW
 // runs with; no addresses, so two runs of the same game frame can be
 // compared line by line). Asked for between two pictures.
 void gpuCanaryTraceNextPicture();
+// Native Link PICA (gx_pica.cpp submitLinkPica): true while the guard does
+// more for a draw than parse its words (trace, canaries, learned skips): a
+// draw then goes through guardedDrawElements. Otherwise a draw may be
+// emitted past it; its words are parsed with the next guarded draw's, or
+// when the list is submitted (gpuCanaryListSubmitted). Thread that draws.
+bool gpuCanaryWatchesDraws();
 // Main thread, after the game loop ended normally.
 void gpuCanarySessionEnd();
 // A fatal error or CPU exception ends this start (any thread, never fails):

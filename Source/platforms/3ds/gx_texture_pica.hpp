@@ -91,6 +91,8 @@ bool bindGxTexture(const gx::Texture& texture, float& scaleU, float& scaleV,unsi
 // chain the game authored and this code only continued). Once, at startup,
 // before any image is bound; -2..2 levels.
 void setGxWorldMipBias(float levels);
+// The bias set last (Native Link PICA keeps the sampler words bound under it).
+float gxWorldMipBias();
 // worldMips memory and decisions since start (tour report, measured dump).
 struct GxWorldMipStatistics {
     unsigned images{};        // resident images with generated levels
@@ -131,6 +133,10 @@ bool gxTextureStorageRetiredSince(std::uint32_t serial,void (*visit)(const void*
 unsigned gxTextureSlotCount();
 const void* gxTextureSlotData(unsigned slot); // null: empty
 void gxTextureTouchSlot(int slot,const void* data);
+// Native Link PICA (runtime/link_pica.hpp): the slot of the cache that holds
+// `handle` now and its storage (`data`), for gxTextureTouchSlot; -1 and null
+// when no slot holds it. Thread that draws.
+int gxTextureSlotFor(gx::TextureHandle handle,const void*& data);
 // Alpha 26, image pins: a storage read by a 2D recording the game thread may
 // queue a replay of in this picture (runtime/screen_tape_ctru.cpp pinImages,
 // the HUD tape) is pinned. A pinned storage is not evicted while another one

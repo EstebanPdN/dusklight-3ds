@@ -531,9 +531,19 @@ inline void setStage(const char* stage,bool everywhere){
 //   miss, takes the captured walk in the same picture. link-native.txt `v`
 //   builds the direct notes, ships nothing, and compares them with the
 //   walk's. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,false});
+// - linkPica (`linkpica`; runtime/link_pica.hpp, gx_command_draw.cpp
+//   linkPicaDraw, gx_pica.cpp submitLinkPica; Build/pica/NATIVE-LINK-M1.md
+//   section 9): the worker draws a shape of the player's packets from a
+//   prepared copy of the PICA words today's path sent for it, proven by the
+//   tape's material epoch, the record key's parts and a few live words, with
+//   its palette and model rows written in and its draw appended: no record
+//   search, plans, texture resolution or Citro3D state per draw. Any miss
+//   draws the shape by today's path in the same picture. SD link-pica.txt: 0 off, 1 on, v verify
+//   (today's path draws, its words are compared with the native ones); it
+//   chooses the switch too. Needs linknative. Off until a console A/B.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,false,false});
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

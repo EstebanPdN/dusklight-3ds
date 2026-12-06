@@ -60,7 +60,9 @@ struct QueuedShape {
     // copied into the queue like a run (`list`, `listBytes`).
     std::uint32_t job{};
     // The process whose model the shape belongs to (profile name + 1, 0 none):
-    // measurement only (gx_profile.hpp), never read by the draw itself.
+    // measurement (gx_profile.hpp), the draw rules that gxDrawOwnerNow names
+    // an owner for, and the native Link draws, which take only the player's
+    // shapes (gx_command_draw.cpp linkPicaDraw).
     std::uint32_t owner{};
     // Levels of detail chosen for this matrix group (runtime/model_lod.hpp):
     // its level data (game-thread memory, kept until a stage boundary after

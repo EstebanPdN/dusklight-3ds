@@ -37,9 +37,13 @@ static_assert(linknative::opBp==std::uint32_t(PacketOp::bp)&&linknative::opCp==s
 //   op       one captured operation, as the capture wrote it (gx_stream.hpp)
 //   list     entry, bytes, the list's bytes (padded)   a list of the tape with this picture's values
 //   shape    entry, the queued shape
-enum Item:std::uint32_t {itemSegment=1,itemOp,itemList,itemShape};
+//   epoch    the tape's material epoch (always the first item; materialEpoch())
+enum Item:std::uint32_t {itemSegment=1,itemOp,itemList,itemShape,itemEpoch};
 // The word of the tape's shape entry being drawn (shapeWord()).
 thread_local std::uint32_t* drawnShapeWord{};
+// The material epoch of the record being applied (materialEpoch()).
+thread_local std::uint32_t drawnEpoch{};
+thread_local bool drawnEpochValid{};
 
 // ---- the store ----
 // One allocation of 32-bit words, cut into blocks: two header words (the
@@ -148,6 +152,10 @@ struct Tape {
     std::uint32_t directRest{};
     std::uint8_t missStreak{},changedSame{},directStreak{};
     bool refresh{},live{};       // live: a binding of it names a live array (proven again when the heap epoch moves)
+    // The material epoch (materialEpoch()): a new value whenever the tape is
+    // made or the calls and lists that differ from it (`changed` of
+    // compare()) are not the ones of the last comparison.
+    std::uint32_t materialHash{},materialEpoch{};
 };
 
 struct Seen {std::uint32_t bank,arrays,fields;};
@@ -162,6 +170,7 @@ struct Game {
     std::uint32_t picture{},builds{},buildLimit=defaultBuilds,storeWords=defaultStoreWords,sweep{};
     std::uint32_t* captureWords{};std::uint32_t* body{};std::uint32_t* templates{};Binding* bindings{};
     Tape* tapes{};std::uint32_t serial{};
+    std::uint32_t materialEpochs{}; // the last material epoch given out (never 0)
     std::uint32_t heads[segmentHeads]{};
     bool cacheTransitions{true};
     unsigned transitionCount{};
@@ -193,6 +202,8 @@ struct Game {
     // then divides by them.
     unsigned directPictures{};bool directTicking{};
 } game;
+// A material epoch no tape has had (Tape::materialEpoch).
+std::uint32_t nextMaterialEpoch(){if(!++game.materialEpochs)++game.materialEpochs;return game.materialEpochs;}
 // Written by the consumer, read by the report.
 std::atomic<std::uint64_t> consumerFailures{};
 bool timed{};
@@ -327,7 +338,7 @@ void freeTape(Tape& t){
         }
         game.store.release(t.block);--game.stats.tapes;
     }
-    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;t.form=0;
+    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;t.form=0;t.materialHash=0;t.materialEpoch=0;
 }
 Tape* tapeOf(const void* packet,std::uint32_t slot){
     if(!slot||slot>tapeCapacity||!game.tapes)return nullptr;
@@ -450,6 +461,7 @@ bool build(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,bool& fu
     if(block->entryCount!=entryCount||block->bindingCount!=bindingCount)return fail(false);
     t.registry=p.memoryRegistry().generation();t.liveEpoch=p.liveEpoch();t.live=live;
     t.refresh=false;t.changedHash=0;t.changedSame=0;t.form=0;
+    t.materialHash=0;t.materialEpoch=nextMaterialEpoch();
     ++game.stats.built;
     return true;
 }
@@ -511,6 +523,7 @@ bool applyEntry(CommandProcessor& p,const TapeBlock& block,const Entry& e,bool p
 // thread's own bank, or verify mode's scratch. `shape` is called with each
 // shape under the bank and bindings of that moment.
 bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,ShapeFn shape,void* context,bool producer=false){
+    drawnEpochValid=false;
     if(words<2||!game.store.words||body[0]<blockHeader||body[0]>=game.store.capacity)return false;
     const auto& block=*game.store.contents<TapeBlock>(body[0]);
     if(block.serial!=body[1])return false;
@@ -547,6 +560,10 @@ bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,Shape
                 drawnShapeWord=nullptr;
             }
             break;}
+        case itemEpoch:
+            if(count!=2)return false;
+            drawnEpoch=a[1];drawnEpochValid=true;
+            break;
         default:return false;
         }
         at+=count;
@@ -585,6 +602,13 @@ void materialize(){
 }
 
 // ---- a packet's notes against its tape ----
+// BP writes of the TEV colour registers (0xe0-0xe7) and of the fog colour
+// (0xf2): the material epoch leaves them out, as it leaves out inline diff
+// lists. A drawing side plans the constants they become from its bank
+// (gx_command_draw.cpp nativeDynamic and linkPicaDraw).
+bool dynamicColour(PacketOp kind,const std::uint32_t* a){
+    return kind!=PacketOp::cp&&((a[1]>=0xe0&&a[1]<=0xe7)||a[1]==0xf2);
+}
 // Miss::none: a hit, and game.body holds its record (`bodyWords`).
 Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::uint32_t& bodyWords){
     if(t.refresh)return Miss::refresh;
@@ -596,11 +620,14 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
     }
     const auto& block=*game.store.contents<TapeBlock>(t.block);
     const Entry* entries=block.entries();
-    std::uint32_t* out=game.body;std::uint32_t used=2;
-    out[0]=t.block;out[1]=block.serial;
+    // The epoch item comes first; its value is known at the end.
+    std::uint32_t* out=game.body;std::uint32_t used=4;
+    out[0]=t.block;out[1]=block.serial;out[2]=itemEpoch|(2u<<8);out[3]=0;
     unsigned cursor=0;int first=-1;
     bool fullMask=true;
     std::uint32_t references=0,inlineOps=0,inlineLists=0,changedLists=0,changedOps=0,changed=0;
+    // The material epoch's own hash: `changed` without the dynamic colours.
+    std::uint32_t materialChanged=0;bool materialMoved=false;
     auto close=[&]{
         if(first<0)return;
         out[used]=itemSegment|(2u<<8);out[used+1]=std::uint32_t(first)|(std::uint32_t(cursor-first)<<16);used+=2;first=-1;
@@ -643,6 +670,7 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             else{
                 if(!value(a,r.words))return Miss::recordFull;
                 ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+                if(!dynamicColour(r.kind,a)){materialMoved=true;materialChanged=mix(materialChanged^cursor,a,r.words*4);}
             }
             break;}
         case PacketOp::bind:{
@@ -653,6 +681,7 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             else{
                 if(!value(a,r.words))return Miss::recordFull;
                 ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+                materialMoved=true;materialChanged=mix(materialChanged^cursor,a,r.words*4);
             }
             break;}
         case PacketOp::list:case PacketOp::diff:{
@@ -674,7 +703,10 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             if(!CommandProcessor::tapeTemplateMatches(s.entries(),s.templateCount,bytes))return Miss::listStructure;
             if(!list(cursor,bytes,s.size))return Miss::recordFull;
             if(r.kind==PacketOp::diff)++inlineLists;
-            else{++changedLists;changed=mix(changed^cursor,bytes,s.size);}
+            else{
+                ++changedLists;changed=mix(changed^cursor,bytes,s.size);
+                materialMoved=true;materialChanged=mix(materialChanged^cursor,bytes,s.size);
+            }
             break;}
         case PacketOp::tapeShape:{
             QueuedShape shape;std::memcpy(static_cast<void*>(&shape),a+1,sizeof(shape));
@@ -698,6 +730,16 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
         if(changed==t.changedHash){if(++t.changedSame>=2)t.refresh=true;}
         else{t.changedHash=changed;t.changedSame=0;}
     }else{t.changedHash=0;t.changedSame=0;}
+    // Material epoch: the same calls and lists differ from the tape as at the
+    // last comparison (or none does) -> the same epoch. Value operations
+    // (XF writes, matrices, raw bytes, indexed loads), inline diff lists and
+    // the dynamic colour writes travel every picture and are not part of it:
+    // what a drawing side builds from them it checks itself
+    // (gx_command_draw.cpp linkPicaDraw). Idempotent: a comparison whose
+    // record does not ship and its repetition by the walk give the same epoch.
+    const std::uint32_t material=materialMoved?(materialChanged?materialChanged:1u):0u;
+    if(!t.materialEpoch||material!=t.materialHash){t.materialHash=material;t.materialEpoch=nextMaterialEpoch();}
+    out[3]=t.materialEpoch;
     auto& st=game.stats;
     st.referenced+=references;st.inlineOps+=inlineOps;st.inlineLists+=inlineLists;st.changedLists+=changedLists;st.changedOps+=changedOps;
     st.bodyWords+=used;
@@ -1235,6 +1277,10 @@ bool consume(const std::uint32_t* body,std::size_t words,CommandProcessor& proce
 }
 
 std::uint32_t* shapeWord(){return drawnShapeWord;}
+bool materialEpoch(std::uint32_t& out){
+    if(!drawnShapeWord||!drawnEpochValid)return false;
+    out=drawnEpoch;return true;
+}
 void timing(bool on){timed=on;}
 
 const Statistics& statistics(){

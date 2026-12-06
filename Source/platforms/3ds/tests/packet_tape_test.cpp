@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <vector>
 using namespace dusk::native;
 using namespace dusk::native::gx;
@@ -136,6 +137,13 @@ bool linkAlone{};
 std::vector<std::string> aloneLines;
 bool linkPlanted{};
 std::uint64_t linkFormPlants{},linkDirectPackets{};
+// The material epoch (tape::materialEpoch; native Link PICA's proof):
+// scenarios link-epoch*, the packets also make colour calls whose values
+// change every picture (TEV colour 0xe4, fog colour 0xf2: not part of the
+// epoch, which must stay) or, the control, a constant alpha call (0x42: part
+// of it, the epoch must move).
+enum class EpochCalls {none,colours,control};
+EpochCalls epochCalls{};
 std::uint64_t benchNanos{},benchPackets{};
 std::uint64_t nowNanos(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 // A material list: TEV stages and orders, masked writes, both TEV colour
@@ -272,6 +280,40 @@ void queueShape(const gxworker::QueuedShape& shape){
     s.restartBankLog();
 }
 std::atomic<std::size_t> shapeWords{},shapeWordsKept{},shapeWordsWrong{};
+// Material epochs as the draws see them: every tape shape has one, nothing
+// else has one, and one epoch never covers two different material lists or
+// texture calls of its packet (materialPrint: what the epoch covers of these
+// packets that can change; matrices, differential lists and colour calls
+// are not part of it; the control's constant alpha call is, and its epochs
+// must move every picture).
+struct EpochTrack {std::uint32_t last{};std::size_t draws{},changes{};};
+std::mutex epochLock;
+std::unordered_map<std::uint32_t,std::uint64_t> epochPrints;
+std::unordered_map<const std::uint32_t*,EpochTrack> epochTracks;
+std::size_t epochDraws{},epochMissing{},epochOutside{},epochMismatches{};
+std::uint64_t materialPrint(const Material& m){
+    std::uint64_t h=1469598103934665603ull;
+    auto mix=[&](const void* p,std::size_t n){for(std::size_t i=0;i<n;++i)h=(h^static_cast<const u8*>(p)[i])*1099511628211ull;};
+    mix(m.list.data(),m.list.size());
+    for(const auto& t:m.textures){mix(&t.mode,4);mix(&t.lod,4);mix(&t.attr,4);mix(&t.token,4);mix(&t.palette,1);}
+    return h;
+}
+void noteEpoch(const std::uint32_t* word,const gxworker::QueuedShape& shape){
+    std::uint32_t epoch=0;
+    const bool has=word&&tape::materialEpoch(epoch)&&epoch;
+    std::lock_guard lock(epochLock);
+    if(!word){epochOutside+=tape::materialEpoch(epoch);return;}
+    if(!has){++epochMissing;return;}
+    ++epochDraws;
+    const unsigned index=(shape.generation-1)/16;
+    if(shape.generation&&shape.generation<0x8000&&index<materials.size()){
+        const auto print=materialPrint(materials[index]);
+        const auto [at,fresh]=epochPrints.try_emplace(epoch,print);
+        if(!fresh&&at->second!=print)++epochMismatches;
+    }
+    auto& t=epochTracks[word];
+    ++t.draws;if(t.last&&t.last!=epoch)++t.changes;t.last=epoch;
+}
 void drawAdapter(const gxworker::QueuedShape& shape,const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays,const TargetExtent&){
     Seen s;s.shape=shape;s.shape.bankSum=0;s.bank=bankHash(bank);s.arrays=arrays;
     // The consumer's word of a tape's shape: what it wrote is there the next
@@ -283,6 +325,7 @@ void drawAdapter(const gxworker::QueuedShape& shape,const CommandRegisters& bank
         else if(*word)++shapeWordsWrong;
         *word=shape.generation;
     }
+    noteEpoch(tape::shapeWord(),shape);
     {std::lock_guard lock(drawnLock);drawn.push_back(s);if(drawnBanks.size()<keptBanks)drawnBanks.push_back(bank);}
     if(std::this_thread::get_id()!=gameThread)++byWorker;
     queue->sync(); // the draw code syncs: a no-op on the consumer
@@ -381,6 +424,8 @@ bool packetBody(Calls& out,Material& m,const Step& step){
         out.bp(u8(0x88+unit),t.attr);out.bp(u8(0x94+unit),0x800000|t.token);
         if(t.palette){out.bp(0x64,t.token);out.bp(0x65,(unit<<3)|(1u<<10));out.bp(u8(0x98+unit),t.token&0xffff);}
     }
+    if(epochCalls==EpochCalls::colours){out.bp(0xe4,(frameNumber*7919u)&0x7ff7ff);out.bp(0xf2,(frameNumber*104729u)&0xffffff);}
+    else if(epochCalls==EpochCalls::control)out.bp(0x42,frameNumber&0xffffff);
     out.list(m.list,false);
     if(m.wildOps&&!out.wild(m.wildOps))return false;
     unsigned setup=~0u;
@@ -738,6 +783,15 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     if(shipping)CHECK(shapeWords.load()>0&&shapeWordsKept.load()*2>shapeWords.load()&&shapeWordsWrong.load()==0);
     else if(inputs)CHECK((shapeWords.load()>0)==(st.hits>0)&&shapeWordsWrong.load()==0);
     else CHECK(shapeWords.load()==0);
+    {
+        std::lock_guard lock(epochLock);
+        std::size_t changes=0;for(const auto& [word,track]:epochTracks)changes+=track.changes;
+        std::printf("  material epochs: %zu tape shapes drawn with one, %zu epochs, %zu changes from a shape's last draw; missing %zu, outside a tape %zu,"
+            " one epoch over two materials %zu\n",epochDraws,epochPrints.size(),changes,epochMissing,epochOutside,epochMismatches);
+        CHECK(epochMissing==0&&epochOutside==0&&epochMismatches==0&&epochDraws==shapeWords.load());
+        if(epochCalls==EpochCalls::colours)CHECK(epochDraws>1000&&changes*4<epochDraws);
+        if(epochCalls==EpochCalls::control)CHECK(epochDraws>1000&&changes*4>epochDraws*3);
+    }
     if(linkScenario){
         std::uint64_t fallbacks=0,misses=0;
         for(auto v:ds.fallbackBy)fallbacks+=v;
@@ -970,6 +1024,8 @@ int main(int argc,char** argv){
         else if(is("threads-link")){linkMode=linknative::Mode::on;linkFormEvery=61;run("consumer thread, native Link on",Mode::threaded,false,inputs,false,240);}
         else if(is("threads-link-runs")){linkMode=linknative::Mode::on;linkEveryPacket=false;run("consumer thread, native Link on, runs left to the worker",Mode::threaded,false,inputs,false,240);}
         else if(is("threads-link-verify")){linkMode=linknative::Mode::verify;run("consumer thread, native Link verify",Mode::threaded,false,inputs,false,200);}
+        else if(is("link-epoch")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::colours;run("native Link on, colour calls every picture",Mode::deferred,false,inputs,false,240);}
+        else if(is("link-epoch-control")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::control;run("native Link on, a constant alpha call every picture",Mode::deferred,false,inputs,false,240);}
         else {std::printf("unknown native Link scenario %s\n",which);return 2;}
     }
     else {std::printf("usage: packet_tape_test on|off|census|verify|queue-verify|small-store|hash-on|hash-off|fuzz|fuzz-verify|threads|threads-verify|threads-fuzz|threads-small\n");return 2;}

@@ -71,6 +71,7 @@
 #include "tour_cadence.hpp"
 #include "tour_load_cost.hpp"
 #include "packet_tape.hpp"
+#include "link_pica.hpp"
 #include "d/d_native_logic.h"
 #include "scene_transition.hpp"
 #include "dev_console.hpp"
@@ -1978,6 +1979,26 @@ int runOriginalGame(){
             return false;
         };
         if(J3DNativeLinkDiffConfigure)J3DNativeLinkDiffConfigure(word("diffv")?2:word("diff")?1:0);
+    }
+    // Native Link PICA (link_pica.hpp; features.txt linkpica=1, which needs
+    // linknative=1). SD file link-pica.txt: `0` off, `1` on, `v` verify (the
+    // native words are built and compared with today's, nothing native is
+    // drawn); `parse` / `noparse`: the GPU guard parses each native draw at
+    // once or not (default: in verify only). Before the second-core worker
+    // starts; gx_command_draw.cpp configurePicaBlocks makes the store and
+    // publishes the mode to it.
+    {
+        char text[32]{};
+        const bool file=options.present("link-pica.txt");
+        if(auto* found=options.open("link-pica.txt")){(void)std::fread(text,1,sizeof(text)-1,found);std::fclose(found);}
+        auto choice=linkpica::parseChoice(text,file,features::moreChosen[unsigned(features::More::linkPica)]);
+        const bool linkNative=features::moreChosen[unsigned(features::More::linkNative)];
+        if(!linkNative)choice.mode=linkpica::Mode::off;
+        linkpica::chosen=choice;
+        features::moreChosen[unsigned(features::More::linkPica)]=choice.mode!=linkpica::Mode::off;
+        OSReport("Native Link PICA chosen: %s%s%s\n",linkpica::modeName(choice.mode),
+            !linkNative?" (needs linknative=1 in features.txt)":file?" (SD file link-pica.txt)":" (features.txt linkpica)",
+            choice.mode==linkpica::Mode::off?"":choice.parse?", GPU guard parses each native draw":", GPU guard parses native draws later");
     }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.

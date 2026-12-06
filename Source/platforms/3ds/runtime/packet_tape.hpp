@@ -158,6 +158,17 @@ bool consume(const std::uint32_t* body,std::size_t words,gx::CommandProcessor& p
 // the tape is made (a tape made again starts from 0) and stays readable
 // memory for the whole session; null for a shape that is not a tape's.
 std::uint32_t* shapeWord();
+// Inside `draw` of a tape's shape: the packet's material epoch. Two shapes
+// of one tape drawn under the same epoch had the same material calls and
+// lists (every BP, CP and texture binding call and every list that is not an
+// inline diff list, compared on the game thread with the tape) up to a
+// 32-bit hash of those that differ from the tape. Not part of it: XF writes,
+// matrices, raw bytes, indexed loads, inline diff lists and the BP writes of
+// the TEV colours (0xe0-0xe7) and the fog colour (0xf2); a drawing side that
+// relies on the epoch checks what it builds from those itself. A new tape,
+// or one made again, has a new epoch; no epoch value is given out twice in
+// a session (but for 2^32 wraps). False outside a tape's shape.
+bool materialEpoch(std::uint32_t& out);
 
 // ---- diagnostics ----
 enum class Miss:std::uint8_t {none,first,opCount,opKind,listSize,listStructure,listBases,shape,recordFull,proof,registry,refresh,count};
