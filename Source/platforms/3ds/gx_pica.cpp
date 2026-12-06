@@ -1955,8 +1955,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
         ++drawCount;return 1;
     }
-    {static const auto prepareIndex=registerGxNamedProfile("linkpica.sub.prepare");GxNamedProfileScope prepareScope(prepareIndex);
-    if(!platformPrepareGpuDraw())return -1;}
+    if(!platformPrepareGpuDraw())return -1;
     // platformPrepareGpuDraw leaves at least 8192 words; Citro3D's own flush,
     // invalidate and end commands need a few more after the draw.
     constexpr u32 margin=1024;
@@ -2000,14 +1999,13 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first,emitLinkKick);
         indices+=count;
     };
-    static const auto kickIndex=registerGxNamedProfile("linkpica.sub.kick");
     if(bounded){
-        {GxNamedProfileScope kickScope(kickIndex);for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);}
+        for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(list.count-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
         countVertexPlan(chosen,plan,runs.indices,p.vertices,list.indices+runs.ranges[0].first,false);
     }else{
-        {GxNamedProfileScope kickScope(kickIndex);kick(0,list.count);}
+        kick(0,list.count);
         countVertexPlan(chosen,plan,list.count,p.vertices,list.indices,false);
     }
     countLevels();
@@ -2023,8 +2021,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     invalidatePicaCommandState();
     {u32* end{};u32 endSize{},endOffset{};GPUCMD_GetBuffer(&end,&endSize,&endOffset);
      linkTail={end,endOffset,platformGpuSpanSerial(),end!=nullptr};}
-    {static const auto casterIndex=registerGxNamedProfile("linkpica.sub.caster");GxNamedProfileScope casterScope(casterIndex);
-    if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);}
+    if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
     ++drawCount;return linkKicksLost!=lostBefore?2:0;
 }
 void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept,std::uint64_t& guarded){marked=linkStateMarks;kept=linkStateKept;guarded=linkGuardedDraws;}
