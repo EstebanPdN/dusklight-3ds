@@ -350,6 +350,8 @@ target_link_options(dusklight-native PRIVATE "-specs=${dusk_3dsx_specs}"
     "-Wl,--wrap=_exit"
     # runtime/disc.cpp: every SD read call timed by size (Native SD file reads).
     "-Wl,--wrap=FSFILE_Read"
+    # runtime/freeze_guard_ctru.cpp: a finished SD write of the game thread is progress for the freeze guard.
+    "-Wl,--wrap=FSFILE_Write"
     # runtime/eh_globals.cpp: the C++ exception state per thread (libstdc++
     # falls back to one block for the process without pthread keys).
     "-Wl,--wrap=__cxa_get_globals"

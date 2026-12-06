@@ -45,6 +45,11 @@ constexpr std::size_t tailBytes=48*1024;
 Thread guard{};
 LightEvent stopEvent;
 volatile unsigned loopStage{};
+// Work beat (2026-12-05, job ab8a3702 case 211): an SD write the game thread finished. The end of a
+// forge.test run writes about 1.2 MB of CSV and the dump from the frame loop; at about 27 ms an SD
+// call that took over 20 s without a tick and the guard rebooted a healthy console. A finished
+// write is progress; a stopped game thread finishes none. Other threads (the log writer) never beat.
+volatile unsigned workBeat{};
 int guardCore=-3;
 
 const char* stageName(unsigned stage){
@@ -547,6 +552,7 @@ void report(unsigned heartbeat,unsigned stoppedSeconds){
 
 void guardMain(void*){
     unsigned last=freezeHeartbeat;
+    unsigned lastWork=workBeat;
     u64 lastChange=svcGetSystemTick();
     bool reported=false,rehearsalLogged=false;
     while(LightEvent_WaitTimeout(&stopEvent,500000000LL)!=0){
@@ -557,12 +563,12 @@ void guardMain(void*){
                 (unsigned long)__atomic_load_n(&lr->ptmResult,__ATOMIC_ACQUIRE));
             logText(line);
         }
-        const unsigned now=freezeHeartbeat,stage=loopStage;
+        const unsigned now=freezeHeartbeat,stage=loopStage,work=workBeat;
         const u64 tick=svcGetSystemTick();
         // HOME menu or sleep stops the frame loop on purpose.
-        if(now!=last||!aptIsActive()||stage==unsigned(FreezeLoopStage::outside)){
+        if(now!=last||work!=lastWork||!aptIsActive()||stage==unsigned(FreezeLoopStage::outside)){
             if(lr&&!sentinelRehearsal)__atomic_store_n(&healthyMs,lastResortNowMs()+1u,__ATOMIC_RELEASE);
-            last=now;lastChange=tick;reported=false;continue;
+            last=now;lastWork=work;lastChange=tick;reported=false;continue;
         }
         const unsigned stopped=unsigned((tick-lastChange)/SYSCLOCK_ARM11);
         const unsigned limit=lr&&stage==unsigned(FreezeLoopStage::exiting)?exitingStopSeconds:stopSeconds;
@@ -837,6 +843,15 @@ void freezeGuardStop(){
 // time limit. The hook leaves through the lock-free last resort (result, then reboot); ft_abort
 // runs only when no last resort is armed or the reboot never came.
 extern "C" unsigned ft_game_progress(void){return dusk::native::freezeHeartbeat;}
+// Every SD write of the process goes through here (-Wl,--wrap=FSFILE_Write: stdio's archive device
+// and the direct FS calls alike). Only the game thread's finished writes beat (libctru's main thread
+// has no Thread record).
+extern "C" Result __real_FSFILE_Write(Handle handle,u32* bytesWritten,u64 offset,const void* buffer,u32 size,u32 flags);
+extern "C" Result __wrap_FSFILE_Write(Handle handle,u32* bytesWritten,u64 offset,const void* buffer,u32 size,u32 flags){
+    const Result result=__real_FSFILE_Write(handle,bytesWritten,offset,buffer,size,flags);
+    if(R_SUCCEEDED(result)&&threadGetCurrent()==nullptr)__atomic_add_fetch(&dusk::native::workBeat,1u,__ATOMIC_RELAXED);
+    return result;
+}
 extern "C" int ft_close_hook(const char* why){
     dusk::native::freezeGuardCloseOrder(why);
     return 1;
