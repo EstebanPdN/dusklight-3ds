@@ -13,10 +13,12 @@ runs, int and bool uniforms, the indexed draw). Checked:
   are the rows today's planner sent, bit for bit;
 - a prepared draw replayed on another bank (rows made again, TEV colours
   patched, indexed draw appended) is word for word today's words whenever the
-  native checks pass: matrix-only changes (always a hit), new TEV colours
+  real checks (linkpica::check) pass: matrix-only changes (always a hit), new TEV colours
   (always a hit) and single-word changes anywhere today's rows read outside
   the record key; a hit where today's planner refuses fails the test;
 - equal colour inputs (the model-row cache key) give equal model rows;
+- every check of linkpica::check on its own gives its miss, and every input
+  of the model and fog row cache keys is part of the key;
 - the store, the rest rule (three misses in a row, structural refusals),
   the report line lengths (widest counts), the switch file, the indexed draw
   words, the TEV colour places and the texgen inputs.
@@ -27,9 +29,11 @@ compiled for the ARM11 (-fstack-usage). A host benchmark (-O2) times today's
 lean plan with the emission model against a native draw [host].
 
 Host floats and a model of Citro3D's emission: the console compares its own
-words with link-pica.txt set to v (verify). The record lookup, texture,
-target, epoch and capture plumbing of gx_command_draw.cpp are not part of this
-test (see Build/pica/NATIVE-LINK-M1.md section 9).
+words with link-pica.txt set to v (verify). The checks run here are the real
+ones; the live facts they ask for (gx_command_draw.cpp DrawLive: the record
+lookup, the material epoch, the images by token, the target, the switches)
+and the capture plumbing are answered by the test (see
+Build/pica/NATIVE-LINK-M1.md section 9).
 """
 import argparse
 import hashlib
@@ -88,6 +92,23 @@ MUTATIONS = {
     'orphan-age': ('picture-p.lastPicture>=2&&', 'picture-p.lastPicture>=1&&'),
     # A refusal never evicts another shape's prepared draw.
     'refusal-evict': ('        if(!evict)return nullptr;\n', '        (void)evict;\n'),
+    # The checks of a native draw (linkpica::check) and the row cache keys.
+    'check-mip-bias': ('    if(live.mipBias()!=p.mipBias)return Miss::switches;\n', ''),
+    'check-mip-uses': ('    if(mipUses(r,p.material,p.originalTextures)!=p.mipUses)return Miss::textures;\n', ''),
+    'check-target': ('    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::state;\n', ''),
+    'check-matrix-valid': ('    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::state;\n', ''),
+    'check-registration': ('    if(live.registrationSerial()!=p.registration&&!live.texturesHold(p))return Miss::textures;\n', ''),
+    'check-palette-load': ('        if(p.paletteTokens[unit]&&selectedTlut(r,p.textureWords.map[unit],p.paletteColors[unit])!=p.paletteTokens[unit])return Miss::textures;\n',
+                           '        (void)unit;\n'),
+    'check-batches': ('        if(rec.batchCount!=1)return Miss::record;\n', ''),
+    'check-partial': ('        if(rec.partial&&!live.recordStore())return Miss::record;\n', ''),
+    'check-record-inputs': ('        if(!rec.sameInputs)return Miss::record;\n', ''),
+    'check-fog-ramp': ('    if(p.textureUnits>p.originalTextures&&(!fog->enabled||fog->function!=p.fogRampFunction))return Miss::textures;\n', ''),
+    'check-konst': ('    if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;\n', ''),
+    'check-variant': ('    if(live.variant(plan,p.programLights))return Miss::program;\n', ''),
+    'fog-key-width': ('    return (std::uint32_t(logicalWidth)<<5)|', '    return (std::uint32_t(logicalWidth&0)<<5)|'),
+    'model-key-lit-alpha': ('    if(kept.litAlpha!=litAlpha)return false;\n', '    (void)litAlpha;\n'),
+    'model-key-projection': ('    if(std::memcmp(kept.projection.data(),projection.data(),sizeof(projection)))return false;\n', '    (void)projection;\n'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),
@@ -118,7 +139,7 @@ def main():
               'origin': 'host Clang ASan/UBSan with the real planners and a model of Citro3D 1.7.1 / libctru 2.7 emission; ARM compile only',
               'limits': ['no PICA, no Citro3D, no console: the emission is a model of C3D_UpdateUniforms, GPUCMD_Add and the TEV stage writes',
                          'host floats; the console compares its own words in verify mode (link-pica.txt v)',
-                         'the record lookup, material epoch, texture, target and capture plumbing of gx_command_draw.cpp are not part of this test',
+                         'the checks are the real linkpica::check; the live facts it asks for (DrawLive in gx_command_draw.cpp) and the capture plumbing are answered by the test',
                          'cache maintenance, the GPU guard and command buffer room are console facts this test cannot see']}
     path = OUT/'results.json'
     log = OUT/'build.log'

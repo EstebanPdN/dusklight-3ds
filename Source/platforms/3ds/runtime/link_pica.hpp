@@ -438,6 +438,74 @@ private:
 // into a copy of its prepared state words.
 void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst);
 constexpr unsigned maxStateWords=2048;
+// ---- the checks of a native draw (linkPicaDraw) ----
+// Today's record of the shape as today's lookup finds it (nativeFind with
+// the state key's parts): which, its batches, kept whole or not, and
+// sameRecordInputs.
+struct RecordFacts {
+    const void* record{};unsigned batchCount{};bool partial{},sameInputs{};
+};
+// The live facts a prepared draw is compared with, asked in the checks'
+// order (a fact is only paid for when the checks before it passed).
+// gx_command_draw.cpp answers from the live state, the host tests from
+// their own.
+class Live {
+public:
+    virtual bool materialEpoch(std::uint32_t& epoch)=0;   // tape::materialEpoch
+    virtual std::uint32_t cacheEpoch()=0;                  // the compact cache's
+    virtual std::uint32_t indexEpoch()=0;                  // residentIndexEpoch
+    virtual std::uint32_t storageSerial()=0;               // gxTextureStorageSerial
+    virtual std::uint64_t registrationSerial()=0;          // gx::textureRegistrationSerial
+    // The images again by token after the registration serial moved
+    // (linkTexturesHold; true keeps p.registration up to date).
+    virtual bool texturesHold(Prepared& p)=0;
+    virtual std::uint32_t switches()=0;                    // linkSwitches
+    virtual std::uint32_t mipBias()=0;                     // linkMipBias
+    virtual const gx::TargetExtent& extent()=0;            // gx::currentTargetExtent
+    virtual bool recordStore()=0;                          // features More::recordStore
+    // The state key's parts (nativeStateKey of p's generation and list) and
+    // today's record under that key.
+    virtual RecordFacts record(const Prepared& p,std::array<std::uint32_t,6>& parts)=0;
+    // The model rows for the live projection and colour registers; null
+    // where the planner refuses (linkModelRows).
+    virtual const ModelRows* modelRows(std::uint8_t required)=0;
+    // This draw's vertex fog plan (no fog when vertex fog is off); null
+    // where the planner refuses.
+    virtual const gx::VertexFogPlan* fog()=0;
+    virtual const FogRows* fogRows(const gx::VertexFogPlan& fog,bool primaryAlpha,bool primaryRed)=0;  // linkFogRows
+    // The TEV colours planned again (planLinkKonst: sets p.konstNow and
+    // p.colors); false where that refuses.
+    virtual bool planKonst(Prepared& p,const gx::VertexFogPlan& fog)=0;
+    // True where today's draw of these rows would run a vertex variant
+    // program (linkPicaVariant), not the captured general one.
+    virtual bool variant(const gx::RigidVertexPlan& plan,unsigned lights)=0;
+protected:
+    ~Live()=default;
+};
+// The checks of a native draw after the store lookup and the rest rule
+// (linkPicaDraw), in order: the material epoch, the cache epochs, the
+// textures (storage, register words, selected TLUTs, the images when the
+// registration moved, the mip sampling decision), the switches and mip
+// bias, the target and matrix selectors, the state key's parts, today's
+// record, the texgen inputs (`kept`: the prepared state words, the texgen
+// snapshot behind them), then the rows: model, fog, the fog ramp's curve,
+// the TEV colours, the palette and the draw's rows, and the program.
+// Miss::count when every check passed: `plan` then holds this draw's rows
+// and p.konstNow its TEV colours.
+Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan);
+// The cache keys of the rows linkPicaDraw keeps between draws. Model rows:
+// equal inputs (the colour registers, the projection, the required
+// channels, the lit-alpha switch) give equal rows.
+struct ModelKey {
+    ColorInputs inputs{};std::array<float,16> projection{};
+    std::uint8_t required{};bool litAlpha{};
+};
+void takeModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,ModelKey& out);
+bool sameModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,const ModelKey& kept);
+// Fog rows: the target's logical width, the constant ramp switch, whether
+// the fog was planned (vertex fog on), the fog unit and the primary flags
+// (the rows also follow the fog plan, by its own serial).
+std::uint32_t fogRowsKey(unsigned logicalWidth,bool constantRamp,bool planned,bool fogUnit,bool primaryRed,bool primaryAlpha);
 // ---- the rest rule (M1's directGaveUp) ----
 // Three misses in a row (no draw from the words between them) rest the
 // shape for this many pictures: today's path draws it, nothing is captured.

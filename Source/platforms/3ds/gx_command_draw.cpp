@@ -4743,9 +4743,8 @@ constexpr unsigned linkSlots=128;
 // shapes in a picture share their lights and camera; a few kinds of them
 // differ in the colour read mask.
 struct LinkModelEntry {
-    bool valid{},litAlpha{};std::uint8_t required{};std::uint32_t used{};
-    std::array<float,16> projection{};
-    linkpica::ColorInputs inputs{};
+    bool valid{};std::uint32_t used{};
+    linkpica::ModelKey key{};
     linkpica::ModelRows rows{};
 };
 // Everything else of the native draws: one heap allocation, made by
@@ -4838,8 +4837,7 @@ const linkpica::ModelRows* linkModelRows(const gx::CommandRegisters& r,std::uint
     const bool litAlpha=features::on(features::Id::litAlpha);
     LinkModelEntry* oldest=nullptr;
     for(auto& e:w.models){
-        if(e.valid&&e.required==required&&e.litAlpha==litAlpha&&!std::memcmp(e.projection.data(),projection.data(),sizeof(projection))&&
-           linkpica::sameColorInputs(r,e.inputs)){e.used=++w.modelClock;return &e.rows;}
+        if(e.valid&&linkpica::sameModelKey(r,required,projection,litAlpha,e.key)){e.used=++w.modelClock;return &e.rows;}
         if(!oldest||std::int32_t(e.used-oldest->used)<0)oldest=&e;
     }
     auto& e=*oldest;
@@ -4847,8 +4845,8 @@ const linkpica::ModelRows* linkModelRows(const gx::CommandRegisters& r,std::uint
     gx::RasterColorPlan color;
     if(!gx::planRasterColorChannel(r,0,required,color,nullptr,false)||!linkpica::makeModelRows(color,projection,litAlpha,w.scratch,e.rows))
         return nullptr;
-    linkpica::takeColorInputs(r,e.inputs);
-    e.projection=projection;e.required=required;e.litAlpha=litAlpha;e.used=++w.modelClock;e.valid=true;
+    linkpica::takeModelKey(r,required,projection,litAlpha,e.key);
+    e.used=++w.modelClock;e.valid=true;
     ++w.store.stats.rowsMade;
     return &e.rows;
 }
@@ -4857,8 +4855,7 @@ const linkpica::ModelRows* linkModelRows(const gx::CommandRegisters& r,std::uint
 const linkpica::FogRows* linkFogRows(const gx::VertexFogPlan& fog,bool planned,bool primaryAlpha,bool primaryRed){
     auto& w=*linkWork;
     const bool fogUnit=fog.enabled&&!primaryAlpha&&!primaryRed;
-    const std::uint32_t key=(gx::currentTargetExtent.logicalWidth<<5)|(std::uint32_t(gx::rigidConstantFogRamp)<<4)|
-        (std::uint32_t(planned)<<3)|(std::uint32_t(fogUnit)<<2)|(std::uint32_t(primaryRed)<<1)|std::uint32_t(primaryAlpha);
+    const std::uint32_t key=linkpica::fogRowsKey(gx::currentTargetExtent.logicalWidth,gx::rigidConstantFogRamp,planned,fogUnit,primaryRed,primaryAlpha);
     const std::uint64_t made=planned?nativeFogPlanned:0;
     if(w.fogValid&&w.fogKey==key&&w.fogPlanned==made)return &w.fog;
     w.fogValid=false;
@@ -4987,66 +4984,52 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     p->lastPicture=picture;
     if(linkpica::resting(*p,picture)){++s.misses[unsigned(linkpica::Miss::resting)];timed(linkTimedMissed);return false;}
     if(!p->valid)return miss(linkpica::Miss::none,true);
-    // The proof: core 0's compare of the packet with its tape, then word for
-    // word what the words were made from.
-    std::uint32_t epoch;
-    if(!tape::materialEpoch(epoch)||epoch!=p->epoch)return miss(linkpica::Miss::epoch,true);
-    if(cache->epoch!=p->cacheEpoch||residentIndexEpoch()!=p->indexEpoch)return miss(linkpica::Miss::geometry,true);
-    // Textures: the sampled maps' register words and (paletted) the TLUT
-    // load the resolver takes exactly, the storage serial, the images again by token when the
-    // registration serial moved (no side effects), and the sampling decision
-    // bindGxTexture took per unit (the generated mip levels).
+    // The checks (linkpica::check) against this draw's live facts.
+    struct DrawLive final:linkpica::Live {
+        const gx::CommandRegisters& r;const gxworker::QueuedShape& shape;gx::StaticCompactCache& cache;CommandDrawContext& context;
+        DrawLive(const gx::CommandRegisters& bank,const gxworker::QueuedShape& s,gx::StaticCompactCache& c,CommandDrawContext& ctx):
+            r(bank),shape(s),cache(c),context(ctx){}
+        bool materialEpoch(std::uint32_t& epoch)override{return tape::materialEpoch(epoch);}
+        std::uint32_t cacheEpoch()override{return cache.epoch;}
+        std::uint32_t indexEpoch()override{return residentIndexEpoch();}
+        std::uint32_t storageSerial()override{return gxTextureStorageSerial;}
+        std::uint64_t registrationSerial()override{return gx::textureRegistrationSerial();}
+        bool texturesHold(linkpica::Prepared& p)override{return linkTexturesHold(p);}
+        std::uint32_t switches()override{return linkSwitches(context);}
+        std::uint32_t mipBias()override{return linkMipBias();}
+        const gx::TargetExtent& extent()override{return gx::currentTargetExtent;}
+        bool recordStore()override{return features::on(features::More::recordStore);}
+        linkpica::RecordFacts record(const linkpica::Prepared& p,std::array<std::uint32_t,6>& parts)override{
+            const auto key=nativeStateKey(r,p.generation,p.list,&parts,true);
+            if(parts!=p.parts)return {};
+            const auto* rec=nativeFind(shape.list,key,1);
+            if(!rec)return {};
+            return {rec,rec->batchCount,rec->partial,sameRecordInputs(*rec,parts,shape.generation,cache)};
+        }
+        const linkpica::ModelRows* modelRows(std::uint8_t required)override{
+            const auto& projection=nativeProjection(r);
+            return projection.ok?linkModelRows(r,required,projection.projection):nullptr;
+        }
+        const gx::VertexFogPlan* fog()override{
+            static const gx::VertexFogPlan noFog{};
+            if(!context.allowVertexFog)return &noFog;
+            const auto& planned=nativeFog(r);
+            return planned.ok?&planned.plan:nullptr;
+        }
+        const linkpica::FogRows* fogRows(const gx::VertexFogPlan& fog,bool primaryAlpha,bool primaryRed)override{
+            return linkFogRows(fog,context.allowVertexFog,primaryAlpha,primaryRed);
+        }
+        bool planKonst(linkpica::Prepared& p,const gx::VertexFogPlan& fog)override{return planLinkKonst(p,r,context,fog);}
+        bool variant(const gx::RigidVertexPlan& plan,unsigned lights)override{return linkPicaVariant(plan.uniforms,lights);}
+    };
     const std::uint32_t* kept=store.words(*p);
-    bool palettes=true;
-    for(unsigned unit=0;unit<p->originalTextures;++unit)
-        palettes=palettes&&(!p->paletteTokens[unit]||linkpica::selectedTlut(r,p->textureWords.map[unit],p->paletteColors[unit])==p->paletteTokens[unit]);
-    if(gxTextureStorageSerial!=p->storage||!linkpica::sameTextureWords(r,p->textureWords)||!palettes||
-       (gx::textureRegistrationSerial()!=p->registration&&!linkTexturesHold(*p))||
-       linkpica::mipUses(r,p->material,p->originalTextures)!=p->mipUses)
-        return miss(linkpica::Miss::textures,true);
-    if(linkSwitches(context)!=p->switches||linkMipBias()!=p->mipBias)return miss(linkpica::Miss::switches,true);
-    if(std::memcmp(&p->extent,&gx::currentTargetExtent,sizeof(p->extent))||r.matrixIndex!=p->matrixIndex||
-       (std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p->matrixIndexValid)
-        return miss(linkpica::Miss::state,true);
-    {std::array<std::uint32_t,6> parts;
-    const auto key=nativeStateKey(r,p->generation,p->list,&parts,true);
-    if(parts!=p->parts)return miss(linkpica::Miss::state,true);
-    // Today's path replays the shape from the record its lookup finds and
-    // accepts (drawRecordedShape: one batch, kept whole unless recstore,
-    // the same inputs); when it would not, neither do the words captured
-    // from that record.
-    const auto* rec=nativeFind(shape.list,key,1);
-    if(!rec||rec!=p->record||rec->batchCount!=1||(rec->partial&&!features::on(features::More::recordStore))||
-       !sameRecordInputs(*rec,parts,shape.generation,*cache))
-        return miss(linkpica::Miss::record,true);}
-    if(!linkpica::sameTexgenInputs(r,p->texgen,kept+p->stateWords))return miss(linkpica::Miss::texgen,true);
-    // The rows of this picture.
-    static const auto rowsIndex=registerGxNamedProfile("linkpica.rows");GxNamedProfileSpan rowsSpan(rowsIndex);
-    const auto& projection=nativeProjection(r);
-    const auto* model=projection.ok?linkModelRows(r,p->required,projection.projection):nullptr;
-    if(!model||!(model->shape==p->color)||model->lightCount!=p->lights)return miss(linkpica::Miss::rows,true);
-    static const gx::VertexFogPlan noFog{};
-    const gx::VertexFogPlan* fog=&noFog;
-    if(context.allowVertexFog){
-        const auto& planned=nativeFog(r);
-        if(!planned.ok)return miss(linkpica::Miss::fog,true);
-        fog=&planned.plan;
-    }
-    if(fog->enabled!=p->fogEnabled)return miss(linkpica::Miss::fog,true);
-    // The fog ramp image the words sample is the one of this curve.
-    if(p->textureUnits>p->originalTextures&&(!fog->enabled||fog->function!=p->fogRampFunction))return miss(linkpica::Miss::textures,true);
-    const auto* fogRows=linkFogRows(*fog,context.allowVertexFog,p->fogPrimaryAlpha,p->fogPrimaryRed);
-    if(!fogRows)return miss(linkpica::Miss::fog,true);
-    if(!(linkpica::liveColors(r)==p->colors)&&!planLinkKonst(*p,r,context,*fog))return miss(linkpica::Miss::konst,true);
     auto& plan=w.plan;
-    plan.skinEntries=0;
-    const unsigned position=p->firstMatrix!=0xff?p->firstMatrix:r.matrixIndex[0]&63;
-    if(!blocks::placePalette(r,position,p->palette,plan)||!(blocks::paletteRows(plan)==p->paletteRows))return miss(linkpica::Miss::palette,true);
-    linkpica::placeRows(plan,*model,*fogRows,p->fixedRows);
-    if(!(linkpica::drawRows(plan)==p->rows))return miss(linkpica::Miss::palette,true);
-    // The program: today's draw of these rows may run a vertex variant.
-    if(linkPicaVariant(plan.uniforms,p->programLights))return miss(linkpica::Miss::program,false);
-    rowsSpan.stop();
+    {
+        static const auto checkIndex=registerGxNamedProfile("linkpica.check");GxNamedProfileSpan checkSpan(checkIndex);
+        DrawLive live(r,shape,*cache,context);
+        const auto why=linkpica::check(*p,r,kept,live,plan);
+        if(why!=linkpica::Miss::count)return miss(why,why!=linkpica::Miss::program);
+    }
     if(mode==linkpica::Mode::verify){
         // The words the production draw would send, its runs included (the
         // cull of submitLinkPica, shared); today's path then draws under a

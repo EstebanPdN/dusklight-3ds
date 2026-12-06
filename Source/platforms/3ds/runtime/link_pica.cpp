@@ -345,6 +345,76 @@ void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& 
     blocks::patchRows(copy,p.layout,p.uniformBase,plan,drawRows(plan));
     if(p.konstPatchable)(void)patchKonst(copy,p.konst,konst,p.material.stageCount);
 }
+// ---- the checks of a native draw ----
+Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan){
+    // The proof: core 0's compare of the packet with its tape, then word for
+    // word what the words were made from.
+    std::uint32_t epoch;
+    if(!live.materialEpoch(epoch)||epoch!=p.epoch)return Miss::epoch;
+    if(live.cacheEpoch()!=p.cacheEpoch)return Miss::geometry;
+    if(live.indexEpoch()!=p.indexEpoch)return Miss::geometry;
+    // Textures: the storage serial, the sampled maps' register words and
+    // (paletted) the TLUT load the resolver takes exactly, the images again
+    // by token when the registration serial moved (no side effects), and the
+    // sampling decision bindGxTexture took per unit (the generated mip levels).
+    if(live.storageSerial()!=p.storage)return Miss::textures;
+    if(!sameTextureWords(r,p.textureWords))return Miss::textures;
+    for(unsigned unit=0;unit<p.originalTextures&&unit<p.paletteTokens.size();++unit)
+        if(p.paletteTokens[unit]&&selectedTlut(r,p.textureWords.map[unit],p.paletteColors[unit])!=p.paletteTokens[unit])return Miss::textures;
+    if(live.registrationSerial()!=p.registration&&!live.texturesHold(p))return Miss::textures;
+    if(mipUses(r,p.material,p.originalTextures)!=p.mipUses)return Miss::textures;
+    if(live.switches()!=p.switches)return Miss::switches;
+    if(live.mipBias()!=p.mipBias)return Miss::switches;
+    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::state;
+    if(r.matrixIndex[0]!=p.matrixIndex[0]||r.matrixIndex[1]!=p.matrixIndex[1])return Miss::state;
+    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::state;
+    {
+        std::array<std::uint32_t,6> parts{};
+        const RecordFacts rec=live.record(p,parts);
+        if(parts!=p.parts)return Miss::state;
+        // Today's path replays the shape from the record its lookup finds
+        // and accepts (drawRecordedShape: one batch, kept whole unless the
+        // record store is on, the same inputs); when it would not, neither
+        // do the words captured from that record.
+        if(!rec.record||rec.record!=p.record)return Miss::record;
+        if(rec.batchCount!=1)return Miss::record;
+        if(rec.partial&&!live.recordStore())return Miss::record;
+        if(!rec.sameInputs)return Miss::record;
+    }
+    if(!sameTexgenInputs(r,p.texgen,kept+p.stateWords))return Miss::texgen;
+    // The rows of this picture.
+    const ModelRows* model=live.modelRows(p.required);
+    if(!model||!(model->shape==p.color)||model->lightCount!=p.lights)return Miss::rows;
+    const gx::VertexFogPlan* fog=live.fog();
+    if(!fog||fog->enabled!=p.fogEnabled)return Miss::fog;
+    // The fog ramp image the words sample is the one of this curve.
+    if(p.textureUnits>p.originalTextures&&(!fog->enabled||fog->function!=p.fogRampFunction))return Miss::textures;
+    const FogRows* fogRows=live.fogRows(*fog,p.fogPrimaryAlpha,p.fogPrimaryRed);
+    if(!fogRows)return Miss::fog;
+    if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;
+    plan.skinEntries=0;
+    const unsigned position=p.firstMatrix!=0xff?p.firstMatrix:r.matrixIndex[0]&63;
+    if(!blocks::placePalette(r,position,p.palette,plan)||!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;
+    placeRows(plan,*model,*fogRows,p.fixedRows);
+    if(!(drawRows(plan)==p.rows))return Miss::palette;
+    // The program: today's draw of these rows may run a vertex variant.
+    if(live.variant(plan,p.programLights))return Miss::program;
+    return Miss::count;
+}
+void takeModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,ModelKey& out){
+    takeColorInputs(r,out.inputs);
+    out.projection=projection;out.required=required;out.litAlpha=litAlpha;
+}
+bool sameModelKey(const gx::CommandRegisters& r,std::uint8_t required,const std::array<float,16>& projection,bool litAlpha,const ModelKey& kept){
+    if(kept.required!=required)return false;
+    if(kept.litAlpha!=litAlpha)return false;
+    if(std::memcmp(kept.projection.data(),projection.data(),sizeof(projection)))return false;
+    return sameColorInputs(r,kept.inputs);
+}
+std::uint32_t fogRowsKey(unsigned logicalWidth,bool constantRamp,bool planned,bool fogUnit,bool primaryRed,bool primaryAlpha){
+    return (std::uint32_t(logicalWidth)<<5)|(std::uint32_t(constantRamp)<<4)|(std::uint32_t(planned)<<3)|
+        (std::uint32_t(fogUnit)<<2)|(std::uint32_t(primaryRed)<<1)|std::uint32_t(primaryAlpha);
+}
 bool noteMiss(Prepared* p,std::uint32_t picture,bool capture){
     if(p&&++p->missStreak>=restMisses){p->missStreak=0;p->restUntil=picture+restPictures;return false;}
     return capture;
