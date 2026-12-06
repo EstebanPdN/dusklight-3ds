@@ -429,6 +429,17 @@ void storeChecks(){
     assert(!store.find(wordA,&listA,64,1)); // the old word no longer answers
     a->lastPicture=13;
     assert(!store.claim(0,&listA,8,9,13)); // every slot drawn in this picture
+    // A refusal never takes another shape's slot.
+    {auto& old=entries[3];const auto picture=old.lastPicture;old.lastPicture=1;
+     assert(!store.claim(0,&listA,8,9,13,false));old.lastPicture=picture;}
+    // A tape made again: its shape (word 0) takes back the slot of the same
+    // list it left two pictures ago, not a free or another shape's slot.
+    {const auto evictions=store.stats.evictions;
+     b->lastPicture=11;
+     auto* again=store.claim(0,&listA,64,1,13);assert(again==b&&store.stats.orphans==1&&store.stats.evictions==evictions);
+     again->lastPicture=13;
+     // Drawn in the picture before: another tape's live shape keeps it.
+     again->lastPicture=12;(void)store.claim(0,&listA,64,1,13);assert(store.stats.orphans==1);}
     // Words, in steps of 64: 320+320 kept; 512 more do not fit: the pool is
     // emptied first (every prepared draw goes).
     assert(store.used()==640);
@@ -477,7 +488,7 @@ void reportChecks(){
     auto fill=[](std::uint64_t& v){v=~0ull;};
     fill(s.seen);fill(s.drawn);fill(s.culled);fill(s.captures);fill(s.recaptures);fill(s.wordsCopied);fill(s.rowsMade);fill(s.fogMade);
     fill(s.konstPlanned);fill(s.checked);fill(s.equal);fill(s.different);fill(s.verifySkipped);fill(s.recycles);fill(s.evictions);fill(s.clears);
-    fill(s.surprises);fill(s.textureProofs);
+    fill(s.surprises);fill(s.textureProofs);fill(s.orphans);
     fill(s.equalDrawn);fill(s.equalCulled);fill(s.equalRuns);fill(s.differentWords);fill(s.differentCull);
     for(auto& m:s.misses)fill(m);
     for(auto& f:s.refusals)fill(f);

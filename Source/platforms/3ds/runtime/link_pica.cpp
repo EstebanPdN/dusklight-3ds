@@ -363,7 +363,8 @@ Prepared* Store::find(std::uint32_t word,const void* list,std::uint32_t listByte
     if((p.serial&0xffffff)!=(word>>8)||p.list!=list||p.listBytes!=listBytes||p.generation!=generation)return nullptr;
     return &p;
 }
-Prepared* Store::claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture){
+Prepared* Store::claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture,
+                       bool evict){
     if(!entries||!count)return nullptr;
     const unsigned own=(word&0xff)-1u;
     if(own<count){
@@ -373,8 +374,18 @@ Prepared* Store::claim(std::uint32_t word,const void* list,std::uint32_t listByt
     // Not a slot that holds the same list for another tape's shape: two
     // packets that draw one list (each with its tape) keep a slot each.
     Prepared* chosen=nullptr;
+    // A slot of the same list left by a tape made again: its shape stopped
+    // drawing (two pictures), the other tape's shape of the list draws every
+    // picture and keeps its slot.
+    for(unsigned n=0;n<count&&!chosen;++n){
+        auto& p=entries[n];
+        if(p.list==list&&p.listBytes==listBytes&&p.generation==generation&&picture-p.lastPicture>=2&&
+           std::int32_t(picture-p.lastPicture)>0)chosen=&p;
+    }
+    if(chosen)++stats.orphans;
     for(unsigned n=0;n<count&&!chosen;++n)if(!entries[n].list)chosen=&entries[n];
     if(!chosen){
+        if(!evict)return nullptr;
         // The slot used longest ago, never one drawn in this picture.
         for(unsigned n=0;n<count;++n){
             auto& p=entries[n];
@@ -469,10 +480,10 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
     if(line==2){
         const double drawn=s.drawn?double(s.drawn):1;
         return std::snprintf(out,size,"Native Link PICA work: captures %s again %s, %s words a draw, rows %s fog %s konst %s a picture,"
-                             " store again %s evict %s clear %s\n",
+                             " store again %s orphan %s evict %s clear %s\n",
                              Count(s.captures).text,Count(s.recaptures).text,Rate(double(s.wordsCopied)/drawn).text,
                              rate(s.rowsMade).text,rate(s.fogMade).text,rate(s.konstPlanned).text,
-                             Count(s.recycles).text,Count(s.evictions).text,Count(s.clears).text);
+                             Count(s.recycles).text,Count(s.orphans).text,Count(s.evictions).text,Count(s.clears).text);
     }
     if(line==4){
         return std::snprintf(out,size,"Native Link PICA timed shapes (one in 32): drawn %s us x%s, culled %s us x%s, today's path %s us x%s\n",

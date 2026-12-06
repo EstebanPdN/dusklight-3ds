@@ -554,7 +554,12 @@ bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,Shape
             if(count!=2+shapeWords||a[1]>=block.entryCount)return false;
             if(shape){
                 QueuedShape queued;std::memcpy(static_cast<void*>(&queued),a+2,sizeof(queued));
-                // The entry's consumer word belongs to whoever draws.
+                // The entry's consumer word belongs to whoever draws. The
+                // worker may write it: the block outlives this run because
+                // every freeTape needs lastPicture!=game.picture (or 600
+                // pictures unused), tapes ship only from the painter (tick
+                // 0, once per loop pass) and the loop's frameEnd sync drains
+                // the worker before the next painter moves game.picture.
                 drawnShapeWord=const_cast<std::uint32_t*>(&block.entries()[a[1]].consumer);
                 shape(context,queued,p.registers(),p.currentArrayBindings());
                 drawnShapeWord=nullptr;

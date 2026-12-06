@@ -84,6 +84,10 @@ MUTATIONS = {
     'verify-coverage': ('    if(!s.equalDrawn)return "NO COVERAGE";', '    if(!s.equal)return "NO COVERAGE";'),
     # Compares that could not be made lower the verdict.
     'verify-partial': ('return verifyCoverage(s)<0.9?"PARTIAL":"PASS";', 'return "PASS";'),
+    # A slot of the same list is taken back only after two pictures unused.
+    'orphan-age': ('picture-p.lastPicture>=2&&', 'picture-p.lastPicture>=1&&'),
+    # A refusal never evicts another shape's prepared draw.
+    'refusal-evict': ('        if(!evict)return nullptr;\n', '        (void)evict;\n'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),

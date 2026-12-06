@@ -390,9 +390,9 @@ struct Statistics {
     // side only).
     std::uint64_t checked{},equal{},different{},verifySkipped{};
     std::uint64_t equalDrawn{},equalCulled{},equalRuns{},differentWords{},differentCull{};
-    // Store: captures written over their slot's words, slots taken from
-    // another shape, pools emptied whole.
-    std::uint64_t recycles{},evictions{},clears{};
+    // Store: captures written over their slot's words, slots of a tape made
+    // again taken back, slots taken from another shape, pools emptied whole.
+    std::uint64_t recycles{},evictions{},clears{},orphans{};
     // Draws whose words were already in the command buffer when something
     // failed (never expected: counted, the draw is lost for this picture).
     std::uint64_t surprises{};
@@ -410,11 +410,14 @@ public:
     // slot taken by another shape since. The slot may hold no words (valid).
     Prepared* find(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation);
     std::uint32_t wordOf(const Prepared& p)const{return (std::uint32_t(&p-entries)+1u)|((p.serial&0xffffffu)<<8);}
-    // A slot for a capture of this shape: the one its word names, else a
-    // free one, else the one used longest ago (not in `picture`). A slot
-    // taken for another shape gets a new serial and holds no words (a tape
-    // made again starts from word 0: its shapes take new slots).
-    Prepared* claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture);
+    // A slot for a capture of this shape: the one its word names; else one
+    // of the same list and generation not drawn in this picture or the one
+    // before (left by a tape made again: its shapes start from word 0, and
+    // the old slot would hold its words until evicted); else a free one;
+    // else, when `evict`, the one used longest ago (not in `picture`). A slot
+    // taken for another shape gets a new serial; its storage is kept.
+    Prepared* claim(std::uint32_t word,const void* list,std::uint32_t listBytes,std::uint32_t generation,std::uint32_t picture,
+                    bool evict=true);
     // Room for `count` words in `p`'s storage; its old words go. False:
     // too many words. A full pool is emptied first (every prepared draw goes).
     bool reserve(Prepared& p,std::uint32_t count);

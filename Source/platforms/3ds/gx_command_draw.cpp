@@ -4821,7 +4821,9 @@ void linkRefused(LinkCapture& q,linkpica::Refusal why,std::uint32_t picture){
     ++s.refusals[unsigned(why)];
     if(q.verify){++s.verifySkipped;q.verify=false;return;}
     if(!q.word)return;
-    auto* p=store.claim(*q.word,q.list,q.listBytes,q.generation,picture);
+    // A free slot or the shape's own, never another shape's prepared draw
+    // (the refusal is kept only for the rest rule).
+    auto* p=store.claim(*q.word,q.list,q.listBytes,q.generation,picture,false);
     if(!p)return;
     store.drop(*p);*q.word=store.wordOf(*p);
     linkpica::noteRefusal(*p,why,picture);
@@ -5064,7 +5066,9 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(drawn<0)return miss(linkpica::Miss::room,false);
     // The images the words read count as used in this picture (no bind ran).
     for(unsigned unit=0;unit<p->textureUnits;++unit)gxTextureTouchSlot(p->textureSlots[unit],p->textureData[unit]);
-    linkpica::noteDrawn(*p);
+    // A lost indexed draw (2): the words went out, the shape is missing from
+    // this picture. Counted, and a miss for the rest rule, not a success.
+    if(drawn==2)(void)linkpica::noteMiss(p,picture,false);else linkpica::noteDrawn(*p);
     if(drawn==1)++s.culled;
     else{++s.drawn;s.wordsCopied+=p->stateWords;if(drawn==2)++s.surprises;}
     // As a replay of the record counts it (nativeReplay, countReplayedFallback).
