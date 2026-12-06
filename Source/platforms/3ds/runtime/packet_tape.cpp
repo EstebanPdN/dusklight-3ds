@@ -1125,31 +1125,35 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
     // Verify mode: the walk the notes of the last packet waited for did not come.
     if(game.kept){game.kept=false;++ds.verifySkipped;}
     game.directOpen=false;
-    if(!game.installed||!features::on(features::Id::packetTape)){++ds.notNow;return nullptr;}
+    auto notNow=[](NotNow why)->linknative::Notes*{++game.direct.notNow;++game.direct.notNowBy[unsigned(why)];return nullptr;};
+    if(!game.installed||!features::on(features::Id::packetTape))return notNow(NotNow::off);
     if(!game.configured)configureFromSd();
     // Census ships nothing; with the native packets on the tapes stand aside.
-    if(game.mode==Mode::off||game.mode==Mode::census||packets::mode()!=packets::Mode::off){++ds.notNow;return nullptr;}
+    if(game.mode==Mode::off||game.mode==Mode::census||packets::mode()!=packets::Mode::off)return notNow(NotNow::off);
     // From here as begin(): the same stream, queue and tape conditions, so a
     // packet refused here is refused there too, or walked and noted.
     auto* s=gx::commandStream();
     if(game.pendingStream&&(s!=game.pendingStream||picture!=game.picture))materialize();
     if(!s||game.open||game.verifying||game.materialProcessor||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||
-       !s->nativeCaptureReady()||gx::materialMemoRecording()||!game.hooks.canQueue()||!storage()){
-        ++ds.notNow;return nullptr;
-    }
+       !s->nativeCaptureReady()||gx::materialMemoRecording())return notNow(NotNow::stream);
+    // A shipped record is drawn from the second-core worker's queue: with the
+    // worker off (the tour's onecore phase turns it off on purpose) or
+    // resting, or the queue closed, there is nowhere to ship it.
+    if(!game.hooks.canQueue())return notNow(NotNow::queue);
+    if(!storage())return notNow(NotNow::memory);
     turnPicture(picture);
     Tape* t=tapeOf(packet,slot);
     // No tape, or one no admitted walk has matched yet: the walk makes it.
     if(!t||!t->block||!t->form){++ds.noTape;return nullptr;}
-    if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture){++ds.notNow;return nullptr;}
+    if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture)return notNow(NotNow::backoff);
     if(t->directRest-picture<0x80000000u&&t->directRest!=picture){++ds.rested;return nullptr;}
     if(!game.directWords){
         game.directWords=new(std::nothrow)std::uint32_t[captureCapacity];
-        if(!game.directWords){++ds.notNow;return nullptr;}
+        if(!game.directWords)return notNow(NotNow::memory);
     }
     if(game.directMode==linknative::Mode::verify&&!game.keptBody){
         game.keptBody=new(std::nothrow)std::uint32_t[bodyCapacity];
-        if(!game.keptBody){++ds.notNow;return nullptr;}
+        if(!game.keptBody)return notNow(NotNow::memory);
     }
     game.notes={};game.notes.words=game.directWords;game.notes.capacity=captureCapacity;
     game.directStream=s;game.directPacket=packet;game.directOpen=true;game.directTape=t;
@@ -1206,7 +1210,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
         ++ds.hits;ds.noteWords+=n.used;
         return End::shipped;
     case Ship::verify:return End::tapeVerify;
-    case Ship::unverifiable:unmoved();++ds.notNow;return End::walk;
+    case Ship::unverifiable:unmoved();++ds.notNow;++ds.notNowBy[unsigned(NotNow::memory)];return End::walk;
     case Ship::refused:break;
     }
     unmoved();++ds.ringRefused;
@@ -1267,6 +1271,12 @@ void reportDirect(unsigned pictures){
             "shapes","record full","array proof","registry","kept again"};
         for(unsigned i=1;i<unsigned(Miss::count)&&at>0&&at<200;++i)if(ds.missBy[i]!=was.missBy[i])
             at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," miss(%s) %.2f",missNames[i],per(ds.missBy[i],was.missBy[i]));
+        if(at>0&&at<250){line[at]='\n';line[at+1]=0;say(at+1);}
+    }
+    if(ds.notNow!=was.notNow){
+        int at=std::snprintf(line,sizeof(line),"Native Link not now, per picture:");
+        for(unsigned i=0;i<unsigned(NotNow::count)&&at>0&&at<200;++i)if(ds.notNowBy[i]!=was.notNowBy[i])
+            at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," %s %.2f",notNowNames[i],per(ds.notNowBy[i],was.notNowBy[i]));
         if(at>0&&at<250){line[at]='\n';line[at+1]=0;say(at+1);}
     }
     if(game.directMode==linknative::Mode::verify||ds.verifyChecked)

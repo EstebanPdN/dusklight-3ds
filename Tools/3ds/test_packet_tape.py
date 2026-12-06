@@ -30,7 +30,7 @@ ROOT=Path(__file__).resolve().parents[2]
 OUT=ROOT/'Diagnostics/alpha27/packet-tape'
 SCENARIOS=['ordon-colors','on','off','census','verify','queue-verify','small-store','hash-on','hash-off','fuzz','fuzz-verify','threads','threads-verify',
            'threads-fuzz','threads-small','handoff','threads-handoff',
-           'link-switch','link-off','link-on','link-on-tapes','link-runs','link-nohandoff','link-verify','link-verify-tapes','link-verify-plant',
+           'link-switch','link-off','link-on','link-on-tapes','link-runs','link-nohandoff','link-verify','link-verify-tapes','link-verify-plant','link-queue-closed',
            'link-tape-verify','link-queue-verify','link-small-store','link-hash-on','link-hash-off',
            'threads-link','threads-link-runs','threads-link-verify']
 

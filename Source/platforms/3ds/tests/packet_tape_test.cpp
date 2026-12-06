@@ -121,6 +121,11 @@ bool linkHandoff{true};
 bool linkEveryPacket{true};      // the bank after every packet; else after every fifth (runs form)
 unsigned linkFormEvery{};        // every n-th direct packet writes one matrix load at another address
 unsigned linkPlantPicture{};     // verify's control: from this picture on, one wrong matrix word, once
+// The worker's queue closed for these pictures (the tour's onecore phase
+// turns the worker off): directBegin leaves the packets to the walk, "not
+// now" by the cause queue.
+unsigned linkQueueClosedFrom{},linkQueueClosedTo{};
+bool linkQueueClosed{};
 bool linkPlanted{};
 std::uint64_t linkFormPlants{},linkDirectPackets{};
 std::uint64_t benchNanos{},benchPackets{};
@@ -547,7 +552,7 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     CHECK(q.start(mode,storage,bytes,adapter,mode==gxworker::Mode::threaded?threadedPlatform():gxworker::Platform{},queueVerify));
     q.hashRecords(hashing);
     tape::Hooks hooks;
-    hooks.canQueue=+[]{return gxworker::queue().accepting()&&gxworker::queue().tapeAvailable();};
+    hooks.canQueue=+[]{return !linkQueueClosed&&gxworker::queue().accepting()&&gxworker::queue().tapeAvailable();};
     hooks.drawShape=queueShape;
     hooks.report=+[](const char* line){
         const std::size_t length=std::strlen(line);
@@ -565,8 +570,12 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     std::uint64_t hashedRecords=0;
     static_assert(sizeof(TargetExtent)%4==0&&sizeof(gxworker::QueuedShape)%4==0);
     referencePicture=0x811C9DC5u;referenceRecords=0;
+    std::uint64_t hitsBeforeClosed=0,hitsWhileClosed=0;
     for(unsigned picture=0;picture<pictures;++picture){
         newPicture();
+        if(picture==linkQueueClosedFrom)hitsBeforeClosed=tape::directStatistics().hits;
+        linkQueueClosed=picture>=linkQueueClosedFrom&&picture<linkQueueClosedTo;
+        if(linkQueueClosedTo&&picture==linkQueueClosedTo)hitsWhileClosed=tape::directStatistics().hits-hitsBeforeClosed;
         std::vector<Step> steps;
         for(unsigned index=0;index<materials.size();++index){
             if(pick(8)==0)steps.push_back({-1,0,0,pick(6),random32(),random32()});
@@ -726,6 +735,21 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             (unsigned long long)ds.verifyChecked,(unsigned long long)ds.verifyEqual,(unsigned long long)ds.verifyDifferent,
             (unsigned long long)ds.verifySkipped,ds.firstDifference[0]?"; first: ":"",ds.firstDifference,
             (unsigned long long)st.acquiredPackets,(unsigned long long)st.localPackets);
+        // Every "not now" has its cause.
+        std::uint64_t notNowCauses=0;
+        for(auto v:ds.notNowBy)notNowCauses+=v;
+        CHECK(notNowCauses==ds.notNow);
+        std::printf("  native Link not now by cause:");
+        for(unsigned i=0;i<unsigned(tape::NotNow::count);++i)std::printf(" %s %llu",tape::notNowNames[i],(unsigned long long)ds.notNowBy[i]);
+        std::printf("\n");
+        if(linkQueueClosedTo){
+            // While the queue is closed nothing ships and every admitted
+            // packet is "not now" for the queue; before and after, packets ship.
+            CHECK(hitsWhileClosed==0&&ds.notNowBy[unsigned(tape::NotNow::queue)]>0&&ds.hits>0);
+            CHECK(ds.hits>hitsBeforeClosed&&hitsBeforeClosed>0);
+        }else{
+            CHECK(ds.notNowBy[unsigned(tape::NotNow::queue)]==0);
+        }
         if(linkMode==linknative::Mode::off)CHECK(ds.admitted==0&&ds.hits==0&&ds.verifyChecked==0);
         else CHECK(ds.admitted>0&&ds.noTape>0&&ds.fallbackBy[unsigned(linknative::Fallback::texture)]>0);
         if(linkMode==linknative::Mode::on&&tapeMode!=tape::Mode::verify){
@@ -880,6 +904,8 @@ int main(int argc,char** argv){
         else if(is("link-verify")){linkMode=linknative::Mode::verify;run("native Link verify",Mode::deferred,false,inputs,false,240);}
         else if(is("link-verify-tapes")){linkMode=linknative::Mode::verify;run("native Link verify, every packet taped",Mode::deferred,false,tape::Mode::on,false,200);}
         else if(is("link-verify-plant")){linkMode=linknative::Mode::verify;linkPlantPicture=40;run("native Link verify, one wrong matrix word",Mode::deferred,false,inputs,false,120);}
+        else if(is("link-queue-closed")){linkMode=linknative::Mode::on;linkQueueClosedFrom=60;linkQueueClosedTo=96;
+            run("native Link on, the worker's queue closed for 36 pictures",Mode::deferred,false,inputs,false,240);}
         else if(is("link-tape-verify")){linkMode=linknative::Mode::on;run("native Link on, the tapes' verify mode",Mode::deferred,false,tape::Mode::verify,false,160);}
         else if(is("link-queue-verify")){linkMode=linknative::Mode::on;run("native Link on, the queue's verify mode",Mode::deferred,true,inputs,false,120);}
         else if(is("link-small-store")){linkMode=linknative::Mode::on;run("native Link on, a store too small for every tape",Mode::deferred,false,tape::Mode::on,false,240,20);}
