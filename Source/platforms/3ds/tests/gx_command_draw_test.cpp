@@ -151,7 +151,7 @@ bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const Rigid
 }
 // Native PICA blocks stay off here (no SD switch on the host): nothing is
 // ever captured or replayed from a block.
-void requestPicaBlockCapture(){}
+void requestPicaBlockCapture(bool){}
 void cancelPicaBlockCapture(){}
 bool takePicaBlockCapture(PicaBlockCapture&){return false;}
 bool submitPicaBlock(const std::uint32_t*,unsigned,bool,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned){

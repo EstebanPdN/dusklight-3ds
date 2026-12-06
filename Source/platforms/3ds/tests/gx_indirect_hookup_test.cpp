@@ -67,7 +67,7 @@ bool submitNativeRigid(const RasterPlan&,const PicaMaterialPlan&,const RigidVert
 [[gnu::weak]] FramebufferHandle activeFramebuffer(){return nullptr;}
 [[gnu::weak]] bool alphaIntervalCopySafe(){return true;}
 [[gnu::weak]] void invalidatePicaCommandState(){}
-void requestPicaBlockCapture(){}
+void requestPicaBlockCapture(bool){}
 void cancelPicaBlockCapture(){}
 bool takePicaBlockCapture(PicaBlockCapture&){return false;}
 bool submitPicaBlock(const std::uint32_t*,unsigned,bool,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned){

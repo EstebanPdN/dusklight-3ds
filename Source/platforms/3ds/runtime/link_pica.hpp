@@ -42,13 +42,18 @@
 #include "gx_commands.hpp"
 #include "gx_fog.hpp"
 #include "gx_raster_color.hpp"
+#include "gx_raster_plan.hpp"
+#include "gx_resident_cull.hpp"
 #include "gx_rigid_vertex.hpp"
+#include "gx_state.hpp"
 #include "gx_target_extent.hpp"
 #include "pica_blocks.hpp"
+#include "pica_indexed_packet.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace dusk::native::linkpica {
 enum class Mode : std::uint8_t { off, on, verify };
@@ -73,21 +78,26 @@ enum class Miss : std::uint8_t {
     epoch,     // the packet's material epoch moved
     state,     // a register part of the state key, the matrix selectors or the target moved
     geometry,  // the resident vertices or indices were filled again (cache epochs)
-    textures,  // the texture registration or storage serial moved
+    textures,  // a texture register word, a TLUT load, the storage or (images gone) the registration moved
     switches,  // the switches the words were made under changed
     texgen,    // a texture or post matrix a texgen reads moved
     rows,      // the model rows: another colour structure, or the planner would refuse them
     fog,       // the fog rows: the planner would refuse them
     palette,   // the palette placement refused or laid the rows out differently
     konst,     // the TEV colours moved and could not be planned again
-    fade,      // a faded draw (blend constant): today's path
-    levels,    // levels of detail chosen for this shape
+    fade,      // a faded draw (blend constant): today's path, no capture (temporary)
+    levels,    // levels of detail chosen for this shape: today's path, no capture (temporary)
     room,      // no room in the command buffer, or the context cannot take the words
     resting,   // this shape keeps missing: today's path for a while
     count
 };
 inline constexpr const char* missNames[unsigned(Miss::count)]{
     "new","epoch","state","geom","tex","switch","texgen","rows","fog","pal","konst","fade","lod","room","rest"};
+// A miss for what this picture draws, not for what the shape is (a fade, a
+// level of detail): checked before anything else, it arms no capture and does
+// not count towards the rest rule (a fade of a few pictures must not leave
+// the shape on today's path for long).
+inline bool temporary(Miss why){return why==Miss::fade||why==Miss::levels;}
 // Why a capture was not kept (counted; the shape stays on today's path).
 enum class Refusal : std::uint8_t {
     kind,     // a record kind the prepared draws do not take (skin, split, projected, paired...)
@@ -96,7 +106,7 @@ enum class Refusal : std::uint8_t {
     span,     // no unbroken capture (the list was submitted or split during the draw)
     size,     // too many words
     layout,   // the uniform rows are not all float32 data of the capture
-    kick,     // the capture does not end with the indexed draw of the whole list
+    kick,     // the capture's indexed draws are not the runs a native draw would send
     palette,  // the palette placement does not give the rows sent
     rows,     // the model or fog rows do not give the rows sent
     textures, // a texture is not immutable or not in the cache
@@ -104,14 +114,21 @@ enum class Refusal : std::uint8_t {
     konst,    // the TEV constant colours of the words are not the plan's
     pool,     // no slot or no room in the pool
     path,     // today's path did not reach its submit (key miss, list interpreted, refused plan)
+    passing,  // a fade or a level of detail at the submit (temporary)
+    units,    // a texture unit the material does not use holds an image of another renderer (gx_pica.cpp beginBlockCapture)
+    culled,   // the resident cull left the whole list out: no words to keep this picture
     count
 };
 inline constexpr const char* refusalNames[unsigned(Refusal::count)]{
-    "kind","single","batch","span","size","layout","kick","pal","rows","tex","texgen","konst","pool","path"};
+    "kind","single","batch","span","size","layout","kick","pal","rows","tex","texgen","konst","pool","path","passing","units","culled"};
 // A refusal that follows from what the shape is (its record, material or
 // textures), not from this picture: the shape rests for restStructural
-// pictures at once.
-inline bool structural(Refusal why){return why!=Refusal::span&&why!=Refusal::pool&&why!=Refusal::path;}
+// pictures at once. The others depend on the picture (the command buffer,
+// the pool, the route today's path took, a fade, another renderer's binding,
+// the camera).
+inline bool structural(Refusal why){
+    return why!=Refusal::span&&why!=Refusal::pool&&why!=Refusal::path&&why!=Refusal::passing&&why!=Refusal::units&&why!=Refusal::culled;
+}
 
 // ---- the rows made again per picture ----
 // What decides which colour rows the planner writes and how
@@ -179,7 +196,8 @@ blocks::PaletteRows drawRows(const gx::RigidVertexPlan& plan);
 // buffer (0x0fd): word indices, -1 when the capture does not write one.
 struct KonstPlaces { std::array<std::int16_t,7> at{-1,-1,-1,-1,-1,-1,-1}; };
 // False when a register is written twice, through a byte mask, or past the
-// indices a KonstPlaces holds.
+// indices a KonstPlaces holds, and when `words` are not whole commands (a
+// command cut short, or a word left over after the last one).
 bool findKonstPlaces(std::span<const std::uint32_t> words,KonstPlaces& out);
 // The values applyPicaMaterial gives those registers (gx_material_pica.cpp):
 // the stages of the plan, then the buffer colour. Stages past the plan's
@@ -196,13 +214,65 @@ struct LiveColors {
 };
 LiveColors liveColors(const gx::CommandRegisters& r);
 
-// ---- the indexed draw ----
+// ---- the indexed draws ----
 // pica_indexed::words with the index buffer word and the count: `address`
 // is (physical address of the indices - vertex buffer base) | 0x80000000.
 void writeKick(std::uint32_t* out,std::uint32_t address,std::uint32_t count);
-// The index of the indexed draw that ends `words`, if it draws `count`
-// indices from `address`; -1 otherwise.
-int findKick(std::span<const std::uint32_t> words,std::uint32_t address,std::uint32_t count);
+// The index buffer word of a run that starts `first` indices into a list of
+// 16-bit indices whose own word is `address` (what C3D_DrawElements computes
+// for indices + first: the physical address grows by two bytes an index).
+constexpr std::uint32_t runAddress(std::uint32_t address,std::uint32_t first){return address+2u*first;}
+// The indexed draws of a native draw: one per run of `runs`, or one of the
+// whole list (`count` indices) when `runs` is null; kickWords(...) words.
+inline unsigned kickWords(const gx::resident_cull::Runs* runs){return (runs?runs->size:1u)*pica_indexed::count;}
+unsigned writeKicks(std::uint32_t* out,std::uint32_t address,std::uint32_t count,const gx::resident_cull::Runs* runs);
+// A capture's words: whole commands (parameter, header, more parameters,
+// padded to an even count), the state, then one or more indexed draws and
+// nothing else. Returns the state's length (the index of the first draw) and
+// `kicks` the number of draws; -1 when the words are not whole commands,
+// hold no draw, or hold anything but draws after the first one.
+int splitCapture(std::span<const std::uint32_t> words,unsigned& kicks);
+// The draw `n` of a split capture: its index buffer word and index count.
+inline std::uint32_t kickAddress(std::span<const std::uint32_t> words,unsigned state,unsigned n){
+    return words[state+n*pica_indexed::count+pica_indexed::addressWord];
+}
+inline std::uint32_t kickCount(std::span<const std::uint32_t> words,unsigned state,unsigned n){
+    return words[state+n*pica_indexed::count+pica_indexed::countWord];
+}
+// Verify mode: the native draw's words against the words today's path sent
+// for the same shape under a capture. `nativeCulled`/`todayCulled`: the cull
+// left the whole list out (nothing sent). `available`: a capture was made
+// (today's path reached its submit in one unbroken run); without one there
+// is nothing to compare (`unavailable`). Any word today's path sent that the
+// native draw would not send, or the reverse, is `different`, the draws
+// included.
+enum class Verdict : std::uint8_t {equal,different,unavailable};
+Verdict compareVerify(std::span<const std::uint32_t> native,bool nativeCulled,bool available,
+                      std::span<const std::uint32_t> today,bool todayCulled);
+
+// ---- the texture registers a draw samples through ----
+// The BP words resolveCommandTexture (gx_texture_commands.cpp) reads for one
+// map, at the map's offset: mode (0x80), lod (0x84), image attributes (0x88),
+// the two cache regions (0x8c, 0x90), the image token (0x94) and the TLUT
+// select (0x98), with their validity. The record key's texture part is a
+// 32-bit hash of the bank's texture words (gx_commands.cpp): equal hashes do
+// not prove equal words, these do. Equal words name the same image and
+// sampler while the token's registration lives: a token is never given to
+// another image (gx_state.cpp registerTexture counts handles up).
+struct TextureWords {
+    std::array<std::array<std::uint32_t,7>,3> words{};
+    std::array<std::uint8_t,3> valid{},map{};
+    std::uint8_t count{};
+};
+void takeTextureWords(const gx::CommandRegisters& r,const std::array<std::uint8_t,3>& maps,unsigned count,TextureWords& out);
+bool sameTextureWords(const gx::CommandRegisters& r,const TextureWords& kept);
+// A paletted image's TLUT (resolveCommandTexture matches the first load at
+// the select's offset with enough entries): every load (token, offset,
+// entries) and the overflow flag, `tlutWords` words.
+constexpr unsigned tlutWords=3*32+1;
+static_assert(std::tuple_size_v<decltype(gx::CommandRegisters::tluts)> ==32);
+void takeTluts(const gx::CommandRegisters& r,std::uint32_t* out);
+bool sameTluts(const gx::CommandRegisters& r,const std::uint32_t* kept);
 
 // ---- the texgen inputs ----
 // The XF words the unit rows of a capture were made from: each
@@ -241,7 +311,8 @@ struct Prepared {
     // Geometry: the record's resident vertices and indices.
     const void* vertices{};const std::uint16_t* indices{};
     std::uint32_t indexCount{},vertexCount{},indexAddress{};
-    // Words in the store: the state words, then the texgen snapshot.
+    // Words in the store: the state words, the texgen snapshot, then (a
+    // paletted image) the TLUT snapshot (tlutWords).
     std::uint32_t wordsAt{},stateWords{},capacity{};
     blocks::UniformLayout layout{};std::uint16_t uniformBase{};
     // The palette as the record places it, the rows it took and the rows a
@@ -256,9 +327,16 @@ struct Prepared {
     // Texgen inputs (their snapshot follows the state words).
     TexgenInputs texgen{};
     // Textures: the cache slot and storage of each unit, touched per draw;
-    // the material's own units (the rest is the fog ramp), resolved again
-    // when the registration serial moves (gx_command_draw.cpp linkTexturesHold).
-    std::uint8_t textureUnits{},originalTextures{};
+    // the material's own units (the rest is the fog ramp of fogRampFunction).
+    // Every draw compares the sampled maps' register words (TextureWords) and,
+    // for a paletted image, the TLUT loads (their snapshot follows the texgen
+    // snapshot) exactly; when the registration serial moved, the images are
+    // looked up again by token without side effects (gx_command_draw.cpp
+    // linkTexturesHold): handle, pixels and cache slot as captured.
+    std::uint8_t textureUnits{},originalTextures{},fogRampFunction{};bool paletted{};
+    TextureWords textureWords{};
+    std::array<gx::TextureHandle,3> textureHandles{};
+    std::array<const void*,3> texturePixels{};
     std::array<std::int16_t,3> textureSlots{-1,-1,-1};
     std::array<const void*,3> textureData{};
     // TEV constant colours: their places, the values the copies get, the
@@ -267,7 +345,9 @@ struct Prepared {
     KonstPlaces konst{};bool konstPatchable{};
     std::array<std::uint32_t,7> konstNow{};LiveColors colors{};
     gx::PicaMaterialPlan material{},colorMaterial{};
-    bool alphaBand{},alphaBandUpper{},alphaInterval{};
+    // The band's upper alpha (RasterPlan::alphaBandUpper, 0-254): a value,
+    // not a flag (appendAlphaBand plans the band's constant from it).
+    bool alphaBand{},alphaInterval{};std::uint8_t alphaBandUpper{};
     // Facts of the record its counters need (countReplayedFallback, the
     // static cache's palette replays).
     bool alphaRelaxed{},compactPalette{};
@@ -275,6 +355,7 @@ struct Prepared {
     std::uint8_t missStreak{};std::uint32_t restUntil{},lastPicture{};
 };
 static_assert(alignof(Prepared)<=8);
+static_assert(std::is_same_v<decltype(Prepared::alphaBandUpper),decltype(gx::RasterPlan::alphaBandUpper)>);
 struct Statistics {
     std::uint64_t seen{},drawn{},culled{},captures{},recaptures{},wordsCopied{},rowsMade{},fogMade{},konstPlanned{};
     std::array<std::uint64_t,unsigned(Miss::count)> misses{};
@@ -348,7 +429,11 @@ inline void noteDrawn(Prepared& p){p.missStreak=0;}
 // captures, work, verify and store, 3 refused captures), each under 253
 // characters with a buffer of that size, whatever the counts (counts in at
 // most six characters: 12345, 123k, 12M...). `pictures`: pictures counted;
-// `drawMicroseconds`: the timed native draws' average (0 when none was timed).
+// `time`: the average microseconds of the timed shapes by outcome (one in 32
+// of each outcome is timed, from linkPicaDraw's start to its end): drawn
+// from the prepared words, left out whole by the cull, left to today's path
+// (the checks only; today's draw is not part of it). 0 when none was timed.
+struct Timing { double drawn{},culled{},missed{}; };
 constexpr unsigned reportLines=4;
-int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,double drawMicroseconds);
+int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statistics& s,const Store& store,double pictures,const Timing& time);
 }

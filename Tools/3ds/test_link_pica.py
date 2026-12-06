@@ -61,6 +61,23 @@ MUTATIONS = {
                      'for(unsigned i=0;i<stageCount&&i<1;++i)words[places.at[i]]=values[i];'),
     # The third miss in a row rests the shape.
     'rest-count': ('if(p&&++p->missStreak>=restMisses)', 'if(p&&++p->missStreak>restMisses)'),
+    # Every word of a sampled map's texture registers is compared (the 32-bit key collides).
+    'texture-words': ('            if(r.bp[textureRegisters[k]+offset]!=kept.words[unit][k])return false;',
+                      '            if(k!=0&&k!=5&&r.bp[textureRegisters[k]+offset]!=kept.words[unit][k])return false;'),
+    # The TLUT overflow flag is part of the TLUT snapshot.
+    'tlut-overflow': ('    return std::uint32_t(r.tlutOverflow)==kept[3*r.tluts.size()];', '    return true;'),
+    # Each run's indexed draw starts two bytes an index further.
+    'run-address': ('writeKick(out+n*pica_indexed::count,runAddress(address,runs->ranges[n].first),runs->ranges[n].count);',
+                    'writeKick(out+n*pica_indexed::count,address,runs->ranges[n].count);'),
+    # Nothing but indexed draws after the first one.
+    'split-tail': ('        if(words.size()-at<pica_indexed::count||!pica_indexed::matches(words.data()+at))return -1;',
+                   '        if(words.size()-at<pica_indexed::count)break;'),
+    # A cull on one side only is a difference.
+    'verify-cull': ('    if(nativeCulled||todayCulled)return nativeCulled&&todayCulled?Verdict::equal:Verdict::different;',
+                    '    if(nativeCulled||todayCulled)return Verdict::equal;'),
+    # A word left over after the last command is refused.
+    'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
+                     '        if(words.size()-i<2)break;'),
 }
 
 
@@ -72,7 +89,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     link = NATIVE/'runtime/link_pica.cpp'
     others = [NATIVE/'runtime'/name for name in ('pica_blocks.cpp', 'gx_vertex_decode.cpp', 'gx_rigid_decode.cpp', 'gx_vertex_transform.cpp',
-                                                  'gx_pica_math.cpp', 'gx_raster_color.cpp')]
+                                                  'gx_pica_math.cpp', 'gx_raster_color.cpp', 'gx_pica_material.cpp')]
     test = NATIVE/'tests/link_pica_test.cpp'
     inputs = [test, link, *others, NATIVE/'runtime/link_pica.hpp', NATIVE/'runtime/pica_blocks.hpp', NATIVE/'runtime/gx_rigid_vertex.hpp',
               NATIVE/'runtime/pica_indexed_packet.hpp', Path(__file__).resolve()]
