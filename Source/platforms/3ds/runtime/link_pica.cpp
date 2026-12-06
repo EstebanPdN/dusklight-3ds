@@ -346,7 +346,7 @@ void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& 
     if(p.konstPatchable)(void)patchKonst(copy,p.konst,konst,p.material.stageCount);
 }
 // ---- the checks of a native draw ----
-Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan){
+Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,Live& live,gx::RigidVertexPlan& plan,unsigned* part){
     // The proof: core 0's compare of the packet with its tape, then word for
     // word what the words were made from.
     std::uint32_t epoch;
@@ -365,13 +365,16 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     if(mipUses(r,p.material,p.originalTextures)!=p.mipUses)return Miss::textures;
     if(live.switches()!=p.switches)return Miss::switches;
     if(live.mipBias()!=p.mipBias)return Miss::switches;
-    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::state;
-    if(r.matrixIndex[0]!=p.matrixIndex[0]||r.matrixIndex[1]!=p.matrixIndex[1])return Miss::state;
-    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::state;
+    if(std::memcmp(&p.extent,&live.extent(),sizeof(p.extent)))return Miss::target;
+    if(r.matrixIndex[0]!=p.matrixIndex[0]||r.matrixIndex[1]!=p.matrixIndex[1])return Miss::selectors;
+    if((std::uint32_t(r.matrixIndexValid[0])|(std::uint32_t(r.matrixIndexValid[1])<<1))!=p.matrixIndexValid)return Miss::selectors;
     {
         std::array<std::uint32_t,6> parts{};
         const RecordFacts rec=live.record(p,parts);
-        if(parts!=p.parts)return Miss::state;
+        if(parts!=p.parts){
+            if(part){unsigned n=0;while(n+1<parts.size()&&parts[n]==p.parts[n])++n;*part=n;}
+            return Miss::state;
+        }
         // Today's path replays the shape from the record its lookup finds
         // and accepts (drawRecordedShape: one batch, kept whole unless the
         // record store is on, the same inputs); when it would not, neither

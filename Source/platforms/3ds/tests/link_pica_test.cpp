@@ -301,10 +301,17 @@ void sequenceChecks(const CommandRegisters& base,const Shape& s,const Kept& kept
     expect(Miss::textures,[](TestLive&,Kept& k,CommandRegisters&){k.p.mipUses[0]^=1;},"mip uses");
     expect(Miss::switches,[](TestLive& l,Kept&,CommandRegisters&){l.switchWords^=8;},"switches");
     expect(Miss::switches,[](TestLive& l,Kept&,CommandRegisters&){l.bias^=1;},"mip bias");
-    expect(Miss::state,[](TestLive& l,Kept&,CommandRegisters&){l.target.logicalWidth=320;},"target");
-    expect(Miss::state,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndex[1]^=1;},"matrix index");
-    expect(Miss::state,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndexValid^=2;},"matrix index valid");
+    expect(Miss::target,[](TestLive& l,Kept&,CommandRegisters&){l.target.logicalWidth=320;},"target");
+    expect(Miss::selectors,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndex[1]^=1;},"matrix index");
+    expect(Miss::selectors,[](TestLive&,Kept& k,CommandRegisters&){k.p.matrixIndexValid^=2;},"matrix index valid");
     expect(Miss::state,[](TestLive& l,Kept&,CommandRegisters&){l.parts[3]^=1;},"state parts");
+    // The first part that moved is named.
+    for(unsigned moved=0;moved<6;++moved){
+        Kept k=kept;CommandRegisters r=base;k.p.konstNow=konst;
+        TestLive live(r,s,k.p);live.konst=konst;live.parts[moved]^=1;if(moved<5)live.parts[5]^=2;
+        unsigned part=99;
+        assert(linkpica::check(k.p,r,k.all.data(),live,nativePlan,&part)==Miss::state&&part==moved);
+    }
     static const int other=0;
     expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.record=nullptr;},"no record");
     expect(Miss::record,[](TestLive& l,Kept&,CommandRegisters&){l.rec.record=&other;},"another record");
