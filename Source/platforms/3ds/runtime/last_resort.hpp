@@ -85,6 +85,11 @@ inline bool expired(std::uint32_t due, std::uint32_t nowMs) { return due && nowM
 inline bool staleFor(std::uint32_t mark, std::uint32_t nowMs, std::uint32_t limitMs) {
     return mark && nowMs + 1 >= mark && nowMs + 1 - mark > limitMs;
 }
+// True when the previous wake (milliseconds + 1, 0 = none yet) is more than `limitMs` before
+// `nowMs`: the thread, and with it the whole process, was held (Luma's menu, a debugger).
+inline bool heldAfter(std::uint32_t previousWake, std::uint32_t nowMs, std::uint32_t limitMs) {
+    return staleFor(previousWake, nowMs, limitMs);
+}
 // Milliseconds left until `due` (0 when it passed).
 inline std::uint32_t remaining(std::uint32_t due, std::uint32_t nowMs) { return expired(due, nowMs) ? 0 : due - 1 - nowMs; }
 // "<run> fail <text>\n" into out (terminated); returns its length.

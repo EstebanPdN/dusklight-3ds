@@ -32,6 +32,7 @@ PROGRAM = r'''
 #include <cstdint>
 #include <cstdio>
 using dusk::native::last_resort::staleFor;
+using dusk::native::last_resort::heldAfter;
 static int failures = 0;
 static void expect(bool got, bool want, const char* what, unsigned mark, unsigned now) {
     if (got != want) { std::printf("FAIL %s mark=%u now=%u got=%d\n", what, mark, now, got); ++failures; }
@@ -42,6 +43,10 @@ int main() {
     expect(staleFor(1000 + 1, 1000 + limit, limit), false, "at limit", 1001, 1000 + limit);
     expect(staleFor(1000 + 1, 1000 + limit + 1, limit), true, "past limit", 1001, 1000 + limit + 1);
     expect(staleFor(5000 + 1, 5000, limit), false, "same ms", 5001, 5000);
+    // Held process (Luma menu, 2026-12-09): no previous wake, a normal 1 s wake, a 40 s hold.
+    expect(heldAfter(0, 500000, 5000), false, "held: first wake", 0, 500000);
+    expect(heldAfter(10000 + 1, 11000, 5000), false, "held: normal wake", 10001, 11000);
+    expect(heldAfter(10000 + 1, 50000, 5000), true, "held: 40 s hold", 10001, 50000);
     for (std::uint32_t ahead = 1; ahead < 100000; ahead += 7)  // the race: written after the clock read
         expect(staleFor(5000 + ahead + 1, 5000, limit), false, "newer than the clock", 5000 + ahead + 1, 5000);
     std::uint64_t x = 88172645463325252ull;
@@ -83,6 +88,13 @@ class SentinelAge(unittest.TestCase):
         body = sentinel_body((RUNTIME / 'freeze_guard_ctru.cpp').read_text())
         self.assertIn('last_resort::staleFor(healthy,now,', body)
         self.assertIn('last_resort::staleFor(leaving,now,', body)
+        # 2026-12-09: a hold of the whole process (Luma menu) restarts the count from the resume.
+        self.assertIn('last_resort::heldAfter(lastWake,now,', body)
+        self.assertIn('!(resumed&&!last_resort::staleFor(resumed,now,', body)
+        guard = (RUNTIME / 'freeze_guard_ctru.cpp').read_text()
+        main = guard[guard.index('void guardMain(void*){'):]
+        main = main[:main.index('\n}\n')]
+        self.assertIn('if(held||now!=last', main, 'the guard must restart its count after a hold')
         clock = body.index('lastResortNowMs()')
         self.assertLess(body.index('&healthyMs'), clock, 'the healthy mark must be loaded before the clock')
         self.assertLess(body.index('&lr->leavingMs'), clock, 'the leaving mark must be loaded before the clock')

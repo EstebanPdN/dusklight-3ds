@@ -59,7 +59,7 @@ KERNEL = {'svcKernelSetState', 'svcWaitSynchronization', 'svcSignalEvent', 'svcG
 SERVICES = {'srvSetBlockingPolicy', 'srvGetServiceHandleDirect', 'FSUSER_OpenFile', 'FSUSER_CreateFile',
             'FSUSER_DeleteFile', 'FSUSER_RenameFile', 'FSFILE_Write', 'FSFILE_Close'}
 INLINE = {'getThreadCommandBuffer', 'IPC_Desc_StaticBuffer', 'IPC_Desc_Buffer', 'R_SUCCEEDED', 'R_FAILED'}
-HEADER_FUNCTIONS = {'put', 'putUnsigned', 'arm', 'earliest', 'expired', 'remaining', 'staleFor', 'resultLine'}
+HEADER_FUNCTIONS = {'put', 'putUnsigned', 'arm', 'earliest', 'expired', 'remaining', 'staleFor', 'heldAfter', 'resultLine'}
 # 'asm volatile': lumaVaToPa's single svc 0x90 (Luma svcConvertVAToPA, lock-free like the KERNEL set).
 BUILTINS = {'__atomic_compare_exchange_n', '__atomic_store_n', '__atomic_load_n', 'asm', 'volatile'}
 TYPES = {'u32', 's64', 'u8', 'u64', 'unsigned', 'int', 'bool', 'char', 'uint32_t', 'size_t', 'reinterpret_cast',

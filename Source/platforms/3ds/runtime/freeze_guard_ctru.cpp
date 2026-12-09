@@ -41,6 +41,12 @@ constexpr unsigned stopSeconds=20;
 // the exit's own deadline (exitSeconds) bounds it, and a slow but healthy
 // shutdown (SD writes) is not a freeze.
 constexpr unsigned exitingStopSeconds=30;
+// Luma's Rosalina menu and a debugger hold every thread of the process, the
+// guard's too. The guard wakes every 0.5 s, so a wake more than heldSeconds
+// after the last one means the whole process stood still: the game's silence
+// over that time is no freeze (players saw FREEZE after closing the Luma menu,
+// 2026-12-09), and the count starts again.
+constexpr unsigned heldSeconds=3;
 constexpr std::size_t tailBytes=48*1024;
 Thread guard{};
 LightEvent stopEvent;
@@ -273,8 +279,11 @@ void lastResortMain(void*){
 // - the last resort began to leave sentinelLeaveSeconds ago and the process still runs (a
 //   ptm reboot, the result writer or the APT jump waiting forever);
 // and then resets the console through the MCU. It never takes a lock, never touches the SD.
-constexpr unsigned sentinelSeconds=90,sentinelLeaveSeconds=40;
+constexpr unsigned sentinelSeconds=90,sentinelLeaveSeconds=40,sentinelHeldMs=5000;
 void lastResortSentinelMain(void*){
+    // A wake long after the last one: the process was held (heldSeconds above); the time since
+    // then counts, not the guard's mark from before the hold (resumed: milliseconds + 1).
+    u32 lastWake=0,resumed=0;
     for(;;){
         svcSleepThread(1000000000LL);
         // Marks first, then the clock; staleFor also treats a mark newer than the clock as fresh
@@ -282,7 +291,10 @@ void lastResortSentinelMain(void*){
         const u32 healthy=__atomic_load_n(&healthyMs,__ATOMIC_ACQUIRE);
         const u32 leaving=__atomic_load_n(&lr->leavingMs,__ATOMIC_ACQUIRE);
         const u32 now=lastResortNowMs();
-        const bool stalled=last_resort::staleFor(healthy,now,sentinelSeconds*1000u);
+        if(last_resort::heldAfter(lastWake,now,sentinelHeldMs))resumed=now+1u;
+        lastWake=now+1u;
+        const bool stalled=last_resort::staleFor(healthy,now,sentinelSeconds*1000u)&&
+            !(resumed&&!last_resort::staleFor(resumed,now,sentinelSeconds*1000u));
         const bool stuckLeaving=last_resort::staleFor(leaving,now,sentinelLeaveSeconds*1000u);
         if(stalled||stuckLeaving)lastResortMcuReset();
     }
@@ -553,7 +565,7 @@ void report(unsigned heartbeat,unsigned stoppedSeconds){
 void guardMain(void*){
     unsigned last=freezeHeartbeat;
     unsigned lastWork=workBeat;
-    u64 lastChange=svcGetSystemTick();
+    u64 lastChange=svcGetSystemTick(),lastWake=lastChange;
     bool reported=false,rehearsalLogged=false;
     while(LightEvent_WaitTimeout(&stopEvent,500000000LL)!=0){
         if(lr&&!rehearsalLogged&&__atomic_load_n(&lr->rehearsalMissed,__ATOMIC_ACQUIRE)){
@@ -565,8 +577,16 @@ void guardMain(void*){
         }
         const unsigned now=freezeHeartbeat,stage=loopStage,work=workBeat;
         const u64 tick=svcGetSystemTick();
+        const bool held=tick-lastWake>u64(heldSeconds)*SYSCLOCK_ARM11;
+        if(held){
+            char line[128];
+            std::snprintf(line,sizeof(line),"Native freeze guard: the process was held %u s (Luma menu or a debugger); not counted as a freeze\n",
+                unsigned((tick-lastWake)/SYSCLOCK_ARM11));
+            logText(line);
+        }
+        lastWake=tick;
         // HOME menu or sleep stops the frame loop on purpose.
-        if(now!=last||work!=lastWork||!aptIsActive()||stage==unsigned(FreezeLoopStage::outside)){
+        if(held||now!=last||work!=lastWork||!aptIsActive()||stage==unsigned(FreezeLoopStage::outside)){
             if(lr&&!sentinelRehearsal)__atomic_store_n(&healthyMs,lastResortNowMs()+1u,__ATOMIC_RELEASE);
             last=now;lastWork=work;lastChange=tick;reported=false;continue;
         }
