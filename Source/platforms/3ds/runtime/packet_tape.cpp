@@ -37,9 +37,13 @@ static_assert(linknative::opBp==std::uint32_t(PacketOp::bp)&&linknative::opCp==s
 //   op       one captured operation, as the capture wrote it (gx_stream.hpp)
 //   list     entry, bytes, the list's bytes (padded)   a list of the tape with this picture's values
 //   shape    entry, the queued shape
-enum Item:std::uint32_t {itemSegment=1,itemOp,itemList,itemShape};
+//   epoch    the tape's material epoch (always the first item; materialEpoch())
+enum Item:std::uint32_t {itemSegment=1,itemOp,itemList,itemShape,itemEpoch};
 // The word of the tape's shape entry being drawn (shapeWord()).
 thread_local std::uint32_t* drawnShapeWord{};
+// The material epoch of the record being applied (materialEpoch()).
+thread_local std::uint32_t drawnEpoch{};
+thread_local bool drawnEpochValid{};
 
 // ---- the store ----
 // One allocation of 32-bit words, cut into blocks: two header words (the
@@ -148,6 +152,10 @@ struct Tape {
     std::uint32_t directRest{};
     std::uint8_t missStreak{},changedSame{},directStreak{};
     bool refresh{},live{};       // live: a binding of it names a live array (proven again when the heap epoch moves)
+    // The material epoch (materialEpoch()): a new value whenever the tape is
+    // made or the calls and lists that differ from it (`changed` of
+    // compare()) are not the ones of the last comparison.
+    std::uint32_t materialHash{},materialEpoch{};
 };
 
 struct Seen {std::uint32_t bank,arrays,fields;};
@@ -162,6 +170,7 @@ struct Game {
     std::uint32_t picture{},builds{},buildLimit=defaultBuilds,storeWords=defaultStoreWords,sweep{};
     std::uint32_t* captureWords{};std::uint32_t* body{};std::uint32_t* templates{};Binding* bindings{};
     Tape* tapes{};std::uint32_t serial{};
+    std::uint32_t materialEpochs{}; // the last material epoch given out (never 0)
     std::uint32_t heads[segmentHeads]{};
     bool cacheTransitions{true};
     unsigned transitionCount{};
@@ -188,7 +197,13 @@ struct Game {
     bool kept{},keptForm{};const void* keptPacket{};Miss keptMiss{};
     std::uint32_t* keptBody{};std::uint32_t keptWords{},keptState{};
     DirectStatistics direct{},directReported{};
+    // Pictures since their lines were last reported, counted by
+    // reportDirectAlone once it is called (directTicking): either report
+    // then divides by them.
+    unsigned directPictures{};bool directTicking{};
 } game;
+// A material epoch no tape has had (Tape::materialEpoch).
+std::uint32_t nextMaterialEpoch(){if(!++game.materialEpochs)++game.materialEpochs;return game.materialEpochs;}
 // Written by the consumer, read by the report.
 std::atomic<std::uint64_t> consumerFailures{};
 bool timed{};
@@ -323,7 +338,7 @@ void freeTape(Tape& t){
         }
         game.store.release(t.block);--game.stats.tapes;
     }
-    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;t.form=0;
+    t.block=0;t.refresh=false;t.live=false;t.changedHash=0;t.changedSame=0;t.form=0;t.materialHash=0;t.materialEpoch=0;
 }
 Tape* tapeOf(const void* packet,std::uint32_t slot){
     if(!slot||slot>tapeCapacity||!game.tapes)return nullptr;
@@ -446,6 +461,7 @@ bool build(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,bool& fu
     if(block->entryCount!=entryCount||block->bindingCount!=bindingCount)return fail(false);
     t.registry=p.memoryRegistry().generation();t.liveEpoch=p.liveEpoch();t.live=live;
     t.refresh=false;t.changedHash=0;t.changedSame=0;t.form=0;
+    t.materialHash=0;t.materialEpoch=nextMaterialEpoch();
     ++game.stats.built;
     return true;
 }
@@ -507,6 +523,7 @@ bool applyEntry(CommandProcessor& p,const TapeBlock& block,const Entry& e,bool p
 // thread's own bank, or verify mode's scratch. `shape` is called with each
 // shape under the bank and bindings of that moment.
 bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,ShapeFn shape,void* context,bool producer=false){
+    drawnEpochValid=false;
     if(words<2||!game.store.words||body[0]<blockHeader||body[0]>=game.store.capacity)return false;
     const auto& block=*game.store.contents<TapeBlock>(body[0]);
     if(block.serial!=body[1])return false;
@@ -537,12 +554,21 @@ bool apply(const std::uint32_t* body,std::size_t words,CommandProcessor& p,Shape
             if(count!=2+shapeWords||a[1]>=block.entryCount)return false;
             if(shape){
                 QueuedShape queued;std::memcpy(static_cast<void*>(&queued),a+2,sizeof(queued));
-                // The entry's consumer word belongs to whoever draws.
+                // The entry's consumer word belongs to whoever draws. The
+                // worker may write it: the block outlives this run because
+                // every freeTape needs lastPicture!=game.picture (or 600
+                // pictures unused), tapes ship only from the painter (tick
+                // 0, once per loop pass) and the loop's frameEnd sync drains
+                // the worker before the next painter moves game.picture.
                 drawnShapeWord=const_cast<std::uint32_t*>(&block.entries()[a[1]].consumer);
                 shape(context,queued,p.registers(),p.currentArrayBindings());
                 drawnShapeWord=nullptr;
             }
             break;}
+        case itemEpoch:
+            if(count!=2)return false;
+            drawnEpoch=a[1];drawnEpochValid=true;
+            break;
         default:return false;
         }
         at+=count;
@@ -581,6 +607,13 @@ void materialize(){
 }
 
 // ---- a packet's notes against its tape ----
+// BP writes of the TEV colour registers (0xe0-0xe7) and of the fog colour
+// (0xf2): the material epoch leaves them out, as it leaves out inline diff
+// lists. A drawing side plans the constants they become from its bank
+// (gx_command_draw.cpp nativeDynamic and linkPicaDraw).
+bool dynamicColour(PacketOp kind,const std::uint32_t* a){
+    return kind!=PacketOp::cp&&((a[1]>=0xe0&&a[1]<=0xe7)||a[1]==0xf2);
+}
 // Miss::none: a hit, and game.body holds its record (`bodyWords`).
 Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::uint32_t& bodyWords){
     if(t.refresh)return Miss::refresh;
@@ -592,11 +625,14 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
     }
     const auto& block=*game.store.contents<TapeBlock>(t.block);
     const Entry* entries=block.entries();
-    std::uint32_t* out=game.body;std::uint32_t used=2;
-    out[0]=t.block;out[1]=block.serial;
+    // The epoch item comes first; its value is known at the end.
+    std::uint32_t* out=game.body;std::uint32_t used=4;
+    out[0]=t.block;out[1]=block.serial;out[2]=itemEpoch|(2u<<8);out[3]=0;
     unsigned cursor=0;int first=-1;
     bool fullMask=true;
     std::uint32_t references=0,inlineOps=0,inlineLists=0,changedLists=0,changedOps=0,changed=0;
+    // The material epoch's own hash: `changed` without the dynamic colours.
+    std::uint32_t materialChanged=0;bool materialMoved=false;
     auto close=[&]{
         if(first<0)return;
         out[used]=itemSegment|(2u<<8);out[used+1]=std::uint32_t(first)|(std::uint32_t(cursor-first)<<16);used+=2;first=-1;
@@ -639,6 +675,7 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             else{
                 if(!value(a,r.words))return Miss::recordFull;
                 ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+                if(!dynamicColour(r.kind,a)){materialMoved=true;materialChanged=mix(materialChanged^cursor,a,r.words*4);}
             }
             break;}
         case PacketOp::bind:{
@@ -649,6 +686,7 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             else{
                 if(!value(a,r.words))return Miss::recordFull;
                 ++changedOps;changed=mix(changed^cursor,a,r.words*4);
+                materialMoved=true;materialChanged=mix(materialChanged^cursor,a,r.words*4);
             }
             break;}
         case PacketOp::list:case PacketOp::diff:{
@@ -670,7 +708,10 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
             if(!CommandProcessor::tapeTemplateMatches(s.entries(),s.templateCount,bytes))return Miss::listStructure;
             if(!list(cursor,bytes,s.size))return Miss::recordFull;
             if(r.kind==PacketOp::diff)++inlineLists;
-            else{++changedLists;changed=mix(changed^cursor,bytes,s.size);}
+            else{
+                ++changedLists;changed=mix(changed^cursor,bytes,s.size);
+                materialMoved=true;materialChanged=mix(materialChanged^cursor,bytes,s.size);
+            }
             break;}
         case PacketOp::tapeShape:{
             QueuedShape shape;std::memcpy(static_cast<void*>(&shape),a+1,sizeof(shape));
@@ -694,6 +735,16 @@ Miss compare(Tape& t,const gx::PacketCapture& c,const CommandProcessor& p,std::u
         if(changed==t.changedHash){if(++t.changedSame>=2)t.refresh=true;}
         else{t.changedHash=changed;t.changedSame=0;}
     }else{t.changedHash=0;t.changedSame=0;}
+    // Material epoch: the same calls and lists differ from the tape as at the
+    // last comparison (or none does) -> the same epoch. Value operations
+    // (XF writes, matrices, raw bytes, indexed loads), inline diff lists and
+    // the dynamic colour writes travel every picture and are not part of it:
+    // what a drawing side builds from them it checks itself
+    // (gx_command_draw.cpp linkPicaDraw). Idempotent: a comparison whose
+    // record does not ship and its repetition by the walk give the same epoch.
+    const std::uint32_t material=materialMoved?(materialChanged?materialChanged:1u):0u;
+    if(!t.materialEpoch||material!=t.materialHash){t.materialHash=material;t.materialEpoch=nextMaterialEpoch();}
+    out[3]=t.materialEpoch;
     auto& st=game.stats;
     st.referenced+=references;st.inlineOps+=inlineOps;st.inlineLists+=inlineLists;st.changedLists+=changedLists;st.changedOps+=changedOps;
     st.bodyWords+=used;
@@ -1125,31 +1176,35 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
     // Verify mode: the walk the notes of the last packet waited for did not come.
     if(game.kept){game.kept=false;++ds.verifySkipped;}
     game.directOpen=false;
-    if(!game.installed||!features::on(features::Id::packetTape)){++ds.notNow;return nullptr;}
+    auto notNow=[](NotNow why)->linknative::Notes*{++game.direct.notNow;++game.direct.notNowBy[unsigned(why)];return nullptr;};
+    if(!game.installed||!features::on(features::Id::packetTape))return notNow(NotNow::off);
     if(!game.configured)configureFromSd();
     // Census ships nothing; with the native packets on the tapes stand aside.
-    if(game.mode==Mode::off||game.mode==Mode::census||packets::mode()!=packets::Mode::off){++ds.notNow;return nullptr;}
+    if(game.mode==Mode::off||game.mode==Mode::census||packets::mode()!=packets::Mode::off)return notNow(NotNow::off);
     // From here as begin(): the same stream, queue and tape conditions, so a
     // packet refused here is refused there too, or walked and noted.
     auto* s=gx::commandStream();
     if(game.pendingStream&&(s!=game.pendingStream||picture!=game.picture))materialize();
     if(!s||game.open||game.verifying||game.materialProcessor||s->capturing()||(s->nativePendingRun()&&s!=game.pendingStream)||
-       !s->nativeCaptureReady()||gx::materialMemoRecording()||!game.hooks.canQueue()||!storage()){
-        ++ds.notNow;return nullptr;
-    }
+       !s->nativeCaptureReady()||gx::materialMemoRecording())return notNow(NotNow::stream);
+    // A shipped record is drawn from the second-core worker's queue: with the
+    // worker off (the tour's onecore phase turns it off on purpose) or
+    // resting, or the queue closed, there is nowhere to ship it.
+    if(!game.hooks.canQueue())return notNow(NotNow::queue);
+    if(!storage())return notNow(NotNow::memory);
     turnPicture(picture);
     Tape* t=tapeOf(packet,slot);
     // No tape, or one no admitted walk has matched yet: the walk makes it.
     if(!t||!t->block||!t->form){++ds.noTape;return nullptr;}
-    if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture){++ds.notNow;return nullptr;}
+    if(t->skipUntil-picture<0x80000000u&&t->skipUntil!=picture)return notNow(NotNow::backoff);
     if(t->directRest-picture<0x80000000u&&t->directRest!=picture){++ds.rested;return nullptr;}
     if(!game.directWords){
         game.directWords=new(std::nothrow)std::uint32_t[captureCapacity];
-        if(!game.directWords){++ds.notNow;return nullptr;}
+        if(!game.directWords)return notNow(NotNow::memory);
     }
     if(game.directMode==linknative::Mode::verify&&!game.keptBody){
         game.keptBody=new(std::nothrow)std::uint32_t[bodyCapacity];
-        if(!game.keptBody){++ds.notNow;return nullptr;}
+        if(!game.keptBody)return notNow(NotNow::memory);
     }
     game.notes={};game.notes.words=game.directWords;game.notes.capacity=captureCapacity;
     game.directStream=s;game.directPacket=packet;game.directOpen=true;game.directTape=t;
@@ -1206,7 +1261,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
         ++ds.hits;ds.noteWords+=n.used;
         return End::shipped;
     case Ship::verify:return End::tapeVerify;
-    case Ship::unverifiable:unmoved();++ds.notNow;return End::walk;
+    case Ship::unverifiable:unmoved();++ds.notNow;++ds.notNowBy[unsigned(NotNow::memory)];return End::walk;
     case Ship::refused:break;
     }
     unmoved();++ds.ringRefused;
@@ -1227,6 +1282,10 @@ bool consume(const std::uint32_t* body,std::size_t words,CommandProcessor& proce
 }
 
 std::uint32_t* shapeWord(){return drawnShapeWord;}
+bool materialEpoch(std::uint32_t& out){
+    if(!drawnShapeWord||!drawnEpochValid)return false;
+    out=drawnEpoch;return true;
+}
 void timing(bool on){timed=on;}
 
 const Statistics& statistics(){
@@ -1236,8 +1295,18 @@ const Statistics& statistics(){
     return st;
 }
 namespace {
-// The direct notes' lines of the periodic report (link_native.hpp).
-void reportDirect(unsigned pictures){
+// reportDirectAlone speaks after this many pictures without a report: half as
+// many again as the worker's report period (300), so that while that report
+// runs it never does.
+constexpr unsigned directAlonePictures=450;
+// The direct notes' lines (link_native.hpp), through `print`, over the last
+// `pictures` pictures: from report() with the tapes' lines, or on their own
+// (reportDirectAlone). Nothing when no packet was admitted since the last
+// (every count moves with `admitted`); the pictures are counted again from
+// here either way.
+void reportDirect(unsigned pictures,void (*print)(const char*)){
+    if(!print)return;
+    game.directPictures=0;
     const DirectStatistics& ds=game.direct;const DirectStatistics& was=game.directReported;
     if(game.directMode==linknative::Mode::off||ds.admitted==was.admitted)return;
     const double n=pictures?double(pictures):1.0;
@@ -1246,7 +1315,7 @@ void reportDirect(unsigned pictures){
     auto say=[&](int length){
         if(length<0)return;
         if(length>253){line[252]='\n';line[253]=0;}
-        game.hooks.report(line);
+        print(line);
     };
     std::uint64_t misses=0,fallbacks=0;
     for(unsigned i=0;i<unsigned(Miss::count);++i)misses+=ds.missBy[i]-was.missBy[i];
@@ -1269,6 +1338,12 @@ void reportDirect(unsigned pictures){
             at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," miss(%s) %.2f",missNames[i],per(ds.missBy[i],was.missBy[i]));
         if(at>0&&at<250){line[at]='\n';line[at+1]=0;say(at+1);}
     }
+    if(ds.notNow!=was.notNow){
+        int at=std::snprintf(line,sizeof(line),"Native Link not now, per picture:");
+        for(unsigned i=0;i<unsigned(NotNow::count)&&at>0&&at<200;++i)if(ds.notNowBy[i]!=was.notNowBy[i])
+            at+=std::snprintf(line+at,sizeof(line)-std::size_t(at)," %s %.2f",notNowNames[i],per(ds.notNowBy[i],was.notNowBy[i]));
+        if(at>0&&at<250){line[at]='\n';line[at+1]=0;say(at+1);}
+    }
     if(game.directMode==linknative::Mode::verify||ds.verifyChecked)
         say(std::snprintf(line,sizeof(line),"Native Link verify (all so far): checked %llu equal %llu different %llu, walk did not come %llu%s%s\n",
             static_cast<unsigned long long>(ds.verifyChecked),static_cast<unsigned long long>(ds.verifyEqual),
@@ -1277,9 +1352,20 @@ void reportDirect(unsigned pictures){
     game.directReported=ds;
 }
 }
+// Every picture's end before the worker's report, and at the end (`always`):
+// the direct notes' lines when report() has not carried them for
+// directAlonePictures pictures. report() returns early with packet-tape.txt
+// 0, and the worker's report that calls it does not run while the worker is
+// off; the direct notes are counted all the same ("not now" by the cause off
+// or queue).
+void reportDirectAlone(bool always,void (*print)(const char*)){
+    game.directTicking=true;
+    if(!always)++game.directPictures;
+    if(always||game.directPictures>=directAlonePictures)reportDirect(game.directPictures,print);
+}
 void report(unsigned pictures){
     if(!game.hooks.report||game.mode==Mode::off||!game.configured)return;
-    reportDirect(pictures);
+    reportDirect(game.directTicking?game.directPictures:pictures,game.hooks.report);
     if(game.mode==Mode::materialInputs){
         const auto& inputs=game.materialInputs;
         char line[192];

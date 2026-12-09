@@ -546,6 +546,7 @@ bool makeRoom(std::size_t bytes){
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
 void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
+float gxWorldMipBias(){return worldMipLodBias;}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist,bool enableFusedColorCopy){
     if(!bytes||bytes>12*1024*1024||!images||images>cache.size()||allocated||drawScope||idleTexture.data||halfResolutionAllowlist.size()>halfAllowlist.size())
@@ -566,6 +567,12 @@ bool gxTextureStorageRetiredSince(std::uint32_t serial,void (*visit)(const void*
 unsigned gxTextureSlotCount(){return cacheSlots;}
 const void* gxTextureSlotData(unsigned slot){
     return slot<cacheSlots&&cache[slot].handle?cache[slot].texture.data:nullptr;
+}
+int gxTextureSlotFor(gx::TextureHandle handle,const void*& data){
+    const auto* entry=handle?findCached(handle):nullptr;
+    if(!entry||!entry->texture.data){data=nullptr;return -1;}
+    data=entry->texture.data;
+    return int(entry-cache.data());
 }
 void gxTextureTouchSlot(int slot,const void* data){
     if(slot<0||unsigned(slot)>=cacheSlots||!data)return;
@@ -1024,33 +1031,40 @@ void gpuCaptureCommit(gx::TextureHandle handle,void* attachment){
 }
 void invalidateGxTextureBindings(){for(auto& b:unitBinds)b.valid=false;++gxPicaStateSerial;}
 namespace {
-void detachIdleSamplers(unsigned used,C3D_Tex** units,u32& flags){
-    bool changed=false;
+// True when every unit from `used` on is empty afterwards (a unit holding
+// another renderer's image is left bound: false).
+bool detachIdleSamplers(unsigned used,C3D_Tex** units,u32& flags){
+    bool changed=false,idle=true;
     for(unsigned unit=used;unit<samplers.size();++unit){
-        if(units[unit]!=&samplers[unit])continue;
+        if(units[unit]!=&samplers[unit]){idle=idle&&!units[unit];continue;}
         units[unit]=nullptr;
         flags|=BIT(23+unit);
         unitBinds[unit].valid=false;
         changed=true;
     }
     if(changed)++gxPicaStateSerial;
+    return idle;
 }
 }
-void pruneUnusedGxTextureUnits(unsigned used){
+bool pruneUnusedGxTextureUnits(unsigned used){
 #if defined(__3DS__)
-    if(used>=samplers.size()||!tapeContextUsable())return;
+    if(used>=samplers.size())return true;
+    if(!tapeContextUsable())return false;
     // Citro3D 1.7.1 C3D_TexBind stores tex[unit] at 0x118 + unit * 4 and
-    // sets C3DiF_Tex(unit). Its public call dereferences null for units 1/2.
-    // Only detach a slot that can be identified as one of our own samplers.
+    // sets C3DiF_Tex(unit). Its public call dereferences null for units 1/2
+    // (texture.c: C3D_TexGetType(tex) when unitId > 0), so it is never called
+    // with null here. Only detach a slot that can be identified as one of our
+    // own samplers.
     auto* units=reinterpret_cast<C3D_Tex**>(reinterpret_cast<std::uintptr_t>(&__C3D_Context)+0x118);
-    detachIdleSamplers(used,units,__C3D_Context.flags);
+    return detachIdleSamplers(used,units,__C3D_Context.flags);
 #else
     (void)used;
+    return true;
 #endif
 }
 #if !defined(__3DS__)
-void testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags){
-    detachIdleSamplers(used,units.data(),flags);
+bool testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags){
+    return detachIdleSamplers(used,units.data(),flags);
 }
 #endif
 void gxTextureDecodeReport(){

@@ -61,7 +61,12 @@ void gpuCaptureCommit(gx::TextureHandle,void* attachment=nullptr);
 bool gpuCaptureRead(gx::TextureHandle,std::span<std::uint8_t> out,unsigned paddedWidth,unsigned paddedHeight);
 // Forget cached unit bindings (frame begin, or any foreign C3D_TexBind).
 void invalidateGxTextureBindings();
-void pruneUnusedGxTextureUnits(unsigned used);
+// Detaches this file's samplers from the units from `used` on (never through
+// C3D_TexBind(unit, nullptr), which reads through the null pointer for units
+// 1 and 2 in Citro3D 1.7.1). True when those units are all empty afterwards;
+// false when one holds another renderer's image or the context layout is not
+// the one checked (tape_context.hpp).
+bool pruneUnusedGxTextureUnits(unsigned used);
 // Profiled report: recent decodes, then two lines since the previous report,
 // re-decode GPU waits and re-decode paths/spares (each under the 255-character
 // console OSReport limit).
@@ -91,6 +96,8 @@ bool bindGxTexture(const gx::Texture& texture, float& scaleU, float& scaleV,unsi
 // chain the game authored and this code only continued). Once, at startup,
 // before any image is bound; -2..2 levels.
 void setGxWorldMipBias(float levels);
+// The bias set last (Native Link PICA keeps the sampler words bound under it).
+float gxWorldMipBias();
 // worldMips memory and decisions since start (tour report, measured dump).
 struct GxWorldMipStatistics {
     unsigned images{};        // resident images with generated levels
@@ -131,6 +138,10 @@ bool gxTextureStorageRetiredSince(std::uint32_t serial,void (*visit)(const void*
 unsigned gxTextureSlotCount();
 const void* gxTextureSlotData(unsigned slot); // null: empty
 void gxTextureTouchSlot(int slot,const void* data);
+// Native Link PICA (runtime/link_pica.hpp): the slot of the cache that holds
+// `handle` now and its storage (`data`), for gxTextureTouchSlot; -1 and null
+// when no slot holds it. Thread that draws.
+int gxTextureSlotFor(gx::TextureHandle handle,const void*& data);
 // Alpha 26, image pins: a storage read by a 2D recording the game thread may
 // queue a replay of in this picture (runtime/screen_tape_ctru.cpp pinImages,
 // the HUD tape) is pinned. A pinned storage is not evicted while another one

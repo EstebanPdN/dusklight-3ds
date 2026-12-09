@@ -252,7 +252,10 @@ public:
     // material packet's tape, plus one (0: none). The tape checks that it
     // still belongs to this packet.
     /* 0x18 */ u32 mNativeTape;
-    /* 0x1C */ char unk_0x1C[0x20 - 0x1C];
+    // The native Link's kept diff (J3DNativeLinkDiff.h): the place of a
+    // material packet's record, plus one (0: none). The record checks that
+    // it still belongs to this packet.
+    /* 0x1C */ u32 mNativeDiff;
 #else
     /* 0x14 */ char unk_0x14[0x20 - 0x14];
 #endif

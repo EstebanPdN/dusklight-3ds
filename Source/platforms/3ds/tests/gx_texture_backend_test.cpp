@@ -58,7 +58,7 @@ extern "C" void OSReport(const char* format,...){
 // that matters: decode timing, the scenery alias registry (empty policy) and
 // the diagnostic capture readback's cache invalidation (host memory is coherent).
 namespace dusk::native {
-void testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags);
+bool testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags);
 std::uint64_t gxProfileTick(){return 0;}
 namespace gx {const void* textureAliasImage(TextureHandle){return nullptr;}}
 }
@@ -757,8 +757,44 @@ static void unusedTextureUnitRebind(){
     assert(allocations.empty());
     std::puts("PASS texture unit pruning: preserved live and external bindings, rebound a detached sampler without decoding");
 }
+// A block capture (gx_pica.cpp beginBlockCapture) of a material with 0, 1, 2
+// or 3 textures: the unused units are emptied without C3D_TexBind(unit,
+// nullptr) (Citro3D 1.7.1 reads through the null pointer for units 1 and 2),
+// and a unit holding another renderer's image is reported, never detached.
+static void captureUnitDetach(){
+    auto image=bti(0);
+    const auto t=texture(702,image);
+    float u=0,v=0;
+    for(unsigned used=0;used<=3;++used){
+        for(unsigned i=0;i<3;++i)assert(bindGxTexture(t,u,v,i));
+        const auto original=bindings;
+        u32 flags=0;
+        assert(testPruneUnusedGxTextureUnits(used,bindings,flags));
+        for(unsigned unit=0;unit<3;++unit){
+            if(unit<used)assert(bindings[unit]==original[unit]&&!(flags&(1u<<(23+unit))));
+            else assert(!bindings[unit]&&(flags&(1u<<(23+unit))));
+        }
+        // Empty already: still idle, nothing marked.
+        flags=0;
+        assert(testPruneUnusedGxTextureUnits(used,bindings,flags)&&!flags);
+    }
+    // Another renderer's image in an unused unit: left bound, reported.
+    for(unsigned i=0;i<3;++i)assert(bindGxTexture(t,u,v,i));
+    C3D_Tex foreign{};
+    bindings[2]=&foreign;
+    u32 flags=0;
+    assert(!testPruneUnusedGxTextureUnits(1,bindings,flags));
+    assert(!bindings[1]&&bindings[2]==&foreign&&flags==(1u<<24));
+    flags=0;
+    assert(testPruneUnusedGxTextureUnits(3,bindings,flags)&&!flags);
+    bindings[2]=nullptr;
+    destroyGxTextures();
+    assert(allocations.empty());
+    std::puts("PASS capture unit detach: 0-3 textures leave the other units empty, a foreign image is reported");
+}
 int main(){
     unusedTextureUnitRebind();
+    captureUnitDetach();
     mistPaletteBinding();
     imagePins();
     captureAttachmentLifecycle();

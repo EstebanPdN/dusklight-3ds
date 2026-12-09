@@ -71,6 +71,7 @@
 #include "tour_cadence.hpp"
 #include "tour_load_cost.hpp"
 #include "packet_tape.hpp"
+#include "link_pica.hpp"
 #include "d/d_native_logic.h"
 #include "scene_transition.hpp"
 #include "dev_console.hpp"
@@ -141,7 +142,24 @@ extern "C" std::uint32_t duskNativeHeapEpoch;
 extern "C" int duskNativeSceneExit;
 extern "C" const void* duskNativeSceneCaller;
 extern "C" void ft_abort(const char* detail) __attribute__((weak)); // forge.test runs only (the port links it)
+// J3DMaterial.cpp (J3DNativeLinkDiff.h): the native Link's kept diff; absent
+// in the native model renderer build.
+extern "C" void J3DNativeLinkDiffConfigure(int mode) __attribute__((weak));
+extern "C" void J3DNativeLinkDiffReport(int always) __attribute__((weak));
 namespace dusk::native {
+namespace {
+// The native Link's lines that the worker's report does not carry (Build/pica/
+// NATIVE-LINK-M1.md section 10): the direct notes' when that report does not
+// run (worker off, packet-tape.txt 0), and the kept diff's. Every picture's
+// end, before the worker's report; at the finished test's end (endTour,
+// DevGameHooks::nativeLinkReport) and at shutdown (`always`: what is left,
+// verify totals included), with the native draws' totals (link-pica.txt).
+void reportNativeLink(bool always){
+    tape::reportDirectAlone(always,+[](const char* line){OSReport("%s",line);});
+    if(J3DNativeLinkDiffReport)J3DNativeLinkDiffReport(always?1:0);
+    if(always)reportLinkPicaTotals();
+}
+}
 // A forge.test run: the port's ft_abort is linked and its output folder exists
 // (as freeze_guard_ctru.cpp tells). A test must measure the build as it was
 // built, so the strikes the worker and the second painter learn on the SD are
@@ -1577,6 +1595,7 @@ int runOriginalGame(){
          return link && dComIfGp_getDoStatus()==BUTTON_STATUS_OPEN &&
                 link->mAttList && link->mAttList->mType==fopAc_attn_DOOR_e;
      };
+     hooks.nativeLinkReport=+[]{reportNativeLink(true);};
      hooks.secondCore=+[](SecondCoreTest state){wantGxWorker(state!=SecondCoreTest::off,state==SecondCoreTest::measured);};
      hooks.logRoomPose=+[](const char* phase,const DevGameStatus& status){
          logTourRoomPose(phase,status.frame,status.position[0],status.position[1],status.position[2]);
@@ -1948,6 +1967,49 @@ int runOriginalGame(){
             mode==linknative::Mode::verify?" (link-native.txt v: direct notes compared with the walk's, nothing shipped)":
             " (the player's packets from their tapes without the J3D walk)",
             mode==linknative::Mode::on?handoff?", hand-off on (link-native.txt: v verify, nohandoff)":", hand-off off (link-native.txt nohandoff)":"");
+        // Milestone 1.5, independent of linknative=1: the word `diff` keeps
+        // the unchanged parts of the player's differential lists, `diffv`
+        // also compares each list with the original's (J3DNativeLinkDiff.h).
+        const auto word=[&text](const char* name){
+            const std::size_t length=std::strlen(name);
+            for(const char* at=text;(at=std::strstr(at,name))!=nullptr;at+=length){
+                const char before=at==text?' ':at[-1],after=at[length];
+                if((before==' '||before=='\n'||before=='\r'||before=='\t'||before==',')&&
+                   (after==0||after==' '||after=='\n'||after=='\r'||after=='\t'||after==','))return true;
+            }
+            return false;
+        };
+        if(J3DNativeLinkDiffConfigure)J3DNativeLinkDiffConfigure(word("diffv")?2:word("diff")?1:0);
+    }
+    // Native Link PICA (link_pica.hpp; features.txt linkpica=1, which needs
+    // linknative=1). SD file link-pica.txt: `0` off, `1` on, `v` verify (the
+    // native words are built and compared with today's, nothing native is
+    // drawn); `parse` / `noparse`: the GPU guard parses each native draw at
+    // once or not (default: in verify only). Before the second-core worker
+    // starts; gx_command_draw.cpp configurePicaBlocks makes the store and
+    // publishes the mode to it.
+    {
+        char text[32]{};
+        const bool file=options.present("link-pica.txt");
+        if(auto* found=options.open("link-pica.txt")){(void)std::fread(text,1,sizeof(text)-1,found);std::fclose(found);}
+        auto choice=linkpica::parseChoice(text,file,features::moreChosen[unsigned(features::More::linkPica)]);
+        const bool linkNative=features::moreChosen[unsigned(features::More::linkNative)];
+        if(!linkNative)choice.mode=linkpica::Mode::off;
+        linkpica::chosen=choice;
+        features::moreChosen[unsigned(features::More::linkPica)]=choice.mode!=linkpica::Mode::off;
+        // A prepared draw is proven by the record key's parts: under the full
+        // key, BP words no planner reads (left by an earlier draw) moved the
+        // bp part for about one shape in ten in every picture, so the shape
+        // missed and rested (verify, cases 90 and 82: 38 of 61 shapes a
+        // picture compared, 53 with the trimmed key). The trimmed key holds
+        // the words the record's plans read (gx_record_key.hpp, its property
+        // test), so the native draw takes it with it.
+        const bool trimmed=choice.mode!=linkpica::Mode::off&&!features::moreChosen[unsigned(features::More::keyTrim)];
+        if(trimmed)features::moreChosen[unsigned(features::More::keyTrim)]=true;
+        OSReport("Native Link PICA chosen: %s%s%s%s\n",linkpica::modeName(choice.mode),
+            !linkNative?" (needs linknative=1 in features.txt)":file?" (SD file link-pica.txt)":" (features.txt linkpica)",
+            choice.mode==linkpica::Mode::off?"":choice.parse?", GPU guard parses each native draw":", GPU guard parses native draws later",
+            trimmed?"; keytrim on with it":"");
     }
     // paintMemo's parts (gx_commands.hpp), for measuring each one: before the
     // second-core worker starts, which reads them afterwards.
@@ -2536,6 +2598,7 @@ int runOriginalGame(){
                 fatal("Native GPU frame completion unavailable");
             observeDeveloperRetainedDepth(RetainedDepthStage::afterFrameEnd);
             entry::entryMark(entry::segGpuEnd);
+            reportNativeLink(false);
             reportGxWorker(false);reportGxFront(false);gxFrontPictureEnd();reportGxCulling();reportGxFade();reportVertexPlans();
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
             if((frame+1)%300==0)reportPicturePace();
@@ -3024,6 +3087,7 @@ int runOriginalGame(){
     drainBenchmarkInput(incompleteInputPicture,false);
     freezeGuardExitStep("GX front and worker stop");
     reportGxFront(true);stopGxFront();reportGxWorker(true);stopGxWorker();
+    reportNativeLink(true);
     entry::finishEntryOnShutdown();
     freezeGuardExitStep("GPU completion");
     OSReport("Native shutdown phase=GPU completion\n");

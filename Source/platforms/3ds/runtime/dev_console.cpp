@@ -808,9 +808,13 @@ void endTour(const char* why){
     unlink(statePath);setFatalUnattended(false);
     setPlain(false);setSecondCore(SecondCoreTest::play);
     setFrameTelemetryTag(0,0);tour.state=tourIdle;
+    const bool complete=!std::strncmp(why,"complete",8);
+    // Before the flushes below: the hold that follows writes the log only
+    // when it ends, and a probe that stops the console never.
+    if(complete&&hooks.nativeLinkReport)hooks.nativeLinkReport();
     // After the results are written and the test state is gone: a console
     // the probe stops keeps every result and does not start the test again.
-    if(!std::strncmp(why,"complete",8)&&coreProbeOn){
+    if(complete&&coreProbeOn){
         flushNativeLog();
         if(auto* out=std::fopen(file,"ab")){runCoreProbe(out);std::fclose(out);}
     }

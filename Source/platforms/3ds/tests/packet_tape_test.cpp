@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <thread>
 #include <string>
+#include <unordered_map>
 #include <vector>
 using namespace dusk::native;
 using namespace dusk::native::gx;
@@ -121,8 +122,28 @@ bool linkHandoff{true};
 bool linkEveryPacket{true};      // the bank after every packet; else after every fifth (runs form)
 unsigned linkFormEvery{};        // every n-th direct packet writes one matrix load at another address
 unsigned linkPlantPicture{};     // verify's control: from this picture on, one wrong matrix word, once
+// The worker's queue closed for these pictures (the tour's onecore phase
+// turns the worker off): directBegin leaves the packets to the walk, "not
+// now" by the cause queue.
+unsigned linkQueueClosedFrom{},linkQueueClosedTo{};
+bool linkQueueClosed{};
+// The test's own count of the packets offered to directBegin while the
+// queue is closed, independent of the production counters it checks.
+std::uint64_t linkClosedOffers{};
+// The direct notes' own report (tape::reportDirectAlone) at every picture's
+// end, before report(), and at the end, as game_startup.cpp calls it; its
+// lines. link-tapes-off: packet-tape.txt 0, so report() says nothing.
+bool linkAlone{};
+std::vector<std::string> aloneLines;
 bool linkPlanted{};
 std::uint64_t linkFormPlants{},linkDirectPackets{};
+// The material epoch (tape::materialEpoch; native Link PICA's proof):
+// scenarios link-epoch*, the packets also make colour calls whose values
+// change every picture (TEV colour 0xe4, fog colour 0xf2: not part of the
+// epoch, which must stay) or, the control, a constant alpha call (0x42: part
+// of it, the epoch must move).
+enum class EpochCalls {none,colours,control};
+EpochCalls epochCalls{};
 std::uint64_t benchNanos{},benchPackets{};
 std::uint64_t nowNanos(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 // A material list: TEV stages and orders, masked writes, both TEV colour
@@ -259,6 +280,40 @@ void queueShape(const gxworker::QueuedShape& shape){
     s.restartBankLog();
 }
 std::atomic<std::size_t> shapeWords{},shapeWordsKept{},shapeWordsWrong{};
+// Material epochs as the draws see them: every tape shape has one, nothing
+// else has one, and one epoch never covers two different material lists or
+// texture calls of its packet (materialPrint: what the epoch covers of these
+// packets that can change; matrices, differential lists and colour calls
+// are not part of it; the control's constant alpha call is, and its epochs
+// must move every picture).
+struct EpochTrack {std::uint32_t last{};std::size_t draws{},changes{};};
+std::mutex epochLock;
+std::unordered_map<std::uint32_t,std::uint64_t> epochPrints;
+std::unordered_map<const std::uint32_t*,EpochTrack> epochTracks;
+std::size_t epochDraws{},epochMissing{},epochOutside{},epochMismatches{};
+std::uint64_t materialPrint(const Material& m){
+    std::uint64_t h=1469598103934665603ull;
+    auto mix=[&](const void* p,std::size_t n){for(std::size_t i=0;i<n;++i)h=(h^static_cast<const u8*>(p)[i])*1099511628211ull;};
+    mix(m.list.data(),m.list.size());
+    for(const auto& t:m.textures){mix(&t.mode,4);mix(&t.lod,4);mix(&t.attr,4);mix(&t.token,4);mix(&t.palette,1);}
+    return h;
+}
+void noteEpoch(const std::uint32_t* word,const gxworker::QueuedShape& shape){
+    std::uint32_t epoch=0;
+    const bool has=word&&tape::materialEpoch(epoch)&&epoch;
+    std::lock_guard lock(epochLock);
+    if(!word){epochOutside+=tape::materialEpoch(epoch);return;}
+    if(!has){++epochMissing;return;}
+    ++epochDraws;
+    const unsigned index=(shape.generation-1)/16;
+    if(shape.generation&&shape.generation<0x8000&&index<materials.size()){
+        const auto print=materialPrint(materials[index]);
+        const auto [at,fresh]=epochPrints.try_emplace(epoch,print);
+        if(!fresh&&at->second!=print)++epochMismatches;
+    }
+    auto& t=epochTracks[word];
+    ++t.draws;if(t.last&&t.last!=epoch)++t.changes;t.last=epoch;
+}
 void drawAdapter(const gxworker::QueuedShape& shape,const CommandRegisters& bank,const CommandProcessor::ArrayBindings& arrays,const TargetExtent&){
     Seen s;s.shape=shape;s.shape.bankSum=0;s.bank=bankHash(bank);s.arrays=arrays;
     // The consumer's word of a tape's shape: what it wrote is there the next
@@ -270,6 +325,7 @@ void drawAdapter(const gxworker::QueuedShape& shape,const CommandRegisters& bank
         else if(*word)++shapeWordsWrong;
         *word=shape.generation;
     }
+    noteEpoch(tape::shapeWord(),shape);
     {std::lock_guard lock(drawnLock);drawn.push_back(s);if(drawnBanks.size()<keptBanks)drawnBanks.push_back(bank);}
     if(std::this_thread::get_id()!=gameThread)++byWorker;
     queue->sync(); // the draw code syncs: a no-op on the consumer
@@ -368,6 +424,8 @@ bool packetBody(Calls& out,Material& m,const Step& step){
         out.bp(u8(0x88+unit),t.attr);out.bp(u8(0x94+unit),0x800000|t.token);
         if(t.palette){out.bp(0x64,t.token);out.bp(0x65,(unit<<3)|(1u<<10));out.bp(u8(0x98+unit),t.token&0xffff);}
     }
+    if(epochCalls==EpochCalls::colours){out.bp(0xe4,(frameNumber*7919u)&0x7ff7ff);out.bp(0xf2,(frameNumber*104729u)&0xffffff);}
+    else if(epochCalls==EpochCalls::control)out.bp(0x42,frameNumber&0xffffff);
     out.list(m.list,false);
     if(m.wildOps&&!out.wild(m.wildOps))return false;
     unsigned setup=~0u;
@@ -547,7 +605,7 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     CHECK(q.start(mode,storage,bytes,adapter,mode==gxworker::Mode::threaded?threadedPlatform():gxworker::Platform{},queueVerify));
     q.hashRecords(hashing);
     tape::Hooks hooks;
-    hooks.canQueue=+[]{return gxworker::queue().accepting()&&gxworker::queue().tapeAvailable();};
+    hooks.canQueue=+[]{return !linkQueueClosed&&gxworker::queue().accepting()&&gxworker::queue().tapeAvailable();};
     hooks.drawShape=queueShape;
     hooks.report=+[](const char* line){
         const std::size_t length=std::strlen(line);
@@ -565,8 +623,19 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     std::uint64_t hashedRecords=0;
     static_assert(sizeof(TargetExtent)%4==0&&sizeof(gxworker::QueuedShape)%4==0);
     referencePicture=0x811C9DC5u;referenceRecords=0;
+    // The direct notes' counts at the two edges of the queue's closed window
+    // (link-queue-closed): before its first picture and after its last.
+    tape::DirectStatistics atClose{},atOpen{};
+    auto alonePrint=+[](const char* line){
+        const std::size_t length=std::strlen(line);
+        if(length>=255){std::printf("FAIL report line of %zu characters (the log keeps 254): %s",length,line);std::exit(1);}
+        aloneLines.emplace_back(line);
+    };
     for(unsigned picture=0;picture<pictures;++picture){
         newPicture();
+        if(linkQueueClosedTo&&picture==linkQueueClosedFrom)atClose=tape::directStatistics();
+        if(linkQueueClosedTo&&picture==linkQueueClosedTo)atOpen=tape::directStatistics();
+        linkQueueClosed=picture>=linkQueueClosedFrom&&picture<linkQueueClosedTo;
         std::vector<Step> steps;
         for(unsigned index=0;index<materials.size();++index){
             if(pick(8)==0)steps.push_back({-1,0,0,pick(6),random32(),random32()});
@@ -592,6 +661,7 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             bool done=false;
             if(admitted){
                 bool wantsState=false;
+                if(linkQueueClosed)++linkClosedOffers;
                 if(auto* notes=tape::directBegin(&m,m.slot,frameNumber,wantsState)){
                     CHECK(wantsState==(linkMode==linknative::Mode::verify||tapeMode==tape::Mode::verify));
                     NoteCalls out{*notes};
@@ -645,10 +715,12 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             hashedRecords+=h.records;
         }
         referencePicture=0x811C9DC5u;referenceRecords=0;
+        if(linkAlone)tape::reportDirectAlone(false,alonePrint);
         if(picture%30==29)tape::report(30);
         if(pick(3)==0){const std::uint32_t a=random32(),b=random32();between(false,1,a,b);between(true,1,a,b);}
     }
     between(false,2,7,0);between(true,2,7,0);
+    if(linkAlone)tape::reportDirectAlone(true,alonePrint);
     q.sync();
     if(mode==gxworker::Mode::threaded){q.stop();worker.join();}
     // Every shape in order under the original bank and bindings.
@@ -711,6 +783,15 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     if(shipping)CHECK(shapeWords.load()>0&&shapeWordsKept.load()*2>shapeWords.load()&&shapeWordsWrong.load()==0);
     else if(inputs)CHECK((shapeWords.load()>0)==(st.hits>0)&&shapeWordsWrong.load()==0);
     else CHECK(shapeWords.load()==0);
+    {
+        std::lock_guard lock(epochLock);
+        std::size_t changes=0;for(const auto& [word,track]:epochTracks)changes+=track.changes;
+        std::printf("  material epochs: %zu tape shapes drawn with one, %zu epochs, %zu changes from a shape's last draw; missing %zu, outside a tape %zu,"
+            " one epoch over two materials %zu\n",epochDraws,epochPrints.size(),changes,epochMissing,epochOutside,epochMismatches);
+        CHECK(epochMissing==0&&epochOutside==0&&epochMismatches==0&&epochDraws==shapeWords.load());
+        if(epochCalls==EpochCalls::colours)CHECK(epochDraws>1000&&changes*4<epochDraws);
+        if(epochCalls==EpochCalls::control)CHECK(epochDraws>1000&&changes*4>epochDraws*3);
+    }
     if(linkScenario){
         std::uint64_t fallbacks=0,misses=0;
         for(auto v:ds.fallbackBy)fallbacks+=v;
@@ -726,9 +807,60 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             (unsigned long long)ds.verifyChecked,(unsigned long long)ds.verifyEqual,(unsigned long long)ds.verifyDifferent,
             (unsigned long long)ds.verifySkipped,ds.firstDifference[0]?"; first: ":"",ds.firstDifference,
             (unsigned long long)st.acquiredPackets,(unsigned long long)st.localPackets);
+        // Every "not now" has its cause.
+        std::uint64_t notNowCauses=0;
+        for(auto v:ds.notNowBy)notNowCauses+=v;
+        CHECK(notNowCauses==ds.notNow);
+        std::printf("  native Link not now by cause:");
+        for(unsigned i=0;i<unsigned(tape::NotNow::count);++i)std::printf(" %s %llu",tape::notNowNames[i],(unsigned long long)ds.notNowBy[i]);
+        std::printf("\n");
+        if(linkQueueClosedTo){
+            // While the queue is closed every packet offered is "not now" for
+            // the queue and nothing else: between the window's two edges the
+            // production counts admitted, not now and not now for the queue
+            // each move by exactly the packets this test offered (counted
+            // here, before directBegin), every other count stays. Before and
+            // after, packets ship.
+            const std::uint64_t offered=linkClosedOffers;
+            const unsigned queueCause=unsigned(tape::NotNow::queue);
+            std::printf("  queue closed for pictures %u to %u: offered %llu, admitted %llu, not now for the queue %llu\n",linkQueueClosedFrom,
+                linkQueueClosedTo-1,(unsigned long long)offered,(unsigned long long)(atOpen.admitted-atClose.admitted),
+                (unsigned long long)(atOpen.notNowBy[queueCause]-atClose.notNowBy[queueCause]));
+            CHECK(offered>0);
+            CHECK(atOpen.admitted-atClose.admitted==offered);
+            CHECK(atOpen.notNowBy[queueCause]-atClose.notNowBy[queueCause]==offered&&atOpen.notNow-atClose.notNow==offered);
+            for(unsigned i=0;i<unsigned(tape::NotNow::count);++i)if(i!=queueCause)CHECK(atOpen.notNowBy[i]==atClose.notNowBy[i]);
+            CHECK(atOpen.hits==atClose.hits&&atOpen.noTape==atClose.noTape&&atOpen.rested==atClose.rested);
+            CHECK(atOpen.formMisses==atClose.formMisses&&atOpen.ringRefused==atClose.ringRefused&&atOpen.noteWords==atClose.noteWords);
+            CHECK(!std::memcmp(atOpen.missBy,atClose.missBy,sizeof(atOpen.missBy))&&!std::memcmp(atOpen.fallbackBy,atClose.fallbackBy,sizeof(atOpen.fallbackBy)));
+            CHECK(atOpen.verifyChecked==atClose.verifyChecked&&atOpen.verifySkipped==atClose.verifySkipped);
+            CHECK(atClose.hits>0&&ds.hits>atOpen.hits);
+        }else{
+            CHECK(ds.notNowBy[unsigned(tape::NotNow::queue)]==0);
+        }
         if(linkMode==linknative::Mode::off)CHECK(ds.admitted==0&&ds.hits==0&&ds.verifyChecked==0);
-        else CHECK(ds.admitted>0&&ds.noTape>0&&ds.fallbackBy[unsigned(linknative::Fallback::texture)]>0);
-        if(linkMode==linknative::Mode::on&&tapeMode!=tape::Mode::verify){
+        else if(tapeMode==tape::Mode::off){
+            // packet-tape.txt 0: every packet offered is "not now" by the
+            // cause off, and report() says nothing (it returns at once). The
+            // direct notes' own report says it: every 450 pictures and at
+            // the end.
+            const unsigned offCause=unsigned(tape::NotNow::off);
+            CHECK(ds.admitted>0&&ds.notNow==ds.admitted&&ds.notNowBy[offCause]==ds.admitted&&ds.hits==0&&ds.noTape==0);
+            for(const auto& line:reportLines)CHECK(line.find("Native Link")==std::string::npos);
+            CHECK(linkAlone&&pictures>450&&pictures<900);
+            bool period=false,last=false,cause=false;
+            char periodText[48],lastText[48];
+            std::snprintf(periodText,sizeof(periodText),"Native Link on, last 450 pictures");
+            std::snprintf(lastText,sizeof(lastText),"Native Link on, last %u pictures",pictures-450);
+            for(const auto& line:aloneLines){
+                period=period||line.rfind(periodText,0)==0;
+                last=last||line.rfind(lastText,0)==0;
+                cause=cause||line.rfind("Native Link not now, per picture: off ",0)==0;
+                std::printf("  alone: %s",line.c_str());
+            }
+            CHECK(period&&last&&cause);
+        }else CHECK(ds.admitted>0&&ds.noTape>0&&ds.fallbackBy[unsigned(linknative::Fallback::texture)]>0);
+        if(linkMode==linknative::Mode::on&&tapeMode!=tape::Mode::verify&&tapeMode!=tape::Mode::off){
             CHECK(ds.hits>0&&ds.verifyChecked==0&&ds.noteWords>0);
             // Of the packets whose notes were written whole, most ship
             // (the rest: this stream changes its packets on purpose).
@@ -880,6 +1012,10 @@ int main(int argc,char** argv){
         else if(is("link-verify")){linkMode=linknative::Mode::verify;run("native Link verify",Mode::deferred,false,inputs,false,240);}
         else if(is("link-verify-tapes")){linkMode=linknative::Mode::verify;run("native Link verify, every packet taped",Mode::deferred,false,tape::Mode::on,false,200);}
         else if(is("link-verify-plant")){linkMode=linknative::Mode::verify;linkPlantPicture=40;run("native Link verify, one wrong matrix word",Mode::deferred,false,inputs,false,120);}
+        else if(is("link-queue-closed")){linkMode=linknative::Mode::on;linkQueueClosedFrom=60;linkQueueClosedTo=96;
+            run("native Link on, the worker's queue closed for 36 pictures",Mode::deferred,false,inputs,false,240);}
+        else if(is("link-tapes-off")){linkMode=linknative::Mode::on;linkAlone=true;
+            run("native Link on, packet-tape.txt 0: only the direct notes' own report speaks",Mode::deferred,false,tape::Mode::off,false,480);}
         else if(is("link-tape-verify")){linkMode=linknative::Mode::on;run("native Link on, the tapes' verify mode",Mode::deferred,false,tape::Mode::verify,false,160);}
         else if(is("link-queue-verify")){linkMode=linknative::Mode::on;run("native Link on, the queue's verify mode",Mode::deferred,true,inputs,false,120);}
         else if(is("link-small-store")){linkMode=linknative::Mode::on;run("native Link on, a store too small for every tape",Mode::deferred,false,tape::Mode::on,false,240,20);}
@@ -888,6 +1024,8 @@ int main(int argc,char** argv){
         else if(is("threads-link")){linkMode=linknative::Mode::on;linkFormEvery=61;run("consumer thread, native Link on",Mode::threaded,false,inputs,false,240);}
         else if(is("threads-link-runs")){linkMode=linknative::Mode::on;linkEveryPacket=false;run("consumer thread, native Link on, runs left to the worker",Mode::threaded,false,inputs,false,240);}
         else if(is("threads-link-verify")){linkMode=linknative::Mode::verify;run("consumer thread, native Link verify",Mode::threaded,false,inputs,false,200);}
+        else if(is("link-epoch")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::colours;run("native Link on, colour calls every picture",Mode::deferred,false,inputs,false,240);}
+        else if(is("link-epoch-control")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::control;run("native Link on, a constant alpha call every picture",Mode::deferred,false,inputs,false,240);}
         else {std::printf("unknown native Link scenario %s\n",which);return 2;}
     }
     else {std::printf("usage: packet_tape_test on|off|census|verify|queue-verify|small-store|hash-on|hash-off|fuzz|fuzz-verify|threads|threads-verify|threads-fuzz|threads-small\n");return 2;}
