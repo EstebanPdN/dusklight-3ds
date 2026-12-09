@@ -20,6 +20,7 @@
 #include "../../platforms/3ds/runtime/gx_state.hpp"
 #include "../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../platforms/3ds/runtime/gx_stream.hpp"
+#include "../../platforms/3ds/runtime/perf_features.hpp"
 #include <cmath>
 #include <cstdio>
 // Raw stream bytes and the end of a primitive, in their place among the GX
@@ -46,6 +47,45 @@ static void drawNativeSnowQuad(const cXyz (&corners)[4], GXColor color, f32 scal
     duskNativeStreamWrite(&quad, sizeof(quad));
     GXEnd();
 }
+
+// features.txt `weatherbatch` (perf_features.hpp More::weatherBatch): the snow
+// flakes of dKyr_drawSnow and the rain streaks of dKyr_drawRain are sent 32
+// quads to a GX_QUADS list. Off: one list per quad, as before (snow:
+// drawNativeSnowQuad; rain: GXBegin, twelve scalar vertex calls, GXEnd).
+// Game thread only (the painter).
+struct KyrWeatherBatch {
+    const bool on;
+    KyrWeatherBatch() : on(dusk::native::features::on(dusk::native::features::More::weatherBatch)) {}
+    void draw(const cXyz (&corners)[4], GXColor color, f32 scale, const Vec& offset) {
+        if (!on) {
+            drawNativeSnowQuad(corners, color, scale, offset);
+            return;
+        }
+        // The same corner sums as drawNativeSnowQuad.
+        if (quads().add(corners, color, {scale * offset.x, scale * offset.y, scale * offset.z})) {
+            flush();
+        }
+    }
+    // Rain (switch on only): the corners moved by `offset`, as the scalar
+    // calls write them (corner + offset, colour, texture corners 0/0xFF).
+    void drawTranslated(const cXyz (&corners)[4], GXColor color, const Vec& offset) {
+        if (quads().add(corners, color, offset)) {
+            flush();
+        }
+    }
+    void flush() {
+        quads().flush([](const NativeWeatherQuad* batch, unsigned count) {
+            GXBegin(GX_QUADS, GX_VTXFMT0, u16(4 * count));
+            duskNativeStreamWrite(batch, unsigned(sizeof(NativeWeatherQuad) * count));
+            GXEnd();
+        });
+    }
+    // 2,560 bytes: kept off the game thread's stack.
+    static NativeWeatherQuadBatch<32>& quads() {
+        static NativeWeatherQuadBatch<32> batch;
+        return batch;
+    }
+};
 
 #endif
 
@@ -3609,6 +3649,9 @@ void dKyr_drawRain(Mtx drawMtx, u8** tex) {
             MTXConcat(camMtx, rotMtx, camMtx);
             GXLoadPosMtxImm(drawMtx, GX_PNMTX0);
             GXSetCurrentMtx(GX_PNMTX0);
+#if defined(DUSK_TARGET_3DS)
+            KyrWeatherBatch rainBatch;
+#endif
 
             for (int i = 0; i < rain_packet->raincnt; i++) {
                 f32 temp_f30 = -1.0f;
@@ -3681,6 +3724,12 @@ void dKyr_drawRain(Mtx drawMtx, u8** tex) {
                             cXyz(45.0f, 480.0f, 45.0f),
                         };
 
+#if defined(DUSK_TARGET_3DS)
+                        if (rainBatch.on) {
+                            rainBatch.drawTranslated(pos, color_reg0, add_table[j]);
+                            continue;
+                        }
+#endif
                         GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                         GXPosition3f32(pos[0].x + add_table[j].x, pos[0].y + add_table[j].y, pos[0].z + add_table[j].z);
                         KYR_3DS(GXColor4u8(color_reg0.r, color_reg0.g, color_reg0.b, color_reg0.a));
@@ -3699,6 +3748,10 @@ void dKyr_drawRain(Mtx drawMtx, u8** tex) {
                 }
             }
 
+#if defined(DUSK_TARGET_3DS)
+            // weatherbatch: the last streaks, before the next GX call.
+            rainBatch.flush();
+#endif
             GXSetClipMode(GX_CLIP_ENABLE);
             J3DShape::resetVcdVatCache();
         }
@@ -4364,6 +4417,9 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                     GXSetCurrentMtx(GX_PNMTX0);
 #if defined(DUSK_TARGET_3DS)
                     KyrSnowCull snowCull(drawMtx);
+                    KyrWeatherBatch snowBatch;
+                    // weatherbatch: the stage does not change while the flakes are drawn.
+                    const bool snowStageMN11 = snowBatch.on && strcmp(dComIfGp_getStartStageName(), "D_MN11") == 0;
 #endif
 
                     if (g_env_light.field_0xe92 == 0 && sp4C == 0) {
@@ -4420,7 +4476,11 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     color_reg0.a = S_fubuki_ratio * (220.0f * ((0.8f * (snow_packet->mSnowEff[i].field_0x30)) + temp_f29));
                                 }
 
+#if defined(DUSK_TARGET_3DS)
+                                if (snowBatch.on ? snowStageMN11 : strcmp(dComIfGp_getStartStageName(), "D_MN11") == 0) {
+#else
                                 if (strcmp(dComIfGp_getStartStageName(), "D_MN11") == 0) {
+#endif
                                     if (dComIfGp_roomControl_getStayNo() == 4) {
                                         if ((sp7C.x > 2079.0f && sp7C.x < 3013.0f && sp7C.y < 864.0f && sp7C.z > -6000.0f && sp7C.z < -4145.0f) ||
                                             sp7C.x < -2960.0f || sp7C.z > -880.0f || sp7C.z < -6000.0f ||
@@ -4483,7 +4543,7 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                                     if (snowCull.skip(pos, temp_f31, add_table[k])) {
                                         continue;
                                     }
-                                    drawNativeSnowQuad(pos, color_reg0, temp_f31, add_table[k]);
+                                    snowBatch.draw(pos, color_reg0, temp_f31, add_table[k]);
 #else
                                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
                                     GXPosition3f32(pos[0].x + (temp_f31 * add_table[k].x), pos[0].y + (temp_f31 * add_table[k].y), pos[0].z + (temp_f31 * add_table[k].z));
@@ -4559,7 +4619,7 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
 
 #if defined(DUSK_TARGET_3DS)
                                     if (!snowCull.skip(pos, temp_f31, add_table[0])) {
-                                        drawNativeSnowQuad(pos, color_reg0, temp_f31, add_table[0]);
+                                        snowBatch.draw(pos, color_reg0, temp_f31, add_table[0]);
                                     }
 #else
                                     GXBegin(GX_QUADS, GX_VTXFMT0, 4);
@@ -4583,6 +4643,10 @@ void dKyr_drawSnow(Mtx drawMtx, u8** tex) {
                         }
                     }
 
+#if defined(DUSK_TARGET_3DS)
+                    // weatherbatch: the last quads, before the next GX call.
+                    snowBatch.flush();
+#endif
                     GXSetClipMode(GX_CLIP_ENABLE);
                     J3DShape::resetVcdVatCache();
 #if defined(DUSK_TARGET_3DS)

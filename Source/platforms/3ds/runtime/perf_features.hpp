@@ -541,9 +541,21 @@ inline void setStage(const char* stage,bool everywhere){
 //   draws the shape by today's path in the same picture. SD link-pica.txt: 0 off, 1 on, v verify
 //   (today's path draws, its words are compared with the native ones); it
 //   chooses the switch too. Needs linknative. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,false,false});
+// - weatherBatch (`weatherbatch`; d_kankyo_rain.cpp dKyr_drawSnow and
+//   dKyr_drawRain, helpers/native_weather_quad.h NativeWeatherQuadBatch;
+//   Alpha 32): the snow flakes of the weather packet (Snowpeak Ruins: 1,680-
+//   2,000 quads a picture, about 800-1,300 drawn; the packet painted 5-12.5 ms
+//   a picture on the console, runs aef25476/3e7b07de) are sent 32 quads to one
+//   GXBegin instead of one GXBegin, two header writes, one payload write and
+//   one GXEnd per quad; the rain streaks (four quads a drop, each a GXBegin,
+//   twelve scalar vertex calls and a GXEnd) the same way. Same vertex bytes in
+//   the same order; inside the merge scope the stream joins them into the
+//   same draws (32 quads = 128 vertices divides the 1,024-vertex merge limit),
+//   so the PICA gets the same draws. The snow's stage name test of every
+//   flake is made once per picture. Off until a console A/B.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,false,false,false});
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

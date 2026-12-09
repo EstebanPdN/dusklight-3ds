@@ -2,13 +2,16 @@
 #include "../runtime/gx_leaf_wire.hpp"
 #include "../runtime/gx_compact_cache.hpp"
 #include "../runtime/gx_state.hpp"
+#include "../../../include/helpers/native_weather_quad.h"
 #include <dolphin/gx.h>
 #include <dolphin/gd.h>
 #include <dolphin/gx/GXAurora.h>
 #include <dolphin/os.h>
+#include <bit>
 #include <cassert>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -222,6 +225,93 @@ void testMergeEquivalence(){
     assert(merges&&splits);
     printf("PASS randomized merge/split equivalence: 400 sequences x 6 scratch/partition cases, %u merges, %u splits\n",merges,splits);
 }
+
+// features.txt `weatherbatch` (Alpha 32, d_kankyo_rain.cpp dKyr_drawSnow): the
+// snow flakes sent 32 quads to a GX_QUADS list reach the PICA as the same
+// draws as one list per quad. Both are written the way GXBegin/GXEnd write
+// them (gx_api.cpp: a list that continues the held one writes its header
+// alone; otherwise finish() first), inside a merge scope with a perspective
+// projection, in the weather quad's format (direct F32 XYZ, RGBA8, S16 ST:
+// 20 bytes). With the game's 64 KiB scratch the draw lists are identical;
+// with a small scratch the draws may be cut elsewhere but hold the same quads
+// in the same order.
+void weatherFormat(CommandStream& s){
+    assert(s.writeCp(0x50,512|(1u<<13))&&s.writeCp(0x60,1)&&s.writeCp(0x71,9|(1u<<13)|(5u<<14)|(1u<<21)|(3u<<22)));
+}
+bool weatherList(CommandStream& s,const NativeWeatherQuad* quads,unsigned count){
+    const u8 opcode=u8(GX_QUADS|1);
+    if(!s.continuesHeld(opcode)&&!s.finish())return false;
+    const unsigned vertices=4*count;
+    const u8 code[1]{opcode},size[2]{u8(vertices>>8),u8(vertices)};
+    if(!s.write(code)||!s.write(size))return false;
+    if(!s.write(std::span<const u8>(reinterpret_cast<const u8*>(quads),sizeof(NativeWeatherQuad)*count)))return false;
+    return s.endAuto();
+}
+struct Corner {float x,y,z;};
+void testWeatherQuadBatch(){
+    std::uint32_t seed=0x5a0b;
+    auto next=[&]{seed=seed*1664525u+1013904223u;return seed>>8;};
+    auto value=[&]{return float(int(next()%200001)-100000)/37.0f;};
+    unsigned cases=0;
+    for(unsigned quadCount:{1u,2u,31u,32u,33u,64u,255u,256u,257u,300u,513u,1300u,2000u})
+    for(size_t capacity:{size_t(65536),size_t(4096),size_t(500)}){
+        struct Quad {Corner c[4];};
+        std::vector<Quad> corners(quadCount);std::vector<GXColor> colors(quadCount);std::vector<Vec> offsets(quadCount);
+        for(unsigned q=0;q<quadCount;++q){
+            for(auto& c:corners[q].c)c={value(),value(),value()};
+            colors[q]={u8(next()),u8(next()),u8(next()),u8(next())};
+            const float scale=value()/100.0f;offsets[q]={scale*50.0f,scale*-20.0f,scale*50.0f};
+        }
+        auto run=[&](bool batched){
+            CommandMemory m;CommandProcessor p(m);std::vector<u8> scratch(capacity);CommandStream s(p,scratch);
+            weatherFormat(s);projection(s,0);Recorder r;p.setSink(record,&r);assert(s.setImmediateMerge(true));
+            NativeWeatherQuadBatch<32> batch;
+            auto emit=[&](const NativeWeatherQuad* quads,unsigned count){assert(count>=1&&count<=32&&weatherList(s,quads,count));};
+            for(unsigned q=0;q<quadCount;++q){
+                if(!batched){
+                    NativeWeatherQuad quad;quad.setTranslated(corners[q].c,colors[q],offsets[q]);
+                    assert(weatherList(s,&quad,1));
+                }else if(batch.add(corners[q].c,colors[q],offsets[q])){
+                    batch.flush(emit);
+                }
+            }
+            batch.flush(emit);
+            assert(batch.pending()==0);
+            assert(s.setImmediateMerge(false)&&s.idle()&&s.peakBytes()<=capacity);
+            return r;
+        };
+        const Recorder single=run(false),batched=run(true);
+        std::vector<u8> a,b;
+        for(const auto& d:single.draws){assert(d.primitive==GX_QUADS&&d.count%4==0&&d.count<=1024&&d.bytes.size()==d.count*20u);a.insert(a.end(),d.bytes.begin(),d.bytes.end());}
+        for(const auto& d:batched.draws){assert(d.primitive==GX_QUADS&&d.count%4==0&&d.count<=1024&&d.bytes.size()==d.count*20u);b.insert(b.end(),d.bytes.begin(),d.bytes.end());}
+        assert(a.size()==size_t(quadCount)*80&&a==b);
+        if(capacity==65536){
+            // The game's scratch: the very same draws.
+            assert(single.draws.size()==batched.draws.size()&&single.draws.size()==(size_t(quadCount)+255)/256);
+            for(size_t d=0;d<single.draws.size();++d)assert(single.draws[d].count==batched.draws[d].count&&single.draws[d].bytes==batched.draws[d].bytes);
+        }
+        ++cases;
+    }
+    // Rain (dKyr_drawRain): the scalar calls GXPosition3f32(corner + add),
+    // GXColor4u8(r,g,b,a), GXTexCoord2s16(s,t) write big-endian words; the
+    // weather quad holds the same bytes.
+    for(unsigned round=0;round<20000;++round){
+        Corner c[4];for(auto& k:c)k={value(),value(),value()};
+        const GXColor color{u8(next()),u8(next()),u8(next()),u8(next())};
+        const Vec add{value(),value(),value()};
+        NativeWeatherQuad quad;quad.setTranslated(c,color,add);
+        std::vector<u8> expected;
+        auto be32=[&](std::uint32_t w){for(int shift=24;shift>=0;shift-=8)expected.push_back(u8(w>>shift));};
+        auto be16=[&](std::uint16_t w){expected.push_back(u8(w>>8));expected.push_back(u8(w));};
+        static const std::uint16_t st[4][2]{{0,0},{0xFF,0},{0xFF,0xFF},{0,0xFF}};
+        for(int k=0;k<4;++k){
+            be32(std::bit_cast<std::uint32_t>(c[k].x+add.x));be32(std::bit_cast<std::uint32_t>(c[k].y+add.y));be32(std::bit_cast<std::uint32_t>(c[k].z+add.z));
+            expected.insert(expected.end(),{color.r,color.g,color.b,color.a});be16(st[k][0]);be16(st[k][1]);
+        }
+        assert(expected.size()==sizeof(quad)&&!std::memcmp(expected.data(),&quad,sizeof(quad)));
+    }
+    printf("PASS weather quad batch (weatherbatch): %u cases, 32 quads a list draw the same quads in the same order; the same draws with the 64 KiB scratch; 20000 rain quads equal the scalar calls' bytes\n",cases);
+}
 }
 struct Capture {const u8* pointer=nullptr;unsigned draws=0;};
 static bool capture(const CommandDraw& draw,void* context){
@@ -327,4 +417,5 @@ int main(){
     testSplitPrimitives();
     testLinePointMerge();
     testMergeEquivalence();
+    testWeatherQuadBatch();
 }

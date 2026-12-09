@@ -1946,10 +1946,10 @@ int runOriginalGame(){
             char letter[4]{};keptVerify=std::fscanf(file,"%3s",letter)==1&&letter[0]=='v';std::fclose(file);
         }
         processor.setKeptListVerify(keptVerify);
-        OSReport("Native improvements (more): pktskip=%d selskin=%d keytrim=%d recstore=%d linknative=%d%s\n",
+        OSReport("Native improvements (more): pktskip=%d selskin=%d keytrim=%d recstore=%d linknative=%d weatherbatch=%d%s\n",
             int(features::moreChosen[unsigned(features::More::packetSkip)]),int(features::moreChosen[unsigned(features::More::selectorSkin)]),
             int(features::moreChosen[unsigned(features::More::keyTrim)]),int(features::moreChosen[unsigned(features::More::recordStore)]),
-            int(features::moreChosen[unsigned(features::More::linkNative)]),
+            int(features::moreChosen[unsigned(features::More::linkNative)]),int(features::moreChosen[unsigned(features::More::weatherBatch)]),
             keptVerify?"; pktskip verifies every kept answer against the list's run (pktskip.txt v)":"");
     }
     // The native Link (link_native.hpp; features.txt linknative=1). SD file
