@@ -530,7 +530,7 @@ inline void setStage(const char* stage,bool everywhere){
 //   `tape` must be on. Anything the direct notes do not cover, and every
 //   miss, takes the captured walk in the same picture. link-native.txt `v`
 //   builds the direct notes, ships nothing, and compares them with the
-//   walk's. Off until a console A/B.
+//   walk's. On since Alpha 32 (console verify 0 different, cases 82 and 90).
 // - linkPica (`linkpica`; runtime/link_pica.hpp, gx_command_draw.cpp
 //   linkPicaDraw, gx_pica.cpp submitLinkPica; Build/pica/NATIVE-LINK-M1.md
 //   section 9): the worker draws a shape of the player's packets from a
@@ -540,10 +540,10 @@ inline void setStage(const char* stage,bool everywhere){
 //   search, plans, texture resolution or Citro3D state per draw. Any miss
 //   draws the shape by today's path in the same picture. SD link-pica.txt: 0 off, 1 on, v verify
 //   (today's path draws, its words are compared with the native ones); it
-//   chooses the switch too. Needs linknative. Off until a console A/B.
+//   chooses the switch too. Needs linknative. On since Alpha 32 (console verify 0 different, cases 82 and 90).
 enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, count };
 inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,false,false});
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

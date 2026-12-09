@@ -3,7 +3,7 @@
  "features_on": ["lod", "shadow", "skin", "vertex", "mips", "logic", "paint", "litalpha", "crrstore", "fade", "memo",
                  "screen", "keep", "crowd", "farfade", "bgdist", "mipsharp", "foliage", "directcopy", "shademips",
                  "calls", "records", "join", "matcolor", "settle", "tape", "blocks", "kept", "ordon", "glowend"],
- "more_on": [],
+ "more_on": ["linknative", "linkpica"],
  "logic": {"jointMask": "On", "tobyList": "On", "restDeco": "Off", "noDrawTick": "Off"},
  "pace_wait_for_tick": true,
  "game_arena_mib": 38,
@@ -13,6 +13,8 @@
   "tobylist": "logic tobyList On",
   "tick wait": "pace_wait_for_tick",
   "2 MiB arena": "game_arena_mib 38",
-  "fade": "features_on fade"
+  "fade": "features_on fade",
+  "linknative": "more_on linknative",
+  "linkpica": "more_on linkpica"
  }
 }

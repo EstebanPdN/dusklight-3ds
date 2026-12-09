@@ -945,14 +945,17 @@ static void ordonColors(){
     CHECK(oldInputs.colorRuns==127&&newInputs.colorRuns==127);
     std::puts("PASS SP103 split colors: same register bank and epochs, including a fallback list");
 }
-// The switch `linknative` by its words: off by default, chosen in
-// features.txt, held off by an A/B (ab= and paint-ab.txt name it through
-// moreMaskOf and setMoreWithout) and by a reference picture, each read by
+// The switch `linknative` by its words: on by default since Alpha 32,
+// linknative=0 in features.txt turns it off and "all" leaves it as it was,
+// held off by an A/B (ab= and paint-ab.txt name it through moreMaskOf and
+// setMoreWithout) and by a reference picture, each read by
 // tape::directMode() at the next packet.
 void linkSwitch(){
     const unsigned id=unsigned(features::More::linkNative);
-    CHECK(!features::moreChosen[id]&&!features::on(features::More::linkNative));
+    CHECK(features::moreChosen[id]&&features::on(features::More::linkNative));
     tape::configureDirect(linknative::Mode::on,true);
+    CHECK(tape::directMode()==linknative::Mode::on);
+    CHECK(features::parse("linknative=0")==0&&!features::moreChosen[id]);
     CHECK(tape::directMode()==linknative::Mode::off);
     CHECK(features::parse("all")==0&&!features::moreChosen[id]);
     CHECK(features::parse("linknative=1")==0&&features::moreChosen[id]);
@@ -971,7 +974,7 @@ void linkSwitch(){
     CHECK(tape::directMode()==linknative::Mode::verify);
     CHECK(features::parse("linknative=0")==0&&!features::moreChosen[id]&&tape::directMode()==linknative::Mode::off);
     CHECK(features::parse("none linknative=1 none")==0&&!features::moreChosen[id]);
-    std::puts("PASS native Link switch: off by default and after `all`, linknative=1 chooses it, an A/B mask and a reference picture hold it off");
+    std::puts("PASS native Link switch: on by default, linknative=0 turns it off and `all` keeps that, linknative=1 chooses it, an A/B mask and a reference picture hold it off");
 }
 int main(int argc,char** argv){
     // One scenario per process (the tapes use the process's one queue).
