@@ -242,6 +242,9 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //   idle_cores=0,2        per-core idle counters (core_idle.hpp): a lowest-priority counting
 //                         thread on each listed core (core 1 refused); report.txt [cores]
 //   menu_ticks=           the menu phase's length, unscaled (0: the table's)
+//   ring=N                the menu phase opens the item wheel N times instead of the
+//                         collection screen: D-pad Up or Down, the circle pad turns the
+//                         wheel, X or Y sets the item, B closes it (players' wheel freeze)
 //   route_log=1           a per-tick route.csv in each room case's folder
 //   export=DIR            copies of per-case files (case-NNN-report.txt, -measure.txt,
 //                         -route.csv) and, at the end, ab.csv view-results.csv sweep.csv story.csv
@@ -251,7 +254,7 @@ struct HarnessOptions {
     bool ticks{true},reseed{true},viewShots{},sweep{},routeLog{},caseFromFrames{};
     unsigned views{},viewTicks{100},turnTicks{240},sweepTicks{600},targetTicks{300},menuTicks{},tickScale{150};
     unsigned targetPictures{150},actionSlots{6},viewBody{1},idleCores{},eventHold{600};
-    unsigned abPictures{60},abBlocks{3},abSettle{2},abCount{};
+    unsigned abPictures{60},abBlocks{3},abSettle{2},abCount{},ring{};
     char ab[4][24]{};
     char exportDir[64]{};
     unsigned cases[32]{},caseCount{};
@@ -457,6 +460,7 @@ void readHarnessOptions(const char* text){
         for(const char* at=word;*at;++at)if(*at>='0'&&*at<'0'+int(coreidle::maxCores))harness.idleCores|=1u<<(*at-'0');
     harness.tickScale=std::clamp(route::optionNumber(text,"tick_scale=",150),25u,400u);
     harness.menuTicks=std::min(route::optionNumber(text,"menu_ticks=",0),3000u);
+    harness.ring=std::min(route::optionNumber(text,"ring=",0),60u);
     harness.routeLog=route::optionNumber(text,"route_log=",0)!=0;
     harness.abPictures=std::clamp(route::optionNumber(text,"ab_pictures=",60),8u,unsigned(route::AbBlock::capacity));
     harness.abBlocks=route::optionNumber(text,"ab_blocks=",3)>=5?5u:3u;
@@ -480,10 +484,10 @@ void readHarnessOptions(const char* text){
 void harnessText(char* out,std::size_t size){
     if constexpr(!harnessBuilt){std::snprintf(out,size,"route=pictures");return;}
     int n=std::snprintf(out,size,"route=%s reseed=%d views=%u view_ticks=%u turn_ticks=%u view_shots=%d sweep=%d sweep_ticks=%u "
-        "target_ticks=%u target_pictures=%u action_slots=%u event_hold=%u view_body=%u menu_ticks=%u tick_scale=%u route_log=%d ab_pictures=%u ab_blocks=%u ab_settle=%u",
+        "target_ticks=%u target_pictures=%u action_slots=%u event_hold=%u view_body=%u menu_ticks=%u ring=%u tick_scale=%u route_log=%d ab_pictures=%u ab_blocks=%u ab_settle=%u",
         harness.ticks?"ticks":"pictures",
         int(harness.reseed),harness.views,harness.viewTicks,harness.turnTicks,int(harness.viewShots),int(harness.sweep),harness.sweepTicks,
-        harness.targetTicks,harness.targetPictures,harness.actionSlots,harness.eventHold,harness.viewBody,harness.menuTicks,harness.tickScale,int(harness.routeLog),
+        harness.targetTicks,harness.targetPictures,harness.actionSlots,harness.eventHold,harness.viewBody,harness.menuTicks,harness.ring,harness.tickScale,int(harness.routeLog),
         harness.abPictures,harness.abBlocks,harness.abSettle);
     const auto add=[&](const char* format,auto... values){
         if(n>=0&&std::size_t(n)<size)n+=std::snprintf(out+n,size-std::size_t(n),format,values...);
@@ -2984,6 +2988,15 @@ void devConsoleVirtualPad(std::uint32_t& keys,std::int16_t& circleX,std::int16_t
         break;
     case menuPhase: // START opens the collection screen and closes it; B makes sure
         if(!menuPhaseOn)break;
+        if(harness.ring){
+            // One wheel cycle per n/ring ticks; q is the percent inside the cycle.
+            const unsigned cycle=f*harness.ring/n,q=(f*harness.ring%n)*100/n;
+            if(q>=2&&q<6)keys|=cycle&1u?KEY_DDOWN:KEY_DUP;
+            if(q>=30&&q<45){circleX=std::int16_t(cycle&2u?-150:150);circleY=std::int16_t(cycle&4u?60:-60);}
+            if(q>=55&&q<58)keys|=cycle&1u?KEY_Y:KEY_X;
+            if((q>=75&&q<79)||(q>=88&&q<91))keys|=KEY_B;
+            break;
+        }
         if(percent>=4&&percent<8)keys|=KEY_START;
         if(percent>=70&&percent<74)keys|=KEY_START;
         if((percent>=84&&percent<87)||(percent>=92&&percent<95))keys|=KEY_B;
