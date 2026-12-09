@@ -1254,7 +1254,11 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
     const Statistics before=game.stats;
     {GxNamedProfileScope scope(compareIndex);Lap lap(game.stats.ticksCompare);miss=compare(*t,c,p,words);lap.stop();}
     if(miss!=Miss::none){game.stats=before;unmoved();++ds.missBy[unsigned(miss)];return End::walk;}
-    switch(ship(*t,s,words,n.shapes,stateHash,game.directHandoff)){
+    static const auto shipIndex=registerGxNamedProfile("linknative.ship");
+    GxNamedProfileSpan shipSpan(shipIndex);
+    const Ship shipped=ship(*t,s,words,n.shapes,stateHash,game.directHandoff);
+    shipSpan.stop();
+    switch(shipped){
     case Ship::done:
         t->directStreak=0;
         ++game.stats.packets;game.stats.shapes+=n.shapes;game.stats.captureWords+=n.used;

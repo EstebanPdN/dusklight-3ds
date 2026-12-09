@@ -5045,6 +5045,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         std::uint32_t storageSerial()override{return gxTextureStorageSerial;}
         std::uint64_t registrationSerial()override{return gx::textureRegistrationSerial();}
         bool texturesHold(linkpica::Prepared& p)override{
+            static const auto holdIndex=registerGxNamedProfile("linkpica.textures");GxNamedProfileScope holdScope(holdIndex);
             return linkTexturesHold(p);
         }
         std::uint32_t switches()override{return linkSwitches(context);}
@@ -5052,6 +5053,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         const gx::TargetExtent& extent()override{return gx::currentTargetExtent;}
         bool recordStore()override{return features::on(features::More::recordStore);}
         linkpica::RecordFacts record(const linkpica::Prepared& p,std::array<std::uint32_t,6>& parts)override{
+            static const auto recordIndex=registerGxNamedProfile("linkpica.record");GxNamedProfileScope recordScope(recordIndex);
             const auto key=nativeStateKey(r,p.generation,p.list,&parts,true);
             if(parts!=p.parts)return {};
             const auto* rec=nativeFind(shape.list,key,1);

@@ -787,7 +787,10 @@ int J3DMatPacket::drawNativeLink() {
     if (notes == NULL)
         return int(End::walk);
     NativeJ3DState before;
-    before.save();
+    {
+        NATIVE_J3D_PROFILE("linknative.state");
+        before.save();
+    }
     const J3DShape::NativeLinkCounts shapeCounts = J3DShape::nativeLinkCounts();
     dusk::native::model_lod::Counters& lodCounts = dusk::native::model_lod::counters();
     const u32 shadowShapes = lodCounts.shadowShapes, shadowReduced = lodCounts.shadowReduced;
@@ -796,9 +799,11 @@ int J3DMatPacket::drawNativeLink() {
     if (const unsigned why = nativeLinkNotes(notes)) {
         duskNativeLinkFallback(why);
     } else {
+        NATIVE_J3D_PROFILE("linknative.end");
         end = duskNativeLinkEnd(this, &mNativeTape, wantsState ? NativeJ3DState().save().hash() : 0);
     }
     if (end != int(End::shipped)) {
+        NATIVE_J3D_PROFILE("linknative.restore");
         before.restore();
         J3DShape::setNativeLinkCounts(shapeCounts);
         lodCounts.shadowShapes = shadowShapes;
@@ -824,7 +829,10 @@ unsigned J3DMatPacket::nativeLinkNotes(dusk::native::linknative::Notes* notes) {
     j3dNativeLinkTextures.notes = notes;
     j3dNativeLinkTextures.load = duskNativeLinkTexture;
     j3dNativeLinkTextures.refused = false;
-    mpMaterial->load();
+    {
+        NATIVE_J3D_PROFILE("linknative.material");
+        mpMaterial->load();
+    }
     j3dNativeLinkTextures.notes = NULL;
     if (j3dNativeLinkTextures.refused)
         return unsigned(Fallback::texture);
@@ -834,6 +842,7 @@ unsigned J3DMatPacket::nativeLinkNotes(dusk::native::linknative::Notes* notes) {
     // picture's bytes are read when the notes are compared and shipped) and
     // its shape.
     notes->list(mpDisplayListObj->mpDisplayList[0], mpDisplayListObj->mSize, false);
+    NATIVE_J3D_PROFILE("linknative.shapes");
     packet->mpModel->getVertexBuffer()->setArray();
     if (const unsigned why = packet->getShape()->nativeLinkPreDraw(notes))
         return why;
