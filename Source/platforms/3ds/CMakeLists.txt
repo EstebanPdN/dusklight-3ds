@@ -234,7 +234,7 @@ target_compile_definitions(dusk_native_display_list PRIVATE TARGET_PC=1 DUSK_TAR
 add_executable(dusklight-native
     main.cpp diagnostics.cpp preview.cpp gx_pica.cpp gx_texture_pica.cpp gx_material_pica.cpp gx_geometry_pica.cpp
     runtime/gx_state.cpp runtime/gx_pica_math.cpp runtime/gx_pica_tev.cpp
-    "${CMAKE_CURRENT_BINARY_DIR}/gx_color_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_mt_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_caster_shader.cpp" runtime/disc.cpp runtime/dump_io.cpp runtime/developer_script.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/gx_color_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_rigid_mt_shader.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gx_caster_shader.cpp" runtime/disc.cpp runtime/dump_io.cpp runtime/developer_script.cpp runtime/title_screen.cpp
     runtime/resource_archive.cpp runtime/texture_ia8.cpp runtime/texture_i4.cpp runtime/texture_gx.cpp "${CMAKE_CURRENT_BINARY_DIR}/preview_shader.cpp"
     runtime/os_sync.cpp runtime/os_thread.cpp runtime/thread_backend_ctru.cpp runtime/loader_core.cpp runtime/eh_globals.cpp
     runtime/os_time.cpp runtime/os_arena.cpp runtime/primitives_ctru.cpp runtime/video_retrace_ctru.cpp runtime/gpu_sync_ctru.cpp runtime/gpu_list_capture_ctru.cpp runtime/gx_worker_ctru.cpp runtime/gx_front_ctru.cpp runtime/gx_front_wrap.cpp runtime/gpu_canary_ctru.cpp runtime/hud_tape_ctru.cpp runtime/screen_tape_ctru.cpp runtime/core_probe_ctru.cpp runtime/core_idle_ctru.cpp runtime/durable_file_ctru.cpp runtime/freeze_guard_ctru.cpp
@@ -632,12 +632,12 @@ if(DUSK_GAME_STARTUP)
             endif()
         endforeach()
     else()
-        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/beta_face.cpp"
-            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/native/beta_face.zst"
-                "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/beta_face.cpp" -DSYMBOL=beta_face
+        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/lower_screen.cpp"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/native/lower_screen.zst"
+                "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/lower_screen.cpp" -DSYMBOL=lower_screen
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_shader.cmake"
-            DEPENDS native/beta_face.zst embed_shader.cmake VERBATIM)
-        target_sources(dusk_native_kernel PRIVATE runtime/beta_screen.cpp "${CMAKE_CURRENT_BINARY_DIR}/beta_face.cpp")
+            DEPENDS native/lower_screen.zst embed_shader.cmake VERBATIM)
+        target_sources(dusk_native_kernel PRIVATE runtime/beta_screen.cpp "${CMAKE_CURRENT_BINARY_DIR}/lower_screen.cpp")
         set_property(SOURCE runtime/beta_screen.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${DEVKITPRO}/portlibs/3ds/include")
     endif()
     set(DUSK_DUMP_BUILD_ID "unavailable-unsealed-native-integration" CACHE STRING

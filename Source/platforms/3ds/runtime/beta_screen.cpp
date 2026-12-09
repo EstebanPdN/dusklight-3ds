@@ -1,35 +1,37 @@
 #include "beta_screen.hpp"
-#include "application_dump_ctru.hpp"
-#include "disc.hpp"
-#include "resource_archive.hpp"
+#include "title_screen.hpp"
 #include <3ds.h>
 #include <zstd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <vector>
 
-extern const unsigned char beta_face[];
-extern const unsigned int beta_face_size;
+// Lower screen of the release build: the crest picture (Tools/3ds/make_lower_screen_art.py).
+// Boot logos and health warning: black. Title: the picture 15 % darker with a breathing
+// "Press any button" in the game's own font. File select and play: 45 % darker.
+// The picture fades with the upper screen (title_screen.hpp, lowerScreenFade).
+extern const unsigned char lower_screen[];
+extern const unsigned int lower_screen_size;
 extern "C" void OSReport(const char*,...);
 namespace dusk::native {
 namespace {
-constexpr int W=320,H=240, bx=19,by=185,bw=282,bh=42;
-constexpr char alphabet[]="0123456789.-% msDUMPO NEFAICL";
-// The embedded face contains only the port wordmark, interface labels and numeric font.
-// Menu textures are composed from the player's own game bundle during startup.
-struct Artwork {
-    u16 pixels[W*H];
-    u8 glyphs[2][sizeof(alphabet)-1][26][16];
-};
-Artwork art{};
+constexpr int W=320,H=240;
+constexpr int titleBrightness=217,playBrightness=140; // of 255: 15 % and 45 % darker
+u16* background=nullptr;  // libc heap, kept for the whole run (150 KiB)
 bool enabled=true;
-bool hidden=false;
-float frameMs=0;
-int speedPercent=0,progress=-1;
-u64 resultUntil=0,lastPaint=0;
-bool success=false;
+enum class Mode{black,title,play};
+Mode shown=Mode::black;
+int shownLevel=-1;
+u64 lastPrompt=0,titleStart=0;
+int progress=-1;
+// The prompt mask and its soft shadow, centred on the screen.
+u8* promptText=nullptr;
+u8* promptShadow=nullptr;
+int promptX=0,promptY=0,promptW=0,promptH=0;
+unsigned promptVersion=0;
+
 u16 pack(int r,int g,int b){return ((r>>3)<<11)|((g>>2)<<5)|(b>>3);}
 u16 mix(u16 a,u16 b,int opacity){
     const int t=255-opacity;
@@ -37,138 +39,116 @@ u16 mix(u16 a,u16 b,int opacity){
            (((((a>>5)&63)*t+((b>>5)&63)*opacity)/255)<<5)|
            (((a&31)*t+(b&31)*opacity)/255);
 }
-// Original save-menu pieces are GX I4 tiles. Borrow them only during boot.
-struct Tile {
-    BtiInfo info{};
-    bool load(const RarcArchive& arc,const char* name){
-        RarcEntry e;
-        return arc.findFile(name,e)==ResourceStatus::ready &&
-            inspectBti(e.contents,256,info)==ResourceStatus::ready && info.format==0;
+u16 scale(u16 p,int level){
+    return ((((p>>11)*level)>>8)<<11)|(((((p>>5)&63)*level)>>8)<<5)|(((p&31)*level)>>8);
+}
+u16* framebuffer(){return reinterpret_cast<u16*>(gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,nullptr,nullptr));}
+// The lower framebuffer is 240x320, rotated: column x holds screen rows bottom to top.
+u16& at(u16* fb,int x,int y){return fb[x*H+(H-1-y)];}
+
+// Takes a new prompt from the title actor: centres it and grows a soft shadow under it.
+void takePrompt(){
+    const TitlePrompt p=titlePrompt();
+    if(!p.mask||p.version==promptVersion)return;
+    promptVersion=p.version;
+    constexpr int pad=4;
+    const int w=std::min(W,p.width+2*pad),h=std::min(H,p.height+2*pad);
+    std::free(promptText);std::free(promptShadow);
+    promptText=static_cast<u8*>(std::calloc(w*h,1));
+    promptShadow=static_cast<u8*>(std::calloc(w*h,1));
+    if(!promptText||!promptShadow){std::free(promptText);std::free(promptShadow);promptText=promptShadow=nullptr;return;}
+    for(int y=0;y<p.height&&y+pad<h;++y)for(int x=0;x<p.width&&x+pad<w;++x)
+        promptText[(y+pad)*w+x+pad]=p.mask[y*p.width+x];
+    // Shadow: the letters moved one pixel down-right, widened and blurred over a 5x5 box.
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        int sum=0;
+        for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){
+            const int sx=x-1+dx,sy=y-1+dy;
+            if(sx>=0&&sy>=0&&sx<w&&sy<h)sum+=promptText[sy*w+sx];
+        }
+        promptShadow[y*w+x]=u8(std::min(255,sum*2/25));
     }
-    int at(int x,int y) const {
-        const auto idx=((y/8)*((info.width+7)/8)+x/8)*32+(y%8)*4+(x%8)/2;
-        return ((info.image.data[idx]>>(x%2?0:4))&15)*17;
-    }
-};
-void stamp(const Tile& t,int x,int y,int w,int h,bool flipX,bool flipY,bool button){
-    for(int j=0;j<h;++j)for(int i=0;i<w;++i){
-        const int a=t.at((flipX?w-1-i:i)*t.info.width/w,(flipY?h-1-j:j)*t.info.height/h);
-        const u16 tint=button?pack(66+175*a/255,50+154*a/255,30+105*a/255):
-                                pack(48+165*a/255,42+147*a/255,32+108*a/255);
-        auto& pixel=art.pixels[(y+j)*W+x+i];pixel=mix(pixel,tint,a);
+    promptW=w;promptH=h;promptX=(W-w)/2;promptY=(H-h)/2;
+}
+// The prompt breathes between 55 % and 100 % every 1.8 s.
+int promptOpacity(){
+    const double t=double(svcGetSystemTick()-titleStart)/SYSCLOCK_ARM11;
+    return int(255*(0.775+0.225*std::cos(t*2*M_PI/1.8)));
+}
+void paintRows(u16* fb,int y0,int y1,int level,int prompt){
+    const u16 ink=pack(255,246,222);
+    for(int x=0;x<W;++x)for(int y=y0;y<y1;++y){
+        u16 p=scale(background[y*W+x],level);
+        const int px=x-promptX,py=y-promptY;
+        if(prompt>0&&promptText&&px>=0&&py>=0&&px<promptW&&py<promptH){
+            if(const int a=promptShadow[py*promptW+px])p=mix(p,0,a*prompt/255);
+            if(const int a=promptText[py*promptW+px])p=mix(p,ink,a*prompt/255);
+        }
+        at(fb,x,y)=p;
     }
 }
-bool loadTrim(){
-    Disc disc;DiscFile file;
-    if(disc.open(gameImagePath)!=DiscStatus::ready||disc.findFile("/res/Layout/saveres.arc",file)!=DiscFileStatus::ready||
-       !file.size()||file.size()>1024*1024)return false;
-    std::vector<u8> stored(file.size()),expanded;
-    if(!disc.readFile(file,0,stored.data(),stored.size()))return false;
-    const u8* bytes=stored.data();size_t length=stored.size();
-    if(length>=4&&!std::memcmp(bytes,"Yaz0",4)){
-        u32 size=0;
-        if(yaz0ExpandedSize(bytes,length,2*1024*1024,size)!=ResourceStatus::ready)return false;
-        expanded.resize(size);size_t written=0;
-        if(decodeYaz0(bytes,length,expanded.data(),size,size,written)!=ResourceStatus::ready)return false;
-        bytes=expanded.data();length=written;
-    }
-    RarcArchive arc;
-    if(arc.open(bytes,length,{2*1024*1024,256,8192,256*1024})!=ResourceStatus::ready)return false;
-    Tile corner,top,side,cap,center,orn;
-    if(!corner.load(arc,"tt_horiwaku_lu.bti")||!top.load(arc,"tt_horiwaku_top_rr.bti")||
-       !side.load(arc,"tt_horiwaku_side_l_rr.bti")||!cap.load(arc,"tt_button_base0_side.bti")||
-       !center.load(arc,"tt_button_base0_center_tate.bti")||!orn.load(arc,"tt_kazari_kani_00.bti"))return false;
-    for(bool flip:{false,true}){
-        for(bool other:{false,true})stamp(corner,flip?W-19:0,other?H-19:0,19,19,flip,other,false);
-        for(int x=19;x<W-19;x+=24)stamp(top,x,flip?H-10:0,std::min(24,W-19-x),10,false,flip,false);
-        for(int y=19;y<H-19;y+=12)stamp(side,flip?W-19:0,y,19,std::min(12,H-19-y),flip,false,false);
-        stamp(cap,flip?bx+bw-17:bx,by,17,bh,flip,false,true);
-    }
-    for(int x=bx+17;x<bx+bw-17;x+=17)stamp(center,x,by,std::min(17,bx+bw-17-x),bh,false,false,true);
-    if(orn.info.width>=92&&orn.info.height>=18)
-        for(int left:{61,228})for(int y=0;y<8;++y)for(int x=0;x<31;++x){
-            auto& p=art.pixels[(14+y)*W+left+x];
-            p=mix(p,pack(196,174,132),std::clamp((221-orn.at(36+x*56/31,5+y*13/8))*3,0,255));
-        }
-    return true;
+void paintProgress(u16* fb){
+    if(progress<0)return;
+    const int x1=20+280*progress/100;
+    for(int x=20;x<300;++x)for(int y=228;y<232;++y)at(fb,x,y)=x<x1?pack(233,206,142):pack(40,36,30);
 }
-struct Surface {
-    u16* fb;
-    u16& at(int x,int y){return fb[x*H+(H-1-y)];}
-    void text(int center,int y,const char* s,bool small=false){
-        const int advance=small?9:14;
-        int x=center-int(std::strlen(s))*advance/2;
-        for(;*s;++s,x+=advance){
-            const char* found=std::strchr(alphabet,*s);
-            if(!found)continue;
-            const auto& mask=art.glyphs[small][found-alphabet];
-            for(int j=0;j<26;++j)for(int i=0;i<16;++i)if(mask[j][i]&&x+i>=0&&x+i<W){
-                auto& p=at(x+i,y+j);p=mix(p,0xffde,mask[j][i]);
-            }
-        }
-    }
-};
-void paint(int brightness=255){
-    auto* fb=reinterpret_cast<u16*>(gfxGetFramebuffer(GFX_BOTTOM,GFX_LEFT,nullptr,nullptr));
+int levelFor(Mode mode){
+    if(mode==Mode::black)return 0;
+    const int base=mode==Mode::title?titleBrightness:playBrightness;
+    return base*(255-lowerScreenFade())/255;
+}
+void paint(Mode mode,int level){
+    u16* fb=framebuffer();
     if(!fb)return;
-    Surface s{fb};
-    if(hidden){
-        std::memset(fb,0,W*H*2);
-        for(int y=8;y<32;++y)for(int x=288;x<312;++x)s.at(x,y)=art.pixels[y*W+x];
-        for(int i=0;i<15;++i)s.at(293+i,13+i)=pack(228,194,134);
-    }else{
-        for(int x=0;x<W;++x)for(int y=0;y<H;++y)s.at(x,y)=art.pixels[y*W+x];
-        char str[32];
-        if(frameMs>0)std::snprintf(str,sizeof(str),"%.1f",1000.0f/frameMs);else std::strcpy(str,"--");
-        s.text(59,145,str);
-        if(frameMs>0)std::snprintf(str,sizeof(str),"%d%%",speedPercent);else std::strcpy(str,"--");
-        s.text(151,145,str);
-        if(frameMs>0)std::snprintf(str,sizeof(str),"%.1f",frameMs);else std::strcpy(str,"--");
-        s.text(241,145,str);s.text(288,151,"ms",true);
-        const bool finished=resultUntil!=0;
-        int filled=finished&&success?100:std::max(0,progress);
-        for(int x=bx+4;x<bx+4+(bw-8)*filled/100;++x)for(int y=by+4;y<by+bh-4;++y)s.at(x,y)=pack(39,105,66);
-        if(progress>=0)std::snprintf(str,sizeof(str),"%d%%",progress);
-        else std::strcpy(str,finished?(success?"DONE":"FAILED"):"DUMP");
-        s.text(160,200,str,true);
-    }
-    if(brightness<255)for(int i=0;i<W*H;++i)fb[i]=mix(0,fb[i],brightness);
+    if(!background||level==0)std::memset(fb,0,W*H*2);
+    else paintRows(fb,0,H,level,mode==Mode::title?promptOpacity()*level/titleBrightness:0);
+    paintProgress(fb);
     GSPGPU_FlushDataCache(fb,W*H*2);
 }
 }
+
 bool betaScreenEnabled(){return enabled;}
 void startBetaScreen(){
     if(auto* flag=std::fopen("sdmc:/3ds/DuskLight/dev-console.txt","rb")){std::fclose(flag);enabled=false;return;}
-    paint(0);
-    if(ZSTD_decompress(&art,sizeof(art),beta_face,beta_face_size)!=sizeof(art))return;
-    const bool trim=loadTrim();
-    OSReport("Public Beta 02: menu art %s, bottom fade 2000 ms\n",trim?"ready":"unavailable");
-    const u64 start=svcGetSystemTick();
-    for(;;){
-        const int level=std::min<u64>(255,(svcGetSystemTick()-start)*255/(2ULL*SYSCLOCK_ARM11));
-        paint(level);if(level==255)break;
-        gspWaitForVBlank();
+    paint(Mode::black,0);
+    auto* unpacked=static_cast<u16*>(std::malloc(W*H*2));
+    if(!unpacked||ZSTD_decompress(unpacked,W*H*2,lower_screen,lower_screen_size)!=W*H*2){
+        std::free(unpacked);
+        OSReport("Lower screen: art unavailable, screen stays black\n");
+        return;
     }
-    OSReport("Public Beta 02: bottom fade complete in %.3f s\n",
-             double(svcGetSystemTick()-start)/SYSCLOCK_ARM11);
+    background=unpacked;
+    OSReport("Lower screen: crest ready (title %d%%, play %d%%)\n",titleBrightness*100/255,playBrightness*100/255);
 }
-void updateBetaScreen(float ms,int speed){
-    frameMs=ms;speedPercent=speed;
+void updateBetaScreen(float,int){
+    if(!background)return;
+    takePrompt();
+    // Black until the title starts; afterwards the crest stays, darker after the title.
+    const Mode wanted=titleScreenActive()?Mode::title:shown==Mode::black?Mode::black:Mode::play;
+    const int level=levelFor(wanted);
     const u64 now=svcGetSystemTick();
-    if(resultUntil&&now>=resultUntil){resultUntil=0;lastPaint=0;}
-    if(!hidden&&now-lastPaint>=SYSCLOCK_ARM11/4){paint();lastPaint=now;}
-}
-void touchBetaScreen(unsigned x,unsigned y,bool allowDump){
-    if(x>=282&&x<318&&y>=4&&y<36){hidden=!hidden;paint();}
-    else if(allowDump&&!hidden&&progress<0&&!resultUntil&&x>=bx&&x<bx+bw&&y>=by&&y<by+bh){
-        requestApplicationDump(false);
+    if(wanted==Mode::title&&shown!=Mode::title)titleStart=now;
+    if(wanted!=shown||level!=shownLevel){
+        shown=wanted;shownLevel=level;paint(shown,level);lastPrompt=now;
+        return;
     }
+    // On a steady title only the prompt band changes.
+    if(shown==Mode::title&&level>0&&promptText&&now-lastPrompt>=SYSCLOCK_ARM11/20){
+        if(u16* fb=framebuffer()){
+            paintRows(fb,promptY,promptY+promptH,level,promptOpacity()*level/titleBrightness);
+            GSPGPU_FlushDataCache(fb,W*H*2);
+        }
+        lastPrompt=now;
+    }
+}
+void touchBetaScreen(unsigned,unsigned,bool){
+    if(shown==Mode::title)titleScreenTapped();
 }
 void betaDumpProgress(std::uint64_t done,std::uint64_t total){
-    progress=total?int(std::min<std::uint64_t>(99,done*100/total)):0;
-    if(!hidden)paint();
+    progress=total?int(std::min<std::uint64_t>(100,done*100/total)):0;
+    paint(shown,std::max(shownLevel,0));
 }
-void betaDumpFinished(bool ok){
-    progress=-1;success=ok;resultUntil=svcGetSystemTick()+SYSCLOCK_ARM11;paint();
+void betaDumpFinished(bool){
+    progress=-1;paint(shown,std::max(shownLevel,0));
 }
 }

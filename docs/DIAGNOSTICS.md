@@ -10,7 +10,7 @@ crash-upload service and this publication does not distribute captures.
 | --- | --- |
 | Diagnostic display and counters | `Source/platforms/3ds/diagnostics.*` |
 | Bottom-screen developer console and automatic test | `runtime/dev_console.*`, `runtime/zone_table.inc` |
-| Public Beta bottom screen | `runtime/beta_screen.*`, `native/beta_face.zst` |
+| Lower screen (crest, title prompt) | `runtime/beta_screen.*`, `runtime/title_screen.*`, `native/lower_screen.zst` (`Tools/3ds/make_lower_screen_art.py`) |
 | Story steps and chapter checks of the automatic test | `runtime/story_*`, `Tools/3ds/analyze_story.py` |
 | Picture cadence of a test (`cadence.bin`) | `runtime/tour_cadence.*`, `Tools/3ds/analyze_cadence.py` |
 | Frame telemetry (`frames.csv`, `perf-summary.csv`) | `runtime/frame_telemetry.*` |

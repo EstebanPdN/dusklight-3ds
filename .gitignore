@@ -73,6 +73,7 @@ CMakeFiles/
 /assets/3ds/*
 !/assets/3ds/icon-48.png
 !/assets/3ds/banner.png
+!/assets/3ds/title-bottom.png
 
 # Private engineering archive in this local workspace (case-insensitive macOS).
 /[Dd]ocs/3ds/

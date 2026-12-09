@@ -97,6 +97,8 @@
 #include "c/c_dylink.h"
 #include "m_Do/m_Do_machine.h"
 #include "m_Do/m_Do_graphic.h"
+#include "JSystem/JUtility/JUTFader.h"
+#include "title_screen.hpp"
 #include "m_Do/m_Do_controller_pad.h"
 #include "m_Do/m_Do_dvd_thread.h"
 #include "m_Do/m_Do_ext.h"
@@ -3036,6 +3038,23 @@ int runOriginalGame(){
                 if(frame%30==0){auto* heap=mDoExt_getGameHeap();consoleGameFree=heap?std::uint32_t(heap->getTotalFreeSize()):0;consoleLinearFree=linearSpaceFree();}
                 if(frame%30==0||memory_peaks::everyPicture())memory_peaks::sample();
                 status.gameHeapFree=consoleGameFree;status.linearFree=consoleLinearFree;
+                {   // The lower screen fades with the upper one (scene fader, fade filter, brightness).
+                    // The scene fader draws nothing in Wait; while it fades, JUTFader::draw
+                    // takes its alpha from the timer (mColor.a can already sit at 255 while a
+                    // native curtain holds the next scene).
+                    const int filter=mDoGph_gInf_c::getFadeColor().a;
+                    int scene=0;
+                    if(const JUTFader* fader=mDoGph_gInf_c::getFader()){
+                        const int status=fader->getStatus();
+                        if((status==JUTFader::FadeIn||status==JUTFader::FadeOut)&&fader->mDuration!=0){
+                            const int alpha=std::min<int>(fader->mTimer,fader->mDuration)*0xFF/fader->mDuration;
+                            scene=status==JUTFader::FadeIn?0xFF-alpha:alpha;
+                        }else if(status!=JUTFader::Wait){
+                            scene=fader->mColor.a;
+                        }
+                    }
+                    setLowerScreenFade(std::max(filter,scene));
+                }
                 if(serviceDevConsole(status)){dusk::game_clock::reset();resetTiming=true;}
                 tagBenchmarkInput(frame);
             }
