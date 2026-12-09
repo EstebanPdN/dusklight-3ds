@@ -802,13 +802,48 @@ void freezeGuardExitStep(const char* step){
     last_resort::put(line,n,sizeof(line),"\n");
     durableAppendText("/3ds/forge.test/out/exit-steps.txt",line);
 }
-// The Mac's close order (forge.test heartbeat) and the port's time limit: the last resort writes
-// the record and reboots at once. ft_abort's exit (aptExit, svcExitProcess) is no longer given
-// time first: with the GX worker, the GPU and the DSP live it crashed the ARM11 kernel in this
-// process (Luma crash_dump_00000129: DuskBoot, SVC mode, prefetch abort at pc 0, 2026-12-05).
-void freezeGuardCloseOrder(const char* reason){
-    freezeGuardLeaveNow(reason);
+// The Mac's close order (forge.test heartbeat) and the port's time limit.
+// A stuck game: the last resort writes the record and reboots at once. ft_abort's exit (aptExit,
+// svcExitProcess) is never given time first: with the GX worker, the GPU and the DSP live it
+// crashed the ARM11 kernel in this process (Luma crash_dump_00000129: DuskBoot, SVC mode,
+// prefetch abort at pc 0, 2026-12-05).
+// A healthy game (2026-12-09): the reboot ends this process the same way. NS terminates it with
+// the GX worker on core 2, the GPU and the DSP live, and the kernel panicked on core 1 in ptm's
+// context (Luma crash_dump_00000001: ptm, SVC mode, BKPT in the kernel at fff1c848; job
+// 840b0635, stopped on the Mac in case 82 while the game ran at 30 pictures a second). So a
+// healthy game leaves through its own shutdown instead: the frame loop ends at the next picture
+// (freezeGuardCloseRequested), audio, the GX worker, the GPU and the graphics stop, and only then
+// does main hand the reason to ft_abort (freezeGuardClosedReason). The last resort stays armed
+// for closeExitSeconds in case that shutdown stops; this thread (the port's heartbeat or time
+// limit) never returns into ft_abort while the hardware runs.
+namespace {
+constexpr unsigned closeExitSeconds=45,closeHealthyMs=3000;
+char closeText[last_resort::textBytes]{};
+unsigned closeOrdered{};
 }
+void freezeGuardCloseOrder(const char* reason){
+    const unsigned stage=__atomic_load_n(&loopStage,__ATOMIC_ACQUIRE);
+    const bool inLoop=stage!=unsigned(FreezeLoopStage::outside)&&stage!=unsigned(FreezeLoopStage::exiting);
+    const u32 healthy=lr?__atomic_load_n(&healthyMs,__ATOMIC_ACQUIRE):0u;
+    if(!lr||!inLoop||last_resort::staleFor(healthy,lastResortNowMs(),closeHealthyMs)){
+        freezeGuardLeaveNow(reason);
+        return;
+    }
+    last_resort::put(closeText,0,sizeof(closeText),reason?reason:"Closed by the Mac");
+    char text[last_resort::textBytes];
+    std::size_t n=last_resort::put(text,0,sizeof(text),closeText);
+    n=last_resort::put(text,n,sizeof(text),"; the game's own shutdown did not end within ");
+    n=last_resort::putUnsigned(text,n,sizeof(text),closeExitSeconds);
+    last_resort::put(text,n,sizeof(text)," s");
+    armLastResort(last_resort::causeNow,closeExitSeconds,text);
+    __atomic_store_n(&closeOrdered,1u,__ATOMIC_RELEASE);
+    char line[last_resort::textBytes+64];
+    std::snprintf(line,sizeof(line),"Native freeze guard: close order while healthy, the game shuts down by itself: %s\n",closeText);
+    logText(line);
+    for(;;)svcSleepThread(3600LL*1000000000LL);
+}
+bool freezeGuardCloseRequested(){return __atomic_load_n(&closeOrdered,__ATOMIC_ACQUIRE)!=0;}
+const char* freezeGuardClosedReason(){return freezeGuardCloseRequested()?closeText:nullptr;}
 void freezeGuardLeaveNow(const char* reason){
     if(!lr)return;
     armLastResort(last_resort::causeNow,0,reason);

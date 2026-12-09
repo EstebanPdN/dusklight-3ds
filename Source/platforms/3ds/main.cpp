@@ -44,6 +44,9 @@
 #include <cstdlib>
 #include <malloc.h>
 
+// forge.test's exit (device/port.c), linked only into forge.test builds.
+extern "C" void ft_abort(const char* detail) __attribute__((weak));
+
 // Both heaps are counted within application memory; no 178 MiB mode is
 // requested. The sizes and their evidence: runtime/memory_budget.hpp.
 extern "C" {
@@ -604,6 +607,12 @@ int main() {
     gpuCanarySessionEnd();
     dusk::native::freezeGuardExitStep("shutdown complete, back to the port");
     logText("Native shutdown complete: workers=0 stackBytes=0 waitingQueues=0 graphics=stopped\n");
+    // A forge.test close order: the hardware is stopped now, so the port's exit with its reason
+    // (record, then the receiver) is safe (freeze_guard.hpp freezeGuardCloseOrder).
+    if(const char* closed=dusk::native::freezeGuardClosedReason()){
+        dusk::native::freezeGuardExitStep("close order: back to the receiver");
+        if(ft_abort)ft_abort(closed);
+    }
     return gameResult;
 #endif
     // Retained until process exit: JKR root itself resides inside this allocation.

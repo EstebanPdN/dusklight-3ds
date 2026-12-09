@@ -20,8 +20,14 @@ void freezeGuardExitStep(const char* step);
 // run the last resort leaves for the receiver now; returns (after at most
 // 15 s) only when there is no last resort, so the caller ends as before.
 void freezeGuardLeaveNow(const char* reason);
-// forge.test heartbeat close order: arm the reboot, then the port returns to the receiver.
+// forge.test heartbeat close order. A stuck game: arm the reboot at once. A healthy game: the
+// frame loop ends (freezeGuardCloseRequested), the game shuts its hardware down, then main gives
+// freezeGuardClosedReason to ft_abort; the reboot stays armed in case that shutdown stops. Never
+// returns while the game is healthy.
 void freezeGuardCloseOrder(const char* reason);
+bool freezeGuardCloseRequested();
+// The close order's reason once given, else null.
+const char* freezeGuardClosedReason();
 // Planted stall for the console check of P65 (SD switch stall-test.txt,
 // docs/DIAGNOSTICS.md); off by default, one load and compare per call.
 enum class FreezeStallSite : unsigned { none, game, loader, exit };

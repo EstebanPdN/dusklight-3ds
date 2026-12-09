@@ -2401,6 +2401,8 @@ int runOriginalGame(){
             // toggles the automatic test; the EXIT tab leaves the game.
             if(!applicationDumpInputSuppressed())updateDevConsoleInput(heldKeys,physical.down);
             tagBenchmarkInput(frame); // START+SELECT can change benchmark ownership.
+            // forge.test close order on a healthy game: leave through the normal shutdown.
+            if(freezeGuardCloseRequested()){OSReport("Native close order: frame loop ends after frame %llu\n",static_cast<unsigned long long>(frame));break;}
             if(devConsoleExitRequested())break;
             // The automatic test finished: the game stands still on that
             // screen until an input or its power-off (dev_console.hpp).
@@ -2409,7 +2411,7 @@ int runOriginalGame(){
                 finishBenchmarkPicture();
                 if(developerExitRequested(frame)){OSReport("Native developer exit after frame %llu\n",static_cast<unsigned long long>(frame));break;}
                 serviceDevConsoleHold();
-                if(devConsoleExitRequested())break;
+                if(devConsoleExitRequested()||freezeGuardCloseRequested())break;
                 gspWaitForVBlank();
                 resetTiming=true;
                 // The frame count goes on (one per display refresh): scripted
