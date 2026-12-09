@@ -46,6 +46,7 @@ def main():
              ROOT/'Source/libs/JSystem/include/JSystem/J3DGraphBase/J3DFifo.h',
              ROOT/'Source/libs/JSystem/include/JSystem/J3DGraphBase/J3DGD.h']
     headers.append(native/'runtime/gx_leaf_wire.hpp')
+    headers.append(ROOT/'Source/include/helpers/native_weather_quad.h')
     headers+=[native/'runtime/gx_compact_cache.hpp',native/'runtime/gx_state.hpp',native/'runtime/gx_profile.hpp']
     inputs=[*original,*sources,*headers,Path(__file__).resolve()]
     hashes={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
