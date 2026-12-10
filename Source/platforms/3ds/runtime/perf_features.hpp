@@ -623,9 +623,10 @@ inline void setStage(const char* stage,bool everywhere){
 //   PICA draws in the Mirror Chamber, with the same checked replay fallback.
 // - aramScratch (`aramscratch`): stack-owned ARAM transfers and reusable decoder buffers.
 // - beastStrips (`beaststrips`): shorter exact index streams for resident E_S2 draws.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - workerFinish (`workerfinish`): bounded wait for core 2 at the picture boundary.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

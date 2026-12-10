@@ -60,7 +60,7 @@ bool Queue::start(Mode mode,void* storage,std::size_t bytes,const Adapter& adapt
     adapter_=adapter;platform_=platform;verify_=verify;
     head_=tail_=0;head.store(0);tail.store(0);++publication_;completedTapeCommands_=0;
     sentValid_=sentExtentValid_=sentArraysValid_=false;owned_.store(false);
-    park_.store(running);resync_.store(false);stopping_.store(false);
+    park_.store(running);resync_.store(false);stopping_.store(false);pictureWaiting_.store(false);
     overlapping_.store(false);drainNotice_.store(false);drainedBusy_.store(false);
     mode_=mode;accepting_=true;
     return true;
@@ -478,6 +478,25 @@ bool Queue::consumeOne(bool worker){
     return true;
 }
 // Game thread: every queued shape drawn, the GPU back with the game thread.
+void Queue::waitForPictureWorker(unsigned budgetMicroseconds){
+    if(mode_!=Mode::threaded||!platform_.now||tail.load(std::memory_order_acquire)==head_)return;
+    // The producer has closed the picture. Keep the render owner and its
+    // command state on the worker while it finishes the published records.
+    const auto start=platform_.now();
+#if defined(__3DS__)
+    const auto entryWait=entry::spanOpen();
+    const auto entryStart=entryWait.on?gxProfileTick():0;
+#endif
+    pictureWaiting_.store(true,std::memory_order_release);
+    if(workerSleeping_.load())platform_.wakeWorker();
+    while(tail.load(std::memory_order_acquire)!=head_&&platform_.now()-start<budgetMicroseconds)
+        platform_.waitForWorker(1000);
+    pictureWaiting_.store(false,std::memory_order_release);
+    counters_.waitMicrosBy[unsigned(SyncCause::frameEnd)]+=platform_.now()-start;
+#if defined(__3DS__)
+    if(entryWait.on)entry::spanClose(entryWait,entry::partSyncWait,gxProfileTick()-entryStart);
+#endif
+}
 void Queue::drain(SyncCause cause,std::size_t room){
     ++counters_.syncs;++counters_.syncsBy[unsigned(cause)];
     const std::uint64_t began=platform_.now?platform_.now():0;
@@ -605,16 +624,17 @@ void Queue::run(){
             drainedBusy_.store(false);
             continue;
         }
+        if(pictureWaiting_.exchange(false,std::memory_order_acq_rel))platform_.workerProgress();
         // Nothing queued. The game thread queues a shape every 100 to 300
         // microseconds while it walks a list: look again for a moment before
         // sleeping (a sleep and its wake-up are two system calls).
         bool more=false;
         for(unsigned n=0;!more&&n<spinRounds;++n)
             more=head.load(std::memory_order_relaxed)!=tail_||park_.load(std::memory_order_relaxed)!=running||stopping_.load(std::memory_order_relaxed)||
-                 drainNotice_.load(std::memory_order_relaxed);
+                 drainNotice_.load(std::memory_order_relaxed)||pictureWaiting_.load(std::memory_order_relaxed);
         if(more)continue;
         workerSleeping_.store(true);
-        if(head.load()==tail_&&park_.load()==running&&!stopping_.load()&&!drainNotice_.load())platform_.workerIdle(2000);
+        if(head.load()==tail_&&park_.load()==running&&!stopping_.load()&&!drainNotice_.load()&&!pictureWaiting_.load())platform_.workerIdle(2000);
         workerSleeping_.store(false);
     }
 }

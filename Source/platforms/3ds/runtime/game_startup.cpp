@@ -2627,7 +2627,8 @@ int runOriginalGame(){
             const auto& queueCounters=gxworker::queue().counters();
             front::endRun(front::EndCause::picture);front::front().rest();
             const auto beforeJoinShapes=traceRoomJoin?queueCounters.drawnByGame:0;
-            gxworker::sync(gxworker::SyncCause::frameEnd);
+            const unsigned workerFinishBudget=features::on(features::More::workerFinish)?24000:0;
+            gxworker::queue().sync(gxworker::SyncCause::frameEnd,workerFinishBudget);
             // The picture's scene is all submitted and the GPU is this
             // thread's again: the step 0.5 probe draws here (off: one test).
             if(picaProbeDraws)[[unlikely]]runPicaProbe();

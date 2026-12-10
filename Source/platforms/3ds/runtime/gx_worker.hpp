@@ -245,12 +245,15 @@ public:
     bool nativeAvailable()const{return mirrorProcessor_&&adapter_.native;}
     // Every queued shape has been drawn and the GPU is the caller's. A no-op
     // on the consumer itself (the worker, or the game thread inside sync()).
-    void sync(SyncCause cause=SyncCause::other){
+    void sync(SyncCause cause=SyncCause::other,unsigned finishBudgetMicroseconds=0){
         // A run of the second painter ends first: the shapes it has still to
         // queue were issued before this sync (gx_front.hpp).
         front::claimFrontEnd(front::EndCause::sync);
         if(const auto hook=captureHook)[[unlikely]]if(!consuming())hook();
-        if(owned_.load(std::memory_order_relaxed))[[unlikely]]if(!consuming())drain(cause);
+        if(owned_.load(std::memory_order_relaxed)&&!consuming())[[unlikely]]{
+            if(cause==SyncCause::frameEnd&&finishBudgetMicroseconds)waitForPictureWorker(finishBudgetMicroseconds);
+            drain(cause);
+        }
     }
     // Native packets (runtime/native_packets.hpp): GPU work of the game
     // thread first ends a packet capture in progress, so the packet's shapes
@@ -327,6 +330,7 @@ private:
     // `room`: a ring-full sync that stops drawing once `room` words fit at the
     // head (0: every queued record is drawn).
     void drain(SyncCause cause,std::size_t room=0);
+    void waitForPictureWorker(unsigned budgetMicroseconds);
     // Game thread inside drain (the worker parked): `words` fit at the head.
     bool roomFor(std::size_t words)const;
     bool consumeOne(bool worker); // false: nothing left
@@ -369,7 +373,7 @@ private:
     // records) -> running (game thread, after it consumed what was left).
     // resync_: a record was unreadable, the producer sends the whole bank again.
     std::atomic<std::uint32_t> park_{running};
-    std::atomic<bool> resync_{},stopping_{},workerSleeping_{},gameWaiting_{};
+    std::atomic<bool> resync_{},stopping_{},workerSleeping_{},gameWaiting_{},pictureWaiting_{};
     // overlapping_: written by the game thread only (beginOverlap, drain);
     // atomic because the hooks of game code that other threads run too
     // (JKRHeap frees on the loader thread) look at it before they know their
