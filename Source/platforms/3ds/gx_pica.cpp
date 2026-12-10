@@ -1260,6 +1260,7 @@ std::uint32_t cullEpoch{};
 bool cullRefine{},cullUnavailable{};
 // Counters for reportGxCulling (game thread): atomics, written by the drawing side.
 std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIndicesCut{},cullDrawCalls{},cullMisses{},cullFull{};
+std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1636,6 +1637,8 @@ void reportGxCulling(){
     const unsigned builds=take(springBuilds),uses=take(springUses),cuts=take(springCuts);
     const unsigned thinDraws=take(springThinDraws),thinFresh=take(springThinFresh),thinIndices=take(springThinIndices);
     const unsigned candidates=take(foliageBatches),changed=take(foliageChanged),removed=take(foliageRemoved);
+    const auto beastLevels=take(beastBodyLodDraws),beastSaved=take(beastBodyLodIndices);
+    if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
     if(candidates)OSReport("Native distant foliage over %u pictures: candidate batches=%u changed=%u removed indices=%u\n",
         unsigned(n),candidates,changed,removed);
     if(thinDraws)OSReport("Native SP104 reduced foliage: %u draws (%u fresh), %u source indices removed over 300 pictures\n",thinDraws,thinFresh,thinIndices);
@@ -1769,7 +1772,12 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         if(chooseLevel&&levels->sceneCount<submittedForLevel){
             counted.reduced=1;counted.indicesSaved=submittedForLevel-levels->sceneCount;
             indices=levels->scene;indexCount=levels->sceneCount;bounded=false;
-            casterIndices=indices;casterIndexCount=indexCount;
+            if(owner==features::shadowBeastOwner&&features::mirrorChamber&&features::on(features::More::beastBodyLod)){
+                beastBodyLodDraws.fetch_add(1,std::memory_order_relaxed);
+                beastBodyLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }else{
+                casterIndices=indices;casterIndexCount=indexCount;
+            }
         }
         if(levels->caster&&levels->casterCount<casterIndexCount){casterIndices=levels->caster;casterIndexCount=levels->casterCount;}
         if(caster&&casterIndexCount<fullCount){counted.shadowReduced=1;counted.shadowIndicesSaved=fullCount-casterIndexCount;}

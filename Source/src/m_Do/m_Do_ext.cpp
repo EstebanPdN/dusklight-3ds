@@ -565,6 +565,9 @@ void lodChooseLevels(J3DModel* i_model) {
     const bool demo = owner != NULL && p.event && dNativeLod::drawOwnerName == fpcNm_DEMO00_e;
     const bool mirrorLink = features::mirrorChamber && !p.event && owner != NULL && owner == p.player;
     const bool mirrorChain = features::mirrorChamber && !p.event && dNativeLod::drawOwnerName == fpcNm_Obj_MirrorChain_e;
+    const bool beastBody = features::mirrorChamber && features::on(features::More::beastBodyLod) &&
+                          dNativeLod::drawOwnerName == fpcNm_E_S1_e && owner != NULL && owner != p.lockon &&
+                          !p.event && levels->shapes == 2;
     const float limit = demo ? cfg.demoLevelPixels : cfg.levelPixels * (mirrorChain ? 2.0f : 1.0f);
     const bool eligible = scene && limit > 0.0f && i_model->getMtxCalcMode() == 0 && (owner != p.player || mirrorLink) &&
                           (dNativeLod::drawOwnerName == fpcNm_BG_e ||
@@ -591,6 +594,11 @@ void lodChooseLevels(J3DModel* i_model) {
         if (eligible && bound) {
             level = dNativeLod::chooseLevel(lod.error.data(), lod.levels, scale * p.unitPixels / depth,
                                             limit, packet->mNativeLod);
+            // s2.bmd shape 0 is the alpha-tested marks. Leave it, the locked
+            // target and enemies near the camera on the ordinary detail rules.
+            if (beastBody && i == 1 && depth > 650.0f && level == 0 &&
+                dNativeLod::chooseLevel(lod.error.data(), 1, scale * p.unitPixels / depth, 3.0f, packet->mNativeLod))
+                level = 1;
         }
         if (cfg.census && bound) {
             lodCountLevels(lod, scale * p.unitPixels / depth, censusOwner);
