@@ -2265,7 +2265,7 @@ int runOriginalGame(){
             // ring comes from the libc heap, so the linear heap the GPU needs
             // keeps its room (village: 5.7 MB free in Alpha 14).
             gxOverlapLevel=readGxOverlapLevel();
-            const std::size_t ringBytes=(ramcuts::on(ramcuts::Cut::gxRing)?512:1024)*1024;
+            const std::size_t ringBytes=(ramcuts::on(ramcuts::Cut::gxRing)?640:1024)*1024;
             std::size_t bytes=gxOverlapLevel?2*sizeof(gx::CommandRegisters)+ringBytes:gxworker::Queue::minimumStorage;
             void* storage=gxOverlapLevel?memalign(32,bytes):linearMemAlign(bytes,8);
             bool linearStorage=!gxOverlapLevel;

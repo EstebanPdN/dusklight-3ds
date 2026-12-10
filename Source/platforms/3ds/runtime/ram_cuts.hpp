@@ -16,9 +16,9 @@
 //   Audio addresses stay in the contiguous prefix; ARQ transfers can still
 //   address the entire 16 MiB. The console's zone reports reached 14,880,768
 //   bytes, below the split at 15,204,352 bytes.
-// gxring: reserve 512 KiB for GX worker records instead of 1 MiB. The first
-//   seven sampled zone reports peaked at 310,932 B. A full ring still follows
-//   the worker's existing partial drain path.
+// gxring: reserve 640 KiB for GX worker records instead of 1 MiB. The smaller
+//   trial's console peak was 444,516 B in Palace of Twilight room 0. A full
+//   ring still follows the worker's existing partial drain path.
 #include <array>
 #include <cstddef>
 #include <cstdio>
