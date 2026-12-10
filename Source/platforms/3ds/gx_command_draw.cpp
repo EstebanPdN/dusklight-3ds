@@ -4680,6 +4680,9 @@ bool reuseBase(const NativeShapeRecord& rec,const gx::CommandRegisters& r,const 
     out.uniforms[10]=out.litAlpha?std::array<float,4>{color.ambient[3],color.ambient[3],color.ambient[3],0}:color.ambient;
     out.uniforms[93]=color.material;
     if(!gx::writeRigidLightRows(out,color,out.litAlpha,unlit,out.normalsUnused))return false;
+    // darkLights: the light count follows the colours, and the kept layout
+    // (the palette placed after the light rows) holds only for its own count.
+    if(out.lights!=b.plan.lights)return false;
     out.uniforms[10][3]=0;
     // The complete planner checks all rows. Only projection and lights can
     // now exceed its range (colours are bytes, addRigidMatrix checks bones).
@@ -4864,7 +4867,8 @@ std::uint32_t linkSwitches(const CommandDrawContext& context){
         (std::uint32_t(features::on(Id::worldMips))<<8)|(std::uint32_t(features::on(Id::mipSharp))<<9)|
         (std::uint32_t(features::applies(Id::affineShadeMips))<<10)|(std::uint32_t(features::on(Id::affineShadeMips))<<11)|
         (std::uint32_t(baseOptions())<<12)| // wide palette, normal texgen, lit alpha, constant fog ramp
-        (std::uint32_t(features::on(features::More::keyTrim))<<16);
+        (std::uint32_t(features::on(features::More::keyTrim))<<16)|
+        (std::uint32_t(features::on(features::More::mipEven))<<17)|(std::uint32_t(features::on(features::More::darkLights))<<18);
 }
 std::uint32_t linkMipBias(){return std::bit_cast<std::uint32_t>(gxWorldMipBias());}
 // A capture that was not kept: counted, and the shape's slot holds no words.

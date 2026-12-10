@@ -588,9 +588,41 @@ inline void setStage(const char* stage,bool everywhere){
 //   the buffer the last queued cape draw reads (a tick without a picture, a
 //   tick the draw did not follow). Same draws in the same order: same
 //   pixels expected. Off until a console A/B (`ab=mantqueue`).
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - darkLights (`darklights`; runtime/gx_rigid_vertex.hpp writeRigidLightRows
+//   and planRigidVertex; GPU batch 2026-12-10, branch gpufill): a GX light of
+//   the channel mask whose colour the vertex program reads is black (RGB 0,
+//   or alpha 0 for a lit alpha) is left out of the light rows, so the
+//   program's light loop runs once less per vertex for it. The game keeps
+//   unused point lights in the mask with colour 0 (d_kankyo.cpp: "mColor.r = 0"
+//   for each of an actor's six point lights no room light reaches), and every
+//   lit actor pays about 25 shader instructions per index for each. The loop
+//   adds colour x factor to the sum; the factor is finite (the denominator is
+//   proven positive), so a black light adds +0 and the sum, its clamp and the
+//   picture are the same bits. A draw whose every light is black keeps one
+//   black light (the program runs the loop at least once). The light count is
+//   part of the plan's layout, so every kept plan compares it (reuseBase,
+//   the record's kept plan, the native Link's model rows and capture
+//   switches). Console evidence of the cost: the one-draw-per-list GPU times
+//   of cycle 1 (24 zones) put Link at 0.5-0.9 us an index against 0.155 for
+//   unlit world draws. Counters: `dark_lights=` in the zone report. Off until
+//   an emulator capture A/B (0 pixels expected) and a console A/B
+//   (features.txt darklights=1, then ab=darklights).
+// - mipEven (`mipeven`; gx_texture_pica.cpp bindGxTexture,
+//   runtime/gx_world_mip_bias.hpp; GPU batch 2026-12-10): levels the port
+//   generated for an image the game authored with one level are read at the
+//   game's own level of detail (bias 0, the way the GameCube reads the chains
+//   it was given) instead of half a level sharper (worldMipDefaultBias -0.5,
+//   or texture-levels-bias.txt when it is lower than 0). Chains the game
+//   authored keep their own bias as before. Fill on this GPU follows how far
+//   apart neighbouring pixels read: `mipsharp` going from -1 to -0.5 took
+//   4.5-5.2 ms off the heaviest Forest Temple views on the console
+//   (2026-12-02); this is the next half level. Not the same pixels: distant
+//   generated-level textures are half a level softer (sheet against the
+//   GameCube references). Counter: `world_mips_even_binds=`. Off until a
+//   console A/B (features.txt mipeven=1, then ab=mipeven) and visual_gate.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, darkLights, mipEven, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","darklights","mipeven"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

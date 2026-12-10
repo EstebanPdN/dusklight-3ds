@@ -546,7 +546,7 @@ bool makeRoom(std::size_t bytes){
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
 void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
-float gxWorldMipBias(){return worldMipLodBias;}
+float gxWorldMipBias(){return features::on(features::More::mipEven)?std::max(worldMipLodBias,0.0f):worldMipLodBias;}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist,bool enableFusedColorCopy){
     if(!bytes||bytes>12*1024*1024||!images||images>cache.size()||allocated||drawScope||idleTexture.data||halfResolutionAllowlist.size()>halfAllowlist.size())
@@ -793,6 +793,11 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     if(generated&&!mipUse.world&&features::on(features::Id::worldMips))++mipStats.levelBaseBinds;
     const bool sampleLevels=generated&&mipUse.world&&continues&&features::on(features::Id::worldMips);
     const bool sharp=sampleLevels&&features::on(features::Id::mipSharp);
+    // `mipeven`: generated levels at the game's own level of detail (the
+    // world bias raised to 0 at most; authored chains are not touched).
+    const bool even=sampleLevels&&features::on(features::More::mipEven)&&worldMipLodBias<0.0f&&
+        !(entry->extent.originalMipCount>1&&input.minFilter>=2);
+    mipStats.evenBinds+=even;
     // The BG actor owns the room. Keep level zero and trilinear filtering;
     // select coarser levels sooner on large, repeating opaque terrain only.
     constexpr unsigned roomModelOwner=0x2dc+1;
@@ -812,7 +817,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     const bool keep=retainedDraw::compiled&&input.immutablePixels&&!entry->captureAttachment&&features::on(features::Id::retainedShapes);
     const u32 sampling=input.wrapS|(input.wrapT<<2)|(input.minFilter<<4)|(input.magFilter<<7)|
         (u32(input.minLod)<<8)|(u32(input.maxLod)<<16)|(u32(sampleLevels)<<24)|(u32(sharp)<<25)|
-        (u32(springMinify)<<26)|(u32(diababaDiffuseMip)<<27);
+        (u32(springMinify)<<26)|(u32(diababaDiffuseMip)<<27)|(u32(even)<<28);
     auto& kept=entry->sampler;
     C3D_Tex sampler;
     if(keep&&kept.desc.data==entry->texture.data&&kept.storage==gxTextureStorageSerial&&kept.sampling==sampling&&kept.bias==input.lodBias){
@@ -847,7 +852,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
             // Halving the GPU dimensions already changes derivative-based lambda by
             // -1. Keep bias unchanged; rebase only explicit min/max LOD by sourceMip.
         }
-        C3D_TexSetLodBias(&sampler,worldMipSamplerBias(input.lodBias,sampleLevels,authoredChain,sharp,springMinify,worldMipLodBias));
+        C3D_TexSetLodBias(&sampler,worldMipSamplerBias(input.lodBias,sampleLevels,authoredChain,sharp,springMinify,even?0.0f:worldMipLodBias));
         const GPU_TEXTURE_WRAP_PARAM wraps[]{GPU_CLAMP_TO_EDGE,GPU_REPEAT,GPU_MIRRORED_REPEAT};
         C3D_TexSetWrap(&sampler,wraps[input.wrapS],wraps[input.wrapT]);
         scaleU=float(entry->extent.width)/entry->extent.paddedWidth;

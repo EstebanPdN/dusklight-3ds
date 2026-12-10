@@ -381,7 +381,7 @@ bool decodeRigidBatch(const VertexDecodePlan& plan,std::span<const u8> packed,co
     // Validate the dynamic palette once, before gathering any vertex. Slot 0
     // occupies u0..5; additional matrices follow 1..8 compacted light records.
     if(matrix){
-        const unsigned base=19+4*std::popcount(color.channels[0].mask);
+        const unsigned base=19+4*rigidLightRowsFor(color);
         if(base<23||base>51)return false;
         for(int offset:matrixOffsets)
             if(offset < -1||(offset>0&&(offset<int(base)||offset+6>94||(offset-base)%6)))return false;
