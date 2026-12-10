@@ -620,7 +620,7 @@ inline void setStage(const char* stage,bool everywhere){
 //   are emitted, avoiding a second read of the packet. Same form check and
 //   fallback. Off until the console A/B.
 // - opaqueCopy (`opaquecopy`): try the PICA copy logic op in ordinary rigid
-//   opaque RGB8 draws that overwrite color without reading the destination.
+//   draws where color is replaced and the alpha write mask is clear.
 //   The previous blend was source ONE, destination ZERO. Off until checked
 //   on hardware for color equivalence and measurable render time.
 enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, inlineForm, opaqueCopy, count };
