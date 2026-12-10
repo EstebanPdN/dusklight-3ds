@@ -543,6 +543,11 @@ void testConfig() {
         assert(dNativeLogic::parseConfig("rodground=1", r) == 0 && r.rodGround == 1 && r.cullJoints == 0);
         assert(dNativeLogic::parseConfig("verify", r) == 0 && r.rodGround == 2);
         assert(dNativeLogic::parseConfig("none", r) == 0 && r.rodGround == 0);
+        // farrest (2026-12-10, not exact): off by default, 2 counts only.
+        dNativeLogic::Config fr;
+        assert(fr.farRest == 0);
+        assert(dNativeLogic::parseConfig("farrest=2", fr) == 0 && fr.farRest == 2 && fr.rodGround == 0);
+        assert(dNativeLogic::parseConfig("none farrest=1", fr) == 0 && fr.farRest == 1 && fr.jointMask == 0);
     }
     std::printf("logic.txt parser ok\n");
 }

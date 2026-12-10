@@ -202,6 +202,20 @@
 //              d_bg_s.cpp, as crrskip). The check object is a local one whose
 //              only use is the returned height. 2 = verify: every query is made
 //              and a stored answer that would have been served is compared.
+//   farrest    (2026-12-10, off by default; NOT exact) far-logic tier for
+//              reviewed profiles beyond features::farLogic's fish: the actor
+//              skips its execute like an original NOEXEC actor while it was
+//              not drawn (f_op_actor.cpp fopAc_farLogicRests). E_SG (skullfish,
+//              d_a_e_sg.cpp daE_SG_FarRest): idle wandering (ACT_MOVE, mode
+//              idle or active), no event, the player more than 3000 units away
+//              in XZ, no wooden box (OBJ_KBOX) in the room and no fishing hook
+//              in the water it would swim to. What a player could notice: a
+//              fish out of view keeps its place and swim phase instead of
+//              wandering, and when it comes into view it swims on from there;
+//              it draws no random numbers meanwhile, so the global random
+//              sequence differs for every later caller; it has no collider
+//              while it rests. 2 = count only: the rule is asked and counts the
+//              fish that would rest, and nothing rests.
 //   pcensus    measurement only (default 0): the per-profile census (execute
 //              and joint calc time of every process profile, drawn and undrawn
 //              ticks apart) and the section timers (particles, collider and
@@ -213,7 +227,7 @@
 // by spaces or lines. "none" turns every rule off (Alpha 14), "verify" turns
 // every rule on in verify mode; then "key=value" for one rule:
 // procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip crrall gdwrite drawcalc anmcache
-// anmheap calcwait rdjoints jointmask culljoints restdeco tobylist nodrawtick rodground, each =0|1|2
+// anmheap calcwait rdjoints jointmask culljoints restdeco tobylist nodrawtick rodground farrest, each =0|1|2
 // (0 off: the original code path; 1 on; 2 verify). Every rule's state
 // before logic.txt is read (boot, first actors) is off., census=0|1 (one
 // log line every 300 drawn pictures, "Native logic ..."), pcensus=0|1.
@@ -261,6 +275,8 @@ struct Config {
     // 2026-12-10: off until a verify tour (culljoints=2) shows 0 mismatches.
     unsigned char cullJoints = Off;
     unsigned char rodGround = Off;
+    // Not exact (see farrest above): off; 2 counts only.
+    unsigned char farRest = Off;
 };
 
 inline int parseConfig(const char* text, Config& c) {
@@ -288,9 +304,8 @@ inline int parseConfig(const char* text, Config& c) {
                 c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Off;
             c.tlsCache = false;
             c.jointMask = c.restDeco = c.tobyList = Off;
+            c.cullJoints = c.rodGround = c.farRest = Off;
             c.noDrawTick = Off;
-            c.cullJoints = Off;
-            c.rodGround = Off;
             continue;
         }
         if (!std::strcmp(word, "verify")) {
@@ -300,6 +315,7 @@ inline int parseConfig(const char* text, Config& c) {
             c.noDrawTick = Verify;
             c.cullJoints = Verify;
             c.rodGround = Verify;
+            c.farRest = Verify;
             continue;
         }
         const char* eq = std::strchr(word, '=');
@@ -365,6 +381,8 @@ inline int parseConfig(const char* text, Config& c) {
             c.cullJoints = value;
         } else if (keyLength == 9 && !std::memcmp(word, "rodground", 9)) {
             c.rodGround = value;
+        } else if (keyLength == 7 && !std::memcmp(word, "farrest", 7)) {
+            c.farRest = value;
         } else {
             refused++;
         }
@@ -451,6 +469,9 @@ struct Census {
     // tick before, line passes whose kept answers the world change dropped,
     // verify checks and mismatches.
     unsigned rodPoints, rodServed, rodWorld, rodChecks, rodMismatches;
+    // farrest: executes of reviewed profiles asked while not drawn, those the
+    // rule allows to rest, and those that rested (farrest=1).
+    unsigned farRestAsked, farRestWould, farRestRested;
 };
 extern Census census;
 
