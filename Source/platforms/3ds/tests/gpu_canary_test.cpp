@@ -647,7 +647,7 @@ int hang(bool ownList){
     CHECK(restarted);
     const auto skip=readFile("sdmc:/3ds/DuskLight/gpu-skip.txt");
     char expected[96];std::snprintf(expected,sizeof(expected),"hang 1 sig=%08lx fmt=003777ff program=2",static_cast<unsigned long>(currentSignature()));
-    CHECK(skip.rfind(std::string("build=")+DUSKLIGHT_RELEASE+"\n",0)==0);
+    CHECK(skip.rfind(std::string("build=")+DUSKLIGHT_RELEASE+" code=",0)==0);
     if(ownList){CHECK(skip.find(expected)!=std::string::npos);CHECK(readFile("sdmc:/3ds/DuskLight/gpu-resume.txt")=="resume\n");}
     else{CHECK(skip.find("hang 1 unattributed-list")!=std::string::npos);CHECK(skip.find("sig=")==std::string::npos);}
     CHECK(readFile("sdmc:/3ds/DuskLight/gpu-journal.txt").rfind("idle\n",0)==0);

@@ -7,6 +7,7 @@
 #include "session_record.hpp"
 #include "../gx_geometry_pica.hpp"
 #include "release.hpp"
+#include "perf_features.hpp"
 #include <3ds.h>
 #include <citro3d.h>
 #include "guarded_draw_ctru.hpp"
@@ -783,13 +784,26 @@ void gpuCanaryListSubmitted(const u32* list,u32 bytes){
 // stopped transfer as two innocent draws (left out from then on: missing
 // pictures) and as "isolate-all" (every later start ran each draw alone, 3-5
 // pictures per second). A start of another build moves the old file aside.
+// 2026-12-10: the release name alone stays "Alpha 32" in every test CIA,
+// so a stop learned with an experiment on (farlights, cyc8) kept the 2D pass
+// drawn in every picture for all later builds (+5..+11 ms paint on the
+// console). The key also holds the shader code and the chosen improvements.
+void learnedStateKey(char* out,std::size_t size){
+    std::uint32_t code=2166136261u;
+    for(int kind=0;kind<3;++kind)code=(code^gxProgramCodeHash(kind))*16777619u;
+    std::uint32_t more=0,ids=0;
+    for(unsigned n=0;n<unsigned(features::More::count);++n)more|=std::uint32_t(features::moreChosen[n])<<n;
+    for(unsigned n=0;n<features::chosen.size()&&n<32;++n)ids|=std::uint32_t(features::chosen[n])<<n;
+    std::snprintf(out,size,"build=%s code=%08lx more=%03lx ids=%08lx\n",DUSKLIGHT_RELEASE,
+                  static_cast<unsigned long>(code),static_cast<unsigned long>(more),static_cast<unsigned long>(ids));
+}
 void startLearnedStateForThisBuild(){
     char first[96]{};
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-skip.txt","rb")){
         if(!std::fgets(first,sizeof(first),file))first[0]=0;
         std::fclose(file);
     }else return; // nothing learned yet: the file starts with the first hang
-    char expected[64];std::snprintf(expected,sizeof(expected),"build=%s\n",DUSKLIGHT_RELEASE);
+    char expected[96];learnedStateKey(expected,sizeof(expected));
     if(!std::strcmp(first,expected))return;
     std::remove("sdmc:/3ds/DuskLight/gpu-skip-old.txt");
     std::rename("sdmc:/3ds/DuskLight/gpu-skip.txt","sdmc:/3ds/DuskLight/gpu-skip-old.txt");
@@ -802,7 +816,7 @@ void startLearnedStateForThisBuild(){
 }
 void appendSkipLine(const char* line){
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-skip.txt","rb"))std::fclose(file);
-    else{char header[64];std::snprintf(header,sizeof(header),"build=%s\n",DUSKLIGHT_RELEASE);durableAppendText(skipPath,header);}
+    else{char header[96];learnedStateKey(header,sizeof(header));durableAppendText(skipPath,header);}
     durableAppendText(skipPath,line);
 }
 static bool previousFontPaneOom(const char* session,const char* journal){
