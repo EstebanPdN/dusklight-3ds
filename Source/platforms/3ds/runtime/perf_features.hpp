@@ -622,9 +622,10 @@ inline void setStage(const char* stage,bool everywhere){
 // - beastPrepared (`beastprepared`): prepare E_S2 material packets and native
 //   PICA draws in the Mirror Chamber, with the same checked replay fallback.
 // - aramScratch (`aramscratch`): stack-owned ARAM transfers and reusable decoder buffers.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - beastStrips (`beaststrips`): shorter exact index streams for resident E_S2 draws.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
@@ -636,6 +637,9 @@ inline bool on(More id){return moreChosen[unsigned(id)]&&!reference&&!manualRefe
 inline constexpr unsigned shadowBeastOwner=0x1b4+1; // fpcNm_E_S1_e plus one
 inline bool preparedShadowBeast(unsigned owner){
     return owner==shadowBeastOwner&&mirrorChamber&&on(More::beastPrepared);
+}
+inline bool stripShadowBeast(unsigned owner){
+    return owner==shadowBeastOwner&&mirrorChamber&&on(More::beastStrips);
 }
 // The mask of one improvement of `More` by its name; 0 for a name that is none.
 inline unsigned moreMaskOf(const char* name){

@@ -3,6 +3,7 @@
 #include "runtime/gx_resident_cull.hpp"
 #include "gx_pica.hpp"
 #include "gx_geometry_pica.hpp"
+#include "runtime/gx_ordered_strip.hpp"
 #include "runtime/gpu_sync.hpp"
 #include "runtime/gx_compact_cache.hpp"
 #include "runtime/gx_fog_visibility.hpp"
@@ -133,12 +134,22 @@ std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{},index
 struct ResidentIndexList {std::uint32_t hash{},offset{},count{};};
 std::array<ResidentIndexList,1024> residentIndexLists;
 unsigned residentIndexReuses{},residentIndexBytesSaved{};
+#if defined(__3DS__)
+struct ResidentStrip {const std::uint16_t* source;unsigned count,offset,length;};
+std::array<ResidentStrip,128> residentStrips;
+unsigned residentStripCount{}, residentStripUsed{}, residentStripDraws{}, residentStripSaved{};
+constexpr unsigned stripCapacity=32*1024;
+std::uint16_t* stripIndices{};
+#endif
 void resetResidentIndices(){
     residentIndexLists.fill({});
     residentIndexReuses=residentIndexBytesSaved=0;
     indexPoolUsed=0;
     indexPoolResetPending=false;
     ++indexPoolEpoch;
+#if defined(__3DS__)
+    residentStripUsed=residentStripCount=0;
+#endif
 }
 // 1 MiB since Alpha 12 (512 KiB before). A full arena mid-picture waits for
 // the whole GPU queue before reuse: console Alpha 11, F_SP104 r1, 6 waits per
@@ -339,6 +350,10 @@ void destroyGxGeometry(){
     screenMemory=nullptr;screenArena={};screenBase=0;unpublished={};
     if(indexPool)linearFree(indexPool);
     indexPool=nullptr;indexPoolCapacity=0;
+#if defined(__3DS__)
+    if(stripIndices)linearFree(stripIndices);
+    stripIndices=nullptr;residentStripDraws=residentStripSaved=0;
+#endif
     resetResidentIndices();
     attributeContext=nullptr;bufferContext=nullptr;resendAttributes=resendBuffers=true;
 }
@@ -897,6 +912,40 @@ bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigne
     C3D_DrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,indices);
     return true;
 }
+#if defined(__3DS__)
+bool drawResidentRigidStrip(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture){
+    const auto start=reinterpret_cast<std::uintptr_t>(indexPool),at=reinterpret_cast<std::uintptr_t>(indices);
+    const auto usedBytes=indexPoolUsed*sizeof(*indices);
+    if(!indexPool||at<start||at-start>usedBytes||indexCount>(usedBytes-(at-start))/sizeof(*indices)||indexCount<48)return false;
+    const ResidentStrip* cached=nullptr;
+    for(unsigned k=0;k<residentStripCount;++k){
+        const auto& entry=residentStrips[k];
+        if(entry.source==indices&&entry.count==indexCount){cached=&entry;break;}
+    }
+    if(!cached){
+        if(residentStripCount==residentStrips.size()||indexCount>stripCapacity-residentStripUsed)return false;
+        if(!stripIndices)stripIndices=static_cast<std::uint16_t*>(linearMemAlign(stripCapacity*sizeof(*indices),32));
+        if(!stripIndices)return false;
+        auto* out=stripIndices+residentStripUsed;
+        const auto length=gx::buildOrderedStrip({indices,indexCount},{out,indexCount});
+        const bool keep=length&&length<=indexCount-indexCount/8&&R_SUCCEEDED(GSPGPU_FlushDataCache(out,length*sizeof(*out)));
+        auto& entry=residentStrips[residentStripCount++];
+        entry={indices,indexCount,residentStripUsed,keep?unsigned(length):0u};
+        if(keep)residentStripUsed+=(unsigned(length)+7u)&~7u;
+        cached=&entry;
+    }
+    if(!cached->length||!setVertexLayout(1)||
+       !setVertexBuffer(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))return false;
+    C3D_DrawElements(GPU_TRIANGLE_STRIP,cached->length,C3D_UNSIGNED_SHORT,stripIndices+cached->offset);
+    ++residentStripDraws;residentStripSaved+=indexCount-cached->length;
+    return true;
+}
+void reportResidentRigidStrips(){
+    if(residentStripDraws)OSReport("Native E_S2 strips: draws=%u indices saved=%u resident lists=%u\n",
+        residentStripDraws,residentStripSaved,residentStripCount);
+    residentStripDraws=residentStripSaved=0;
+}
+#endif
 const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs){
     if(active!=&arena||runs.size>gx::resident_cull::maxRuns)return nullptr;
     const auto ranges=std::span(runs.ranges,runs.size);

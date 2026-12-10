@@ -1817,15 +1817,21 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}
     static const auto drawIndex=registerGxNamedProfile("submit.draw");GxNamedProfileScope drawScope(drawIndex);
     const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!capturing;
+    const auto drawIndices=[&](const void* v,const std::uint16_t* ix,unsigned n){
+#if defined(__3DS__)
+        if(!capturing&&!unionMesh&&features::stripShadowBeast(owner)&&drawResidentRigidStrip(v,ix,n,mt))return true;
+#endif
+        return drawResidentRigid(v,ix,n,mt,retained);
+    };
     if(compactIndices){
-        if(!drawResidentRigid(sceneVertices,compactIndices,compactCount,mt,retained))return reject(gxGeometryFailure());
+        if(!drawIndices(sceneVertices,compactIndices,compactCount))return reject(gxGeometryFailure());
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(indexCount-compactCount,std::memory_order_relaxed);cullDrawCalls.fetch_add(1,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,compactCount,sceneVertices,compactIndices);
     }else if(bounded){
         for(unsigned r=0;r<runs.size;++r){
             const auto& run=runs.ranges[r];
-            if(!drawResidentRigid(vertices,indices+run.first,run.count,mt,retained))return reject(gxGeometryFailure());
+            if(!drawIndices(vertices,indices+run.first,run.count))return reject(gxGeometryFailure());
         }
         // A capture reaches the runs only when it keeps the cull (the others draw the whole list).
         captureEnd.drawn=true;
@@ -1833,7 +1839,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         cullIndicesCut.fetch_add(indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,runs.indices,vertices,indices+runs.ranges[0].first);
     }else{
-        if(!rigid.compact||!drawResidentRigid(vertices,indices,indexCount,mt,retained)){
+        if(!rigid.compact||!drawIndices(vertices,indices,indexCount)){
             if(unionMesh)invalidateAppliedState();
             return reject(gxGeometryFailure());
         }
@@ -2886,7 +2892,11 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
             setUniformRow(uniforms+7,{sy*view.st[1][0],sy*view.st[1][1],sy*view.st[1][2],sy*view.st[1][3]+oy},false);
             setUniformRow(uniforms+8,{0,0,0,-0.5f},false);
             setUniformRow(uniforms+9,{0,0,0,1},false);
-            if(!drawResidentRigid(d.vertices,d.indices,d.indexCount,mt))okay=false;
+            bool drawn=false;
+#if defined(__3DS__)
+            if(features::stripShadowBeast(d.owner))drawn=drawResidentRigidStrip(d.vertices,d.indices,d.indexCount,mt);
+#endif
+            if(!drawn&&!drawResidentRigid(d.vertices,d.indices,d.indexCount,mt))okay=false;
             else {
                 ++drawCount;
                 if(d.retained){

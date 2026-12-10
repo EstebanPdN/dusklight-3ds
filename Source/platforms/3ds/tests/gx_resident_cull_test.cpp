@@ -1,6 +1,8 @@
 #include "gx_resident_cull.hpp"
 #include "gx_spring_visibility.hpp"
+#include "gx_ordered_strip.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 #include <vector>
@@ -264,6 +266,35 @@ static void checkSpringDensity() {
     assert(spring::thinFoliage(bad,vertices,std::size(vertices),scratch)==0);
 }
 
+static void checkOrderedStrips() {
+    using dusk::native::gx::buildOrderedStrip;
+    using Index=std::uint16_t;
+    using Triangle=std::array<Index,3>;
+    const auto normalize=[](Triangle t){return std::min({t,Triangle{t[1],t[2],t[0]},Triangle{t[2],t[0],t[1]}});};
+    const auto expand=[&](std::span<const Index> strip){
+        std::vector<Triangle> triangles;
+        for(std::size_t i=2;i<strip.size();++i){
+            Triangle t{strip[i-2],strip[i-1],strip[i]};
+            if(i&1)std::swap(t[0],t[1]);
+            if(t[0]!=t[1]&&t[1]!=t[2]&&t[2]!=t[0])triangles.push_back(normalize(t));
+        }
+        return triangles;
+    };
+    const Index originalStrip[]{0,1,2,3,4,5,5,9,9,10,11,12,13};
+    auto expected=expand(originalStrip);
+    std::vector<Index> originalTriangles;
+    for(const auto& tri:expected)originalTriangles.insert(originalTriangles.end(),tri.begin(),tri.end());
+    std::array<Index,64> out{};
+    const auto n=buildOrderedStrip(originalTriangles,out);
+    assert(n<originalTriangles.size()&&expand(std::span(out).first(n))==expected);
+    assert(buildOrderedStrip(originalTriangles,std::span(out).first(n-1))==0);
+    assert(buildOrderedStrip(std::span(originalTriangles).first(2),out)==0);
+    const Index shortOdd[]{10,11,12, 13,14,15, 16,16,16, 16,17,18};
+    const auto odd=buildOrderedStrip(shortOdd,out);
+    const std::vector<Triangle> oddExpected{{10,11,12},{13,14,15},{16,17,18}};
+    assert(expand(std::span(out).first(odd))==oddExpected);
+}
+
 int main() {
     checkSpringDensity();
     checkSpringEnvelope();
@@ -271,4 +302,5 @@ int main() {
     checkPalette();
     checkRuns();
     checkOrderedBoundsAndRuns();
+    checkOrderedStrips();
 }

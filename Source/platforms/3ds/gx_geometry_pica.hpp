@@ -115,6 +115,12 @@ bool submitGxCompactFogGeometry(const gx::GpuGeometryBatch&,const gx::RigidVerte
 void redrawGxGeometry(std::span<const std::uint16_t>);
 // Native engine resident draws: persistent vertices/indices, no frame arena.
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained=false);
+#if defined(__3DS__)
+// Attempts a smaller equivalent strip for an immutable, resident range.
+// False leaves the caller's original triangle draw available.
+bool drawResidentRigidStrip(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture);
+void reportResidentRigidStrips();
+#endif
 // The index buffer word C3D_DrawElements writes for `indices` under the
 // buffer context the last draw set ((physical address - base) | 1 << 31, 16-bit
 // indices). False without one (the host, an address below the base).
