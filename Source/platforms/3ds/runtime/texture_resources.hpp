@@ -45,6 +45,7 @@ struct TextureResourceStatistics{
     std::size_t bytes;
     unsigned long memoHits;        // repeated retains answered without a scan
     unsigned long heldDuringRetirement; // existing borrows that bypassed an unrelated retirement
+    unsigned long sharedWithoutOwner; // shared immutable images that needed no render-owner query
 };
 TextureResourceStatistics textureResourceStatistics();
 }

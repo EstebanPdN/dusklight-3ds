@@ -1036,7 +1036,8 @@ void developerReport(std::FILE* file){
     {const auto t=textureResourceStatistics();
      std::fprintf(file,"texture_retention_total=memo_hits:%lu conflicts:%lu images:%u owners:%u bytes:%lu\n",t.memoHits,t.conflicts,t.images,t.owners,
         static_cast<unsigned long>(t.bytes));
-     if(t.heldDuringRetirement)std::fprintf(file,"texture_hold_during_retirement=%lu\n",t.heldDuringRetirement);}
+     if(t.heldDuringRetirement)std::fprintf(file,"texture_hold_during_retirement=%lu\n",t.heldDuringRetirement);
+     if(t.sharedWithoutOwner)std::fprintf(file,"texture_shared_without_owner=%lu\n",t.sharedWithoutOwner);}
     {const auto& c=gx::indirectConstantCounters;
      std::fprintf(file,"indirect_constant_total=planned:%llu gpu:%llu vertices:%llu per_pixel:%llu restarts:%llu refused_scale:%llu refused_other:%llu "
         "camera_divisor:%llu\n",

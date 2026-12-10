@@ -78,7 +78,8 @@ std::atomic<const char*> failure{"none"};
 bool reject(const char* reason){failure.store(reason,std::memory_order_relaxed);return false;}
 bool renderOwner(){return platformGpuOwner()&&platformGpuOwner()==OSGetCurrentThread();}
 std::uint32_t word(const std::uint8_t* p){return(std::uint32_t(p[0])<<24)|(std::uint32_t(p[1])<<16)|(std::uint32_t(p[2])<<8)|p[3];}
-bool collect(){
+// Preserve the entry that the shared-state audit uses for GPU retirement.
+[[gnu::noinline]] bool collect(){
     if(!pendingReleases)return true;
     if(!renderOwner()||platformCompleteGpu(500000000)!=GpuCompletion::complete)return reject("texture retirement GPU completion");
     ++retainEpoch;
@@ -104,8 +105,10 @@ bool collect(){
 bool heldWithoutOwner{};
 bool holdDuringRetirement{};
 unsigned long heldDuringRetirement{};
+unsigned long sharedWithoutOwner{};
 bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* identity,const void* paletteIdentity=nullptr){
     if(!owner)return reject("texture resource render owner");
+    const bool canShareWithoutOwner=heldWithoutOwner&&holdDuringRetirement&&!pendingReleases;
     if(heldWithoutOwner&&pendingReleases&&holdDuringRetirement){
         BtiInfo info{};NativeTexturePlan plan{};
         if(inspectBti({bti.data(),bti.size()},1024,info)==ResourceStatus::ready&&
@@ -137,7 +140,8 @@ bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* iden
         if(entry.owner==owner&&entry.image->identity==identity)return true;
         if(!entry.owner&&!borrower)borrower=&entry;
     }
-    if(heldWithoutOwner&&!renderOwner())return reject("texture resource render owner");
+    const bool shareWithoutOwner=canShareWithoutOwner&&!info.palette.size;
+    if(heldWithoutOwner&&!shareWithoutOwner&&!renderOwner())return reject("texture resource render owner");
     if(!borrower)return reject("texture resource owners exhausted");
     for(auto& entry:images){
         if(entry.identity==identity){
@@ -161,10 +165,14 @@ bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* iden
                 return reject("texture identity reused while retained");
             }
             if(info.palette.size&&!gx::aliasTexturePalette(entry.handle,paletteIdentity))return reject("texture palette alias");
+            // An immutable image already has a live GX registration. Adding
+            // a plain borrower only changes the excluded CPU-side tables.
+            if(shareWithoutOwner)++sharedWithoutOwner;
             *borrower={owner,&entry,false};chainBorrower(*borrower);++entry.references;return true;
         }
         if(!entry.identity&&!slot)slot=&entry;
     }
+    if(shareWithoutOwner&&!renderOwner())return reject("texture resource render owner");
     const auto bytes=32+info.image.size+info.palette.size;
     if(!slot||bytes>budget-used){
         unsigned imageCount{},ownerCount{};
@@ -347,7 +355,7 @@ void setTextureHoldDuringRetirement(bool on){Exclusion guard;holdDuringRetiremen
 std::size_t textureResourceBytes(){Exclusion guard;return used;}
 const char* textureResourceFailure(){return failure.load(std::memory_order_relaxed);}
 TextureResourceStatistics textureResourceStatistics(){
-    Exclusion guard;TextureResourceStatistics s{conflicts,rangeReleases,rangeOwners,0,0,used,retainMemoHits,heldDuringRetirement};
+    Exclusion guard;TextureResourceStatistics s{conflicts,rangeReleases,rangeOwners,0,0,used,retainMemoHits,heldDuringRetirement,sharedWithoutOwner};
     for(const auto& value:images)s.images+=value.identity!=nullptr;
     for(const auto& value:borrowers)s.owners+=value.owner!=nullptr;
     return s;
