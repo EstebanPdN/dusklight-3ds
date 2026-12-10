@@ -33,6 +33,7 @@ bool collectTextureResources();
 // Alpha 15 (gx-overlap.txt 1 and 2): an owner that already holds an image is
 // answered without asking for the render owner (no sync with the worker).
 void setTextureRetainWithoutOwner(bool on);
+void setTextureHoldDuringRetirement(bool on);
 std::size_t textureResourceBytes();
 const char* textureResourceFailure();
 // Cumulative counters for the profiled report.
@@ -43,6 +44,7 @@ struct TextureResourceStatistics{
     unsigned images,owners;        // live image slots / owner records
     std::size_t bytes;
     unsigned long memoHits;        // repeated retains answered without a scan
+    unsigned long heldDuringRetirement; // existing borrows that bypassed an unrelated retirement
 };
 TextureResourceStatistics textureResourceStatistics();
 }

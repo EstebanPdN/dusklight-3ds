@@ -1035,7 +1035,8 @@ void developerReport(std::FILE* file){
         static_cast<unsigned long long>(t.notes[duskScreenNoteOverflow]));}
     {const auto t=textureResourceStatistics();
      std::fprintf(file,"texture_retention_total=memo_hits:%lu conflicts:%lu images:%u owners:%u bytes:%lu\n",t.memoHits,t.conflicts,t.images,t.owners,
-        static_cast<unsigned long>(t.bytes));}
+        static_cast<unsigned long>(t.bytes));
+     if(t.heldDuringRetirement)std::fprintf(file,"texture_hold_during_retirement=%lu\n",t.heldDuringRetirement);}
     {const auto& c=gx::indirectConstantCounters;
      std::fprintf(file,"indirect_constant_total=planned:%llu gpu:%llu vertices:%llu per_pixel:%llu restarts:%llu refused_scale:%llu refused_other:%llu "
         "camera_divisor:%llu\n",
@@ -1645,6 +1646,7 @@ int runOriginalGame(){
     reportCpuMode(true);
     const auto cpuReady = svcGetSystemTick();
     const BootOptions options;
+    setTextureHoldDuringRetirement(options.present("texture-hold.txt"));
     (void)dNativeLogic::config(); // Freeze the TLS and logic modes before starting producer/consumer threads.
     logText("Original native startup: GX stream\n");
     bool rgb565Reference=false;

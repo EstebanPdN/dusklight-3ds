@@ -102,8 +102,27 @@ bool collect(){
 // are this thread's own; collect(), a new record and a registration still
 // need the render owner.
 bool heldWithoutOwner{};
+bool holdDuringRetirement{};
+unsigned long heldDuringRetirement{};
 bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* identity,const void* paletteIdentity=nullptr){
     if(!owner)return reject("texture resource render owner");
+    if(heldWithoutOwner&&pendingReleases&&holdDuringRetirement){
+        BtiInfo info{};NativeTexturePlan plan{};
+        if(inspectBti({bti.data(),bti.size()},1024,info)==ResourceStatus::ready&&
+           inspectNativeTexture(bti,plan)&&plan.sourceBytes==info.image.size){
+            const void* const key=identity?identity:info.image.data;
+            for(auto at=ownerHeads[ownerBucket(owner)];at;at=ownerNext[at-1]){
+                const auto& entry=borrowers[at-1];
+                if(entry.owner==owner&&!entry.released&&entry.image->identity==key){
+                    // This borrower's live reference keeps the image valid.
+                    // A different borrower's release can wait for the next
+                    // real allocation or the normal frame collection.
+                    ++heldDuringRetirement;
+                    return true;
+                }
+            }
+        }
+    }
     if(!heldWithoutOwner||pendingReleases){
         if(!renderOwner())return reject("texture resource render owner");
         if(!collect())return false;
@@ -324,10 +343,11 @@ std::size_t releaseTextureResourcesInRange(const void* begin,const void* end){
 }
 bool collectTextureResources(){Exclusion guard;return collect();}
 void setTextureRetainWithoutOwner(bool on){Exclusion guard;heldWithoutOwner=on;}
+void setTextureHoldDuringRetirement(bool on){Exclusion guard;holdDuringRetirement=on;}
 std::size_t textureResourceBytes(){Exclusion guard;return used;}
 const char* textureResourceFailure(){return failure.load(std::memory_order_relaxed);}
 TextureResourceStatistics textureResourceStatistics(){
-    Exclusion guard;TextureResourceStatistics s{conflicts,rangeReleases,rangeOwners,0,0,used,retainMemoHits};
+    Exclusion guard;TextureResourceStatistics s{conflicts,rangeReleases,rangeOwners,0,0,used,retainMemoHits,heldDuringRetirement};
     for(const auto& value:images)s.images+=value.identity!=nullptr;
     for(const auto& value:borrowers)s.owners+=value.owner!=nullptr;
     return s;
