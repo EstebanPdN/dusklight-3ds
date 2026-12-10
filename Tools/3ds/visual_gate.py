@@ -73,9 +73,15 @@ def views(run):
 
 
 def same(base, changed, tolerance):
-    names = [n for n in views(base) if (Path(changed) / n).exists()]
+    names = views(base)
+    other = views(changed)
     if not names:
-        sys.exit('no common view pictures')
+        sys.exit('baseline has no view pictures')
+    if names != other:
+        missing = sorted(set(names) - set(other))
+        extra = sorted(set(other) - set(names))
+        print(f'visual gate FAIL: missing views {missing}, extra views {extra}')
+        return False
     worst = 100.0
     for name in names:
         r = compare(Path(base) / name, Path(changed) / name, tolerance)
