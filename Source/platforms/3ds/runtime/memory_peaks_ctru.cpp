@@ -10,6 +10,7 @@
 #include "gx_copy_images.hpp"
 #include "gx_framebuffer.hpp"
 #include "gx_state.hpp"
+#include "gx_worker.hpp"
 #include "texture_resources.hpp"
 #include "JSystem/JKernel/JKRExpHeap.h"
 #include "JSystem/JKernel/JKRAram.h"
@@ -158,6 +159,11 @@ void write(std::FILE* file) {
         std::size_t peak = 0, capacity = 0;
         residentIndexUsage(peak, capacity);
         std::fprintf(file, "ram_cuts=%s\nresident_index_peak=%lu of %lu\n", ramcuts::text(), ul(peak), ul(capacity));
+        // The GX worker's record ring (libc, 1 MiB at gx-overlap level 1-2):
+        // the most bytes queued at once since the start.
+        const auto& queue = gxworker::queue();
+        std::fprintf(file, "gx_worker_ring_peak=%lu of %lu\n", ul(queue.counters().ringPeakWords * 4),
+                     ul(std::size_t(queue.capacityWords()) * 4));
     }
     std::fprintf(file, "texture_cache_peak=%lu\ngeometry_peak=%lu\ncopy_images_peak=%lu\noffscreen_peak=%lu\n"
         "font_pages_peak=%lu\ntexture_resources_peak=%lu\ntexture_objects_peak=%lu of %u\nstatic_geometry_peak=%lu of %lu\n",
