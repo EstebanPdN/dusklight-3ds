@@ -553,9 +553,27 @@ inline void setStage(const char* stage,bool everywhere){
 //   same draws (32 quads = 128 vertices divides the 1,024-vertex merge limit),
 //   so the PICA gets the same draws. The snow's stage name test of every
 //   flake is made once per picture. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - mantQueue (`mantqueue`; d_a_mant.cpp daMant_packet_c::draw and mant_move;
+//   2026-12-10): Ganondorf's cape (MANT; zone 321, D_MN09B "Ganon: horseback")
+//   draws two display-list runs whose position, normal and texture
+//   coordinate arrays are writable memory, so deferNativeRun kept them on the
+//   game thread (runs refused for writable arrays 2.0 a picture) and the
+//   first one's draw barrier handed the about 50 shapes still queued to the
+//   game thread in every picture (draw syncs 1.0, takeovers 1.0, 6.7 to 8.0
+//   ms a picture drawn there; console run a10baf37, 2026-12-09). With the
+//   switch the cape declares its arrays stable (duskNativeArraysStable)
+//   around the two calls and the worker draws its runs in their place in the
+//   queue, under the same bank. The arrays stay as they are until drawn: the
+//   positions are double-buffered (mant_move fills the other buffer in the
+//   next logic tick), the normals and texture coordinates are never written
+//   after they are loaded, and mant_move has every queued draw drawn first
+//   (syncGxOverlap 4, the overlap's vertex reason) when it is about to fill
+//   the buffer the last queued cape draw reads (a tick without a picture, a
+//   tick the draw did not follow). Same draws in the same order: same
+//   pixels expected. Off until a console A/B (`ab=mantqueue`).
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

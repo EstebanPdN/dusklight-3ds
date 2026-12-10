@@ -21,6 +21,8 @@
 #else
 #include "../../../platforms/3ds/runtime/gx_worker_sync.hpp"
 #include "../../../platforms/3ds/runtime/texture_resources.hpp"
+#include "../../../platforms/3ds/runtime/perf_features.hpp"
+#include "helpers/native_effects.h"
 #endif
 
 #include <type_traits>
@@ -105,6 +107,22 @@ static void retainMantTextures() {
             OSReport("Mant texture registration: %s\n", dusk::native::textureResourceFailure());
         }
     }
+}
+
+// More::mantQueue (perf_features.hpp `mantqueue`): the cape's two runs go to
+// the second-core worker's queue with their arrays declared stable. The
+// position buffer the last such draw bound: mant_move has the queue drawn
+// before it fills that buffer again. Counters: draws handed over, and
+// mant_move's syncs before a fill (one line every 300 draws).
+static const cXyz* mantQueuedPos;
+static u32 mantQueuedDraws, mantQueueGuards;
+
+static void mantQueueGuard(const cXyz* fill) {
+    if (fill != mantQueuedPos) return;
+    // The worker may still draw the last picture's shapes during this logic
+    // tick (gx-overlap.txt 2): it returns at once when nothing is left.
+    ++mantQueueGuards;
+    dusk::native::syncGxOverlap(4);
 }
 #endif
 
@@ -361,6 +379,17 @@ void daMant_packet_c::draw() {
 #endif
 
     GXLoadNrmMtxImm(MStack_54, GX_PNMTX0);
+#if defined(DUSK_TARGET_3DS)
+    // More::mantQueue: the runs may be drawn later by the worker. Positions
+    // (this buffer, until mant_move fills it again: mantQueueGuard), normals
+    // and texture coordinates (never written after they are loaded) stay as
+    // they are until then.
+    const bool queueRuns = dusk::native::features::on(dusk::native::features::More::mantQueue);
+    if (queueRuns) {
+        mantQueuedPos = this->getPos();
+        duskNativeArraysStable(1);
+    }
+#endif
     GXCallDisplayList(l_Egnd_mantDL, 0x3e0);
 
 #if TARGET_PC
@@ -385,6 +414,16 @@ void daMant_packet_c::draw() {
 
     GXLoadNrmMtxImm(MStack_54, GX_PNMTX0);
     GXCallDisplayList(l_Egnd_mantDL, 0x3e0);
+#if defined(DUSK_TARGET_3DS)
+    if (queueRuns) {
+        duskNativeArraysStable(0);
+        if (++mantQueuedDraws == 300) {
+            OSReport("Native mant queue (mantqueue=1), last 300 draws: buffer guards in mant_move %lu\n",
+                     static_cast<unsigned long>(mantQueueGuards));
+            mantQueuedDraws = mantQueueGuards = 0;
+        }
+    }
+#endif
 
     this->field_0x74 = lbl_277_bss_0 & 1;
     J3DShape::resetVcdVatCache();
@@ -673,6 +712,9 @@ static void mant_move(mant_class* i_this) {
 #if TARGET_PC
     u8 uVar1 = i_this->field_0x0570.field_0x74 ^ 1;
     cXyz* pcVar5 = &i_this->field_0x0570.mPos[uVar1][0];
+#if defined(DUSK_TARGET_3DS)
+    mantQueueGuard(pcVar5);
+#endif
 #else
     u8 uVar1 = i_this->field_0x0570.field_0x74;
     cXyz* pcVar5 = i_this->field_0x0570.getPos();
