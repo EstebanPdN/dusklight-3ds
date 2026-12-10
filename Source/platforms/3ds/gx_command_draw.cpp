@@ -4779,6 +4779,7 @@ struct LinkPicaWork {
     std::array<std::uint64_t,6> partMisses{};
     // Native draws (and verify comparisons) that sent a level of detail's list.
     std::uint64_t levelDraws{},verifyLevels{};
+    std::uint64_t beastSeen{},beastDrawn{},beastChecked{},beastDifferent{};
     // Texgen misses by what moved first (linkpica::texgenChange).
     std::array<std::uint64_t,linkpica::texgenChangeKinds> texgenMisses{};
 };
@@ -4849,7 +4850,9 @@ LinkCapture linkCapture;
 // shape with a consumer word; any other shape stays with the blocks, as with
 // the switch off (the A/B control).
 bool linkPicaOwnsShape(){
-    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&gxDrawOwnerNow()==linkShapeOwner&&
+    const auto owner=gxDrawOwnerNow();
+    return linkpica::Mode(linkPicaModeValue.load(std::memory_order_relaxed))!=linkpica::Mode::off&&
+        (owner==linkShapeOwner||features::preparedShadowBeast(owner))&&
         nativeContext&&features::on(features::More::linkPica)&&features::on(features::More::linkNative)&&tape::shapeWord()&&
         gx::staticCompactCache();
 }
@@ -5001,7 +5004,8 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
                                const NativeShapeRecord& rec,model_lod::DrawCounters& counted);
 bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters& r){
     const auto mode=linkpica::Mode(linkPicaModeValue.load(std::memory_order_acquire));
-    if(mode==linkpica::Mode::off||shape.owner!=linkShapeOwner||!shape.generation||!nativeContext)return false;
+    const bool beast=features::preparedShadowBeast(shape.owner);
+    if(mode==linkpica::Mode::off||(shape.owner!=linkShapeOwner&&!beast)||!shape.generation||!nativeContext)return false;
     if(!features::on(features::More::linkPica)||!features::on(features::More::linkNative))return false;
     std::uint32_t* word=tape::shapeWord();
     auto* cache=gx::staticCompactCache();
@@ -5011,6 +5015,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     const std::uint32_t picture=gx::textureFrameCounter;
     if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
     ++s.seen;
+    if(beast)++w.beastSeen;
     const bool skinned=skin::mergedGeneration(shape.generation);
     if(skinned)++s.skinSeen;
     // One shape in 32 is timed, from here to its outcome (drawn, culled,
@@ -5134,6 +5139,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     const int drawn=submitLinkPica(*p,kept,plan,p->konstNow,shape.casterSlot,linkPicaParse,list,indices);
     if(drawn>=0&&list.reduced)++w.levelDraws;
     if(drawn<0)return miss(linkpica::Miss::room,false);
+    if(beast&&drawn==0)++w.beastDrawn;
     // The images the words read count as used in this picture (no bind ran).
     for(unsigned unit=0;unit<p->textureUnits;++unit)gxTextureTouchSlot(p->textureSlots[unit],p->textureData[unit]);
     // A lost indexed draw (2): the words went out, the shape is missing from
@@ -5212,6 +5218,10 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
         q.verify=false;++s.checked;
         const auto verdict=linkpica::compareVerify({w.verifyWords.data(),w.verifyCount},w.verifyCulled,true,
                                                    {cap.words,culled?0u:cap.count},culled);
+        if(features::preparedShadowBeast(gxDrawOwnerNow())){
+            ++w.beastChecked;
+            if(verdict!=linkpica::Verdict::equal)++w.beastDifferent;
+        }
         if(verdict==linkpica::Verdict::equal){
             ++s.equal;
             if(culled)++s.equalCulled;
@@ -5459,6 +5469,9 @@ void printLinkPica(linkpica::Mode mode){
      if(at)OSReport("Native Link PICA kind refusals by record fact:%s\n",text);}
     if(w.levelDraws|w.verifyLevels)OSReport("Native Link PICA levels of detail: %llu native draws and %llu verify comparisons sent a level's list\n",
         static_cast<unsigned long long>(w.levelDraws),static_cast<unsigned long long>(w.verifyLevels));
+    if(w.beastSeen)OSReport("Native E_S2 PICA: seen=%llu drawn=%llu checked=%llu different=%llu\n",
+        static_cast<unsigned long long>(w.beastSeen),static_cast<unsigned long long>(w.beastDrawn),
+        static_cast<unsigned long long>(w.beastChecked),static_cast<unsigned long long>(w.beastDifferent));
     std::uint64_t marked=0,kept=0,guarded=0;linkPicaStateMarks(marked,kept,guarded);
     if(marked||kept)OSReport("Native Link PICA Citro3D state: marked changed after %llu native draws, still marked for %llu (a native draw right after another); %llu went through the GPU guard\n",
         static_cast<unsigned long long>(marked),static_cast<unsigned long long>(kept),static_cast<unsigned long long>(guarded));

@@ -80,6 +80,9 @@ static unsigned sNativeDirectOwner = 0;
 static bool nativeDirectOwner(unsigned owner) {
     if (owner == nativeLinkOwner)
         return true;
+    static_assert(dusk::native::features::shadowBeastOwner == unsigned(fpcNm_E_S1_e) + 1);
+    if (dusk::native::features::preparedShadowBeast(owner))
+        return true;
     return owner != 0 && dusk::native::features::on(dusk::native::features::More::nativeAll);
 }
 // Rule "fade" (include/d/d_native_lod.h): the opacity the packet's model was
