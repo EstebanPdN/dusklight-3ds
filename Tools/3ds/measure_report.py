@@ -112,6 +112,8 @@ def parse_block(parts):
         f = line.split()
         owners.append({'profile': int(f[0]), 'ms': float(f[1]), 'lists': float(f[2]), 'draws': float(f[3]), 'indices': float(f[4])})
     phases = [(int(l.split()[0]), float(l.split()[1]), float(l.split()[2])) for l in rows('[measure gpu phases]')]
+    # gpufill on: the same lists by the texture unit 0 state of their draw (class ms lists label...).
+    textures = [(float(l.split()[1]), float(l.split()[2]), ' '.join(l.split()[3:])) for l in rows('[measure gpu textures]')]
     # Tick sections by the process method they ran in: (kind, profile) -> {name: [ms, calls]}; one name can be
     # registered at several call sites, so the rows of a name are summed.
     owned = {}
@@ -140,7 +142,7 @@ def parse_block(parts):
             'second_core': head.get('second_core'),
             'stages': stages, 'processes': processes,
             'sums': sums, 'named': triple('[measure sections]'), 'parts': triple('[measure parts]'),
-            'gpu_owners': owners, 'gpu_sum': owner_sum, 'gpu_phases': phases, 'owned': owned, 'compare': compare}
+            'gpu_owners': owners, 'gpu_sum': owner_sum, 'gpu_phases': phases, 'gpu_textures': textures, 'owned': owned, 'compare': compare}
 
 
 def load(path):
@@ -224,6 +226,10 @@ def report_cpu(measure, names):
                   f"{row['draws']:6.1f} draws {row['indices']:8.0f} indices  {1000 * row['ms'] / row['indices'] if row['indices'] else 0:6.3f} us/index")
         print(f"  {'sum':18} {total:7.2f} ms          {measure['gpu_sum'].get('draws', 0):6.1f} draws {measure['gpu_sum'].get('indices', 0):8.0f} indices")
         print('  by painter phase: ' + ', '.join(f"{PHASES[p] if p < len(PHASES) else p} {ms:.2f}" for p, ms, _ in sorted(measure['gpu_phases'], key=lambda r: -r[1])))
+        if measure.get('gpu_textures'):
+            print('  by texture unit 0 (largest side, mips, depth, blend):')
+            for ms, lists, label in sorted(measure['gpu_textures'], key=lambda r: -r[0]):
+                print(f"    {label:34} {ms:7.2f} ms {lists:7.1f} lists")
 
 
 def one_line(m):

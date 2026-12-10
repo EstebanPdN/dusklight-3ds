@@ -71,12 +71,14 @@
 
 extern "C" volatile std::uint32_t duskGxOwnerTiming;
 extern "C" void duskGxOwnerTimesTake(std::uint32_t* ownerTicks,std::uint16_t* ownerLists,std::uint32_t* phaseTicks,std::uint16_t* phaseLists);
+extern "C" void duskGxTextureTimesTake(std::uint32_t* ticks,std::uint16_t* lists);
 
 namespace dusk::native::measured {
 enum class Stage : unsigned {idle,warm,processes,sections,gpu,settle,ready};
 inline constexpr unsigned stageCount=5; // warm..settle
 inline constexpr const char* stageNames[stageCount]{"warm","processes","sections","gpu","settle"};
 inline constexpr unsigned gpuPhases=16;
+inline constexpr unsigned gpuTextureClasses=64; // DUSK_GX_TEXCLASSES (ctru_gxqueue.c)
 struct Plan {
     unsigned processes{12},sections{6},gpu{3};
     // The improvements off for this measurement (perf_features.hpp): all of
@@ -127,6 +129,9 @@ struct State {
     std::array<std::uint16_t,gxProcessProfileCapacity> ownerLists{},ownerDraws{};
     std::array<std::uint32_t,gpuPhases> phaseTicks{};
     std::array<std::uint16_t,gpuPhases> phaseLists{};
+    // The same lists by the texture class of their draw (gpu_sync_ctru.cpp).
+    std::array<std::uint32_t,gpuTextureClasses> textureTicks{};
+    std::array<std::uint16_t,gpuTextureClasses> textureLists{};
 };
 inline State state;
 // A dump on the console is the only place where the PICA's time is seen (the
@@ -202,6 +207,8 @@ inline void enter(Stage stage){
         std::array<std::uint32_t,gxProcessProfileCapacity> ticks;std::array<std::uint16_t,gxProcessProfileCapacity> lists;
         std::array<std::uint32_t,gpuPhases> phaseTicks;std::array<std::uint16_t,gpuPhases> phaseLists;
         duskGxOwnerTimesTake(ticks.data(),lists.data(),phaseTicks.data(),phaseLists.data());
+        std::array<std::uint32_t,gpuTextureClasses> textureTicks;std::array<std::uint16_t,gpuTextureClasses> textureLists;
+        duskGxTextureTimesTake(textureTicks.data(),textureLists.data());
         gxOwnerIndices={};gxOwnerDraws={};gxCasterIndices=0;
         duskGxOwnerTiming=1;gxOwnerCounting=true;
         platformSetGpuDiagnostics(basePhases,true);
@@ -230,6 +237,7 @@ inline void begin(const Plan& plan,bool forDump,const char* label){
     holdGxWorkerTrials(true);
     state.sums={};state.named={};state.parts={};
     state.ownerTicks={};state.ownerIndices={};state.ownerLists={};state.ownerDraws={};state.phaseTicks={};state.phaseLists={};
+    state.textureTicks={};state.textureLists={};
     state.casterIndices=0;
     std::snprintf(state.label,sizeof(state.label),"%s",label?label:"");
     if(plan.reference)features::setReference(true);
@@ -363,6 +371,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
     default:
         // The settle picture began with the GPU idle: every measured list is in.
         duskGxOwnerTimesTake(state.ownerTicks.data(),state.ownerLists.data(),state.phaseTicks.data(),state.phaseLists.data());
+        duskGxTextureTimesTake(state.textureTicks.data(),state.textureLists.data());
         if(state.forDump&&state.plan.gpu)platformSetGpuDiagnostics(basePhases,baseDrawTimes);
         state.stage=Stage::ready;break;
     }
@@ -514,6 +523,18 @@ inline void write(std::FILE* file){
         std::fprintf(file,"\n[measure gpu phases] phase ms lists (per picture)\n");
         for(unsigned phase=0;phase<gpuPhases;++phase)if(state.phaseLists[phase])
             std::fprintf(file,"%u %.3f %.1f\n",phase,state.phaseTicks[phase]*per,double(state.phaseLists[phase])/count);
+        // Texture unit 0 when the list's draw ran (gpu_sync_ctru.cpp readOpenList).
+        std::fprintf(file,"\n[measure gpu textures] class ms lists texture (per picture)\n");
+        static constexpr const char* sides[]{"<=32","64","128","256",">256"};
+        static constexpr const char* depths[]{"32bpp","16bpp","<=8bpp"};
+        for(unsigned c=0;c<gpuTextureClasses;++c){
+            if(!state.textureLists[c])continue;
+            const double ms=state.textureTicks[c]*per,lists=double(state.textureLists[c])/count;
+            if(!c){std::fprintf(file,"0 %.3f %.1f untextured\n",ms,lists);continue;}
+            const unsigned k=(c-1)/2,blend=(c-1)&1,size=k/6,mips=k%6/3,depth=k%3;
+            if(size>4){std::fprintf(file,"%u %.3f %.1f unknown\n",c,ms,lists);continue;}
+            std::fprintf(file,"%u %.3f %.1f side%s %s %s %s\n",c,ms,lists,sides[size],mips?"mips":"nomips",depths[depth],blend?"blend":"opaque");
+        }
     }
 }
 }
