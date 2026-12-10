@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include "companion_model.hpp"
 
 // Draws the companion's Functional layout from a Snapshot (painter thread, or
@@ -55,5 +56,10 @@ float cellY(int gy);
 extern const int INV_CELL_SLOT[25];
 
 void drawDashboard(const Snapshot& s);
+// Section times of drawDashboard: background, top bar, window and page,
+// corners, left column, X/Y, tabs, map overlay. gSectionClock unset = off.
+constexpr int SECTION_COUNT = 8;
+extern std::uint64_t (*gSectionClock)();
+extern std::uint64_t gSectionTicks[SECTION_COUNT];
 
 }  // namespace dusk::companion

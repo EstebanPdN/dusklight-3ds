@@ -65,7 +65,10 @@ volatile bool gOwns = false;
 Thread gThread = nullptr;
 bool gStarted = false;
 
+u64 sectionClock() { return svcGetSystemTick(); }
+
 void painterMain(void*) {
+    gSectionClock = sectionClock;
     for (;;) {
         LightEvent_Wait(&gWake);
         bool repaint = false;
@@ -83,10 +86,17 @@ void painterMain(void*) {
             drawDashboard(gPaint);
             spent += svcGetSystemTick() - t0;
             if (++paints == 120) {
-                OSReport("Companion: %u repaints, %.1f ms each\n", paints,
-                         double(spent) * 1000.0 / double(SYSCLOCK_ARM11) / paints);
+                const double ms = 1000.0 / double(SYSCLOCK_ARM11) / paints;
+                OSReport("Companion: %u repaints, %.1f ms each (background %.1f, bar %.1f, window %.1f, corners %.1f, "
+                         "left %.1f, xy %.1f, tabs %.1f, overlay %.1f)\n",
+                         paints, double(spent) * ms, double(gSectionTicks[0]) * ms, double(gSectionTicks[1]) * ms,
+                         double(gSectionTicks[2]) * ms, double(gSectionTicks[3]) * ms, double(gSectionTicks[4]) * ms,
+                         double(gSectionTicks[5]) * ms, double(gSectionTicks[6]) * ms, double(gSectionTicks[7]) * ms);
                 spent = 0;
                 paints = 0;
+                for (auto& t : gSectionTicks) {
+                    t = 0;
+                }
             }
         }
         const int level = gLevel;

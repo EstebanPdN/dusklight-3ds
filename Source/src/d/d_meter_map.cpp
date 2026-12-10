@@ -640,6 +640,13 @@ void dMeterMap_c::_move(u32 param_0) {
 }
 
 void dMeterMap_c::_draw() {
+#if defined(DUSK_TARGET_3DS)
+    // The map is on the companion's lower screen while it owns it: the top
+    // screen neither renders nor draws the minimap.
+    if (dusk::companion::hudOnLowerScreen()) {
+        return;
+    }
+#endif
     #if DEBUG
     if (!g_meter_mapHIO.mMapRenderingProhibited) {
         mMap->_draw();

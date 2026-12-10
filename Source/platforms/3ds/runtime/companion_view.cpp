@@ -684,32 +684,53 @@ const int INV_CELL_SLOT[25] = {0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 15, 16, 17, 20, 23
 float layout::cellX(int gx) { return GRID_X + CELL * float(gx); }
 float layout::cellY(int gy) { return GRID_Y + CELL * float(gy) + (gy >= 2 ? 8.0f : 0.0f) + (gy >= 3 ? 8.0f : 0.0f); }
 
+// Section times of the repaints (companion_game.cpp painterMain prints them):
+// a tick source set by the painter, 0 on hosts without one.
+std::uint64_t (*gSectionClock)() = nullptr;
+std::uint64_t gSectionTicks[SECTION_COUNT] = {};
+
 void drawDashboard(const Snapshot& s) {
     if (!canvasReady()) {
         return;
     }
+    std::uint64_t last = gSectionClock ? gSectionClock() : 0;
+    auto mark = [&last](int section) {
+        if (gSectionClock) {
+            const std::uint64_t now = gSectionClock();
+            gSectionTicks[section] += now - last;
+            last = now;
+        }
+    };
     setScale(320.0f / CANVAS_W);
     clearClip();
     setAlpha(1);
     staticLayer();
+    mark(0);
     topBar(s);
+    mark(1);
     contentWindow(s);
+    mark(2);
     slotCorner(s, 0);
     slotCorner(s, 1);
     transformCorner(s);
     zCorner(s);
+    mark(3);
     rupeeBox(s);
     contextTab(s);
     infoBox(s);
+    mark(4);
     if (s.clusterVisible) {
         xyButton(s, 0);
         xyButton(s, 1);
     }
+    mark(5);
     tabs(s);
+    mark(6);
     if (s.ui.page == Page::map) {
         drawMapOverlay(s);
     }
     dragGhost(s);
+    mark(7);
 }
 
 }  // namespace dusk::companion
