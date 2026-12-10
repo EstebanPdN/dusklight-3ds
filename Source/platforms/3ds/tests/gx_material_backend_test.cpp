@@ -55,6 +55,18 @@ static gx::PicaMaterialPlan decode(const gx::PicaMaterialPlan& original){
 }
 int main(){
     using namespace material_test;std::uint32_t seed=21;unsigned tested=0;
+    // Logic COPY is eligible only on the opaque RGB8 depth-writing route.
+    gx::RasterPlan opaque{};
+    opaque.writeRgb=true;opaque.depth.enabled=true;opaque.depth.write=true;opaque.alpha.comparison=7;
+    assert(picaOpaqueCopy(opaque));
+    for (auto flag : {&gx::RasterPlan::writeAlpha, &gx::RasterPlan::storesAlpha,
+                      &gx::RasterPlan::subtractBlend, &gx::RasterPlan::alphaUnion}) {
+        auto changed=opaque;changed.*flag=true;
+        assert(!picaOpaqueCopy(changed));
+    }
+    auto changed=opaque;changed.blend.mode=1;assert(!picaOpaqueCopy(changed));
+    changed=opaque;changed.alpha.comparison=6;assert(!picaOpaqueCopy(changed));
+    changed=opaque;changed.depth.write=false;assert(!picaOpaqueCopy(changed));
     // Independent original normalized blend equations versus actual Citro3D
     // call arguments. Include stale physical target alpha for GX RGB8, every
     // source/destination factor, and subtraction with factors it must ignore.
