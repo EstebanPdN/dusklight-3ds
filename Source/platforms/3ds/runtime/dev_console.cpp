@@ -158,6 +158,14 @@ void setSecondCore(SecondCoreTest state){
     if(hooks.secondCore)hooks.secondCore(state);
 }
 struct Entry {std::uint16_t room;std::uint8_t stage,form;};
+int roomSurveyPoint(const Entry& entry){
+    const auto& room=zoneRooms[entry.room];
+    // Ordon's point 2 is by exit 1. The hardware roll route crossed into the
+    // ranch before the room was measured. Use the village story spawn for
+    // the survey, leaving manual travel and exit traversal intact.
+    if(room.room==0&&room.point==2&&!std::strcmp(zoneStages[entry.stage].stage,"F_SP103"))return 22;
+    return room.point;
+}
 Entry entries[roomTotal+stageTotal];
 unsigned entryCount;
 struct Tour {
@@ -607,7 +615,7 @@ void summaryFailure(unsigned index,const char* status){
                 step.wolf?"wolf":"human",status);
         }else{
             const auto& e=entries[roomIndex(index)];
-            std::fprintf(file,"%u,%s,%d,%d,%s,%s\n",index+1,zoneStages[e.stage].stage,int(zoneRooms[e.room].room),int(zoneRooms[e.room].point),
+            std::fprintf(file,"%u,%s,%d,%d,%s,%s\n",index+1,zoneStages[e.stage].stage,int(zoneRooms[e.room].room),roomSurveyPoint(e),
                 e.form?"wolf":"human",status);
         }
         std::fclose(file);
@@ -771,7 +779,7 @@ void planLine(){
             return;
         }
         const auto& e=current();
-        std::fprintf(file,"%u,%s,%d,%d,%s,%08lx\n",tour.index+1,zoneStages[e.stage].stage,int(zoneRooms[e.room].room),int(zoneRooms[e.room].point),
+        std::fprintf(file,"%u,%s,%d,%d,%s,%08lx\n",tour.index+1,zoneStages[e.stage].stage,int(zoneRooms[e.room].room),roomSurveyPoint(e),
             e.form?"wolf":"human",static_cast<unsigned long>(randomLoadout()?zoneSeed(tour.index):0));
         std::fclose(file);
     }
@@ -1544,7 +1552,7 @@ bool finishZone(const DevGameStatus& status){
     if(auto* file=std::fopen(path,"wb")){
         std::fprintf(file,"zone=%u\nstage=%s\nlabel=%s\nroom=%d\npoint=%d\nform=%s\nstatus=%s\nfinal_stage=%.8s\nfinal_room=%d\nfinal_layer=%d\n"
             "load_seconds=%.2f\nplayer_position=%.1f %.1f %.1f\nrejected_draws_in_zone=%llu\ndegraded_draws_in_zone=%llu\n",
-            unsigned(zone),z.stage,z.label,int(r.room),int(r.point),e.form?"wolf":"human",result,status.stage,status.room,status.layer,
+            unsigned(zone),z.stage,z.label,int(r.room),roomSurveyPoint(e),e.form?"wolf":"human",result,status.stage,status.room,status.layer,
             double(tour.loadTicks)/SYSCLOCK_ARM11,status.position[0],status.position[1],status.position[2],
             static_cast<unsigned long long>(status.rejected-tour.rejected0),static_cast<unsigned long long>(status.degraded-tour.degraded0));
         std::fprintf(file,"state_seed=%08lx\nloadout=%s\n",static_cast<unsigned long>(randomLoadout()?zoneSeed(tour.index):0),
@@ -1585,7 +1593,7 @@ bool finishZone(const DevGameStatus& status){
     std::snprintf(path,sizeof(path),"%s/summary.csv",tour.dir);
     if(auto* file=std::fopen(path,"ab")){
         std::fprintf(file,"%u,%s,%d,%d,%s,%s,%.1f,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.0f,%lu,%lu,%lu,%llu,%llu,%lu,%lu,%lu",
-            unsigned(zone),z.stage,int(r.room),int(r.point),e.form?"wolf":"human",result,double(tour.loadTicks)/SYSCLOCK_ARM11,
+            unsigned(zone),z.stage,int(r.room),roomSurveyPoint(e),e.form?"wolf":"human",result,double(tour.loadTicks)/SYSCLOCK_ARM11,
             static_cast<unsigned long>(all.frames),all.loopMean,all.loopP50,all.loopP95,all.loopP99,all.loopMax,
             all.loopMean>0?1000.0f/all.loopMean:0.0f,all.execMean,all.execP95,all.paint,all.update,all.draw,all.gpuWait,all.gpuTail,all.audio,
             all.draws,static_cast<unsigned long>(all.over34),static_cast<unsigned long>(all.over40),static_cast<unsigned long>(all.over50),
@@ -2190,7 +2198,7 @@ bool stepTourPicture(const DevGameStatus& status){
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
     switch(tour.state){
     case tourWarp:
-        if(tour.bootWarp||(hooks.warp&&hooks.warp(z.stage,r.room,r.point,roomSurveyLayer(e),e.form,true))){
+        if(tour.bootWarp||(hooks.warp&&hooks.warp(z.stage,r.room,roomSurveyPoint(e),roomSurveyLayer(e),e.form,true))){
             tour.bootWarp=false;tour.state=tourLoad;tour.waitFrames=tour.stableFrames=0;
             // From here a request by the game itself is the zone's: a start
             // point can hand Link to another stage during the load (zone 92).
@@ -2762,7 +2770,7 @@ DevZoneCaptureContext devConsoleZoneCaptureContext(){
     }
     const auto& entry=current();
     const auto& location=zoneRooms[entry.room];
-    return {loadout,tourStateName(),zoneStages[entry.stage].stage,location.room,location.point,roomSurveyLayer(entry),
+    return {loadout,tourStateName(),zoneStages[entry.stage].stage,location.room,roomSurveyPoint(entry),roomSurveyLayer(entry),
         route,tour.state==tourRun?tour.phaseFrame:tour.waitFrames};
 }
 DevStoryContext devConsoleStoryContext(){
@@ -2781,7 +2789,7 @@ bool devConsoleBootStage(BootStage& stage){
     }
     const auto& e=current();const auto& z=zoneStages[e.stage];const auto& r=zoneRooms[e.room];
     stage={};std::snprintf(stage.name,sizeof(stage.name),"%s",z.stage);
-    stage.room=r.room;stage.point=r.point;stage.layer=roomSurveyLayer(e);
+    stage.room=r.room;stage.point=roomSurveyPoint(e);stage.layer=roomSurveyLayer(e);
     return true;
 }
 void updateDevConsoleInput(std::uint32_t held,std::uint32_t down){
