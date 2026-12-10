@@ -57,6 +57,8 @@ u32 ARInit(u32* stack,u32 count){
     if(dusk::native::ramcuts::on(dusk::native::ramcuts::Cut::aramTail))residentBytes=bytes-tailBytes;
     storage=static_cast<u8*>(std::calloc(1,residentBytes));
     require(storage,"Native ARAM allocation failed");
+    OSReport("Native ARAM: %lu KiB committed at startup, %lu KiB lazy tail\n",
+             static_cast<unsigned long>(residentBytes/1024),static_cast<unsigned long>((bytes-residentBytes)/1024));
     lengths=stack;
     entries=count;
     return base;

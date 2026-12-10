@@ -1872,6 +1872,15 @@ int runOriginalGame(){
     configureLoaderCore();
     {bool holdOff=false;if(auto* file=options.open("transition-hold-off.txt")){std::fclose(file);holdOff=true;}
      initializeSceneTransition(!holdOff);}
+    // mDoMch_Create initializes ARAM. Read its pool sizes before any JKR
+    // worker or renderer can allocate the memory governed by these choices.
+    auto* ramOptions=options.open("ram-cuts.txt");
+    const bool hasRamOptions=ramOptions!=nullptr;
+    if(ramOptions){
+        char words[128]{};(void)std::fread(words,1,sizeof(words)-1,ramOptions);std::fclose(ramOptions);
+        if(const int refused=ramcuts::parse(words))OSReport("Native ram-cuts.txt: %d words not understood\n",refused);
+    }
+    OSReport("Native RAM cuts: %s%s\n",ramcuts::text(),hasRamOptions?" (SD switch ram-cuts.txt)":" (none: no ram-cuts.txt)");
     OSReport("Original native startup: machine\n");
     const auto machineBegin = svcGetSystemTick();
     if(!mDoMch_Create())fatal("Original machine initialization failed");
@@ -1945,12 +1954,6 @@ int runOriginalGame(){
     platformSetGpuFirstPart(firstPart);
     if(!gpuChunksOff)OSReport("Native GPU submission part: %u draws%s; first part of a picture %u draws%s\n",chunkDraws,chunkDraws!=64?" (SD switch)":"",
         firstPart&&firstPart<chunkDraws?firstPart:chunkDraws,firstPart!=8?" (SD switch)":"");
-    // Memory cuts of this session (ram_cuts.hpp), before the pools they size.
-    if(auto* file=options.open("ram-cuts.txt")){
-        char words[128]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
-        if(const int refused=ramcuts::parse(words))OSReport("Native ram-cuts.txt: %d words not understood\n",refused);
-    }
-    OSReport("Native RAM cuts: %s%s\n",ramcuts::text(),options.present("ram-cuts.txt")?" (SD switch ram-cuts.txt)":" (none: no ram-cuts.txt)");
     // The performance improvements of this session (perf_features.hpp).
     if(auto* file=options.open("features.txt")){
         char words[features::textBytes]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
