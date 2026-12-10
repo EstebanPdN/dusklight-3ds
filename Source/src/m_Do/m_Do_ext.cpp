@@ -2589,6 +2589,9 @@ void mDoExt_McaMorfSO::nativeKeepPose(J3DAnmTransform* anm, f32 frame, unsigned 
 }
 
 // ---- logic.txt jointmask (include/d/d_native_logic.h), package logic 2026-12-03 ----
+// J3DModel::mNativeJointState: 0 none, 1 watched (reads after a learning or
+// verify calc are checked), 2 a partial calc pending (record), 3 watched after
+// a culljoints calc (as 1 until the draw phase).
 extern "C" {
 extern unsigned duskNativeLogicTick __attribute__((weak));
 }
@@ -2914,7 +2917,7 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
         // Learning: the whole calc, then its reads are recorded.
         wholeCalc(this);
         slot->learned++;
-        model->mNativeJointState = 1;
+        model->mNativeJointState = cull ? 3 : 1;
         model->mNativeJointIndex = u8(slotIndex + 1);
         census.jmLearn++;
         census.cjLearn += cull;
@@ -3036,7 +3039,7 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
             }
         }
         // Reads after this calc of a joint the partial calc leaves out.
-        model->mNativeJointState = 1;
+        model->mNativeJointState = cull ? 3 : 1;
         model->mNativeJointIndex = u8(slotIndex + 1);
         return true;
     }
@@ -3071,7 +3074,14 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
 void dNativeJoints_Access(J3DModel* model, int joint, bool write) {
     const unsigned long long bit = joint >= 0 && joint < 64 ? 1ull << joint : ~0ull;
     (void)write;
-    if (model->mNativeJointState == 1) {
+    if (model->mNativeJointState == 1 || model->mNativeJointState == 3) {
+        if (model->mNativeJointState == 3 && dNativeLogic::g_execProcess == NULL) {
+            // culljoints: the watch after a learning or verify calc ends at the
+            // draw phase (a draw's reads are not learned, as at its hooks).
+            model->mNativeJointState = 0;
+            model->mNativeJointIndex = 0;
+            return;
+        }
         const unsigned index = model->mNativeJointIndex;
         if (index == 0 || index > kJointSlots) return;
         JointSlot& slot = l_jointSlots[index - 1];
@@ -3093,6 +3103,16 @@ void dNativeJoints_Access(J3DModel* model, int joint, bool write) {
             return;
         }
         if (!(r->visit & bit)) {
+            if (r->cull && dNativeLogic::g_execProcess == NULL) {
+                // culljoints: a read in the draw phase (the level-of-detail
+                // choice reads joints before the entry) is a draw of the
+                // model, as for jointmask's draw hooks: the whole calc first,
+                // and no ban (draw reads are not learned).
+                dNativeLogic::census.cjCatchDraw++;
+                dNativeLogic::census.jmCatchDraw++;
+                catchUp(model, *r);
+                return;
+            }
             // A joint the partial calc left out: the whole calc first; the
             // slot's reads were not all learned.
             dNativeLogic::census.jmLateRead++;
