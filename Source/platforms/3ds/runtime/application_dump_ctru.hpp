@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 namespace dusk::native {
@@ -17,6 +18,9 @@ void writeBenchmarkCapturePending(); // SD writer only
 void noteTourVisualTarget();
 void captureTourVisualPicture(const FrameTelemetryInput&, const DevZoneCaptureContext&, TourVisualReason);
 void finishTourVisualPicture(bool gpuAlreadyIdle = false);
+// Bytes of capture storage held now: allocated at the first benchmark or tour
+// visual capture, none in a session without one ([memory peaks] capture_storage_bytes).
+std::size_t captureStorageBytes();
 bool captureWriterOverlappedSubmission();
 
 // Call once per scanned input frame, before original PADRead/game execution.

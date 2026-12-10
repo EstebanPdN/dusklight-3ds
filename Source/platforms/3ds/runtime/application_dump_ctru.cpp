@@ -859,6 +859,8 @@ void noteTourVisualTarget(){
     tourVisualTarget=width==240&&height==400&&gfxGetScreenFormat(GFX_TOP)==GSP_BGR8_OES?pixels:nullptr;
 }
 
+std::size_t captureStorageBytes(){return benchmarkPictures.storageBytes()+tourVisualPictures.storageBytes();}
+
 void captureTourVisualPicture(const FrameTelemetryInput& sample,const DevZoneCaptureContext& context,
         TourVisualReason reason){
     const auto start=svcGetSystemTick();
@@ -883,6 +885,12 @@ void captureTourVisualPicture(const FrameTelemetryInput& sample,const DevZoneCap
         picture=tourVisualPictures.reserveWhenAvailable(waitForNativeCaptureProgress);
         OSReport("Native tour visual backpressure: zone=%u frame=%llu wait_us=%.1f\n",context.loadout.zone,
             static_cast<unsigned long long>(sample.frame),double(svcGetSystemTick()-wait)*1e6/SYSCLOCK_ARM11);
+    }
+    if(!picture){
+        // The two pictures are allocated at the first capture (tour_visual_capture.hpp).
+        OSReport("Native tour visual: zone=%u frame=%llu reasons=%u omitted=no-memory\n",context.loadout.zone,
+            static_cast<unsigned long long>(sample.frame),unsigned(reason));
+        return;
     }
     picture->frame=sample.frame;
     picture->submitTick=sample.submitTick;
@@ -947,10 +955,15 @@ bool writeBenchmarkFile(const char* folder,const char* name,Write writer){
     return false;
 }
 bool writeCaptureBmp(const char* folder,const char* name,const u8* data,unsigned width,unsigned pixel){
-    static std::array<u8,54+400*240*3> bmp; // SD writer only
+    // SD writer only. Taken for the write and given back (it was 281 KiB of
+    // bss in every session, captures or not).
+    constexpr std::size_t bmpBytes=54+400*240*3;
     char path[160];
     std::snprintf(path,sizeof(path),"%s/%s",folder,name);
-    if(writeScreenBmp(path,data,width,pixel,bmp.data(),bmp.size()))return true;
+    auto* bmp=static_cast<u8*>(std::malloc(bmpBytes));
+    const bool written=bmp&&writeScreenBmp(path,data,width,pixel,bmp,bmpBytes);
+    std::free(bmp);
+    if(written)return true;
     std::remove(path);
     return false;
 }
