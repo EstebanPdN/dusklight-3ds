@@ -25,7 +25,7 @@
 #include "last_resort.hpp"
 #include "release.hpp"
 #include <3ds.h>
-#include "firm_launch_arm.h"
+// firm_launch_arm.h is no longer included: the guard does not arm FIRM launch parameters (Alpha 32).
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -212,20 +212,15 @@ u32 lumaVaToPa(const void* va){
 }
 bool onFcramPage0(const void* va){const u32 pa=lumaVaToPa(va);return pa>=0x20000000u&&pa<0x20001000u;}
 void lastResortMcuReset(){
-    // Forge.test 1.3.5: first the kernel's own reboot with the launch block copied to FCRAM+0
-    // (svcKernelSetState 3,1 then 7, what ptm:sysm does after NS): the console then comes back
-    // through HOME into the receiver (firm_launch_arm.h) when the boot environment allows it.
-    // The copy overwrites physical page 0 (the application's first page), so only when this
-    // code, this stack and this command buffer are elsewhere. Then the I2C write as before.
-    {
-        u32 here=0;
-        if(!onFcramPage0(reinterpret_cast<const void*>(&lastResortMcuReset))&&!onFcramPage0(&here)&&
-           !onFcramPage0(getThreadCommandBuffer())&&!onFcramPage0(reinterpret_cast<const void*>(&svcKernelSetState))){
-            svcKernelSetState(3,1);
-            svcKernelSetState(7);
-            svcSleepThread(2000000000LL);
-        }
-    }
+    // Alpha 32 (2026-12-09): the MCU reset only. Forge.test 1.3.5 first called the kernel's own
+    // reboot here (svcKernelSetState 3,1 then 7, copying the launch block onto FCRAM page 0) and
+    // the last resort asked ptm:sysm RebootAsync before that. Three Luma ARM11 dumps
+    // (crash_dump_00000000-02, 2026-12-08/09) are one kernel panic, BKPT at fff1c848, in the
+    // context of ptm or the forge agent during exactly such reboots, twice with a stopped PICA
+    // (job ccc7dbd3: a GPU hang, then this path). The MCU reset is the console's own reset
+    // line (3dbrew I2C_Registers): no kernel shutdown, no system process, no write to memory
+    // another process owns. The console comes back at the HOME menu.
+    (void)&onFcramPage0;
     if(!lr->mcu)return;
     u32* cmd=getThreadCommandBuffer();
     cmd[0]=0x00020082;cmd[1]=0x20;cmd[2]=1;
@@ -349,15 +344,12 @@ void startLastResort(){
     }
     if(!lrThread){lr=nullptr;logText("Native freeze guard last resort: refused (thread)\n");return;}
     lrWriter=threadCreate(lastResortWriterMain,nullptr,4096,0x19,lrCore,true);
-    if(R_FAILED(srvGetServiceHandle(&state->ptm,"ptm:sysm")))state->ptm=0;
+    // Alpha 32 (2026-12-09): no ptm:sysm reboot and no FIRM launch parameters (ft_fla_set) any
+    // more: the kernel panicked in ptm's context during those reboots (lastResortMcuReset). The
+    // last resort and the sentinel reset through the MCU alone; the console comes back at HOME.
+    state->ptm=0;
     if(R_FAILED(srvGetServiceHandle(&state->mcu,"mcu::HWC")))state->mcu=0;
-    // forge.test 1.3.5: a reboot from here on comes back through HOME into the receiver, which
-    // disarms it when it starts (firm_launch_arm.h).
-    // Non-blocking: a full pm:app (4 sessions) must fail here, never wait (forge.test 1.3.5 hung
-    // at start on exactly that wait).
-    srvSetBlockingPolicy(true);
-    const Result armed=ft_fla_set(FT_RECEIVER_TITLE);
-    srvSetBlockingPolicy(false);
+    const Result armed=-1;
     // The sentinel: core 1 needs an application CPU share there (one application thread at
     // most, libctru thread.h; the audio mixer uses core 3 unless audio-core.txt says 1). It
     // sleeps all but a few microseconds a second.

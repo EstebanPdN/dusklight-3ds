@@ -62,10 +62,10 @@ def main():
     print('units %x  ' % (regs[0x80] & 7) + '  '.join('tex%d %dx%d type %d param %08x lod %08x' % (u, regs[d] >> 16, regs[d] & 0xffff, regs[t], regs[p], regs[l])
           for u, (d, p, l, t) in enumerate(((0x82, 0x83, 0x84, 0x8e), (0x92, 0x93, 0x94, 0x96), (0x9a, 0x9b, 0x9c, 0x9e))) if regs[0x80] >> u & 1))
     if 'UNIF' in c:
-        words = struct.unpack('<384I', c['UNIF']); stored = c.get('UNIW', bytes(96))
+        uniform_words = struct.unpack('<384I', c['UNIF']); stored = c.get('UNIW', bytes(96))
         for i in range(96):
             if not stored[i]: continue
-            w = words[4*i:4*i+4]
+            w = uniform_words[4*i:4*i+4]
             if stored[i] == 4: v = [struct.unpack('<f', struct.pack('<I', x))[0] for x in reversed(w)]
             else:
                 raw = (w[0] << 64) | (w[1] << 32) | w[2]; v = [f24((raw >> (24 * k)) & 0xffffff) for k in (0, 1, 2, 3)]
