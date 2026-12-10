@@ -5,6 +5,7 @@
 #include "../gx_geometry_pica.hpp"
 #include "../gx_texture_pica.hpp"
 #include "font_pages.hpp"
+#include "ram_cuts.hpp"
 #include "gx_compact_cache.hpp"
 #include "gx_copy_images.hpp"
 #include "gx_framebuffer.hpp"
@@ -153,6 +154,11 @@ void write(std::FILE* file) {
     // Allocated at the first capture (benchmark_capture.hpp, tour_visual_capture.hpp);
     // until branch ramcut they were 1.5 MiB of bss in every session.
     std::fprintf(file, "capture_storage_bytes=%lu\n", ul(captureStorageBytes()));
+    {
+        std::size_t peak = 0, capacity = 0;
+        residentIndexUsage(peak, capacity);
+        std::fprintf(file, "ram_cuts=%s\nresident_index_peak=%lu of %lu\n", ramcuts::text(), ul(peak), ul(capacity));
+    }
     std::fprintf(file, "texture_cache_peak=%lu\ngeometry_peak=%lu\ncopy_images_peak=%lu\noffscreen_peak=%lu\n"
         "font_pages_peak=%lu\ntexture_resources_peak=%lu\ntexture_objects_peak=%lu of %u\nstatic_geometry_peak=%lu of %lu\n",
         ul(textures.highest), ul(geometry.highest), ul(copies.highest), ul(offscreen.highest), ul(fontPages.highest),

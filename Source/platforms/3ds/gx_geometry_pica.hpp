@@ -127,6 +127,9 @@ bool stageFoliageGeometry(const void*& sceneVertices,const std::uint16_t*& scene
                           std::span<const std::uint16_t> recipe,const std::array<float,4>* rows);
 const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count);
 std::uint32_t residentIndexEpoch();
+// The resident index pool: the most it held since the start, and its size
+// ([memory peaks] resident_index_peak; ram_cuts.hpp indices).
+void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes);
 // Attach a GPU-readable linear pool to the native static geometry cache.
 bool attachResidentStaticGeometry(gx::StaticCompactCache&,std::size_t bytes);
 const char* gxGeometryFailure();
