@@ -2474,6 +2474,13 @@ int mDoGph_Painter() {
 
     JFWDisplay::getManager()->setFader(mDoGph_gInf_c::getFader());
     mDoGph_gInf_c::setClearColor(mDoGph_gInf_c::getBackColor());
+#if defined(__3DS__) && !defined(DUSK_PICA_GAME_DRAW)
+    const bool scaleEligible=dusk::native::reducedSceneRequested()&&dComIfGp_getWindowNum()==1&&dComIfGp_getWindow(0)&&
+        dComIfGp_getCamera(dComIfGp_getWindow(0)->getCameraID())&&dComIfGp_getPlayer(0)&&
+        !dComIfGp_isPauseFlag()&&!fapGm_HIO_c::isCaptureScreen();
+    if(!dusk::native::selectFramebufferScene(scaleEligible))
+        OSPanic(__FILE__,__LINE__,"Native scene target selection failed");
+#endif
 #if defined(DUSK_TARGET_3DS)
     {static const unsigned index=dusk::native::registerGxNamedProfile("beginRender");
      dusk::native::GxPainterPassScope part(dusk::native::gxUnownedFrameBegin);
@@ -3072,6 +3079,10 @@ int mDoGph_Painter() {
     }
     #endif
 
+#if defined(__3DS__) && !defined(DUSK_PICA_GAME_DRAW)
+    if(!dusk::native::composeFramebufferScene())
+        OSPanic(__FILE__,__LINE__,"Native scene composition failed");
+#endif
     GXSetClipMode(GX_CLIP_ENABLE);
     dDlst_list_c::calcWipe();
     j3dSys.reinitGX();

@@ -9,6 +9,12 @@ namespace dusk::native {
 namespace {
 struct Surface {FramebufferHandle handle{};gx::TargetExtent extent{};};
 Surface mainSurface{},*active{};
+Surface* sceneSurface=&mainSurface;
+Surface* previousDepth=&mainSurface;
+#if defined(__3DS__)
+Surface reducedSurface{};
+bool reduceScene{},reducedUnavailable{},sceneSelected{};
+#endif
 std::array<Surface,8> surfaces{};
 std::size_t usedBytes{};
 bool inFrame{};
@@ -43,9 +49,10 @@ namespace {
 // this thread. The shared-state audit takes it as a barrier (settle() first).
 [[gnu::noinline]] bool configureMainFramebufferSynced(unsigned width,unsigned height){
     settle();
-    auto extent=mainSurface.extent;extent.logicalWidth=width;extent.logicalHeight=height;
-    if(!alphaIntervalCopySafe()||!mainSurface.handle||!extent.valid()||(active&&active!=&mainSurface))return false;
-    mainSurface.extent=extent;if(active==&mainSurface)gx::currentTargetExtent=extent;
+    auto extent=sceneSurface->extent;extent.logicalWidth=width;extent.logicalHeight=height;
+    if(!alphaIntervalCopySafe()||!sceneSurface->handle||!extent.valid()||(active&&active!=sceneSurface))return false;
+    sceneSurface->extent=extent;if(active==sceneSurface)gx::currentTargetExtent=extent;
+    mainSurface.extent.logicalWidth=width;mainSurface.extent.logicalHeight=height;
     return true;
 }
 }
@@ -57,27 +64,62 @@ bool configureMainFramebuffer(unsigned width,unsigned height){
     // every picture (gx-overlap o2, village: 7-63 shapes, up to 25 ms a
     // picture inside the draw phase). The surface and the binding are this
     // thread's own (written only after settle()).
-    if(mainSurface.handle&&mainSurface.extent.logicalWidth==width&&mainSurface.extent.logicalHeight==height&&
-       (!active||(active==&mainSurface&&!std::memcmp(&gx::currentTargetExtent,&mainSurface.extent,sizeof(mainSurface.extent)))))
+    if(sceneSurface->handle&&sceneSurface->extent.logicalWidth==width&&sceneSurface->extent.logicalHeight==height&&
+       (!active||(active==sceneSurface&&!std::memcmp(&gx::currentTargetExtent,&sceneSurface->extent,sizeof(sceneSurface->extent)))))
         return true;
     return configureMainFramebufferSynced(width,height);
 }
 bool beginFramebufferFrame(){
-    if(inFrame||!bind(mainSurface))return false;
+    if(inFrame||!bind(*previousDepth))return false;
+    sceneSurface=previousDepth;
+#if defined(__3DS__)
+    sceneSelected=false;
+#endif
     inFrame=true;return true;
 }
+#if defined(__3DS__)
+void requestReducedScene(bool enabled){reduceScene=enabled;}
+bool reducedSceneRequested(){return reduceScene&&!reducedUnavailable;}
+bool selectFramebufferScene(bool eligible){
+    auto* selected=&mainSurface;
+    if(reduceScene&&eligible&&!alphaIntervalTargets.enabled&&!reducedUnavailable){
+        if(!reducedSurface.handle){
+            if(prepareSceneScaleCopy())reducedSurface.handle=platformCreateFramebuffer(320,192);
+            reducedUnavailable=!reducedSurface.handle;
+        }
+        if(reducedSurface.handle){
+            reducedSurface.extent={mainSurface.extent.logicalWidth,mainSurface.extent.logicalHeight,320,192};
+            selected=&reducedSurface;
+        }
+    }
+    if(selected!=sceneSurface&&!bind(*selected))return false;
+    sceneSurface=selected;
+    previousDepth=selected;
+    sceneSelected=true;
+    return true;
+}
+bool composeFramebufferScene(){
+    if(sceneSurface==&mainSurface)return true;
+    settle();
+    if(!inFrame||active!=sceneSurface||!compositeSceneScale(sceneSurface->handle,mainSurface.handle))return false;
+    active=sceneSurface=&mainSurface;
+    gx::currentTargetExtent=mainSurface.extent;
+    return true;
+}
+bool lastSceneWasReduced(){return previousDepth==&reducedSurface;}
+#endif
 bool beginFramebufferRender(){
     settle();
-    if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;
+    if(!alphaIntervalCopySafe()||!inFrame||active!=sceneSurface)return false;
     if(pendingClear){
-        if(!platformClearFramebuffer(mainSurface.handle,clearColor,clearDepth))return false;
+        if(!platformClearFramebuffer(sceneSurface->handle,clearColor,clearDepth))return false;
         pendingClear=false;
     }
     return true;
 }
 bool clearFramebufferForRender(std::uint32_t color,std::uint32_t depth){
     settle();
-    if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;
+    if(!alphaIntervalCopySafe()||!inFrame||active!=sceneSurface)return false;
     // JFW explicitly clears the entire main EFB before new drawing. Its latest
     // clear replaces an earlier GXCopyDisp clear; submitting both is redundant.
     pendingClear=true;clearColor=color;clearDepth=depth;
@@ -85,6 +127,12 @@ bool clearFramebufferForRender(std::uint32_t color,std::uint32_t depth){
 }
 bool endFramebufferFrame(){
     settle();
+#if defined(__3DS__)
+    if(inFrame&&!sceneSelected&&active==&reducedSurface){
+        if(!bind(mainSurface))return false;
+        sceneSurface=&mainSurface;
+    }
+#endif
     if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;
     inFrame=false;active=nullptr;return true;
 }
@@ -104,17 +152,23 @@ bool beginOffscreenFramebuffer(unsigned width,unsigned height){
     }
     return false;
 }
-bool restoreMainFramebuffer(){settle();return alphaIntervalCopySafe()&&inFrame&&active&&active!=&mainSurface&&bind(mainSurface);}
+bool restoreMainFramebuffer(){settle();return alphaIntervalCopySafe()&&inFrame&&active&&active!=sceneSurface&&bind(*sceneSurface);}
 // The second painter: the front end is taken back first (gx_front.hpp).
 FramebufferHandle activeFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return inFrame&&active?active->handle:nullptr;}
-FramebufferHandle mainFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return mainSurface.handle;}
+FramebufferHandle mainFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return sceneSurface->handle;}
 bool deferMainFramebufferClear(std::uint32_t color,std::uint32_t depth){
     settle();
-    if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;
+    if(!alphaIntervalCopySafe()||!inFrame||active!=sceneSurface)return false;
     pendingClear=true;clearColor=color;clearDepth=depth;return true;
 }
 std::size_t offscreenFramebufferBytes(){return usedBytes;}
-void releaseFramebufferRecords(){alphaIntervalTargets.release();mainSurface={};surfaces={};active=nullptr;inFrame=false;pendingClear=false;usedBytes=0;gx::currentTargetExtent={};}
+void releaseFramebufferRecords(){
+    alphaIntervalTargets.release();mainSurface={};surfaces={};active=nullptr;inFrame=false;pendingClear=false;usedBytes=0;gx::currentTargetExtent={};
+    sceneSurface=previousDepth=&mainSurface;
+#if defined(__3DS__)
+    reducedSurface={};reduceScene=false;reducedUnavailable=false;
+#endif
+}
 bool sampleFramebufferDepthImage(const gx::TargetExtent& extent,std::span<const std::byte> snapshot,
                                  unsigned x,unsigned y,std::uint32_t& out){
     if(!extent.valid()||(extent.pixelWidth&7)||(extent.pixelHeight&7)||

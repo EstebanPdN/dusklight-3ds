@@ -15,6 +15,10 @@ bool alphaIntervalCopySafe();
 // Forget the last applied raster/TEV state (render target or external change).
 void invalidatePicaCommandState();
 void invalidatePicaTargetState();
+#if defined(__3DS__)
+bool prepareSceneScaleCopy();
+bool compositeSceneScale(void* source,void* destination);
+#endif
 // P19: at the start of a command tape recording (screen_tape_ctru.cpp), the
 // blend constant only faded draws read gets a fixed value (gx_pica.cpp).
 void resetPicaBlendConstant();

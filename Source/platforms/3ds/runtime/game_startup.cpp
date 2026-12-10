@@ -28,6 +28,7 @@
 #include "pad_bootstrap.hpp"
 #include "dvd_provider.hpp"
 #include "gx_framebuffer.hpp"
+#include "scene_scale.hpp"
 #include "alpha_interval_target.hpp"
 #include "signed_q_diagnostic.hpp"
 #include "../gx_pica.hpp"
@@ -2155,6 +2156,9 @@ int runOriginalGame(){
     // real-speed-off.txt restores one tick per picture (Alpha 0, slow motion);
     // draw-every-tick.txt also enters the draw lists on the extra ticks.
     const bool realSpeed=!options.present("real-speed-off.txt");
+    const bool autoSceneScale=options.present("scene-scale-auto.txt");
+    SceneScale sceneScale;
+    unsigned reducedScenePictures=0;
     devConsoleRealSpeed(realSpeed);
     OSReport("Native build: code %s, release %s (build_identity.hpp; package.py writes the same code beside the CIA)\n",
         dusk::native::build_identity::buildCode(),DUSKLIGHT_RELEASE);
@@ -2540,6 +2544,8 @@ int runOriginalGame(){
             // The previous picture's GPU work is complete here: the retained
             // screens may start their geometry buffer again.
             beginScreenTapeFrame();
+            requestReducedScene(features::on(features::More::sceneScale)&&(!autoSceneScale||sceneScale.reduced)&&
+                                !transitionHeld()&&!transitionWarming()&&!developerDepthAuditRequested(frame+1));
             if(!beginFramebufferFrame())fatal("Original game framebuffer begin failed");
 #if defined(DUSK_PICA_GAME_DRAW)
             // platformBeginGpuFrame has completed prior shared GPU work before
@@ -2692,6 +2698,13 @@ int runOriginalGame(){
                 sample.paceTicks=takeFramePaceTicks();
                 const u32 audioNow=nativeAudioStatus().mixTicks;sample.audioMixTicks=u32(audioNow-telemetryAudio);telemetryAudio=audioNow;
                 sample.gpu=platformTakeGpuTelemetry();sample.gpuTailMilliseconds=C3D_GetDrawingTime();
+                if(lastSceneWasReduced())++reducedScenePictures;
+                if(reducedScenePictures&&frame%300==0)
+                    OSReport("Native reduced scene pictures: %u / %llu\n",reducedScenePictures,static_cast<unsigned long long>(frame));
+                if(autoSceneScale&&!transitionHeld()&&!transitionWarming()&&!dComIfGp_isPauseFlag()&&sample.gpu.gpuJobs){
+                    const auto busy=sample.gpu.gpuListTicks+sample.gpu.gpuCopyTicks+sample.gpu.gpuFillTicks;
+                    sceneScale.observe(float(busy*1000.0/nativeTickFrequency));
+                }
                 sample.draws=std::uint32_t(drawContext.submitted-telemetryDrawn);telemetryDrawn=drawContext.submitted;
                 // The worker's rest rule measures the painter per draw.
                 gxWorkerPictureEnd(sample.paintTicks,sample.draws);

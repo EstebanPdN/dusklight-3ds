@@ -145,6 +145,9 @@ bool alphaCached;
 bool intervalPoisoned{},intervalActive{};
 C3D_Tex screenProjectorTexture{};
 C3D_RenderTarget* screenProjectorTarget{};
+#if defined(__3DS__)
+C3D_Tex sceneScaleColor{};
+#endif
 struct ScreenProjectorKey {
     gx::ScreenProjectors::Corners corners{};
     std::array<std::uint64_t,2> handles{};
@@ -383,6 +386,10 @@ void destroyGxPica() {
     // C3D_Fini owns render targets. The texture owns its separate VRAM.
     if(screenProjectorTexture.data)C3D_TexDelete(&screenProjectorTexture);
     screenProjectorTexture={};screenProjectorTarget=nullptr;screenProjectorKey={};
+#if defined(__3DS__)
+    if(sceneScaleColor.data)C3D_TexDelete(&sceneScaleColor);
+    sceneScaleColor={};
+#endif
     if(rigidProgramCreated){shaderProgramFree(&rigidProgram);rigidProgramCreated=false;}
     for(unsigned n=1;n<variantProgramsCreated;++n)shaderProgramFree(&variantPrograms[n]);
     variantProgramsCreated=0;variantsReady=false;
@@ -2244,6 +2251,54 @@ bool screenQuad(const std::array<std::array<std::array<float,2>,4>,3>& coordinat
 }
 }
 #if defined(__3DS__)
+bool prepareSceneScaleCopy(){
+    if(!ready||gpuCanaryTransferLevel())return false;
+    if(sceneScaleColor.data)return true;
+    if(!C3D_TexInitWithParams(&sceneScaleColor,nullptr,{256,512,0,GPU_RGBA8,GPU_TEX_2D,true}))return false;
+    C3D_TexSetFilter(&sceneScaleColor,GPU_LINEAR,GPU_LINEAR);
+    C3D_TexSetWrap(&sceneScaleColor,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
+    return true;
+}
+bool compositeSceneScale(void* source,void* destination){
+    if(!sceneScaleColor.data||!source||!destination||!alphaIntervalCopySafe())return false;
+    const auto& input=*abi::frameBuf(source);
+    const auto& output=*abi::frameBuf(destination);
+    if(input.width!=192||input.height!=320||output.width!=240||output.height!=400)return false;
+    // The HUD and its item models get a fresh depth plane. The previous
+    // world plane stays available for the next picture's queued depth peeks.
+    if(!platformClearFramebuffer(destination,0,0)||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return false;
+    const u32 bytesPerTileRow=input.width*8*4;
+    const u32 gapBytes=(sceneScaleColor.width-input.width)*8*4;
+    C3D_SyncTextureCopy(static_cast<u32*>(input.colorBuf),GX_BUFFER_DIM(bytesPerTileRow/16,0),
+                        static_cast<u32*>(sceneScaleColor.data),GX_BUFFER_DIM(bytesPerTileRow/16,gapBytes/16),
+                        std::size_t(input.width)*input.height*4,8);
+    if(!platformBindFramebuffer(destination)||!platformPrepareGpuDraw())return false;
+    disableStencil();
+    C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+    C3D_SetViewport(0,0,output.width,output.height);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,0,0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthMap(true,-1,0);
+    C3D_EarlyDepthTest(false,GPU_EARLYDEPTH_GREATER,0);
+    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+    C3D_AlphaTest(false,GPU_ALWAYS,0);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    C3D_TexEnvBufUpdate(C3D_Both,0);
+    C3D_TexBind(0,&sceneScaleColor);
+    (void)pruneUnusedGxTextureUnits(1);
+    for(int stage=0;stage<6;++stage)C3D_TexEnvInit(C3D_GetTexEnv(stage));
+    auto* env=C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,GPU_PRIMARY_COLOR,GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
+    // Stay inside the populated rectangle, including the bilinear footprint.
+    const float left=0.5f/sceneScaleColor.width,right=(input.width-0.5f)/sceneScaleColor.width;
+    const float top=1-0.5f/sceneScaleColor.height,bottom=1-(input.height-0.5f)/sceneScaleColor.height;
+    std::array<std::array<std::array<float,2>,4>,3> coordinates{};
+    coordinates[0]={{{left,bottom},{right,bottom},{right,top},{left,top}}};
+    const bool composed=screenQuad(coordinates);
+    invalidatePicaCommandState();
+    return composed;
+}
 bool prepareGxScreenProjectors(const gx::ScreenProjectors& projectors,const std::array<gx::Texture,2>& textures,
                                std::array<float,2>& extent){
     auto* framebuffer=activeFramebuffer();

@@ -2,6 +2,7 @@
 // real time, at most four per picture; tick-pace.txt's fixed count and its cap
 // with a bounded debt.
 #include "../runtime/logic_pace.hpp"
+#include "../runtime/scene_scale.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -149,6 +150,21 @@ void testAutomaticPresentationRate() {
     assert(pace.refreshes == 2);
 }
 
+void testSceneScale() {
+    dusk::native::SceneScale scale;
+    for(unsigned n=0;n<7;++n)scale.observe(42);
+    scale.observe(30);
+    scale.observe(42);
+    assert(!scale.reduced);
+    for(unsigned n=0;n<7;++n)scale.observe(42);
+    assert(scale.reduced);
+    for(unsigned n=0;n<89;++n)scale.observe(20);
+    scale.observe(26);
+    assert(scale.reduced);
+    for(unsigned n=0;n<90;++n)scale.observe(20);
+    assert(!scale.reduced);
+}
+
 }  // namespace
 
 int main() {
@@ -158,6 +174,7 @@ int main() {
     testPresentationPattern();
     testPresentationHitches();
     testAutomaticPresentationRate();
+    testSceneScale();
     std::printf("logic pace tests passed\n");
     return 0;
 }
