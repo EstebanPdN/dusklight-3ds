@@ -72,16 +72,23 @@ std::size_t Queue::largestRecord(std::size_t logWords,std::size_t copiedBytes){
 // behind a record (the wrap marker's) and the head never reaches the tail
 // from behind, so equal indices only ever mean "empty".
 std::uint32_t* Queue::reserve(std::size_t words){
+    // ringPeakWords: the most words queued at once, this record included
+    // ([memory peaks] gx_worker_ring_peak; the ring's size has no other data).
+    const auto noted=[&](std::uint32_t t){
+        const std::uint64_t queuedWords=(head_>=t?head_-t:capacity_-t+head_)+words;
+        if(queuedWords>counters_.ringPeakWords)counters_.ringPeakWords=queuedWords;
+        return ring_+head_;
+    };
     for(;;){
         const std::uint32_t t=tail.load(std::memory_order_acquire);
         if(head_>=t){
-            if(capacity_-head_>words)return ring_+head_;
+            if(capacity_-head_>words)return noted(t);
             if(t>words){
                 // Not enough to the end: the records go on at the start.
                 ring_[head_]=header(wrap,1);head_=0;head.store(0);++counters_.wraps;
                 continue;
             }
-        }else if(t-head_>words)return ring_+head_;
+        }else if(t-head_>words)return noted(t);
         // The consumer is that far behind: the game thread draws what is
         // queued (Alpha 15: only until the record fits, in worker mode).
         ++counters_.ringFull;

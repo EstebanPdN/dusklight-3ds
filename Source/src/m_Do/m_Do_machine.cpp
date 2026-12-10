@@ -30,6 +30,7 @@
 #include "os_report.h"
 #if defined(DUSK_TARGET_3DS)
 #include "../../platforms/3ds/runtime/native_heap_partition.hpp"
+#include "../../platforms/3ds/runtime/memory_budget.hpp"
 #include <cstdio>
 #include <cerrno>
 #endif
@@ -880,6 +881,9 @@ int mDoMch_Create() {
     // fields need the game heap for room backgrounds that do not fit their
     // original memory block. heap-partition.txt overrides it (game=0 keeps
     // the original split).
+    // J2D heap: 128 KiB more than the original 500 KiB (memory_budget.hpp
+    // j2dExtraBytes); the arena grew by the same bytes, so System keeps its size.
+    j2dHeapSize+=dusk::native::budget::j2dExtraBytes;arenaSize-=dusk::native::budget::j2dExtraBytes;
     u32 requestedGame=dusk::native::heap64::maxGame;
     if(auto* config=std::fopen("sdmc:/3ds/DuskLight/heap-partition.txt","rb")){
         char bytes[32];const auto count=std::fread(bytes,1,sizeof(bytes),config);

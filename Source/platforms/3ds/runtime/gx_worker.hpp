@@ -150,6 +150,8 @@ struct Counters {
     // shapes the game thread drew at the sync that ended an overlap.
     std::uint64_t partialDrains{},overlaps{},overlapsFinished{},overlapShapesByGame{};
     std::uint64_t overlapEndsBy[unsigned(SyncCause::count)]{};
+    // Branch ramcut: the most ring words queued at once (Queue::reserve).
+    std::uint64_t ringPeakWords{};
     // unmarkedBlocks: verify found a bank word the log and the tail left
     // behind (a store the processor does not log); the whole bank was sent.
 };
@@ -274,6 +276,7 @@ public:
     void run();   // until stop()
     void stop();  // game thread; the worker leaves run()
     const Counters& counters()const{return counters_;}
+    std::uint32_t capacityWords()const{return capacity_;}
     // True on the thread that is drawing queued shapes right now.
     static bool consuming(){return consumer_;}
     // The shape being drawn by this thread is a primitive run copied into the

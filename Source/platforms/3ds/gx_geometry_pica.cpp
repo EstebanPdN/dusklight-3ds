@@ -1,3 +1,4 @@
+#include "runtime/ram_cuts.hpp"
 #include "runtime/gx_foliage_lod.hpp"
 #include "runtime/gx_resident_cull.hpp"
 #include "gx_pica.hpp"
@@ -128,7 +129,7 @@ bool setVertexBuffer(const void* vertices,std::size_t stride){
 }
 // Persistent linear index pool for native shape records; reset only at a
 // frame boundary (queued GPU work may still read it).
-std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
+std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{},indexPoolPeak{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
 struct ResidentIndexList {std::uint32_t hash{},offset{},count{};};
 std::array<ResidentIndexList,1024> residentIndexLists;
 unsigned residentIndexReuses{},residentIndexBytesSaved{};
@@ -958,9 +959,12 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigne
         // 1 MiB: with 256 KiB the pool filled up to five times per zone in
         // Azahar (D_MN11 r6), and each full reset retires every record using
         // it, so the next frames record again. 256 KiB if linear memory is short.
+        // ram-cuts.txt indices=1 (ram_cuts.hpp): 512 KiB, the peak + 30 %
+        // and more of every forge.test run that logged a clear.
         static bool unavailable;
         if(unavailable)return nullptr;
-        for(const std::size_t bytes:{std::size_t(1024*1024),std::size_t(256*1024)}){
+        const std::size_t first=ramcuts::on(ramcuts::Cut::indices)?512*1024:1024*1024;
+        for(const std::size_t bytes:{first,std::size_t(256*1024)}){
             indexPool=static_cast<std::uint16_t*>(linearMemAlign(bytes,16));
             if(indexPool){indexPoolCapacity=bytes/sizeof(std::uint16_t);break;}
         }
@@ -991,7 +995,10 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigne
     auto* out=indexPool+indexPoolUsed;std::memcpy(out,source,count*sizeof(std::uint16_t));
     if(R_FAILED(GSPGPU_FlushDataCache(out,count*sizeof(std::uint16_t))))return nullptr;
     if(freeSlot)*freeSlot={hash,std::uint32_t(indexPoolUsed),count};
-    indexPoolUsed+=aligned;return out;
+    indexPoolUsed+=aligned;if(indexPoolUsed>indexPoolPeak)indexPoolPeak=indexPoolUsed;return out;
+}
+void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes){
+    peakBytes=indexPoolPeak*sizeof(std::uint16_t);capacityBytes=indexPoolCapacity*sizeof(std::uint16_t);
 }
 std::uint32_t residentIndexEpoch(){return indexPoolEpoch;}
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){

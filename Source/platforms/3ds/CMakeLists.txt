@@ -643,7 +643,8 @@ if(DUSK_GAME_STARTUP)
     set(DUSK_DUMP_BUILD_ID "unavailable-unsealed-native-integration" CACHE STRING
         "Private candidate/source fingerprint recorded in application RAM dumps")
     target_sources(dusk_native_kernel PRIVATE
-        runtime/application_dump.cpp runtime/application_dump_ctru.cpp runtime/dev_console.cpp runtime/memory_peaks_ctru.cpp)
+        runtime/application_dump.cpp runtime/application_dump_ctru.cpp runtime/dev_console.cpp runtime/memory_peaks_ctru.cpp
+        runtime/memory_census_ctru.cpp)
     set_property(SOURCE runtime/application_dump_ctru.cpp runtime/dev_console.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS DUSK_DUMP_BUILD_ID="${DUSK_DUMP_BUILD_ID}")
     set_property(SOURCE runtime/game_startup.cpp runtime/companion_game.cpp runtime/companion_map_game.cpp

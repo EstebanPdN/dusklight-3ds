@@ -9,6 +9,7 @@
 #include "measured_dump.hpp"
 #include "memory_budget.hpp"
 #include "memory_peaks.hpp"
+#include "ram_cuts.hpp"
 #include "logic_pace.hpp"
 #include "benchmark_capture.hpp"
 #include "benchmark_input.hpp"
@@ -1944,6 +1945,12 @@ int runOriginalGame(){
     platformSetGpuFirstPart(firstPart);
     if(!gpuChunksOff)OSReport("Native GPU submission part: %u draws%s; first part of a picture %u draws%s\n",chunkDraws,chunkDraws!=64?" (SD switch)":"",
         firstPart&&firstPart<chunkDraws?firstPart:chunkDraws,firstPart!=8?" (SD switch)":"");
+    // Memory cuts of this session (ram_cuts.hpp), before the pools they size.
+    if(auto* file=options.open("ram-cuts.txt")){
+        char words[128]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
+        if(const int refused=ramcuts::parse(words))OSReport("Native ram-cuts.txt: %d words not understood\n",refused);
+    }
+    OSReport("Native RAM cuts: %s%s\n",ramcuts::text(),options.present("ram-cuts.txt")?" (SD switch ram-cuts.txt)":" (none: no ram-cuts.txt)");
     // The performance improvements of this session (perf_features.hpp).
     if(auto* file=options.open("features.txt")){
         char words[features::textBytes]{};(void)std::fread(words,1,sizeof(words)-1,file);std::fclose(file);
