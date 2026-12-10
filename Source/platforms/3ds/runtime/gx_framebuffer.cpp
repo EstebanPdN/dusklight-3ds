@@ -84,6 +84,7 @@ bool selectFramebufferScene(bool eligible){
     auto* selected=&mainSurface;
     if(reduceScene&&eligible&&!alphaIntervalTargets.enabled&&!reducedUnavailable){
         if(!reducedSurface.handle){
+            settle();
             if(prepareSceneScaleCopy())reducedSurface.handle=platformCreateFramebuffer(320,192);
             reducedUnavailable=!reducedSurface.handle;
         }
@@ -92,8 +93,10 @@ bool selectFramebufferScene(bool eligible){
             selected=&reducedSurface;
         }
     }
-    if(selected!=sceneSurface&&!bind(*selected))return false;
-    sceneSurface=selected;
+    if(selected!=sceneSurface){
+        if(!bind(*selected))return false;
+        sceneSurface=selected;
+    }
     previousDepth=selected;
     sceneSelected=true;
     return true;
@@ -106,7 +109,7 @@ bool composeFramebufferScene(){
     gx::currentTargetExtent=mainSurface.extent;
     return true;
 }
-bool lastSceneWasReduced(){return previousDepth==&reducedSurface;}
+bool lastSceneWasReduced(){return sceneSelected&&previousDepth==&reducedSurface;}
 #endif
 bool beginFramebufferRender(){
     settle();

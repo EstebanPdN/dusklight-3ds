@@ -37,9 +37,12 @@
 #include "m_Do/m_Do_machine.h"
 #include "m_Do/m_Do_main.h"
 
+#if defined(__3DS__) || defined(DUSK_PICA_GAME_DRAW)
+#include "../../platforms/3ds/runtime/gx_framebuffer.hpp"
+#endif
+
 #if defined(DUSK_PICA_GAME_DRAW)
 #include "../../platforms/3ds/native/game_draw_api.hpp"
-#include "../../platforms/3ds/runtime/gx_framebuffer.hpp"
 static void publishNativeSceneCamera(const Mtx44 projection, const view_port_class* viewport) {
     if (!projection || !viewport) { dusk::pica::game::invalidateCamera(); return; }
     dusk::pica::Matrix clip;
