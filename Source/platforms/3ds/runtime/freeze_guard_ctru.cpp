@@ -26,6 +26,7 @@
 #include "release.hpp"
 #include <3ds.h>
 #include "firm_launch_arm.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -808,13 +809,16 @@ void freezeGuardExitStep(const char* step){
 // /3ds/forge.test/out/ring-steps.txt, so a whole-console freeze still names
 // its last step. Each line costs one SD write (tens of ms): test builds only.
 namespace {
-int ringTraceOn=-1;
-unsigned ringTraceLeft{},ringTraceOpens{};
+// Read and written by the game thread (wheel open) and by whichever thread
+// runs the capture (the GX worker on core 2 when the copy waits in its queue).
+std::atomic<int> ringTraceOn{-1};
+std::atomic<unsigned> ringTraceLeft{},ringTraceOpens{};
 void ringTraceLine(const char* what){
     char line[160];
-    std::size_t n=last_resort::putUnsigned(line,0,sizeof(line),lastResortNowMs());
+    const auto ms=unsigned(svcGetSystemTick()/(SYSCLOCK_ARM11/1000));
+    std::size_t n=last_resort::putUnsigned(line,0,sizeof(line),ms);
     n=last_resort::put(line,n,sizeof(line)," open ");
-    n=last_resort::putUnsigned(line,n,sizeof(line),ringTraceOpens);
+    n=last_resort::putUnsigned(line,n,sizeof(line),ringTraceOpens.load(std::memory_order_relaxed));
     n=last_resort::put(line,n,sizeof(line)," ");
     n=last_resort::put(line,n,sizeof(line),what);
     last_resort::put(line,n,sizeof(line),"\n");
@@ -822,17 +826,19 @@ void ringTraceLine(const char* what){
 }
 }
 extern "C" void duskRingTraceArm(const char* what){
-    if(ringTraceOn<0){
+    if(ringTraceOn.load(std::memory_order_acquire)<0){
         FILE* file=std::fopen("sdmc:/3ds/DuskLight/ring-trace.txt","rb");
-        ringTraceOn=file!=nullptr;if(file)std::fclose(file);
+        ringTraceOn.store(file!=nullptr,std::memory_order_release);if(file)std::fclose(file);
     }
-    if(!ringTraceOn)return;
-    ++ringTraceOpens;ringTraceLeft=12;
+    if(ringTraceOn.load(std::memory_order_acquire)<=0)return;
+    ringTraceOpens.fetch_add(1,std::memory_order_relaxed);ringTraceLeft.store(12,std::memory_order_release);
     ringTraceLine(what);
 }
 extern "C" void duskRingTraceStep(const char* step){
-    if(ringTraceOn<=0||!ringTraceLeft)return;
-    --ringTraceLeft;
+    if(ringTraceOn.load(std::memory_order_acquire)<=0)return;
+    unsigned left=ringTraceLeft.load(std::memory_order_acquire);
+    while(left&&!ringTraceLeft.compare_exchange_weak(left,left-1,std::memory_order_acq_rel)){}
+    if(!left)return;
     ringTraceLine(step);
 }
 // The Mac's close order (forge.test heartbeat) and the port's time limit.

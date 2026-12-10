@@ -3,6 +3,7 @@
 # A regex may also name the object, as 'symbol [file.cpp.obj]$', when the name alone repeats in other files.
 # --- atomics and locks
 ::renderOwner$|::lent$|::lentGame$|::lentWanted$	std::atomic; platformGpuOwner() is the sync hook itself
+::ringTraceOn$|::ringTraceLeft$|::ringTraceOpens$	std::atomic; item wheel trace switch and counters (freeze_guard_ctru.cpp), written on wheel open, read by the capture on any thread
 ::(rawFrameDraws|frameOneDraw|previousFrameOneDraw) \[gpu_sync_ctru\.cpp\.obj\]$	GPU frame state follows the render owner; the game opens and presents after the worker has parked, and raw replay and watchdog access it only while their thread owns the GPU
 ::logHead$|::logRing$|::flushChunk$|::logLock$	the log ring: every access under logLock (main.cpp logText)
 duskNativeHeapEpoch$	read with an atomic load (liveGameArray); written by the heaps
