@@ -382,6 +382,16 @@ bool sameTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,con
     }
     return true;
 }
+TexgenChange texgenChange(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept){
+    std::uint32_t at=0;
+    for(unsigned n=0;n<plan.count;++n){
+        const unsigned first=plan.ranges[n].first,count=plan.ranges[n].count;
+        for(unsigned k=0;k<count;++k)
+            if(r.xf[first+k]!=kept[at+k])return first<0x500?changedMatrix:first<0x1000?changedPost:changedWords;
+        at+=count;
+    }
+    return sameTexgenInputs(r,plan,kept)?changedNothing:changedValidity;
+}
 
 // ---- the prepared draws ----
 void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst){

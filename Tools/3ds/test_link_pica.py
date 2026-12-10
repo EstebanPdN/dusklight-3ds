@@ -131,6 +131,9 @@ MUTATIONS = {
     'check-skin-branch': ('    if(p.skinEntries){\n', '    if(false&&p.skinEntries){\n'),
     # A refused skin palette is named as such.
     'skin-miss-kind': ('            return why==1||why==2?Miss::skin:Miss::palette;', '            return Miss::palette;'),
+    # A texgen miss names the input that moved (texture matrix, post matrix, texgen words).
+    'texgen-change-kind': ('            if(r.xf[first+k]!=kept[at+k])return first<0x500?changedMatrix:first<0x1000?changedPost:changedWords;',
+                           '            if(r.xf[first+k]!=kept[at+k])return changedWords;'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),

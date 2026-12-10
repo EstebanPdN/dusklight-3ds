@@ -590,6 +590,13 @@ void texgenChecks(std::mt19937& rng){
         if(linkpica::sameTexgenInputs(changed,plan,kept.data())){std::fprintf(stderr,"texgen word %x not seen\n",at);assert(false);}
         changed=r;changed.xfValid.reset(at);assert(!linkpica::sameTexgenInputs(changed,plan,kept.data()));
     }
+    // The report's kind of change: what moved first.
+    {using linkpica::TexgenChange;
+     assert(linkpica::texgenChange(r,plan,kept.data())==linkpica::changedNothing);
+     auto changed=r;changed.xf[121]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedMatrix);
+     changed=r;changed.xf[0x50d]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedPost);
+     changed=r;changed.xf[0x1052]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedWords);
+     changed=r;changed.xfValid.reset(0x1052);assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedValidity);}
     // The third row of a texture matrix and other matrices are not read.
     for(const unsigned at:{128u,131u,140u,152u,0u,30u,0x500u,0x514u}){auto changed=r;changed.xf[at]^=1;assert(linkpica::sameTexgenInputs(changed,plan,kept.data()));}
     // A position matrix slot, an odd slot, an odd post matrix, a missing selector: refused.

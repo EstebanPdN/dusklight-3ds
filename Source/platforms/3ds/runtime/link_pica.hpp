@@ -336,7 +336,12 @@ inline std::uint32_t texgenWords(const TexgenInputs& plan){return plan.words+pla
 // Values then one validity mask per range: `words` + `count` words.
 void takeTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,std::uint32_t* out);
 bool sameTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept);
-
+// What moved first when sameTexgenInputs is false (the report names texgen
+// misses by it): a texture matrix row (XF below 0x400, an animated texture
+// matrix), a post matrix row (0x500-0x5ff), the texgen or post-texgen words
+// (0x1040-0x1057) or a validity bit alone; changedNothing when nothing moved.
+enum TexgenChange : unsigned {changedMatrix,changedPost,changedWords,changedValidity,changedNothing,texgenChangeKinds};
+TexgenChange texgenChange(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept);
 
 // ---- the prepared draws ----
 // Everything a prepared draw was made under and needs. Alignment 4.
