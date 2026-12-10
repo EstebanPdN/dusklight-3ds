@@ -138,6 +138,7 @@ void runFramebufferSceneComposite(){
 }
 bool composeFramebufferScene(){
     if(sceneSurface==&mainSurface)return true;
+    front::claimFrontEnd(front::EndCause::gpu);
     if(!inFrame||active!=sceneSurface)return false;
     const unsigned boundary=0;
     if(queueGxJob(gxJobSceneComposite,&boundary,sizeof(boundary)))++sceneCompositesQueued;
