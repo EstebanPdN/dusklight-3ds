@@ -155,6 +155,16 @@ bool tapeList(const void* list){
     for(const auto* known:tapeLists)if(known&&known==list)return true;
     return false;
 }
+// The command arena reuses an address after the previous submission there
+// completes. A tag belongs to the current submission, including when the
+// new list at that address carries neither of these passes.
+void noteListTag(std::array<const u32*,16>& lists,unsigned& next,const u32* list,bool marked){
+    for(auto& previous:lists)if(previous==list){
+        if(!marked)previous=nullptr;
+        return;
+    }
+    if(marked)lists[next++%lists.size()]=list;
+}
 // True when the command list writes `location` into COLORBUFFER_LOC (0x11d):
 // it rendered into that target. Words: parameter, header, extra parameters.
 bool listRendersInto(const u32* words,u32 count,u32 location){
@@ -772,8 +782,9 @@ void gpuCanaryListSubmitted(const u32* list,u32 bytes){
     if(journalRunning&&!(canary.active&&canary.journaled&&u32(reinterpret_cast<std::uintptr_t>(list))==canary.list)){
         journalWrite("idle\n");journalRunning=false;++guard.journalIdleBeforeList;
     }
-    if(shadowPassActive)shadowPassLists[shadowPassListCount++%shadowPassLists.size()]=list;
-    if(tapePending){tapeLists[tapeListCount++%tapeLists.size()]=list;tapePending=false;}
+    noteListTag(shadowPassLists,shadowPassListCount,list,shadowPassActive);
+    noteListTag(tapeLists,tapeListCount,list,tapePending);
+    tapePending=false;
     const u32 words=bytes/4;
     if(parsedBuffer!=list){beginParse(list);parsedBuffer=list;parsedOffset=0;}
     if(parsedOffset<words)parse(list,parsedOffset,words);

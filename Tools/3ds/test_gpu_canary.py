@@ -57,7 +57,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / 'Source/platforms/3ds'
 CASES = ('parse-equivalence', 'signature-groups', 'verified-store', 'canary-flow', 'coarse',
          'hang-attributed', 'hang-other-list', 'journal-learn', 'session-word', 'font-oom-session',
-         'watchdog-only', 'hang-span-record', 'previous-stop', 'measurement-stop', 'hang-evidence-order',
+         'watchdog-only', 'hang-span-record', 'previous-stop', 'reused-list-tag', 'measurement-stop', 'hang-evidence-order',
          'benchmark')
 # Calls that reach GSP (libctru services, GX command submission, frame buffers,
 # Citro3D frame and queue calls) and the platform's own GPU queue waits.

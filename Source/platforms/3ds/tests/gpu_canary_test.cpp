@@ -1040,6 +1040,27 @@ int hangEvidenceOrder(){
         stops,still,bad,bad?"NOT all written before the first GSP-reaching call":"written before the first GSP-reaching call");
     return bad?1:0;
 }
+int reusedListTag(){
+    initializeGpuCanary();
+    alignas(8) const u32 first[]{0,0};
+    alignas(8) const u32 second[]{0,0};
+    gpuCanaryHudTapeList();
+    gpuCanaryListSubmitted(first,sizeof(first));
+    gpuCanaryShadowPass(true);
+    gpuCanaryListSubmitted(second,sizeof(second));
+    gpuCanaryShadowPass(false);
+    CHECK(tapeList(first)&&!shadowPassList(first));
+    CHECK(shadowPassList(second)&&!tapeList(second));
+    gpuCanaryListSubmitted(first,sizeof(first));
+    CHECK(!tapeList(first)&&shadowPassList(second));
+    gpuCanaryListSubmitted(second,sizeof(second));
+    CHECK(!shadowPassList(second));
+    gpuCanaryHudTapeList();
+    gpuCanaryListSubmitted(first,sizeof(first));
+    CHECK(tapeList(first)&&!shadowPassList(first));
+    return failures?1:0;
+}
+
 int main(int argc,char** argv){
     const std::string name=argc>1?argv[1]:"";
     selfPath=argc>0?argv[0]:"";
@@ -1050,6 +1071,7 @@ int main(int argc,char** argv){
     if(name=="watchdog-only")return watchdogOnly();
     if(name=="hang-span-record")return hangSpanRecord();
     if(name=="previous-stop")return previousStop();
+    if(name=="reused-list-tag")return reusedListTag();
     // Every other case tests the canaries, opt-in since Alpha 11.
     std::ofstream("sdmc:/3ds/DuskLight/gpu-canary-on.txt")<<"1\n";
     if(name=="parse-equivalence")return parseEquivalence(argc,argv);
