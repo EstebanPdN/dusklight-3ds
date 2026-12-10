@@ -8,7 +8,8 @@ struct SceneScale {
     unsigned consecutive{};
 
     void observe(float gpuMilliseconds) {
-        const bool needsChange=reduced?gpuMilliseconds<23.0f:gpuMilliseconds>34.0f;
+        // 20 ms remains below a 33.3 ms budget after a 1.5625x pixel increase.
+        const bool needsChange=reduced?gpuMilliseconds<20.0f:gpuMilliseconds>34.0f;
         if(!needsChange){consecutive=0;return;}
         const unsigned required=reduced?90:8;
         if(++consecutive<required)return;

@@ -158,10 +158,10 @@ void testSceneScale() {
     assert(!scale.reduced);
     for(unsigned n=0;n<7;++n)scale.observe(42);
     assert(scale.reduced);
-    for(unsigned n=0;n<89;++n)scale.observe(20);
+    for(unsigned n=0;n<89;++n)scale.observe(19);
     scale.observe(26);
     assert(scale.reduced);
-    for(unsigned n=0;n<90;++n)scale.observe(20);
+    for(unsigned n=0;n<90;++n)scale.observe(19);
     assert(!scale.reduced);
 }
 

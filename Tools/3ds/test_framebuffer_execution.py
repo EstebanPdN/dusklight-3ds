@@ -10,7 +10,7 @@ rec={'origin':'Host ASan/UBSan actual implementation; no GPU/NDSP/New3DS accepta
 for name,units in suites.items():
     if a.suite and name not in a.suite:continue
     paths=[src/'platforms/3ds/runtime'/u for u in units]+[src/'platforms/3ds/tests'/('framebuffer_copy_test.cpp' if name=='pixels' else 'card_aram_test.cpp')]
-    dest=out/name;dest.mkdir();cmd=common+[str(x) for x in paths]+['-o',str(dest/'test')]
+    dest=out/name;dest.mkdir();cmd=common+(['-D__3DS__'] if name=='pixels' else [])+[str(x) for x in paths]+['-o',str(dest/'test')]
     headers=[src/'platforms/3ds/tests/gx_copy_reference.hpp',src/'platforms/3ds/runtime/gx_copy_pixels.hpp',src/'platforms/3ds/runtime/gx_profile.hpp'] if name=='pixels' else []
     case={'commands':[cmd],'sha256':{str(x.relative_to(root)):hashlib.sha256(x.read_bytes()).hexdigest() for x in [*paths,*headers,Path(__file__).resolve()]}}
     try:
