@@ -62,6 +62,11 @@ extern "C" void duskNativeLinkFallback(unsigned why);
 extern "C" int duskNativeLinkTapeBegin(const void* packet, u32* slot, u32 picture);
 extern "C" void duskNativeDirectOwner(int player);
 extern "C" int duskNativeDirectResting(const void* packet, u32* slot, u32 picture);
+// `bgresident` (perf_features.hpp More::bgResident, packet_tape.hpp "resident
+// room packets"): the packet about to go the direct way is a room model's;
+// and, in profiled pictures, the game thread's time for such a packet.
+extern "C" void duskNativeDirectResident(int room);
+extern "C" void duskNativeResidentTicks(unsigned long long ticks, int shipped);
 extern "C" bool duskNativeLinkTexture(dusk::native::linknative::Notes* notes, void* object, unsigned unit);
 // J3DModel::entry labels a model with the profile name of the actor that
 // entered it, plus one (gx_profile.hpp gxEntryOwner). Link, the wolf and what
@@ -553,13 +558,30 @@ void J3DMatPacket::draw() {
     // stand for the walk, the walk below is noted for a full tape, whatever
     // the tapes' own mode.
     int linkMode = 0;
+    // `bgresident`: a room model's packet (d_a_bg.cpp) goes the direct way
+    // too, and its tape keeps its last record (packet_tape.hpp).
+    bool roomResident = false;
     if (!nativePacket && (linkMode = duskNativeLinkMode()) != 0) {
         const J3DShapePacket* first = getShapePacket();
-        if (first == NULL || first->mpModel == NULL || !nativeDirectOwner(first->mpModel->mNativeOwner))
+        const unsigned owner = first != NULL && first->mpModel != NULL ? first->mpModel->mNativeOwner : 0;
+        roomResident = owner != 0 && (mNativeFlags & J3DDrawPacket::NATIVE_ROOM_MODEL) != 0 &&
+                       dusk::native::features::on(dusk::native::features::More::bgResident);
+        if (first == NULL || first->mpModel == NULL || !(nativeDirectOwner(owner) || roomResident))
             linkMode = 0;
         else
-            sNativeDirectOwner = first->mpModel->mNativeOwner;
+            sNativeDirectOwner = owner;
     }
+    // Profiled pictures: a room packet's whole draw on the game thread.
+    struct ResidentClock {
+        unsigned long long start;
+        int shipped;
+        explicit ResidentClock(bool room)
+            : start(room && dusk::native::gxSparseVertexProfiling ? dusk::native::gxProfileTick() : 0), shipped(0) {}
+        ~ResidentClock() {
+            if (start != 0)
+                duskNativeResidentTicks(dusk::native::gxProfileTick() - start, shipped);
+        }
+    } residentClock(linkMode != 0 && roomResident);
     int linkEnd = int(dusk::native::linknative::End::walk);
     // `nativeall`: another actor's packet rests 300 pictures after three
     // give-ups (packet_tape.cpp directGaveUp) and, while it rests, its walk
@@ -568,11 +590,14 @@ void J3DMatPacket::draw() {
     if (linkMode != 0) {
         const bool player = sNativeDirectOwner == nativeLinkOwner;
         duskNativeDirectOwner(player ? 1 : 0);
+        duskNativeDirectResident(roomResident ? 1 : 0);
         linkEnd = drawNativeLink();
         linkRestWalk = !player && linkEnd == int(dusk::native::linknative::End::walk) &&
                        duskNativeDirectResting(this, &mNativeTape, dNativeLod::drawPhase) != 0;
-        if (linkEnd == int(dusk::native::linknative::End::shipped))
+        if (linkEnd == int(dusk::native::linknative::End::shipped)) {
+            residentClock.shipped = 1;
             return;
+        }
     }
     const bool linkTapeVerify = linkEnd == int(dusk::native::linknative::End::tapeVerify);
     // 1: the packet's GX calls are noted; 2: the same in the tapes' verify

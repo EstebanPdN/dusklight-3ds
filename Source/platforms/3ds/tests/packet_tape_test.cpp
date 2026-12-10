@@ -144,6 +144,15 @@ std::uint64_t linkFormPlants{},linkDirectPackets{};
 // of it, the epoch must move).
 enum class EpochCalls {none,colours,control};
 EpochCalls epochCalls{};
+// Resident room packets (packet_tape.hpp `bgresident`), scenarios resident-*:
+// the admitted packets of even materials are "room packets" whose tapes keep
+// their last record; the rest go the direct way as before. The harness's own
+// checks (every shape under the original bank and bindings, the game bank
+// after every packet) hold the shipped kept records to the original path.
+bool residentScenario{};
+tape::ResidentMode residentMode{tape::ResidentMode::on};
+unsigned residentKilobytes{},residentPlantPicture{};
+bool residentPlanted{};
 std::uint64_t benchNanos{},benchPackets{};
 std::uint64_t nowNanos(){return std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 // A material list: TEV stages and orders, masked writes, both TEV colour
@@ -618,6 +627,8 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
     tape::configure(tapeMode,storeKilobytes,storeKilobytes?64:0,testHandoff);
     features::moreChosen[unsigned(features::More::linkNative)]=linkMode!=linknative::Mode::off;
     tape::configureDirect(linkMode,linkHandoff);
+    features::moreChosen[unsigned(features::More::bgResident)]=residentScenario;
+    tape::configureResident(residentMode,residentKilobytes);
     std::thread worker;
     if(mode==gxworker::Mode::threaded)worker=std::thread([&]{q.run();});
     std::uint64_t hashedRecords=0;
@@ -662,6 +673,10 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             if(admitted){
                 bool wantsState=false;
                 if(linkQueueClosed)++linkClosedOffers;
+                // J3DMatPacket::draw: a room model's packet says so first.
+                tape::directResident(residentScenario&&step.material%2==0);
+                if(residentPlantPicture&&!residentPlanted&&frameNumber>=residentPlantPicture&&step.material%2==0&&
+                   tape::residentStatistics().verifyEqual>0){tape::residentPlantForTest=true;residentPlanted=true;}
                 if(auto* notes=tape::directBegin(&m,m.slot,frameNumber,wantsState)){
                     CHECK(wantsState==(linkMode==linknative::Mode::verify||tapeMode==tape::Mode::verify));
                     NoteCalls out{*notes};
@@ -891,6 +906,50 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
             }
         }
     }
+    if(residentScenario){
+        const auto& rs=tape::residentStatistics();
+        std::uint64_t instead=0;
+        std::printf("  bgresident %s: offered %llu, from the kept record %llu, ring refused %llu, kept %llu, not kept %llu, no room %llu, evicted %llu; "
+            "compared instead:",residentMode==tape::ResidentMode::verify?"verify":"on",(unsigned long long)rs.offered,(unsigned long long)rs.replayed,
+            (unsigned long long)rs.ringRefused,(unsigned long long)rs.made,(unsigned long long)rs.notKept,(unsigned long long)rs.noRoom,
+            (unsigned long long)rs.evicted);
+        for(unsigned i=1;i<unsigned(tape::ResidentWhy::count);++i){instead+=rs.compareBy[i];std::printf(" %s %llu",tape::residentWhyNames[i],(unsigned long long)rs.compareBy[i]);}
+        std::printf("; verify: checked %llu equal %llu different %llu%s%s\n",(unsigned long long)rs.verifyChecked,(unsigned long long)rs.verifyEqual,
+            (unsigned long long)rs.verifyDifferent,rs.firstDifference[0]?"; first: ":"",rs.firstDifference);
+        // A packet that reaches directEnd either ships its kept record or takes the comparison.
+        if(residentMode==tape::ResidentMode::on)CHECK(rs.offered==rs.replayed+rs.ringRefused+instead);
+        // The tapes' verify mode walks every packet (no direct packet ships),
+        // so nothing is kept and nothing may bypass that check.
+        if(tapeMode==tape::Mode::verify)CHECK(rs.made==0&&rs.replayed==0&&rs.verifyChecked==0);
+        else CHECK(rs.made>0&&rs.offered>0);
+        if(tapeMode!=tape::Mode::verify&&residentMode==tape::ResidentMode::on){
+            // Most room packets ship their kept record (this stream changes
+            // its packets on purpose, a quarter of them a picture or so).
+            if(epochCalls==EpochCalls::none)CHECK(rs.replayed>0);
+            // Colour calls that change every picture are changed calls: such
+            // a record is not kept (the comparison keeps deciding).
+            if(epochCalls!=EpochCalls::none)CHECK(rs.notKept>0);
+            else if(!residentKilobytes&&!storeKilobytes&&rs.replayed*3<rs.offered){
+                std::printf("FAIL %s: only %llu of %llu room packets shipped their kept record\n",name,(unsigned long long)rs.replayed,
+                    (unsigned long long)rs.offered);std::exit(1);}
+            CHECK(rs.verifyChecked==0);
+        }
+        if(residentKilobytes)CHECK(rs.noRoom+rs.evicted>0);
+        if(residentMode==tape::ResidentMode::verify){
+            CHECK(rs.replayed==0&&rs.verifyChecked>100&&rs.verifyEqual+rs.verifyDifferent==rs.verifyChecked);
+            if(residentPlantPicture){
+                if(!residentPlanted||rs.verifyDifferent!=1||!std::strstr(rs.firstDifference,"record word")){
+                    std::printf("FAIL %s: one planted wrong word (planted %d) gave %llu differences: %s\n",name,int(residentPlanted),
+                        (unsigned long long)rs.verifyDifferent,rs.firstDifference);std::exit(1);}
+            }else if(rs.verifyDifferent){
+                std::printf("FAIL %s: the kept records differ from the comparison's in %llu packets: %s\n",name,(unsigned long long)rs.verifyDifferent,
+                    rs.firstDifference);std::exit(1);
+            }
+        }
+        bool said=false;
+        for(const auto& line:reportLines)said=said||line.rfind("Native bgresident ",0)==0;
+        CHECK(said);
+    }
     std::printf("PASS %s: %zu shapes in order under the original bank and bindings, every word (%zu by the worker); %llu packets, %llu from "
         "their tape in %llu records of %llu words, %llu tapes made, misses: first %llu calls %llu kind %llu list size %llu list shape %llu list arrays %llu "
         "shapes %llu kept again %llu; ended early %llu (%s); per hit: kept calls %.1f, values %.1f, differential lists %.2f, changed lists %.3f, "
@@ -1030,6 +1089,26 @@ int main(int argc,char** argv){
         else if(is("link-epoch")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::colours;run("native Link on, colour calls every picture",Mode::deferred,false,inputs,false,240);}
         else if(is("link-epoch-control")){linkMode=linknative::Mode::on;epochCalls=EpochCalls::control;run("native Link on, a constant alpha call every picture",Mode::deferred,false,inputs,false,240);}
         else {std::printf("unknown native Link scenario %s\n",which);return 2;}
+    }
+    else if(!std::strncmp(which,"resident-",9)||!std::strncmp(which,"threads-resident",16)){
+        // Resident room packets: the native Link's direct way, the tapes in
+        // the console's default mode, some packets kept as room packets.
+        linkScenario=true;residentScenario=true;linkMode=linknative::Mode::on;
+        const auto inputs=tape::Mode::materialInputs;
+        if(is("resident-on")){linkFormEvery=61;run("bgresident on",Mode::deferred,false,inputs,false,240);}
+        else if(is("resident-runs")){linkEveryPacket=false;run("bgresident on, runs left to the worker",Mode::deferred,false,inputs,false,240);}
+        else if(is("resident-nohandoff")){linkHandoff=false;run("bgresident on, no hand-off",Mode::deferred,false,inputs,false,200);}
+        else if(is("resident-verify")){residentMode=tape::ResidentMode::verify;run("bgresident verify",Mode::deferred,false,inputs,false,240);}
+        else if(is("resident-verify-plant")){residentMode=tape::ResidentMode::verify;residentPlantPicture=40;
+            run("bgresident verify, one wrong word planted in a kept record",Mode::deferred,false,inputs,false,120);}
+        else if(is("resident-tape-verify")){run("bgresident on, the tapes' verify mode",Mode::deferred,false,tape::Mode::verify,false,160);}
+        else if(is("resident-small-store")){residentKilobytes=4;run("bgresident on, a kept-record store too small",Mode::deferred,false,inputs,false,240);}
+        else if(is("resident-hash-on")){run("record hashes, bgresident on",Mode::deferred,false,inputs,true,160);}
+        else if(is("resident-epoch")){epochCalls=EpochCalls::colours;run("bgresident on, colour calls every picture",Mode::deferred,false,inputs,false,240);}
+        else if(is("threads-resident")){linkFormEvery=61;run("consumer thread, bgresident on",Mode::threaded,false,inputs,false,240);}
+        else if(is("threads-resident-runs")){linkEveryPacket=false;run("consumer thread, bgresident on, runs left to the worker",Mode::threaded,false,inputs,false,240);}
+        else if(is("threads-resident-verify")){residentMode=tape::ResidentMode::verify;run("consumer thread, bgresident verify",Mode::threaded,false,inputs,false,200);}
+        else {std::printf("unknown bgresident scenario %s\n",which);return 2;}
     }
     else {std::printf("usage: packet_tape_test on|off|census|verify|queue-verify|small-store|hash-on|hash-off|fuzz|fuzz-verify|threads|threads-verify|threads-fuzz|threads-small\n");return 2;}
     return 0;

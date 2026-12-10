@@ -6849,6 +6849,10 @@ extern "C" int duskNativeLinkEnd(const void* packet,std::uint32_t* slot,std::uin
 // A linknative::Fallback: the notes were given up.
 extern "C" void duskNativeLinkFallback(unsigned why){dusk::native::tape::directFallback(dusk::native::linknative::Fallback(why));}
 extern "C" void duskNativeDirectOwner(int player){dusk::native::tape::directOwner(player!=0);}
+// `bgresident` (packet_tape.hpp "resident room packets"): the packet about to
+// go the direct way is a room model's; a room packet's time (profiled pictures).
+extern "C" void duskNativeDirectResident(int room){dusk::native::tape::directResident(room!=0);}
+extern "C" void duskNativeResidentTicks(unsigned long long ticks,int shipped){dusk::native::tape::residentPacketTicks(ticks,shipped!=0);}
 extern "C" int duskNativeDirectResting(const void* packet,std::uint32_t* slot,std::uint32_t picture){
     return dusk::native::tape::directResting(packet,*slot,picture)?1:0;
 }
