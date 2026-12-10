@@ -11,6 +11,7 @@ struct HeapOverlapSite {
     const void* caller;
 };
 inline void (*gxHeapOverlapHook)(const HeapOverlapSite&)=nullptr;
+void traceGxHeapOverlap(bool enabled);
 
 inline void syncGxHeapOverlap(const HeapOverlapSite& site){
     if(const auto hook=gxHeapOverlapHook)hook(site);

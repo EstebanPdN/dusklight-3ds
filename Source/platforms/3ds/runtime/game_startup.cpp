@@ -52,6 +52,7 @@
 #include "gx_rigid_vertex.hpp"
 #include "../gx_command_draw.hpp"
 #include "gx_worker_runtime.hpp"
+#include "gx_heap_overlap.hpp"
 #include "gx_front_runtime.hpp"
 #include "gx_worker_sync.hpp"
 #include "helpers/native_effects.h"
@@ -2087,6 +2088,7 @@ int runOriginalGame(){
         std::fclose(file);
         if(!valid)fatal("profile-demo.txt expects stage room timeline-frame");
     }
+    traceGxHeapOverlap(options.present("gx-heap-sites.txt"));
     unsigned windowCase{}, windowPhasePicture{};
     char windowPhase[16]{};
     bool windowGpuLists=false;
@@ -2414,7 +2416,7 @@ int runOriginalGame(){
             if (windowCase) {
                 const auto zone = devConsoleZoneCaptureContext();
                 if (zone.loadout.zone == windowCase && !zone.story.definition &&
-                    zone.phase && std::strcmp(zone.phase, windowPhase) == 0 && zone.phasePicture == windowPhasePicture &&
+                    zone.phase && std::strcmp(zone.phase, windowPhase) == 0 && zone.phasePicture >= windowPhasePicture &&
                     zone.room == dComIfGp_roomControl_getStayNo() && !std::strcmp(zone.stage, dComIfGp_getStartStageName())) {
                     OSReport("Native room profile %s/%d case=%u phase=%s offset=%u picture=%llu\n",
                              zone.stage,zone.room,windowCase,windowPhase,zone.phasePicture,static_cast<unsigned long long>(frame+1));

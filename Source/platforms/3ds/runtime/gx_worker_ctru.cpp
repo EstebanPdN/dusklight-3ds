@@ -45,9 +45,10 @@ constexpr int workerPriority=12;
 OSThread workerRecord;
 OSThread* gameRecord{};
 bool threadRunning{};
+bool heapOverlapTrace{};
 void reportHeapOverlap(const HeapOverlapSite& site){
     auto& queue=gxworker::queue();
-    const bool trace=entry::active()&&threadRunning&&OSGetCurrentThread()==gameRecord&&queue.overlapping()&&!gxworker::Queue::consuming();
+    const bool trace=(heapOverlapTrace||entry::active())&&threadRunning&&OSGetCurrentThread()==gameRecord&&queue.overlapping()&&!gxworker::Queue::consuming();
     if(!trace){gxOverlapSync(1);return;}
     constexpr const char* operations[]{"attach","detach","destroy","free","freeAll","freeTail","resize"};
     const auto before=queue.counters().drawnByGame;
@@ -671,6 +672,7 @@ void reportGxWorker(bool always){
 }
 }
 namespace dusk::native {
+void traceGxHeapOverlap(bool enabled){heapOverlapTrace=enabled;}
 // gxOverlapSyncHook (gx_worker_sync.hpp): game code that frees, creates or
 // rewrites what a queued draw may read (1 an allocation ends or the heap tree
 // changes, 2 a process deletion, 3 a creation is pending, 4 a model whose
