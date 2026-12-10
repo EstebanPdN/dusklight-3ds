@@ -7,11 +7,6 @@ extern "C" {
 }
 #include <cassert>
 namespace dusk::native {
-inline bool picaOpaqueCopy(const gx::RasterPlan& p) {
-    const bool replaces=p.blend.mode==0||(p.blend.mode==1&&p.blend.src==1&&p.blend.dst==0);
-    return p.writeRgb&&!p.writeAlpha&&replaces&&!p.subtractBlend&&p.alpha.comparison==7&&
-        p.depth.enabled&&p.depth.write&&!p.alphaUnion&&!p.alphaInterval.enabled;
-}
 inline void applyPicaBlend(const gx::RasterPlan& p) {
     assert(p.blend.mode<=1&&p.blend.src<8&&p.blend.dst<8);
     // GX subtract ignores the stored factors and computes destination-source.

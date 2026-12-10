@@ -619,13 +619,9 @@ inline void setStage(const char* stage,bool everywhere){
 // - inlineForm (`inlineform`): direct notes hash their call shape as they
 //   are emitted, avoiding a second read of the packet. Same form check and
 //   fallback. Off until the console A/B.
-// - opaqueCopy (`opaquecopy`): try the PICA copy logic op in ordinary rigid
-//   draws where color is replaced and the alpha write mask is clear.
-//   The previous blend was source ONE, destination ZERO. Off until checked
-//   on hardware for color equivalence and measurable render time.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, inlineForm, opaqueCopy, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","inlineform","opaquecopy"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, inlineForm, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","inlineform"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

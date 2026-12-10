@@ -399,10 +399,10 @@ namespace {
 // Native PICA state filter: consecutive draws with an identical raster plan,
 // PICA material and target extent do not re-send fixed-function state. Any
 // other path that changes Citro3D raster/TEV state invalidates this record.
-struct AppliedCommandState {bool valid{},opaqueCopy{};gx::RasterPlan raster;gx::PicaMaterialPlan material;unsigned width{},height{},fade{255};};
+struct AppliedCommandState {bool valid{};gx::RasterPlan raster;gx::PicaMaterialPlan material;unsigned width{},height{},fade{255};};
 AppliedCommandState appliedState;
 bool pruneCommandTextureUnits{};
-std::uint64_t appliedSkips{},appliedApplies{},opaqueCopyApplies{};
+std::uint64_t appliedSkips{},appliedApplies{};
 // Rule "fade" (runtime/gx_fade.hpp): the opacity of the draws this thread
 // issues or draws now, 255 for the original draw. Per thread, like the
 // shadow caster: the worker draws a queued shape under the opacity it was
@@ -411,7 +411,7 @@ thread_local unsigned drawFade=255;
 // Faded state applications by route (either drawing thread; a census).
 std::atomic<std::uint32_t> fadeStates{},fadeConstant{},fadeCombiner{},fadeKept{},fadeMultipass{};
 void invalidateAppliedState(){appliedState.valid=false;++gxPicaStateSerial;}
-void applyCommandRaster(const gx::RasterPlan& p,bool opaqueCopy=false){
+void applyCommandRaster(const gx::RasterPlan& p){
     disableStencil();
     // Native vertex fog is already lowered to final RGB TEV. The diagnostic
     // policy is explicit; no path may inherit stale PICA hardware fog state.
@@ -424,8 +424,7 @@ void applyCommandRaster(const gx::RasterPlan& p,bool opaqueCopy=false){
         (p.writeAlpha?GPU_WRITE_ALPHA:0)|((p.depth.enabled&&p.depth.write)?GPU_WRITE_DEPTH:0);
     C3D_DepthTest(p.depth.enabled,reversedComparisons[p.depth.compare],static_cast<GPU_WRITEMASK>(writes));
     C3D_AlphaTest(p.alpha.comparison!=7,comparisons[p.alpha.comparison],p.alpha.reference);
-    if(opaqueCopy){C3D_ColorLogicOp(GPU_LOGICOP_COPY);++opaqueCopyApplies;}
-    else applyPicaBlend(p);
+    applyPicaBlend(p);
 }
 // A draw of a fading actor: its raster as planned (depth test and write,
 // alpha test, scissor, cull), mixed with the target by one of the routes of
@@ -445,19 +444,18 @@ void applyFadedState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& materia
         fadeCombiner.fetch_add(1,std::memory_order_relaxed);
     }
 }
-void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,bool opaqueCopy=false){
+void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material){
     if(pruneCommandTextureUnits)(void)pruneUnusedGxTextureUnits(material.textureCount);
     auto& a=appliedState;
     const unsigned fade=drawFade;
-    if(a.valid&&a.opaqueCopy==opaqueCopy&&a.fade==fade&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
+    if(a.valid&&a.fade==fade&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
        !std::memcmp(&a.raster,&p,sizeof(p))&&!std::memcmp(&a.material,&material,sizeof(material))){++appliedSkips;return;}
     if(fade<255)applyFadedState(p,material,fade);
     else{
-        applyCommandRaster(p,opaqueCopy);
+        applyCommandRaster(p);
         applyPicaMaterial(material);
     }
-    a.raster=p;a.material=material;a.width=gx::currentTargetExtent.pixelWidth;a.height=gx::currentTargetExtent.pixelHeight;a.fade=fade;
-    a.opaqueCopy=opaqueCopy;a.valid=true;
+    a.raster=p;a.material=material;a.width=gx::currentTargetExtent.pixelWidth;a.height=gx::currentTargetExtent.pixelHeight;a.fade=fade;a.valid=true;
     ++appliedApplies;
 }
 }
@@ -837,7 +835,6 @@ void reportPicaSubmission(){
     OSReport("Native alpha-union draws: whole-mesh cpu=%llu (triangles %llu) gpu=%llu per-triangle=%llu; frame copy padding filled=%llu\n",
         static_cast<unsigned long long>(u.meshes),static_cast<unsigned long long>(u.meshTriangles),static_cast<unsigned long long>(u.gpuMeshes),
         static_cast<unsigned long long>(u.perTriangle),static_cast<unsigned long long>(capturePaddingFills));
-    if(opaqueCopyApplies)OSReport("Native opaque copy: %llu applied raster states\n",static_cast<unsigned long long>(opaqueCopyApplies));
 }
 bool submitStaticGxMesh(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,unsigned handle,const std::array<float,16>& matrix){
     ++gxPicaStateSerial;
@@ -1810,9 +1807,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     lastNativeUniformSerial=gxPicaStateSerial;}
     {static const auto i=registerGxNamedProfile("submit.state");GxNamedProfileScope scope(i);
     // A continuation runs under the state its predecessor applied (see above).
-    const bool opaqueCopy=!capturing&&drawFade==255&&features::on(features::More::opaqueCopy)&&picaOpaqueCopy(p);
-    if(chained&&!capturing&&appliedState.valid&&appliedState.opaqueCopy==opaqueCopy)++appliedSkips;
-    else applyCommandState(p,material,opaqueCopy);}
+    if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}
     static const auto drawIndex=registerGxNamedProfile("submit.draw");GxNamedProfileScope drawScope(drawIndex);
     const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!capturing;
     if(compactIndices){
