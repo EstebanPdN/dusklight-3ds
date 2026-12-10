@@ -29,6 +29,13 @@
 //   with the planner's arithmetic; the TEV constant colours when the live
 //   colour registers moved (planned again as refreshNativeConstants plans
 //   them, gx_command_draw.cpp).
+// - A skinned shape (a merged skin list, runtime/gx_skin_palette.hpp) takes
+//   its palette from the bank's skin palette words in every draw, as today's
+//   replay places it (placeSkinPalette below: the first matrix, the compact
+//   restart, gx::placeReusedSkinPalette under the list's merged header, the
+//   record origin folded in double precision as finishCompactRigidUniforms
+//   folds it into the skin rows). Those XF words are outside the state key
+//   and the state epoch: they are read again for every draw, never kept.
 // - The copy goes into the command buffer, the rows and colours are written
 //   into it, and one indexed draw per run of the resident cull is appended
 //   (pica_indexed_packet.hpp: the words Citro3D sends for it).
@@ -45,6 +52,7 @@
 #include "gx_raster_plan.hpp"
 #include "gx_resident_cull.hpp"
 #include "gx_rigid_vertex.hpp"
+#include "gx_skin_palette.hpp"
 #include "gx_state.hpp"
 #include "gx_target_extent.hpp"
 #include "pica_blocks.hpp"
@@ -93,10 +101,11 @@ enum class Miss : std::uint8_t {
     levels,    // levels of detail chosen for this shape: today's path, no capture (temporary)
     room,      // no room in the command buffer, or the context cannot take the words
     resting,   // this shape keeps missing: today's path for a while
+    skin,      // a skinned shape: the bank's skin palette is refused (another list's, no header, a matrix word invalid) or not the captured entry count
     count
 };
 inline constexpr const char* missNames[unsigned(Miss::count)]{
-    "new","epoch","state","tgt","mtx","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest"};
+    "new","epoch","state","tgt","mtx","geom","rec","tex","switch","texgen","rows","fog","pal","konst","prog","fade","lod","room","rest","skin"};
 // A miss for what this picture draws, not for what the shape is (a fade, a
 // level of detail): checked before anything else, it arms no capture and does
 // not count towards the rest rule (a fade of a few pictures must not leave
@@ -104,7 +113,7 @@ inline constexpr const char* missNames[unsigned(Miss::count)]{
 inline bool temporary(Miss why){return why==Miss::fade||why==Miss::levels;}
 // Why a capture was not kept (counted; the shape stays on today's path).
 enum class Refusal : std::uint8_t {
-    kind,     // a record kind the prepared draws do not take (skin, split, projected, paired...)
+    kind,     // a record kind the prepared draws do not take (split, projected, paired, warped...)
     single,   // the single-texture program (hard rule 1: stays on today's path)
     batches,  // a list of several batches
     span,     // no unbroken capture (the list was submitted or split during the draw)
@@ -193,6 +202,26 @@ void placeRows(gx::RigidVertexPlan& plan,const ModelRows& model,const FogRows& f
 // below it, then the material row ([0, uniformCount) and [93, 94)). The unit
 // rows of the texgens stay as captured.
 blocks::PaletteRows drawRows(const gx::RigidVertexPlan& plan);
+
+// ---- the skin palette of a skinned shape ----
+// The palette of a merged skin list as today's replay places it
+// (gx_command_draw.cpp nativeReplay with rec.skinEntries): the plan's palette
+// facts reset as blocks::placePalette resets them, the first matrix at
+// `position` and the compact restart (their success decides as today's does;
+// with one entry rows 3-5 keep the first matrix's normal rows), the recorded
+// order (none for a merged list), gx::placeReusedSkinPalette of `generation`
+// under `header` (skin::headerOf of the list, null when it has none: today's
+// path passes the same), the entry count it placed must be `entries`, the
+// recorded offsets (all -1 after a skin placement) must be the plan's, then
+// the record origin folded into every placed row exactly as
+// finishCompactRigidUniforms folds it (double precision, all or nothing).
+// False: today's replay refuses this bank (its group fallback draws the list)
+// or would lay the palette out differently.
+// `why`: 0 the first matrix or the recorded order, 1 the skin palette (the
+// bank's words, the header, the rows), 2 another entry count, 3 the offsets,
+// 4 the origin fold.
+bool placeSkinPalette(const gx::CommandRegisters& r,unsigned position,const blocks::PaletteShape& shape,std::uint32_t generation,
+                      const skin::MergedHeader* header,unsigned entries,gx::RigidVertexPlan& plan,unsigned* why=nullptr);
 
 // ---- the TEV constant colours ----
 // Where a capture holds the constant colours of the six combiner stages
@@ -308,6 +337,7 @@ inline std::uint32_t texgenWords(const TexgenInputs& plan){return plan.words+pla
 void takeTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,std::uint32_t* out);
 bool sameTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept);
 
+
 // ---- the prepared draws ----
 // Everything a prepared draw was made under and needs. Alignment 4.
 struct Prepared {
@@ -380,6 +410,10 @@ struct Prepared {
     // Facts of the record its counters need (countReplayedFallback, the
     // static cache's palette replays).
     bool alphaRelaxed{},compactPalette{};
+    // A skinned shape (NativeShapeRecord::skinEntries): the palette entries
+    // its record places from the bank's skin palette (placeSkinPalette); 0:
+    // a rigid shape (blocks::placePalette).
+    std::uint8_t skinEntries{};
     // Rest rule (M1's directGaveUp): three misses in a row rest the shape.
     std::uint8_t missStreak{};std::uint32_t restUntil{},lastPicture{};
 };
@@ -404,6 +438,9 @@ struct Statistics {
     // Textures resolved again after the registration serial moved and found
     // to be the same images in the same storage (the words were kept).
     std::uint64_t textureProofs{};
+    // Skinned shapes (merged skin lists): seen, drawn or culled from their
+    // prepared words, and verify compares of them found equal.
+    std::uint64_t skinSeen{},skinDrawn{},equalSkinned{};
 };
 // The prepared draws: `slots` entries and a pool of words (CPU heap).
 class Store {
@@ -484,6 +521,9 @@ public:
     // The vertex program today's draw of these rows would run
     // (linkPicaVariant: 0 the general program, else a variant).
     virtual unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)=0;
+    // A skinned shape: the merged header of its list (skin::headerOf of
+    // p.list and p.generation, as nativeReplay asks it), null when none.
+    virtual const skin::MergedHeader* skinHeader(const Prepared& p)=0;
 protected:
     ~Live()=default;
 };
@@ -494,7 +534,9 @@ protected:
 // bias, the target and matrix selectors, the state key's parts, today's
 // record, the texgen inputs (`kept`: the prepared state words, the texgen
 // snapshot behind them), then the rows: model, fog, the fog ramp's curve,
-// the TEV colours, the palette and the draw's rows, and the program.
+// the TEV colours, the palette (a skinned shape's from the bank's skin
+// palette: Miss::skin where that is refused, Miss::palette where it lays the
+// rows out differently) and the draw's rows, and the program.
 // Miss::count when every check passed: `plan` then holds this draw's rows
 // and p.konstNow its TEV colours.
 // `part`: on a Miss::state, the first part of the state key that moved (the

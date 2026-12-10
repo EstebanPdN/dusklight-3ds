@@ -11,6 +11,14 @@ the combiner stages and buffer colour, float24 constants, float32 rows in
 runs, int and bool uniforms, the indexed draw). Checked:
 - the capture self-check: the palette, model and fog rows made the native way
   are the rows today's planner sent, bit for bit;
+- skinned shapes (merged skin lists, three cases in ten): the skin palette
+  placed the native way (placeSkinPalette: 1-17 entries, from row 35 or 51,
+  with or without a merged header, the origin folded) is today's, every
+  matrix-only replay is a hit word for word today's words, changed skin
+  palette words (header, list, entries, matrix words) hit only word for word
+  today's, every check of the skin branch gives its miss, and a wrong skin row
+  (today's words for a bank whose palette differs in one word) is caught by
+  the verify compare;
 - a prepared draw replayed on another bank (rows made again, TEV colours
   patched, indexed draw appended) is word for word today's words whenever the
   real checks (linkpica::check) pass: matrix-only changes (always a hit), new TEV colours
@@ -109,6 +117,20 @@ MUTATIONS = {
     'fog-key-width': ('    return (std::uint32_t(logicalWidth)<<5)|', '    return (std::uint32_t(logicalWidth&0)<<5)|'),
     'model-key-lit-alpha': ('    if(kept.litAlpha!=litAlpha)return false;\n', '    (void)litAlpha;\n'),
     'model-key-projection': ('    if(std::memcmp(kept.projection.data(),projection.data(),sizeof(projection)))return false;\n', '    (void)projection;\n'),
+    # Skinned shapes (placeSkinPalette): the origin folded into every skin entry.
+    'skin-origin': ('            for(unsigned k=0;k<p.skinEntries;++k)for(unsigned row=0;row<3;++row)fold(skin::row(k,p.skinPaletteBase)+row);\n', ''),
+    # The list's merged header decides the palette row (35 or 51).
+    'skin-header': ('    if(!gx::placeReusedSkinPalette(r,generation,p,header))return refuse(1);',
+                    '    (void)header;if(!gx::placeReusedSkinPalette(r,generation,p,nullptr))return refuse(1);'),
+    # The bank's entry count must be the captured one.
+    'skin-entries': ('    if(p.skinEntries!=entries)return refuse(2);\n', '    (void)entries;\n'),
+    # The first matrix is placed (and proven valid) before the skin palette.
+    'skin-first-matrix': ('if(position>27||position%3||!gx::addRigidMatrix(r,position,p))return refuse(0);',
+                          'if(position>27||position%3)return refuse(0);'),
+    # A skinned shape takes the skin palette, not a slot palette.
+    'check-skin-branch': ('    if(p.skinEntries){\n', '    if(false&&p.skinEntries){\n'),
+    # A refused skin palette is named as such.
+    'skin-miss-kind': ('            return why==1||why==2?Miss::skin:Miss::palette;', '            return Miss::palette;'),
     # A word left over after the last command is refused.
     'konst-orphan': ('        if(words.size()-i<2)return false; // a word left over after the last command',
                      '        if(words.size()-i<2)break;'),
@@ -126,7 +148,8 @@ def main():
                                                   'gx_pica_math.cpp', 'gx_raster_color.cpp', 'gx_pica_material.cpp')]
     test = NATIVE/'tests/link_pica_test.cpp'
     inputs = [test, link, *others, NATIVE/'runtime/link_pica.hpp', NATIVE/'runtime/pica_blocks.hpp', NATIVE/'runtime/gx_rigid_vertex.hpp',
-              NATIVE/'runtime/pica_indexed_packet.hpp', Path(__file__).resolve()]
+              NATIVE/'runtime/pica_indexed_packet.hpp', NATIVE/'runtime/gx_skin_palette.hpp', NATIVE/'runtime/skin_palette.hpp',
+              Path(__file__).resolve()]
     common = ['-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I'+str(ROOT/'Source/extern/aurora/include'),
               '-I'+str(NATIVE/'runtime'), '-Wall', '-Wextra', '-Werror', '-Wno-switch']
     host = ['clang++', *common, '-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']

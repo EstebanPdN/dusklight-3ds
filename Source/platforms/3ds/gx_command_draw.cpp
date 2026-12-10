@@ -5003,6 +5003,8 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     const std::uint32_t picture=gx::textureFrameCounter;
     if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
     ++s.seen;
+    const bool skinned=skin::mergedGeneration(shape.generation);
+    if(skinned)++s.skinSeen;
     // One shape in 32 is timed, from here to its outcome (drawn, culled,
     // missed), and counted under that outcome: no clock read for the others.
     const bool sampled=(++w.drawSerial&31u)==w.phase;
@@ -5078,6 +5080,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)override{
             return linkPicaVariant(plan.uniforms,lights);
         }
+        const skin::MergedHeader* skinHeader(const linkpica::Prepared& p)override{return skin::headerOf(p.list,p.generation);}
     };
     const std::uint32_t* kept=store.words(*p);
     auto& plan=w.plan;
@@ -5129,20 +5132,23 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(drawn==2)(void)linkpica::noteMiss(p,picture,false);else linkpica::noteDrawn(*p);
     if(drawn==1)++s.culled;
     else{++s.drawn;s.wordsCopied+=p->stateWords;if(drawn==2)++s.surprises;}
+    if(p->skinEntries)++s.skinDrawn;
     // As a replay of the record counts it (nativeReplay, countReplayedFallback).
     nativeChain.valid=false;
     ++context.submitted;++nativeHits;
     if(p->alphaRelaxed){++context.simplifiedByReason[unsigned(DrawVisualFallback::alphaCompare)];++nativeRelaxedAlphaReplays;++context.simplifiedDraws;}
     if(p->compactPalette)++cache->paletteReplays;
+    if(p->skinEntries)++skinDrawState.replayed;
     gxProfileTotals.rigidVertices+=p->vertexCount;gxProfileTotals.compactVertices+=p->vertexCount;gxProfileTotals.vertices+=p->vertexCount;
     timed(drawn==1?linkTimedCulled:linkTimedDrawn);
     return true;
 }
 // nativeReplay, right before its submitNativeRigid: the capture linkPicaDraw
 // armed for this shape, when its record can be prepared (one batch, the
-// multi-texture program, a plain resident rigid draw at full opacity, no
-// levels). True: Citro3D's emission of the submit is captured, the resident
-// cull kept (the words end with the runs a native draw would send).
+// multi-texture program, a plain resident rigid or merged skin draw at full
+// opacity; levels are kept with the capture). True: Citro3D's emission of the
+// submit is captured, the resident cull kept (the words end with the runs a
+// native draw would send).
 bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels){
     auto& q=linkCapture;
     if(!q.armed)return false;
@@ -5154,7 +5160,7 @@ bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels
     else if(gxDrawFade()!=255||(levels&&levels->foliage))why=linkpica::Refusal::passing;
     else if(!rec.multiTexture)why=linkpica::Refusal::single;
     else if(rec.batchCount!=1)why=linkpica::Refusal::batches;
-    else if(rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.standIn.kind||rec.raster.alphaUnion||
+    else if(rec.splitRuns||rec.rigidProjected||rec.standIn.kind||rec.raster.alphaUnion||
             rec.raster.alphaInterval.enabled||rec.material.projectiveTexture0||!rec.vertices||!rec.indices||!rec.indexCount||
             rec.material.textureCount>3||rec.originalTextureCount>rec.material.textureCount||
             springFoliageCandidate(rec.raster,rec.vertices,rec.indexCount))why=linkpica::Refusal::kind;
@@ -5198,6 +5204,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
             ++s.equal;
             if(culled)++s.equalCulled;
             else{++s.equalDrawn;if(w.verifyRuns>1)++s.equalRuns;}
+            if(rec.skinEntries)++s.equalSkinned;
             if(auto* p=store.find(*q.word,q.list,q.listBytes,q.generation))linkpica::noteDrawn(*p);
             return;
         }
@@ -5213,7 +5220,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     if(culled)return refuse(linkpica::Refusal::culled);
     if(!cap.multiTexture||!rigid.multiTexture||!rigid.compact)return refuse(linkpica::Refusal::single);
     if(rigid.pairedUnits||rigid.viewPositionTexgen||rigid.multiProjected||rigid.projectedTexture||rigid.wideRecord||
-       rigid.vertexWarp.enabled||rigid.skinEntries)return refuse(linkpica::Refusal::kind);
+       rigid.vertexWarp.enabled||rigid.skinEntries!=rec.skinEntries)return refuse(linkpica::Refusal::kind);
     // The words: the state, then the indexed draws, nothing else.
     unsigned kicks=0;
     const int split=linkpica::splitCapture({cap.words,cap.count},kicks);
@@ -5232,7 +5239,12 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     auto& plan=w.plan;
     plan.skinEntries=0;
     const std::uint8_t firstMatrix=rec.first.present&1?rec.first.matrix[0]:0xff;
-    if(!blocks::placePalette(r,firstMatrix!=0xff?firstMatrix:r.matrixIndex[0]&63,palette,plan))return refuse(linkpica::Refusal::palette);
+    const unsigned position=firstMatrix!=0xff?firstMatrix:r.matrixIndex[0]&63;
+    // A merged skin list: its palette from the bank's skin palette as today's
+    // replay placed it (the rows are compared with the ones it sent below).
+    if(rec.skinEntries?!linkpica::placeSkinPalette(r,position,palette,rec.generation,skin::headerOf(rec.list,rec.generation),rec.skinEntries,plan):
+       !blocks::placePalette(r,position,palette,plan))return refuse(linkpica::Refusal::palette);
+    if(plan.skinEntries!=rigid.skinEntries||(rigid.skinEntries&&plan.skinPaletteBase!=rigid.skinPaletteBase))return refuse(linkpica::Refusal::palette);
     const auto paletteRows=blocks::paletteRows(plan);
     if(!(paletteRows==blocks::paletteRows(rigid)))return refuse(linkpica::Refusal::palette);
     // The model and fog rows as a native draw makes them. The colour read
@@ -5365,6 +5377,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.material=rec.material;n.colorMaterial=rec.colorMaterial;
     n.alphaBand=rec.raster.alphaBand;n.alphaBandUpper=rec.raster.alphaBandUpper;n.alphaInterval=rec.raster.alphaInterval.enabled;
     n.alphaRelaxed=rec.raster.alphaRelaxed;n.compactPalette=rec.compactPalette;
+    n.skinEntries=rec.skinEntries;
     // The miss streak stays: a shape captured in every picture rests too.
     n.restUntil=picture;n.lastPicture=picture;
     n.valid=true;
