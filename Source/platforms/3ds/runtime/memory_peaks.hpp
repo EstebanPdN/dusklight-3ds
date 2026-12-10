@@ -38,6 +38,9 @@ void write(std::FILE* file);
 // Who holds the libc and linear memory now, and the ARAM stand-in's use by
 // heap (memory_census_ctru.cpp; Tools/3ds/memory_census.py reads it).
 void writeCensus(std::FILE* file);
+// While set, write() leaves the census out: the benchmark capture's [state]
+// goes into a fixed 32 KiB buffer and must not stall on the heap scan.
+void skipCensus(bool on);
 // Log the sampled low-water marks for every heap.
 void log();
 }

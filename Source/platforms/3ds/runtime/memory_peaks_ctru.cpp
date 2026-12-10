@@ -120,6 +120,8 @@ void sample() {
     if (const auto* cache = gx::staticCompactCache()) staticGeometry.note(std::uint32_t(cache->bytesUsed()));
 }
 
+namespace { bool censusSkipped = false; }
+
 void write(std::FILE* file) {
     sample();
     using ul = unsigned long;
@@ -190,8 +192,10 @@ void write(std::FILE* file) {
             ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
             ul(aramGraphFree.value()));
     }
-    writeCensus(file);
+    if (!censusSkipped) writeCensus(file);
 }
+
+void skipCensus(bool on) { censusSkipped = on; }
 
 void log() {
     using ul = unsigned long;

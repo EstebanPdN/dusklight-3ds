@@ -30,6 +30,7 @@ extern "C" void OSReport(const char*,...);
 #include "release.hpp"
 #include "frame_telemetry.hpp"
 #include "tour_visual_capture.hpp"
+#include "memory_peaks.hpp"
 
 #ifndef DUSK_DUMP_BUILD_ID
 #define DUSK_DUMP_BUILD_ID "unavailable-rebuild-with-DUSK_DUMP_BUILD_ID"
@@ -803,7 +804,9 @@ void captureBenchmarkPicture(const FrameTelemetryInput& sample,float fps,int spe
     if(dumpStateReport){
         if(auto* file=fwopen(&info,appendReport)){
             std::fprintf(file,"\n[state]\n");
+            memory_peaks::skipCensus(true); // 32 KiB buffer, render thread
             dumpStateReport(file);
+            memory_peaks::skipCensus(false);
             okay=std::fflush(file)==0&&!std::ferror(file);
             if(std::fclose(file)!=0)okay=false;
         }
