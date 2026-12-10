@@ -553,9 +553,26 @@ inline void setStage(const char* stage,bool everywhere){
 //   same draws (32 quads = 128 vertices divides the 1,024-vertex merge limit),
 //   so the PICA gets the same draws. The snow's stage name test of every
 //   flake is made once per picture. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - nativeAll (`nativeall`; J3DPacket.cpp nativeDirectOwner): the native
+//   Link's direct notes for the packets of every actor's models. Console A/B
+//   (2026-12-09): no gain, a direct packet ~113 µs (notes, compare 37, ship 28).
+// - bgResident (`bgresident`; packet_tape.hpp "resident room packets",
+//   J3DPacket.cpp J3DMatPacket::draw): a material packet of a room model
+//   (d_a_bg.cpp NATIVE_ROOM_MODEL) goes the native Link's direct way (its
+//   notes from J3D's data, its own full tape), and once a record of it was
+//   shipped the tape keeps that record with the place of every word that
+//   can change: its notes are then not compared with the tape entry by
+//   entry; the next picture's notes are held against the kept ones (the
+//   unchanging calls word for word, the lists' bytes against the tape's
+//   copies) and the kept record ships with this picture's matrices, lists
+//   and shapes written in. Any other difference takes today's comparison in
+//   the same picture. Needs linknative. SD bg-resident.txt: `v` verify (the
+//   kept record is made and compared word for word with the comparison's,
+//   which ships), `kb=N` its store. Off until an emulator verify and a
+//   console A/B (branch bgres, 2026-12-10).
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, bgResident, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","bgresident"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
