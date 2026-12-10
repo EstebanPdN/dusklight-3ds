@@ -45,10 +45,10 @@ namespace {
 // Measured in the emulator: the logo sits a little below the centre, the
 // copyright and the credit under it. The logo model's own copyright (joint
 // "_07_nintendo") is hidden; both lines are drawn with the same font instead.
-const f32 l_logoOffsetY = -107.5f; // about 0.37 screen pixels per unit
+const f32 l_logoOffsetY = -94.0f; // about 0.5 screen pixels per unit
 const f32 l_logoScale = 0.88f;
 const f32 l_creditPosX = 390.0f;  // n_all's origin is left of its centre
-const f32 l_creditPosY = 415.0f;
+const f32 l_creditPosY = 398.0f;
 const f32 l_creditLine = 20.5f;   // the copyright sits one line above the credit
 const f32 l_creditSize = 17.0f;
 const f32 l_creditOutline = 1.6f; // one-pixel black outline
