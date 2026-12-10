@@ -9,6 +9,7 @@
 #include "screen_effects.hpp"
 #include "bootstrap.hpp"
 #include "os_thread.hpp"
+#include "gx_profile.hpp"
 #include <3ds.h>
 #include <dolphin/os.h>
 #include <atomic>
@@ -24,7 +25,8 @@ extern "C" void _fini();
 // gx_command_draw.cpp: conditional sections (gx_worker_sync.hpp).
 namespace dusk::native {void nativeSectionStatistics(std::uint64_t& queued,std::uint64_t& skipped,std::uint64_t& shapesSkipped,std::uint64_t& runsDropped);
 void nativeRunStatistics(std::uint64_t& queued,std::uint64_t& refusedForArrays);
-void nativeWorkerStatistics(std::uint64_t& queued,std::uint64_t& lists,std::uint64_t& failures);}
+void nativeWorkerStatistics(std::uint64_t& queued,std::uint64_t& lists,std::uint64_t& failures);
+unsigned takeNativeRunRefusal();}
 extern "C" std::uint8_t __start__[];
 namespace dusk::native {
 namespace {
@@ -194,6 +196,30 @@ void wanted(void* site){
 }
 // Overlap syncs by where they came from (reason of gxOverlapSync).
 std::uint64_t overlapHooks[5]{};
+// Draw syncs of the game processor that found shapes queued (the draw
+// barrier, syncGxWorkerForDraw), by why the draw was not queued itself (the
+// RunRefusal of gx_command_draw.hpp the barrier took: 0 a draw that was no
+// deferred run, 1 runs not deferred now, 2 runs with arrays in writable
+// memory, 3 a J3D shape's own list, 4 the queue refused the record), and by
+// the draw's owner (gx_profile.hpp: profile name + 1, 800 and up unowned
+// lists): how many, the shapes the game thread drew there in the worker's
+// place, its ticks there. Always on: one look per draw sync. The periodic
+// report prints them: the cause of a takeover that the sync lines only call
+// "draw" (zone 321, Ganondorf's cape, 2026-12-09).
+struct DrawSyncCount {std::uint32_t syncs{},shapes{};std::uint64_t ticks{};};
+std::array<DrawSyncCount,5> drawSyncsByWhy{};
+struct DrawSyncOwner {std::uint32_t owner{};DrawSyncCount count{};bool used{};};
+std::array<DrawSyncOwner,6> drawSyncOwners{};
+void noteDrawSync(unsigned why,std::uint32_t shapes,std::uint64_t ticks){
+    auto& count=drawSyncsByWhy[why<drawSyncsByWhy.size()?why:0];
+    ++count.syncs;count.shapes+=shapes;count.ticks+=ticks;
+    const std::uint32_t owner=gxDrawOwnerNow();
+    for(auto& entry:drawSyncOwners){
+        if(entry.used&&entry.owner!=owner)continue;
+        entry.used=true;entry.owner=owner;++entry.count.syncs;entry.count.shapes+=shapes;entry.count.ticks+=ticks;
+        break;
+    }
+}
 void gpuToWorker(){platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,true,wanted);}
 bool frontWord{};
 }
@@ -216,7 +242,15 @@ void gxSessionWords(bool front){
 // The game processor's draw barrier (game_startup.cpp): it is about to draw.
 void syncGxWorkerForDraw(){
     auto& queue=gxworker::queue();
-    if(queue.busy()&&!gxworker::Queue::consuming()&&threadRunning)reportDrawSync(queue.overlapping());
+    const unsigned why=takeNativeRunRefusal();
+    if(queue.busy()&&!gxworker::Queue::consuming()&&threadRunning){
+        reportDrawSync(queue.overlapping());
+        const auto before=queue.counters().drawnByGame;
+        const auto start=svcGetSystemTick();
+        queue.sync(gxworker::SyncCause::draw);
+        noteDrawSync(why,std::uint32_t(queue.counters().drawnByGame-before),svcGetSystemTick()-start);
+        return;
+    }
     queue.sync(gxworker::SyncCause::draw);
 }
 namespace {
@@ -581,6 +615,34 @@ void reportGxWorker(bool always){
             OSReport("Native GX overlap ended by GPU use at:%s; runs refused for writable arrays %.1f a picture; queued draws not drawn %llu\n",
                 used>0?text:" -",double(refused-lastRefused)/pictures,static_cast<unsigned long long>(failures-lastFailures));
         lastRefused=refused;lastFailures=failures;
+    }
+    {
+        // Draw syncs that found shapes queued, by why the draw stayed on the
+        // game thread (syncs/shapes the game thread drew there/ms a picture:
+        // other = a draw that was no run, notdeferred, arrays = writable
+        // arrays, list = a J3D shape's own list, queue = the record refused;
+        // gx_command_draw.hpp RunRefusal), and by the draw's owner. Only when
+        // there were any; lines under 250 characters (the log cuts longer ones).
+        std::uint32_t any=0;
+        for(const auto& count:drawSyncsByWhy)any+=count.syncs;
+        if(any){
+            static const char* const whys[]={"other","notdeferred","arrays","list","queue"};
+            static_assert(std::size(whys)==std::tuple_size_v<decltype(drawSyncsByWhy)>);
+            char text[180];int used=0;
+            for(unsigned n=0;n<std::size(whys)&&used>=0&&std::size_t(used)<sizeof(text)-40;++n){
+                const auto& count=drawSyncsByWhy[n];
+                used+=std::snprintf(text+used,sizeof(text)-used,"%s %s %lu/%lu/%.3f",n?",":"",whys[n],static_cast<unsigned long>(count.syncs),
+                    static_cast<unsigned long>(count.shapes),ms(count.ticks)/pictures);
+            }
+            OSReport("Native GX draw syncs with shapes queued, last %u pictures, by why (syncs/shapes/ms a picture):%s\n",
+                picturesSinceReport,text);
+            used=0;
+            for(const auto& entry:drawSyncOwners)if(entry.used&&used>=0&&std::size_t(used)<sizeof(text)-32)
+                used+=std::snprintf(text+used,sizeof(text)-used," %lu:%lu/%lu",static_cast<unsigned long>(entry.owner),
+                    static_cast<unsigned long>(entry.count.syncs),static_cast<unsigned long>(entry.count.shapes));
+            if(used>0)OSReport("Native GX draw syncs by owner (profile+1 or 800+GxUnowned:syncs/shapes):%s\n",text);
+            drawSyncsByWhy={};drawSyncOwners={};
+        }
     }
     // Native packets (native_packets.hpp): their lines over the same pictures.
     packets::report(picturesSinceReport);

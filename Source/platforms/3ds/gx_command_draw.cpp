@@ -5798,6 +5798,11 @@ bool nativeLate2D{};
 unsigned nativeRunsSuspended{};
 unsigned nativeStableArrays{};
 std::uint64_t nativeQueuedRuns{},nativeRunsRefusedArrays{};
+// Why the producer's last primitive run stayed with it (queueNativeRun, a
+// RunRefusal of gx_command_draw.hpp; 0 none). The processor's draw barrier
+// right behind a refusal takes it (takeNativeRunRefusal): the cause of a draw
+// sync that hands queued shapes to the game thread.
+unsigned nativeRunRefusal{};
 // Conditional sections (gx_worker_sync.hpp beginGxSection). Game side: the
 // switch and whether a section is open (its begin queued, its end not yet).
 // Drawing side: whether the open section's condition failed, so its shapes
@@ -6534,15 +6539,18 @@ gxworker::Adapter nativeWorkerAdapter(){return {drawQueuedShape};}
 namespace {
 bool queueNativeRun(std::span<const u8> run,bool arraysFixed,void* context){
     auto& queue=gxworker::queue();
-    if(!nativeDeferRuns||nativeRunsSuspended||!nativePainterOpen||!queue.accepting()||!nativeContext)return false;
-    if(!arraysFixed&&!nativeStableArrays){++nativeRunsRefusedArrays;return false;}
+    if(!nativeDeferRuns||nativeRunsSuspended||!nativePainterOpen||!queue.accepting()||!nativeContext){
+        nativeRunRefusal=unsigned(RunRefusal::notDeferred);return false;
+    }
+    if(!arraysFixed&&!nativeStableArrays){++nativeRunsRefusedArrays;nativeRunRefusal=unsigned(RunRefusal::writableArrays);return false;}
     // A J3D list on the normal path: its batches are numbered as they are drawn.
-    if(gx::staticGeometryHint.list)return false;
+    if(gx::staticGeometryHint.list){nativeRunRefusal=unsigned(RunRefusal::shapeList);return false;}
     auto& processor=*static_cast<gx::CommandProcessor*>(context);
     gxworker::QueuedShape shape;
     shape.casterSlot=gxShadowCasterSlot();shape.owner=gxPaintOwner;shape.fade=gxDrawFade();
-    if(!queue.push(processor.registers(),processor.bankStores(),processor.currentArrayBindings(),gx::currentTargetExtent,shape,run.data(),run.size()))
-        return false;
+    if(!queue.push(processor.registers(),processor.bankStores(),processor.currentArrayBindings(),gx::currentTargetExtent,shape,run.data(),run.size())){
+        nativeRunRefusal=unsigned(RunRefusal::queue);return false;
+    }
     processor.restartBankLog();++nativeQueuedRuns;
     return true;
 }
@@ -6559,6 +6567,7 @@ bool deferNativeRun(std::span<const u8> run,bool arraysFixed,void* context){
     return false;
 }
 void nativeRunStatistics(std::uint64_t& queued,std::uint64_t& refusedForArrays){queued=nativeQueuedRuns;refusedForArrays=nativeRunsRefusedArrays;}
+unsigned takeNativeRunRefusal(){const unsigned why=nativeRunRefusal;nativeRunRefusal=0;return why;}
 // gxWorkerJobHook (gx_worker_sync.hpp): the job goes behind everything the
 // game thread has issued, so what its command stream still holds is issued
 // first.
