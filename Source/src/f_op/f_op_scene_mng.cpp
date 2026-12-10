@@ -11,6 +11,10 @@
 #if !defined(DUSK_TARGET_3DS)
 #include "dusk/logging.h"
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "f_pc/f_pc_name.h"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#endif
 
 scene_class* fopScnM_SearchByID(fpc_ProcID id) {
     return (scene_class*)fopScnIt_Judge((fop_ScnItFunc)fpcSch_JudgeByID, &id);
@@ -23,6 +27,12 @@ int fopScnM_ChangeReq(scene_class* i_scene, s16 i_procName, s16 param_3, u16 par
     if (request_id == fpcM_ERROR_PROCESS_ID_e) {
         return 0;
     }
+
+#if defined(DUSK_TARGET_3DS)
+    // The companion resets when the change leaves gameplay (title, file
+    // select); play-to-play stage loads keep its state.
+    dusk::companion::onSceneChangeReq(i_procName, i_procName == fpcNm_PLAY_SCENE_e);
+#endif
 
     l_scnRqID = request_id;
     return 1;

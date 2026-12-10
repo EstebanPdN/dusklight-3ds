@@ -94,6 +94,7 @@ static void publishNativeSceneCamera(const Mtx44 projection, const view_port_cla
 #include "d/d_msg_object.h"
 #include "../../platforms/3ds/runtime/gpu_sync.hpp"
 #include "../../platforms/3ds/runtime/scene_transition.hpp"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 #undef GX_DEBUG_GROUP
 // Each painter call is a CPU profile scope and, with gpu-phases.txt, the
 // start of a GPU phase (gpu_sync.hpp markGpuPhase; one test when off).
@@ -2370,6 +2371,9 @@ bool nativeHudChangeBegin() {
     nativeHudWords[n++] = dComIfGp_getAdvanceDirection();
     nativeHudWords[n++] = dComIfGp_checkPlayerStatus0(0, 0x1000);
     nativeHudWords[n++] = dComIfGp_getNeedLightDropNum();
+    // The companion's partition (d_meter2_draw.cpp drawScreenWithCompanionPartition,
+    // d_meter_map.cpp): the top screen leaves out the panes the lower screen shows.
+    nativeHudWords[n++] = dusk::companion::hudOnLowerScreen();
     // Read by the meter's draw itself (d_meter2_draw.cpp: the sparkles, the
     // oxygen meter's colour and animation).
     nativeHudWords[n++] = dComIfGp_isPauseFlag();

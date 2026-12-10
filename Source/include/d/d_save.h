@@ -749,6 +749,11 @@ public:
     /* 0x0 */ BE(u32) mVisitedRoom[2];
 };  // Size: 0x8
 
+#if defined(DUSK_TARGET_3DS)
+// Counter bumped on every visited-room bit change (lower-screen companion).
+u32 dSv_visitedRoomGeneration();
+#endif
+
 STATIC_ASSERT(sizeof(dSv_memory2_c) == 8);
 
 class dSv_danBit_c {

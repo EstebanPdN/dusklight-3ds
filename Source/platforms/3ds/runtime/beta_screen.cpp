@@ -1,5 +1,6 @@
 #include "beta_screen.hpp"
 #include "title_screen.hpp"
+#include "companion_game.hpp"
 #include <3ds.h>
 #include <zstd.h>
 #include <algorithm>
@@ -122,6 +123,9 @@ void startBetaScreen(){
 }
 void updateBetaScreen(float,int){
     if(!background)return;
+    // While the companion owns the lower screen it paints it; the crest comes
+    // back (repainted in full) as soon as it lets go.
+    if(dusk::companion::companionOwnsLowerScreen()){shownLevel=-1;return;}
     takePrompt();
     // Black until the title starts; afterwards the crest stays, darker after the title.
     const Mode wanted=titleScreenActive()?Mode::title:shown==Mode::black?Mode::black:Mode::play;

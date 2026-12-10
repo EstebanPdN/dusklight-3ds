@@ -356,7 +356,13 @@ void dSv_player_item_c::setItem(int i_slotNo, u8 i_itemNo) {
         setLineUpItem();
     }
 
-    for (int i = DEFAULT_SELECT_ITEM_INDEX; i < MAX_SELECT_ITEM - 1; i++) {
+#if defined(DUSK_TARGET_3DS)
+    // Slots I/II live on select indices 2/3: refresh the whole set.
+    const int selEnd = MAX_SELECT_ITEM;
+#else
+    const int selEnd = MAX_SELECT_ITEM - 1;
+#endif
+    for (int i = DEFAULT_SELECT_ITEM_INDEX; i < selEnd; i++) {
         if (i_slotNo == dComIfGs_getSelectItemIndex(i)) {
             dComIfGp_setSelectItem(i);
         }
@@ -366,7 +372,12 @@ void dSv_player_item_c::setItem(int i_slotNo, u8 i_itemNo) {
 u8 dSv_player_item_c::getItem(int i_slotNo, bool i_checkCombo) const {
     if (i_slotNo < MAX_ITEM_SLOTS) {
         if (i_checkCombo) {
+#if defined(DUSK_TARGET_3DS)
+            // Combos can live on the slot buttons (select indices 2/3) too.
+            for (int i = 0; i < MAX_SELECT_ITEM; i++) {
+#else
             for (int i = 0; i < SELECT_ITEM_NUM; i++) {
+#endif
                 if ((i_slotNo == dComIfGs_getSelectItemIndex(i) || i_slotNo == dComIfGs_getMixItemIndex(i)) &&
                     dComIfGs_getMixItemIndex(i) != dItemNo_NONE_e)
                 {
@@ -1279,20 +1290,51 @@ void dSv_memory_c::init() {
     mBit.init();
 }
 
+#if defined(DUSK_TARGET_3DS)
+// Bumped whenever any stage's visited-room bits change (init, on, off); the
+// lower-screen companion keys its dungeon-map re-render on it. Whole-save
+// memcpy paths (file load) bypass it; those also rebuild the map.
+static u32 s_visitedRoomGen = 0;
+
+u32 dSv_visitedRoomGeneration() {
+    return s_visitedRoomGen;
+}
+#endif
+
 void dSv_memory2_c::init() {
     for (int i = 0; i < 2; i++) {
         mVisitedRoom[i] = 0;
     }
+#if defined(DUSK_TARGET_3DS)
+    s_visitedRoomGen++;
+#endif
 }
 
 void dSv_memory2_c::onVisitedRoom(int i_no) {
     JUT_ASSERT(3279, 0 <= i_no && i_no < 64);
+#if defined(DUSK_TARGET_3DS)
+    // Only count real changes: this runs on every room entry.
+    const u32 before = mVisitedRoom[i_no >> 5];
+#endif
     mVisitedRoom[i_no >> 5] |= 1 << (i_no & 0x1F);
+#if defined(DUSK_TARGET_3DS)
+    if (mVisitedRoom[i_no >> 5] != before) {
+        s_visitedRoomGen++;
+    }
+#endif
 }
 
 void dSv_memory2_c::offVisitedRoom(int i_no) {
     JUT_ASSERT(3293, 0 <= i_no && i_no < 64);
+#if defined(DUSK_TARGET_3DS)
+    const u32 before = mVisitedRoom[i_no >> 5];
+#endif
     mVisitedRoom[i_no >> 5] &= ~u32(1 << (i_no & 0x1F));
+#if defined(DUSK_TARGET_3DS)
+    if (mVisitedRoom[i_no >> 5] != before) {
+        s_visitedRoomGen++;
+    }
+#endif
 }
 
 BOOL dSv_memory2_c::isVisitedRoom(int i_no) {

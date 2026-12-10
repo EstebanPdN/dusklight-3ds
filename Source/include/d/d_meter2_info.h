@@ -43,7 +43,32 @@ enum dMeter2Info_UseButton {
     METER2_USEBUTTON_R = 0x40,
 
     METER2_USEBUTTON_Z = 0x800,
+
+#if defined(DUSK_TARGET_3DS)
+    // The companion's slot buttons I/II (item buttons 2/3). Free bit values;
+    // the retail set above tops out at Z.
+    METER2_USEBUTTON_S1 = 0x1000,
+    METER2_USEBUTTON_S2 = 0x2000,
+#endif
 };
+
+#if defined(DUSK_TARGET_3DS)
+// Use-button bit for item button i (0 = X, 1 = Y, 2/3 = slots I/II). The
+// retail `METER2_USEBUTTON_X << i` form collides with METER2_USEBUTTON_C at
+// i = 2.
+inline u16 dMeter2Info_useButtonBitForItemBtn(int i_btn) {
+    switch (i_btn & 3) {
+    case 0:
+        return METER2_USEBUTTON_X;
+    case 1:
+        return METER2_USEBUTTON_Y;
+    case 2:
+        return METER2_USEBUTTON_S1;
+    default:
+        return METER2_USEBUTTON_S2;
+    }
+}
+#endif
 
 class dMeter2Info_c {
 public:
@@ -68,6 +93,9 @@ public:
     void resetFloatingMessage();
     void decMsgKeyWaitTimer();
     void getString(u32 i_stringID, TEXT_SPAN o_string, JMSMesgEntry_c* i_msgEntry);
+#if defined(DUSK_TARGET_3DS)
+    void getStringFull(u32 i_stringID, char* o_string, int i_cap, bool i_xyButton);
+#endif
     void getStringKana(u32 i_stringID, TEXT_SPAN o_string, JMSMesgEntry_c* i_msgEntry);
     void getStringKanji(u32 i_stringID, TEXT_SPAN o_string, JMSMesgEntry_c* i_msgEntry);
     f32 getStringLength(J2DTextBox* i_textbox, char* i_string);
@@ -1009,6 +1037,18 @@ inline void dMeter2Info_onMenuInForce(int param_0) {
     g_meter2_info.onMenuInForce(param_0);
 }
 
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+// Full plain-text message fetch for the lower-screen companion: no 0x200
+// source cap, player/horse names resolved, ruby base text kept, and inline
+// icons as 0x02 followed by (COutFont_c icon index + 1). i_xyButton picks the
+// X (false) or Y (true) icon for the X-or-Y button tags. Empty until the
+// message resource is resident.
+inline void dMeter2Info_getStringFull(u32 i_stringID, char* o_string, int i_cap,
+                                      bool i_xyButton = false) {
+    g_meter2_info.getStringFull(i_stringID, o_string, i_cap, i_xyButton);
+}
 #endif
 
 #endif /* D_METER_D_METER2_INFO_H */

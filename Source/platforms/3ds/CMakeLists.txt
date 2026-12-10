@@ -646,7 +646,8 @@ if(DUSK_GAME_STARTUP)
         runtime/application_dump.cpp runtime/application_dump_ctru.cpp runtime/dev_console.cpp runtime/memory_peaks_ctru.cpp)
     set_property(SOURCE runtime/application_dump_ctru.cpp runtime/dev_console.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS DUSK_DUMP_BUILD_ID="${DUSK_DUMP_BUILD_ID}")
-    set_property(SOURCE runtime/game_startup.cpp APPEND PROPERTY
+    set_property(SOURCE runtime/game_startup.cpp runtime/companion_game.cpp runtime/companion_map_game.cpp
+        runtime/companion_collect_game.cpp APPEND PROPERTY
         INCLUDE_DIRECTORIES "${DUSK_ROOT}/assets/GZ2E01")
     # Packed application dumps compress their blocks (zstd from portlibs).
     set_property(SOURCE runtime/application_dump_ctru.cpp APPEND PROPERTY
@@ -663,7 +664,7 @@ if(DUSK_GAME_STARTUP)
         DEPENDS vendor/opendsp/opendsp.cdc embed_audio.cmake embed_shader.cmake VERBATIM)
     target_sources(dusk_native_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/opendsp_component.cpp")
     target_sources(dusk_native_kernel PRIVATE runtime/model_lod.cpp runtime/model_lod_store.cpp)
-    target_sources(dusk_native_kernel PRIVATE runtime/game_startup.cpp runtime/scene_transition.cpp runtime/entry_window.cpp runtime/frame_telemetry.cpp runtime/tour_cadence.cpp runtime/fused_color_config.cpp runtime/aram.cpp runtime/gx_fifo.cpp runtime/card.cpp runtime/audio_ndsp.cpp
+    target_sources(dusk_native_kernel PRIVATE runtime/companion_bridge.cpp runtime/companion_game_hooks.cpp runtime/companion_game.cpp runtime/companion_view.cpp runtime/companion_map.cpp runtime/companion_map_game.cpp runtime/companion_collect.cpp runtime/companion_collect_game.cpp runtime/lower_canvas.cpp runtime/game_startup.cpp runtime/scene_transition.cpp runtime/entry_window.cpp runtime/frame_telemetry.cpp runtime/tour_cadence.cpp runtime/fused_color_config.cpp runtime/aram.cpp runtime/gx_fifo.cpp runtime/card.cpp runtime/audio_ndsp.cpp
         "${DUSK_ROOT}/src/dusk/audio/DuskDsp.cpp"
         "${DUSK_ROOT}/src/dusk/audio/Adpcm.cpp"
         "${DUSK_ROOT}/libs/freeverb/revmodel.cpp"

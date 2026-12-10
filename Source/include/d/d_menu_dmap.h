@@ -188,6 +188,7 @@ public:
 class dMenu_Dmap_c {
 public:
     dMenu_Dmap_c(JKRExpHeap*, STControl*, CSTControl*, u8, u8);
+    dMenu_DmapBg_c* getDrawBg() { return mpDrawBg; }  // read by the lower-screen companion
     void screenInit();
     void getPlayerIconPos(s8, f32);
     void getIconPos(s8, f32);

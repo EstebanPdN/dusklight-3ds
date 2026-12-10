@@ -28,6 +28,12 @@
 #include <cstring>
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_meter2.h"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+
+// Item-button usability (X, Y, slots I/II), snapshot per frame in
+// setButtonIconAlpha and read by the companion through isItemUsable: the
+// live dMeter2Info bits are reset before the companion paints.
+static bool sItemUsable[4] = {true, true, true, true};
 #endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
@@ -831,12 +837,24 @@ void dMeter2Draw_c::draw() {
     }
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // While the companion owns the lower screen, the top screen skips the
+    // panes it shows (state is still computed; only drawing is skipped).
+    const bool companionHud = dusk::companion::hudOnLowerScreen();
+    drawScreenWithCompanionPartition(graf_ctx);
+#else
     mpScreen->draw(0.0f, 0.0f, graf_ctx);
+#endif
     drawKanteraScreen(1);
     drawKanteraScreen(2);
 
     DUSK_DESKTOP_BLOCK(!touchControlsEnabled)
     for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+        if (companionHud) {
+            break;  // X/Y counts live on the companion
+        }
+#endif
         if (mpItemXY[i] != NULL) {
             for (int j = 0; j < 3; j++) {
                 f32 temp_f30 = mItemParams[i].num_scale * 16.0f;
@@ -855,6 +873,11 @@ void dMeter2Draw_c::draw() {
     }
 
     for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+        if (companionHud) {
+            break;  // the lantern gauges sit on the companion's X/Y buttons
+        }
+#endif
         mpKanteraMeter[i]->drawSelf();
     }
 
@@ -874,6 +897,11 @@ void dMeter2Draw_c::draw() {
         }
 
         for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+            if (companionHud) {
+                break;  // X/Y pulses follow their buttons to the companion
+            }
+#endif
             if (field_0x620[i] > 0.0f) {
                 drawPikari(mpBTextXY[i], &field_0x620[i], g_drawHIO.mButtonXYPikariScale,
                            g_drawHIO.mButtonXYPikariFrontOuter, g_drawHIO.mButtonXYPikariFrontInner,
@@ -997,6 +1025,154 @@ void dMeter2Draw_c::hudReplayStep() {
     drawKanteraScreen(2);
     drawLightDropPikari();
     sHudReplayStep = false;
+}
+
+// The top-screen half of the HUD partition. The companion shows the magic /
+// oil parent, rupees and keys, X/Y with their items, the d-pad cross, Midna's
+// Z button and glyph and the wolf X/Y words; the top screen keeps the hearts,
+// the light-drop vessel and A/B. The panes are hidden only around the screen
+// draw and restored right after, so every visibility flag and alpha the game
+// computes (and the companion reads) stays the game's own.
+void dMeter2Draw_c::drawScreenWithCompanionPartition(J2DGrafContext* i_graf) {
+    if (!dusk::companion::hudOnLowerScreen()) {
+        mpScreen->draw(0.0f, 0.0f, i_graf);
+        return;
+    }
+
+    CPaneMgr* lowerPanes[] = {mpMagicParent, mpRupeeKeyParent, mpButtonXY[0], mpButtonXY[1],
+        mpItemXY[0], mpItemXY[1], mpButtonCrossParent, mpButtonMidona, mpButtonXY[2],
+        mpTextXY[0], mpTextXY[1]};
+    const int count = sizeof(lowerPanes) / sizeof(lowerPanes[0]);
+    bool wasVisible[count];
+    for (int i = 0; i < count; i++) {
+        J2DPane* pane = lowerPanes[i] != NULL ? lowerPanes[i]->getPanePtr() : NULL;
+        wasVisible[i] = pane != NULL && pane->isVisible();
+        if (wasVisible[i]) {
+            pane->hide();
+        }
+    }
+
+    mpScreen->draw(0.0f, 0.0f, i_graf);
+
+    for (int i = 0; i < count; i++) {
+        if (wasVisible[i]) {
+            lowerPanes[i]->getPanePtr()->show();
+        }
+    }
+}
+
+bool dMeter2Draw_c::isItemUsable(int i_btn) {
+    if (i_btn < 0 || i_btn > 3) {
+        return false;
+    }
+    return sItemUsable[i_btn];
+}
+
+bool dMeter2Draw_c::getActionTextXY(int i_xy, char* o_out, int i_cap) {
+    if (o_out == NULL || i_cap <= 0) {
+        return false;
+    }
+    o_out[0] = '\0';
+    if (i_xy < 0 || i_xy > 1 || mpTextXY[i_xy] == NULL || mpTextXY[i_xy]->getPanePtr() == NULL ||
+        mpXYText[0][i_xy] == NULL || mpXYText[0][i_xy]->getPanePtr() == NULL)
+    {
+        return false;
+    }
+    // The partition never touches these flags (see above), so the game's own
+    // visibility decides whether a word is shown.
+    if (!mpTextXY[i_xy]->getPanePtr()->isVisible()) {
+        return false;
+    }
+    const char* text =
+        (const char*)static_cast<J2DTextBox*>(mpXYText[0][i_xy]->getPanePtr())->getStringPtr();
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    strncpy(o_out, text, i_cap - 1);
+    o_out[i_cap - 1] = '\0';
+    return true;
+}
+
+bool dMeter2Draw_c::isOxygenActive() {
+    // Ride the game's own fade (mMeterAlphaRate) so the companion bar comes
+    // and goes on the top-screen meter's timing.
+    return mMeterAlphaRate[2] > 0.0f && dComIfGp_getMaxOxygen() > 0;
+}
+
+bool dMeter2Draw_c::isButtonClusterVisible() {
+    // The companion keeps its cluster through cutscenes, menus and pauses
+    // that fade the top-screen buttons.
+    return mpButtonParent != NULL;
+}
+
+bool dMeter2Draw_c::isMidnaButtonLit() {
+    if (mpButtonMidona == NULL || mpButtonMidona->getPanePtr() == NULL) {
+        return false;
+    }
+    return mpButtonMidona->getPanePtr()->getAlpha() != 0;
+}
+
+// First textured picture in a pane subtree. Prefers colour textures over
+// intensity ones (formats 0-3): button subtrees start with greyscale drop
+// shadows that would otherwise win.
+static J2DPicture* companionFindPicture(J2DPane* i_pane, bool i_colorOnly) {
+    if (i_pane == NULL) {
+        return NULL;
+    }
+    if (i_pane->getKind() == MULTI_CHAR('PIC1') || i_pane->getKind() == MULTI_CHAR('PIC2')) {
+        J2DPicture* pic = (J2DPicture*)i_pane;
+        if (pic->getTexture(0) != NULL && (!i_colorOnly || pic->getTexture(0)->getFormat() > 3)) {
+            return pic;
+        }
+    }
+    for (J2DPane* child = i_pane->getFirstChildPane(); child != NULL;
+         child = child->getNextChildPane())
+    {
+        J2DPicture* pic = companionFindPicture(child, i_colorOnly);
+        if (pic != NULL) {
+            return pic;
+        }
+    }
+    return NULL;
+}
+
+static J2DPicture* companionBestPicture(CPaneMgr* i_mgr) {
+    if (i_mgr == NULL || i_mgr->getPanePtr() == NULL) {
+        return NULL;
+    }
+    J2DPicture* pic = companionFindPicture(i_mgr->getPanePtr(), true);
+    if (pic == NULL) {
+        pic = companionFindPicture(i_mgr->getPanePtr(), false);
+    }
+    return pic;
+}
+
+const ResTIMG* dMeter2Draw_c::getButtonBaseTimg() {
+    J2DPicture* circle = companionBestPicture(mpButtonA);
+    if (circle == NULL || circle->getTexture(0) == NULL) {
+        return NULL;
+    }
+    const ResTIMG* timg = circle->getTexture(0)->getTexInfo();
+    if (timg == NULL || timg->width == 0 || timg->height == 0) {
+        return NULL;
+    }
+    return timg;
+}
+
+bool dMeter2Draw_c::getXYButtonColors(int i_xy, u32 o_out[6]) {
+    if (i_xy < 0 || i_xy > 1 || o_out == NULL) {
+        return false;
+    }
+    J2DPicture* tint = companionBestPicture(mpButtonXY[i_xy]);
+    if (tint == NULL) {
+        return false;
+    }
+    o_out[0] = tint->getBlack().toUInt32();
+    o_out[1] = tint->getWhite().toUInt32();
+    for (int i = 0; i < 4; i++) {
+        o_out[2 + i] = tint->corner(i).toUInt32();
+    }
+    return true;
 }
 #endif
 
@@ -1983,7 +2159,9 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
 
 #if defined(DUSK_TARGET_3DS)
     // P56: a picture the HUD tape replays steps the blink; the tape draws.
-    if (sHudReplayStep) {
+    // Everything above is state the companion reads; only the draw itself
+    // stays off the top screen while the companion owns the lower screen.
+    if (sHudReplayStep || dusk::companion::hudOnLowerScreen()) {
         return;
     }
 #endif
@@ -3715,6 +3893,18 @@ void dMeter2Draw_c::setButtonIconMidonaAlpha(u32 param_0) {
 
 void dMeter2Draw_c::setButtonIconAlpha(int i_no, u8 unused0, u32 unused1, bool unused2) {
     JUT_ASSERT(0, i_no < SELECT_MAX_e);
+
+#if defined(DUSK_TARGET_3DS)
+    // The use-button bits are only truthful between Link's execute (which
+    // sets them) and the reset at the end of the meter's execute; this runs
+    // inside that window every frame, so snapshot all four item buttons here,
+    // before the visibility gate below.
+    if (i_no == 0) {
+        for (int b = 0; b < 4; b++) {
+            sItemUsable[b] = dMeter2Info_isUseButton(dMeter2Info_useButtonBitForItemBtn(b));
+        }
+    }
+#endif
 
     if (DUSK_DESKTOP_ORIGINAL(isExecuting() ? (mpItemXY[i_no]->isVisible() || mpLightXY[i_no]->isVisible() || mpButtonXY[i_no]->isVisible())
                                    : s_follow_xy[i_no].live, mpItemXY[i_no]->isVisible() || mpLightXY[i_no]->isVisible() || mpButtonXY[i_no]->isVisible())) {

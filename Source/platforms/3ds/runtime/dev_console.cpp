@@ -1,3 +1,4 @@
+#include "companion_game.hpp"
 #include "dev_console.hpp"
 #include "beta_screen.hpp"
 #include "benchmark_input.hpp"
@@ -2809,7 +2810,7 @@ void updateDevConsoleInput(std::uint32_t held,std::uint32_t down){
         dirty=true;
     }
     if(!(held&(KEY_START|KEY_SELECT)))chordLatched=false;
-    if(down&KEY_TOUCH){const auto& point=nativeGameInput();touch(point.touchY/8+1,point.touchX/8+1);}
+    if((down&KEY_TOUCH)&&!dusk::companion::companionOwnsLowerScreen()){const auto& point=nativeGameInput();touch(point.touchY/8+1,point.touchX/8+1);}
     if(tour.state!=tourIdle||page==pageStats)return;
     if(down&KEY_B){page=pageStats;dirty=true;return;}
     if(page!=pageZones)return;
@@ -3066,7 +3067,13 @@ bool serviceDevConsole(const DevGameStatus& status){
     if(exitRequested&&tour.state!=tourIdle&&!tour.restarting){ // a clean exit does not resume later
         tour.autoExit=false;endTour("stopped by exit");
     }
-    if(dirty||status.frame%30==0){
+    // During gameplay the companion owns the lower screen (companion_game.cpp);
+    // the console repaints in full as soon as it lets go.
+    static bool companionHad=false;
+    const bool companion=dusk::companion::companionOwnsLowerScreen();
+    if(companionHad&&!companion)dirty=true;
+    companionHad=companion;
+    if(!companion&&(dirty||status.frame%30==0)){
         const bool clear=dirty;dirty=false;draw(clear);
     }
     return wrote;

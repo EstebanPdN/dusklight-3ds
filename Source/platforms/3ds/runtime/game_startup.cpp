@@ -99,6 +99,7 @@
 #include "m_Do/m_Do_graphic.h"
 #include "JSystem/JUtility/JUTFader.h"
 #include "title_screen.hpp"
+#include "companion_game.hpp"
 #include "m_Do/m_Do_controller_pad.h"
 #include "m_Do/m_Do_dvd_thread.h"
 #include "m_Do/m_Do_ext.h"
@@ -3055,6 +3056,7 @@ int runOriginalGame(){
                     }
                     setLowerScreenFade(std::max(filter,scene));
                 }
+                dusk::companion::companionFrame();  // lower-screen companion during gameplay
                 if(serviceDevConsole(status)){dusk::game_clock::reset();resetTiming=true;}
                 tagBenchmarkInput(frame);
             }

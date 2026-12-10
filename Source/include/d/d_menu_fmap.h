@@ -114,6 +114,8 @@ public:
     typedef void (dMenu_Fmap_c::*process)();
 
     dMenu_Fmap_c(JKRExpHeap*, STControl*, CSTControl*, u8, u8, u8, f32, f32, u8);
+    // Read by the lower-screen companion.
+    bool isWarpMapMode() const { return mIsWarpMap; }
     void _create();
     void _delete();
     void _move();

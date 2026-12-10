@@ -9,7 +9,7 @@ def main():
  out=args.output.resolve();out.mkdir(parents=True,exist_ok=False);s=ROOT/'Source'
  sources=['platforms/3ds/tests/native_pad_test.cpp','platforms/3ds/tests/host_primitives.cpp','platforms/3ds/runtime/bootstrap.cpp','platforms/3ds/runtime/os_sync.cpp','platforms/3ds/runtime/os_arena.cpp','platforms/3ds/runtime/os_time.cpp','platforms/3ds/runtime/pad_mapping.cpp','platforms/3ds/runtime/pad_clamp.cpp','platforms/3ds/runtime/pad_bootstrap.cpp','libs/JSystem/src/JUtility/JUTGamePad.cpp','src/helpers/string.cpp','libs/JSystem/src/JSupport/JSUList.cpp']
  sources += ['libs/JSystem/src/JKernel/'+x+'.cpp'for x in ['JKRHeap','JKRExpHeap','JKRSolidHeap','JKRDisposer']]
- sources += ['src/m_Do/m_Do_controller_pad.cpp']
+ sources += ['src/m_Do/m_Do_controller_pad.cpp','platforms/3ds/runtime/companion_bridge.cpp']
  headers=['platforms/3ds/runtime/pad_mapping.hpp','platforms/3ds/runtime/pad_bootstrap.hpp','libs/JSystem/include/JSystem/JUtility/JUTGamePad.h','extern/aurora/include/dolphin/pad.h','include/m_Do/m_Do_controller_pad.h','include/global.h']
  inputs=[Path(__file__).resolve(),*[s/p for p in sources+headers]];hashes={str(p.relative_to(ROOT)):digest(p)for p in inputs}
  flags=['-std=c++20','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer','-Wl,-dead_strip']

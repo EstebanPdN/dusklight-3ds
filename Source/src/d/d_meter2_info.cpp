@@ -14,6 +14,9 @@
 #include "d/d_meter_HIO.h"
 
 #include <cstring>
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_msg_unit.h"
+#endif
 
 #if TARGET_PC
 #include "dusk/version.hpp"
@@ -513,6 +516,144 @@ void dMeter2Info_c::getStringKanji(u32 i_stringID, TEXT_SPAN o_string, JMSMesgEn
         dComIfGp_getMsgDtArchive(0)->removeResourceAll();
     }
 }
+
+#if defined(DUSK_TARGET_3DS)
+// Message tag -> COutFont_c icon index, mirroring the do_outfont() calls in
+// dMsgString_c's draw processor (d_msg_class.cpp); -1 when the tag draws no
+// icon. Group 0 codes 10..29 are the contiguous controller-button block; the
+// rest are scattered, and the bullets live in tag group 6.
+static int msgTagOutfontIndex(u32 i_tag) {
+    switch (i_tag) {
+    case MSGTAG_RED_TARGET: return 20;
+    case MSGTAG_YELLOW_TARGET: return 21;
+    case MSGTAG_WHITE_TARGET: return 24;
+    case MSGTAG_ABTN_STAR: return 23;
+    case MSGTAG_WARP_ICON: return 25;
+    case MSGTAG_BOMB_BAG_ICON: return 41;
+    case MSGTAG_HEART: return 27;
+    case MSGTAG_QUAVER: return 28;
+    case MSGTAG_GROUP(6) | MSGTAG_BULLET: return 42;
+    case MSGTAG_GROUP(6) | MSGTAG_BULLET_SPACE: return 43;
+    default: break;
+    }
+    if (i_tag >= 10 && i_tag <= 29) {
+        return (int)i_tag - 10;
+    }
+    return -1;
+}
+
+// Escape layout per JMessage TProcessor::on_tag_: 0x1A, total size, then a
+// 3-byte tag (group << 16 | code). Tags with no text or icon are skipped.
+void dMeter2Info_c::getStringFull(u32 i_stringID, char* o_string, int i_cap, bool i_xyButton) {
+    if (o_string == NULL || i_cap <= 0) {
+        return;
+    }
+    o_string[0] = '\0';
+
+    u8* msgRes;
+    if (mMsgResource == NULL) {
+        msgRes = (u8*)JKRGetTypeResource('ROOT', "zel_00.bmg", dComIfGp_getMsgDtArchive(0));
+        if (msgRes == NULL) {
+            return;
+        }
+    } else {
+        msgRes = (u8*)mMsgResource;
+    }
+
+    JMSMesgInfo_c* bmg_inf = (JMSMesgInfo_c*)(msgRes + sizeof(bmg_header_t));
+    u8* bmg_data = (u8*)bmg_inf + bmg_inf->header.size;
+    u8* string_data = bmg_data + sizeof(bmg_section_t);
+
+    for (u16 i = 0; i < bmg_inf->entry_num; i++) {
+        if (i_stringID != bmg_inf->entries[i].message_id) {
+            continue;
+        }
+        const u8* p = string_data + bmg_inf->entries[i].string_offset;
+        int n = 0;
+        int rubySkip = 0;
+        while (*p != '\0' && n < i_cap - 1) {
+            if (*p == 0x1A) {
+                const int size = p[1];
+                if (size < 5) {
+                    break;  // malformed: bail rather than loop forever
+                }
+                const u32 tag = ((u32)p[2] << 16) | ((u32)p[3] << 8) | p[4];
+                if (tag == 0xFF0002 || tag == 0xFFFF02) {
+                    // Ruby: copy the base characters from the payload, then
+                    // drop the kana that follow as plain text.
+                    for (int k = 0; k < size - 6 && n < i_cap - 1; k++) {
+                        o_string[n++] = (char)p[6 + k];
+                    }
+                    rubySkip = p[5] * 2;
+                } else if (tag == 0) {
+                    const char* name = dComIfGs_getPlayerName();
+                    while (*name != '\0' && n < i_cap - 1) {
+                        o_string[n++] = *name++;
+                    }
+                } else if (tag == 34) {
+                    const char* name = dComIfGs_getHorseName();
+                    while (*name != '\0' && n < i_cap - 1) {
+                        o_string[n++] = *name++;
+                    }
+                } else if (msgTagOutfontIndex(tag) >= 0 && n < i_cap - 2) {
+                    o_string[n++] = 0x02;
+                    o_string[n++] = (char)(msgTagOutfontIndex(tag) + 1);
+                } else if ((tag == 46 || tag == 47) && n < i_cap - 2) {
+                    // X-or-Y button (MSGTAG_XYBTN / YXBTN), picked by where
+                    // the item is equipped.
+                    const int icon = (tag == 46) == !i_xyButton ? 5 : 6;
+                    o_string[n++] = 0x02;
+                    o_string[n++] = (char)(icon + 1);
+                } else if (tag == 55 || tag == 56) {
+                    // MSGTAG_BOMB_MAX / ARROW_MAX: the value with its unit,
+                    // through the message system's own formatter (unit 7
+                    // bombs, 0 arrows; d_msg_class.cpp).
+                    const int UNIT_ARROWS = 0;
+                    const int UNIT_BOMBS = 7;
+                    int value;
+                    int unit;
+                    if (tag == 55) {
+                        u8 bombType = dItemNo_NORMAL_BOMB_e;
+                        if (size >= 6 && p[5] == 1) {
+                            bombType = dItemNo_WATER_BOMB_e;
+                        } else if (size >= 6 && p[5] == 2) {
+                            bombType = dItemNo_POKE_BOMB_e;
+                        }
+                        value = dComIfGs_getBombMax(bombType);
+                        unit = UNIT_BOMBS;
+                    } else {
+                        value = dComIfGs_getArrowMax();
+                        unit = UNIT_ARROWS;
+                    }
+                    char num[40];
+                    num[0] = '\0';
+                    dMsgUnit_setTag(unit, value, num);
+                    for (const char* c = num; *c != '\0' && n < i_cap - 1; c++) {
+                        o_string[n++] = *c;
+                    }
+                }
+                p += size;
+                continue;
+            }
+            if (rubySkip > 0) {
+                rubySkip--;
+                p++;
+                continue;
+            }
+            o_string[n++] = (char)*p++;
+        }
+        o_string[n] = '\0';
+        if (mMsgResource == NULL) {
+            dComIfGp_getMsgDtArchive(0)->removeResourceAll();
+        }
+        return;
+    }
+
+    if (mMsgResource == NULL) {
+        dComIfGp_getMsgDtArchive(0)->removeResourceAll();
+    }
+}
+#endif
 
 static void dummyString() {
     OS_REPORT("レボ用ＩＤ＝＝＝＝＝＞%d, %d\n");
@@ -1488,7 +1629,12 @@ void dMeter2Info_c::changeWater(u8 i_slotNo) {
     if (dComIfGs_getItem(i_slotNo, true) == dItemNo_HOT_SPRING_e) {
         dComIfGs_setItem(i_slotNo, dItemNo_WATER_BOTTLE_e);
 
+#if defined(DUSK_TARGET_3DS)
+        // Cover the slot buttons (select indices 2/3) as well.
+        for (int i = 0; i < 4; i++) {
+#else
         for (int i = 0; i < 3; i++) {
+#endif
             if (i_slotNo == dComIfGs_getSelectItemIndex(i)) {
                 dComIfGp_setSelectItem(i);
             }

@@ -8,6 +8,8 @@
 #include "d/d_meter_map.h"
 #include "helpers/platform_features.h"
 #if defined(DUSK_TARGET_3DS)
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+
 // The PC resource/class ABI keeps this offset as f32. Apply the original
 // s16 stepping to a checked local value; never reinterpret a float as s16.
 static s16 advanceOriginalMapSlide(f32* offset, s16 target, s16 scale, s16 maxStep, s16 minStep) {
@@ -995,7 +997,13 @@ void dMeterMap_c::keyCheck() {
                 Z2GetAudioMgr()->seStart(Z2SE_SY_MAP_OPEN_S, NULL, 0, 0, 1.0f, 1.0f, -1.0f, -1.0f,
                                          0);
                 dMeter2Info_set2DVibration();
-            } else {
+            } else
+#if defined(DUSK_TARGET_3DS)
+                // The minimap lives on the companion while it owns the lower
+                // screen: this top-screen toggle (and its sound) means nothing.
+                if (!dusk::companion::hudOnLowerScreen())
+#endif
+            {
                 setDispPosInsideFlg_SE_On();
                 Z2GetAudioMgr()->seStart(Z2SE_SY_MAP_OPEN_S, NULL, 0, 0, 1.0f, 1.0f, -1.0f, -1.0f,
                                          0);
@@ -1007,7 +1015,16 @@ void dMeterMap_c::keyCheck() {
                (dMeter2Info_getMapStatus() == 0 || dMeter2Info_getMapStatus() == 1))
     {
         if (dMeter2Info_getMapStatus() == 0) {
-            if (isEnableDispMapAndMapDispSizeTypeNo()) {
+#if defined(DUSK_TARGET_3DS)
+            // Normally none -> minimap -> full map. With the minimap on the
+            // companion the middle state shows nothing on the top screen, so
+            // skip it and open the full map directly.
+            const bool minimapStep =
+                isEnableDispMapAndMapDispSizeTypeNo() && !dusk::companion::hudOnLowerScreen();
+#else
+            const bool minimapStep = isEnableDispMapAndMapDispSizeTypeNo();
+#endif
+            if (minimapStep) {
                 if (!isDispPosInsideFlg()) {
                     setDispPosInsideFlg_SE_On();
                     Z2GetAudioMgr()->seStart(Z2SE_SY_MAP_OPEN_S, NULL, 0, 0, 1.0f, 1.0f, -1.0f,
