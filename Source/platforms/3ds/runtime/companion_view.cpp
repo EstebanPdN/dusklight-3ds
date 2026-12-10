@@ -631,12 +631,15 @@ void windowBase() {
 // The stone backdrop and the window base never change: drawn once, then copied.
 std::uint32_t* gStaticLayer = nullptr;
 const std::uint8_t* gStaticFrom[2] = {};
-void staticLayer() {
-    const std::size_t bytes = 320 * 240 * sizeof(std::uint32_t);
+std::uint64_t gStaticVersion = 0;
+// Outside the tiled passes: builds the layer once (and again when its art changes).
+void ensureStaticLayer() {
     if (gStaticLayer && gStaticFrom[0] == gAssets.block.pixels && gStaticFrom[1] == gAssets.mottle.pixels) {
-        std::memcpy(pixels(), gStaticLayer, bytes);
         return;
     }
+    const std::size_t bytes = 320 * 240 * sizeof(std::uint32_t);
+    clearClip();
+    setAlpha(1);
     backdrop();
     windowBase();
     if (!gStaticLayer) {
@@ -646,6 +649,16 @@ void staticLayer() {
         std::memcpy(gStaticLayer, pixels(), bytes);
         gStaticFrom[0] = gAssets.block.pixels;
         gStaticFrom[1] = gAssets.mottle.pixels;
+        ++gStaticVersion;
+    }
+    invalidateTiles();  // the canvas was drawn outside a tiled repaint
+}
+void staticLayer() {
+    if (gStaticLayer) {
+        copyLayer(gStaticLayer, gStaticVersion);
+    } else {
+        backdrop();
+        windowBase();
     }
 }
 
@@ -689,19 +702,16 @@ float layout::cellY(int gy) { return GRID_Y + CELL * float(gy) + (gy >= 2 ? 8.0f
 std::uint64_t (*gSectionClock)() = nullptr;
 std::uint64_t gSectionTicks[SECTION_COUNT] = {};
 
-void drawDashboard(const Snapshot& s) {
-    if (!canvasReady()) {
-        return;
-    }
-    std::uint64_t last = gSectionClock ? gSectionClock() : 0;
-    auto mark = [&last](int section) {
-        if (gSectionClock) {
+namespace {
+void dashboard(const Snapshot& s, bool timed) {
+    std::uint64_t last = timed && gSectionClock ? gSectionClock() : 0;
+    auto mark = [&last, timed](int section) {
+        if (timed && gSectionClock) {
             const std::uint64_t now = gSectionClock();
             gSectionTicks[section] += now - last;
             last = now;
         }
     };
-    setScale(320.0f / CANVAS_W);
     clearClip();
     setAlpha(1);
     staticLayer();
@@ -731,6 +741,31 @@ void drawDashboard(const Snapshot& s) {
     }
     dragGhost(s);
     mark(7);
+}
+}  // namespace
+
+int drawDashboard(const Snapshot& s) {
+    if (!canvasReady()) {
+        return 0;
+    }
+    setScale(320.0f / CANVAS_W);
+    ensureStaticLayer();
+    // Dry pass: which 32x30 tiles would change. Then only those are drawn.
+    const std::uint64_t t0 = gSectionClock ? gSectionClock() : 0;
+    beginDryPass();
+    dashboard(s, false);
+    const int rects = endDryPass(false);
+    if (gSectionClock) {
+        gSectionTicks[8] += gSectionClock() - t0;
+    }
+    const PixelRect* r = dirtyRects();
+    for (int i = 0; i < rects; ++i) {
+        setTileClip(r[i]);
+        dashboard(s, true);
+    }
+    clearTileClip();
+    clearClip();
+    return rects;
 }
 
 }  // namespace dusk::companion

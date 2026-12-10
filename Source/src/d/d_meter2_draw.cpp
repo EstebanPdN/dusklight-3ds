@@ -1050,9 +1050,15 @@ void dMeter2Draw_c::drawScreenWithCompanionPartition(J2DGrafContext* i_graf) {
         return;
     }
 
+    // A pause window (collection, map, options, ...; window status 1 and 3-10)
+    // keeps the game's A/B on its frame; with the cluster in the screen's
+    // corner it would sit on the window, so the top screen leaves it out.
+    // The item wheel (2) places A/B itself and keeps them.
+    const u8 window = dMeter2Info_getWindowStatus();
+    CPaneMgr* const pausedCluster = window != 0 && window != 2 ? mpButtonParent : NULL;
     CPaneMgr* lowerPanes[] = {mpMagicParent, mpRupeeKeyParent, mpButtonXY[0], mpButtonXY[1],
         mpItemXY[0], mpItemXY[1], mpButtonCrossParent, mpButtonMidona, mpButtonXY[2],
-        mpTextXY[0], mpTextXY[1]};
+        mpTextXY[0], mpTextXY[1], pausedCluster};
     const int count = sizeof(lowerPanes) / sizeof(lowerPanes[0]);
     bool wasVisible[count];
     for (int i = 0; i < count; i++) {

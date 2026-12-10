@@ -18,6 +18,72 @@ int clipX0 = 0, clipY0 = 0, clipX1 = W, clipY1 = H;
 float clipLogical[4] = {0, 0, W, H};
 Font font;
 
+// ---- tiled repaints (see lower_canvas.hpp beginDryPass)
+// The user's clip (setClip) intersected with the tile being drawn.
+int userX0 = 0, userY0 = 0, userX1 = W, userY1 = H;
+int tileX0 = 0, tileY0 = 0, tileX1 = W, tileY1 = H;
+void applyClip() {
+    clipX0 = std::max(userX0, tileX0);
+    clipY0 = std::max(userY0, tileY0);
+    clipX1 = std::max(clipX0, std::min(userX1, tileX1));
+    clipY1 = std::max(clipY0, std::min(userY1, tileY1));
+}
+constexpr int TILE_W = 32, TILE_H = 30, TILES_X = W / TILE_W, TILES_Y = H / TILE_H, TILES = TILES_X * TILES_Y;
+bool dry = false, allDirty = true;
+std::uint64_t tileSum[TILES], tilePrev[TILES];
+bool tileDirty[TILES], tileUnpresented[TILES];
+PixelRect dirty[TILES];
+int dirtyCount = 0;
+
+struct Mix {
+    std::uint64_t h = 1469598103934665603ull;
+    Mix& u(std::uint32_t v) {
+        h = (h ^ v) * 1099511628211ull;
+        return *this;
+    }
+    Mix& f(float v) {
+        std::uint32_t b;
+        std::memcpy(&b, &v, 4);
+        return u(b);
+    }
+    Mix& p(const void* q) {
+        const auto v = std::uint64_t(reinterpret_cast<std::uintptr_t>(q));
+        return u(std::uint32_t(v)).u(std::uint32_t(v >> 32));
+    }
+    Mix& c(Rgba x) { return u(std::uint32_t(x.r | x.g << 8 | x.b << 16 | x.a << 24)); }
+    Mix& str(const char* t) {
+        while (t && *t) {
+            u(std::uint8_t(*t++));
+        }
+        return u(0);
+    }
+};
+// In the dry pass: mixes one draw (its pixel box, unclipped, and everything
+// it reads) into every tile it can touch, and returns true (nothing drawn).
+bool noteDraw(int x0, int y0, int x1, int y1, Mix m) {
+    if (!dry) {
+        return false;
+    }
+    x0 = std::max(x0, clipX0);
+    y0 = std::max(y0, clipY0);
+    x1 = std::min(x1, clipX1);
+    y1 = std::min(y1, clipY1);
+    if (x1 <= x0 || y1 <= y0) {
+        return true;
+    }
+    m.u(std::uint32_t(clipX0)).u(std::uint32_t(clipY0)).u(std::uint32_t(clipX1)).u(std::uint32_t(clipY1));
+    m.f(globalAlpha).f(k);
+    for (int ty = y0 / TILE_H; ty <= (y1 - 1) / TILE_H; ++ty) {
+        for (int tx = x0 / TILE_W; tx <= (x1 - 1) / TILE_W; ++tx) {
+            std::uint64_t& t = tileSum[ty * TILES_X + tx];
+            t = (t ^ m.h) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull;
+        }
+    }
+    return true;
+}
+int floorPx(float v) { return int(std::floor(v)); }
+int ceilPx(float v) { return int(std::ceil(v)); }
+
 inline std::uint16_t be16(const std::uint8_t* p) { return std::uint16_t(p[0] << 8 | p[1]); }
 inline void put(std::uint8_t* out, int r, int g, int b, int a) {
     out[0] = std::uint8_t(r);
@@ -233,6 +299,8 @@ Image decodeTimg(const void* timg) {
 void freeImage(Image& image) {
     std::free(image.pixels);
     image = {};
+    // A later image may get the same address: the tiles' sums name images by it.
+    invalidateTiles();
 }
 
 // ---------------------------------------------------------------- state
@@ -245,21 +313,106 @@ void setClip(float x0, float y0, float x1, float y1) {
     clipLogical[1] = y0;
     clipLogical[2] = x1;
     clipLogical[3] = y1;
-    clipX0 = std::clamp(int(std::floor(x0 * k + 0.5f)), 0, W);
-    clipY0 = std::clamp(int(std::floor(y0 * k + 0.5f)), 0, H);
-    clipX1 = std::clamp(int(std::floor(x1 * k + 0.5f)), clipX0, W);
-    clipY1 = std::clamp(int(std::floor(y1 * k + 0.5f)), clipY0, H);
+    userX0 = std::clamp(int(std::floor(x0 * k + 0.5f)), 0, W);
+    userY0 = std::clamp(int(std::floor(y0 * k + 0.5f)), 0, H);
+    userX1 = std::clamp(int(std::floor(x1 * k + 0.5f)), userX0, W);
+    userY1 = std::clamp(int(std::floor(y1 * k + 0.5f)), userY0, H);
+    applyClip();
 }
 void clearClip() {
-    clipX0 = clipY0 = 0;
-    clipX1 = W;
-    clipY1 = H;
+    userX0 = userY0 = 0;
+    userX1 = W;
+    userY1 = H;
+    applyClip();
     clipLogical[0] = clipLogical[1] = 0;
     clipLogical[2] = W / k;
     clipLogical[3] = H / k;
 }
 void getClip(float out[4]) { std::memcpy(out, clipLogical, sizeof(clipLogical)); }
 std::uint32_t* pixels() { return canvas; }
+void effectiveClip(int out[4]) {
+    out[0] = clipX0;
+    out[1] = clipY0;
+    out[2] = clipX1;
+    out[3] = clipY1;
+}
+bool dryPass() { return dry; }
+bool noteDirect(int x0, int y0, int x1, int y1, std::uint64_t hash) {
+    Mix m;
+    m.u(std::uint32_t(hash)).u(std::uint32_t(hash >> 32));
+    return noteDraw(x0, y0, x1, y1, m);
+}
+void beginDryPass() {
+    dry = true;
+    for (auto& t : tileSum) {
+        t = 0xcbf29ce484222325ull;
+    }
+    clearTileClip();
+}
+int endDryPass(bool everything) {
+    dry = false;
+    everything = everything || allDirty;
+    allDirty = false;
+    for (int i = 0; i < TILES; ++i) {
+        tileDirty[i] = everything || tileSum[i] != tilePrev[i];
+        tilePrev[i] = tileSum[i];
+        tileUnpresented[i] = tileUnpresented[i] || tileDirty[i];
+    }
+    // Rows of tiles: runs of dirty tiles joined, then runs that span the same
+    // columns in consecutive rows joined.
+    dirtyCount = 0;
+    for (int ty = 0; ty < TILES_Y; ++ty) {
+        for (int tx = 0; tx < TILES_X;) {
+            if (!tileDirty[ty * TILES_X + tx]) {
+                ++tx;
+                continue;
+            }
+            int end = tx;
+            while (end < TILES_X && tileDirty[ty * TILES_X + end]) {
+                ++end;
+            }
+            const PixelRect r{tx * TILE_W, ty * TILE_H, end * TILE_W, (ty + 1) * TILE_H};
+            bool joined = false;
+            for (int i = 0; i < dirtyCount; ++i) {
+                if (dirty[i].x0 == r.x0 && dirty[i].x1 == r.x1 && dirty[i].y1 == r.y0) {
+                    dirty[i].y1 = r.y1;
+                    joined = true;
+                    break;
+                }
+            }
+            if (!joined) {
+                dirty[dirtyCount++] = r;
+            }
+            tx = end;
+        }
+    }
+    return dirtyCount;
+}
+const PixelRect* dirtyRects() { return dirty; }
+void setTileClip(const PixelRect& r) {
+    tileX0 = std::clamp(r.x0, 0, W);
+    tileY0 = std::clamp(r.y0, 0, H);
+    tileX1 = std::clamp(r.x1, tileX0, W);
+    tileY1 = std::clamp(r.y1, tileY0, H);
+    applyClip();
+}
+void clearTileClip() {
+    tileX0 = tileY0 = 0;
+    tileX1 = W;
+    tileY1 = H;
+    applyClip();
+}
+void invalidateTiles() { allDirty = true; }
+void copyLayer(const std::uint32_t* layer, std::uint64_t version) {
+    Mix m;
+    m.p(layer).u(std::uint32_t(version)).u(std::uint32_t(version >> 32));
+    if (noteDraw(0, 0, W, H, m) || !layer) {
+        return;
+    }
+    for (int y = clipY0; y < clipY1; ++y) {
+        std::memcpy(canvas + y * W + clipX0, layer + y * W + clipX0, std::size_t(clipX1 - clipX0) * 4);
+    }
+}
 bool canvasReady() {
     if (!canvas) {
         canvas = static_cast<std::uint32_t*>(std::calloc(W * H, sizeof(std::uint32_t)));
@@ -268,10 +421,14 @@ bool canvasReady() {
 }
 
 void clear(Rgba c) {
+    if (noteDraw(0, 0, W, H, Mix().u(1).c(c))) {
+        return;
+    }
     const std::uint32_t v = std::uint32_t(c.r << 16 | c.g << 8 | c.b);
-    for (std::uint32_t* q = canvas; q != canvas + W * H; ++q) {
-        auto& p = *q;
-        p = v;
+    for (int y = clipY0; y < clipY1; ++y) {
+        for (int x = clipX0; x < clipX1; ++x) {
+            canvas[y * W + x] = v;
+        }
     }
 }
 
@@ -288,6 +445,18 @@ void fillPolygon(const float* xy, int n, Rgba top, Rgba bottom, float gy0, float
         pts[i * 2 + 1] = xy[i * 2 + 1] * k;
         minY = std::min(minY, pts[i * 2 + 1]);
         maxY = std::max(maxY, pts[i * 2 + 1]);
+    }
+    if (dry) {
+        float minX = 1e9f, maxX = -1e9f;
+        Mix m;
+        m.u(2).c(top).c(bottom).f(gy0).f(gy1).u(std::uint32_t(n));
+        for (int i = 0; i < n; ++i) {
+            minX = std::min(minX, pts[i * 2]);
+            maxX = std::max(maxX, pts[i * 2]);
+            m.f(pts[i * 2]).f(pts[i * 2 + 1]);
+        }
+        noteDraw(floorPx(minX) - 1, floorPx(minY) - 1, ceilPx(maxX) + 1, ceilPx(maxY) + 1, m);
+        return;
     }
     const int py0 = std::max(clipY0, int(std::floor(minY))), py1 = std::min(clipY1, int(std::ceil(maxY)));
     const float g0 = gy0 * k, g1 = gy1 * k;
@@ -373,10 +542,14 @@ void drawChamferFrame(float x0, float y0, float x1, float y1, float ch, float t,
 }
 namespace {
 template <class Cover>
-void discLike(float cx, float cy, float outer, Rgba top, Rgba bottom, Cover cover) {
+void discLike(float cx, float cy, float outer, Rgba top, Rgba bottom, std::uint32_t kind, float inner, Cover cover) {
     cx *= k;
     cy *= k;
     const float r = outer * k;
+    if (noteDraw(floorPx(cx - r - 1), floorPx(cy - r - 1), ceilPx(cx + r + 1), ceilPx(cy + r + 1),
+                 Mix().u(3).f(cx).f(cy).f(r).c(top).c(bottom).u(kind).f(inner))) {
+        return;
+    }
     const int x0 = std::max(clipX0, int(std::floor(cx - r - 1))), x1 = std::min(clipX1, int(std::ceil(cx + r + 1)));
     const int y0 = std::max(clipY0, int(std::floor(cy - r - 1))), y1 = std::min(clipY1, int(std::ceil(cy + r + 1)));
     for (int y = y0; y < y1; ++y) {
@@ -398,11 +571,11 @@ void discLike(float cx, float cy, float outer, Rgba top, Rgba bottom, Cover cove
 void fillDisc(float cx, float cy, float radius, Rgba c) { fillDiscVGrad(cx, cy, radius, c, c); }
 void fillDiscVGrad(float cx, float cy, float radius, Rgba top, Rgba bottom) {
     const float r = radius * k;
-    discLike(cx, cy, radius, top, bottom, [r](float d) { return std::clamp(r - d + 0.5f, 0.0f, 1.0f); });
+    discLike(cx, cy, radius, top, bottom, 0, 0, [r](float d) { return std::clamp(r - d + 0.5f, 0.0f, 1.0f); });
 }
 void drawRing(float cx, float cy, float radius, float thickness, Rgba c) {
     const float r = radius * k, ri = (radius - thickness) * k;
-    discLike(cx, cy, radius, c, c, [r, ri](float d) {
+    discLike(cx, cy, radius, c, c, 1, thickness, [r, ri](float d) {
         return std::clamp(r - d + 0.5f, 0.0f, 1.0f) * std::clamp(d - ri + 0.5f, 0.0f, 1.0f);
     });
 }
@@ -484,6 +657,11 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, Rgba bla
     if (flags & mirrorY) {
         std::swap(v0, v1);
     }
+    if (noteDraw(floorPx(px0), floorPx(py0), ceilPx(px1), ceilPx(py1),
+                 Mix().u(4).p(im.pixels).u(std::uint32_t(im.width)).u(std::uint32_t(im.height)).f(px0).f(py0).f(px1).f(py1)
+                     .c(black).c(white).f(opacity).u(flags).f(u0).f(v0).f(u1).f(v1))) {
+        return;
+    }
     const float du = (u1 - u0) * im.width / (px1 - px0), dv = (v1 - v0) * im.height / (py1 - py0);
     const int ix0 = std::max(clipX0, int(std::floor(px0))), ix1 = std::min(clipX1, int(std::ceil(px1)));
     const int iy0 = std::max(clipY0, int(std::floor(py0))), iy1 = std::min(clipY1, int(std::ceil(py1)));
@@ -519,6 +697,18 @@ void fillPolygonImage(const float* xy, int n, const Image& im, float ix0, float 
         pts[i * 2 + 1] = xy[i * 2 + 1] * k;
         minY = std::min(minY, pts[i * 2 + 1]);
         maxY = std::max(maxY, pts[i * 2 + 1]);
+    }
+    if (dry) {
+        float minX = 1e9f, maxX = -1e9f;
+        Mix m;
+        m.u(5).p(im.pixels).f(ix0).f(iy0).f(ix1).f(iy1).c(black).c(white).f(opacity).u(std::uint32_t(n));
+        for (int i = 0; i < n; ++i) {
+            minX = std::min(minX, pts[i * 2]);
+            maxX = std::max(maxX, pts[i * 2]);
+            m.f(pts[i * 2]).f(pts[i * 2 + 1]);
+        }
+        noteDraw(floorPx(minX) - 1, floorPx(minY) - 1, ceilPx(maxX) + 1, ceilPx(maxY) + 1, m);
+        return;
     }
     const float px0 = ix0 * k, py0 = iy0 * k;
     const float du = im.width / ((ix1 - ix0) * k), dv = im.height / ((iy1 - iy0) * k);
@@ -570,6 +760,10 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, float op
 void tileImage(const Image& im, float x0, float y0, float x1, float y1, float ox, float oy, float tileW, float tileH,
                Rgba black, Rgba white, float opacity) {
     if (!im.valid() || tileW <= 0 || tileH <= 0) {
+        return;
+    }
+    if (noteDraw(floorPx(x0 * k), floorPx(y0 * k), ceilPx(x1 * k), ceilPx(y1 * k),
+                 Mix().u(6).p(im.pixels).f(x0).f(y0).f(x1).f(y1).f(ox).f(oy).f(tileW).f(tileH).c(black).c(white).f(opacity))) {
         return;
     }
     const float du = im.width / (tileW * k), dv = im.height / (tileH * k);
@@ -690,6 +884,13 @@ void drawGlyphs(const char* text, float x, float baseline, float size, Rgba colo
         pen -= align == alignCenter ? w * 0.5f : w;
     }
     const float top = std::round(baseline * k - float(font.ascent) * s + dy);
+    if (dry) {
+        const float width = textWidth(text, size) * k;
+        const int h = int(std::ceil(font.cellH * s)), cw = int(std::ceil(font.cellW * s));
+        noteDraw(floorPx(pen) - cw, int(top) - 1, ceilPx(pen + width) + cw, int(top) + h + 1,
+                 Mix().u(7).str(text).f(pen).f(top).f(s).c(color));
+        return;
+    }
     const int a256 = alpha256(color.a / 255.0f * globalAlpha);
     GlyphScale& scale = glyphScale(s);
     for (const char* c = text; *c; ++c) {
@@ -732,24 +933,36 @@ void drawTextOutlined(const char* text, float x, float baseline, float size, Rgb
 }
 
 // ---------------------------------------------------------------- output
-void present(int level) {
+void present(int level, bool full) {
 #if defined(__3DS__)
     auto* fb = reinterpret_cast<std::uint16_t*>(gfxGetFramebuffer(GFX_BOTTOM, GFX_LEFT, nullptr, nullptr));
     if (!fb || !canvas) {
         return;
     }
     level = std::clamp(level, 0, 256);
-    for (int x = 0; x < W; ++x) {
-        std::uint16_t* column = fb + x * H;
-        for (int y = 0; y < H; ++y) {
-            const std::uint32_t p = canvas[y * W + x];
-            const int r = (((p >> 16) & 255) * level) >> 8, g = (((p >> 8) & 255) * level) >> 8, b = ((p & 255) * level) >> 8;
-            column[H - 1 - y] = std::uint16_t((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+    static int shownLevel = -1;
+    full = full || level != shownLevel;
+    shownLevel = level;
+    for (int t = 0; t < TILES; ++t) {
+        if (!full && !tileUnpresented[t]) {
+            continue;
+        }
+        tileUnpresented[t] = false;
+        const int x0 = (t % TILES_X) * TILE_W, y0 = (t / TILES_X) * TILE_H;
+        for (int x = x0; x < x0 + TILE_W; ++x) {
+            std::uint16_t* column = fb + x * H;
+            for (int y = y0; y < y0 + TILE_H; ++y) {
+                const std::uint32_t p = canvas[y * W + x];
+                const int r = (((p >> 16) & 255) * level) >> 8, g = (((p >> 8) & 255) * level) >> 8,
+                          b = ((p & 255) * level) >> 8;
+                column[H - 1 - y] = std::uint16_t((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+            }
         }
     }
     GSPGPU_FlushDataCache(fb, W * H * 2);
 #else
     (void)level;
+    (void)full;
 #endif
 }
 

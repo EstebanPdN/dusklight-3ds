@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #if defined(__3DS__)
 #include <3ds.h>
 #endif
@@ -227,11 +228,32 @@ struct PxRect {
 // A logical rect inside the current clip, in whole pixels (the canvas' own rounding).
 PxRect clipPx(float x0, float y0, float x1, float y1) {
     const float k = scale();
-    float c[4];
-    getClip(c);
-    auto px = [k](float v, int hi) { return std::clamp(int(std::floor(v * k + 0.5f)), 0, hi); };
-    return {px(std::max(x0, c[0]), SCREEN_W), px(std::max(y0, c[1]), SCREEN_H), px(std::min(x1, c[2]), SCREEN_W),
-            px(std::min(y1, c[3]), SCREEN_H)};
+    int c[4];
+    effectiveClip(c);  // the page's clip within the tile being repainted
+    auto px = [k](float v) { return int(std::floor(v * k + 0.5f)); };
+    return {std::max(px(x0), c[0]), std::max(px(y0), c[1]), std::min(px(x1), c[2]), std::min(px(y1), c[3])};
+}
+// Tiled repaints (lower_canvas.hpp): everything the map's own pixel writers
+// read, summed once per page draw.
+std::uint64_t gMapHash = 0;
+std::uint64_t mixHash(std::uint64_t h, const void* data, std::size_t size) {
+    const auto* b = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < size; ++i) {
+        h = (h ^ b[i]) * 1099511628211ull;
+    }
+    return h;
+}
+std::uint64_t mixHash(std::uint64_t h, std::initializer_list<float> values) {
+    for (float v : values) {
+        h = mixHash(h, &v, sizeof(v));
+    }
+    return h;
+}
+// The pixel box of a logical rectangle, for noteDirect.
+bool noteMap(float x0, float y0, float x1, float y1, std::uint64_t hash) {
+    const float k = scale();
+    return noteDirect(int(std::floor(x0 * k)) - 1, int(std::floor(y0 * k)) - 1, int(std::ceil(x1 * k)) + 1,
+                      int(std::ceil(y1 * k)) + 1, hash);
 }
 // Four premultiplied samples (alpha 0..256 each) over a canvas pixel.
 inline void blendSum(std::uint32_t& dst, int sr, int sg, int sb, int sa) {
@@ -279,6 +301,9 @@ inline float angleRad(int s16) { return float(s16) * TAU / 65536.0f; }
 
 // The shown raster, mapped through the snapshot's view (2x2 samples per pixel).
 void blitRaster(const MapSnapshot& m, float sqX, const Lut& lut) {
+    if (noteMap(sqX, SQ_Y, sqX + SQ, SQ_Y + SQ, mixHash(gMapHash, {1.0f, sqX}))) {
+        return;
+    }
     lockStore();
     const Picture& p = gStore.shown;
     if (p.valid && p.pix && p.tag == mapRasterTag(m.dungeon, m.floor) && p.cmPerPx > 0 && m.cmPerUnit > 0) {
@@ -344,6 +369,10 @@ void patternIcon(float cu, float cv, float side, int pattern, int color, const L
     const int pw = gPatternW[pattern], ph = gPatternH[pattern];
     const std::uint8_t* lv = gPatterns + pattern * 256;
     const float k = scale(), x0 = cu - side * 0.5f, y0 = cv - side * 0.5f;
+    if (noteMap(x0, y0, x0 + side, y0 + side,
+                mixHash(gMapHash, {2.0f, cu, cv, side, float(pattern), float(color)}))) {
+        return;
+    }
     const PxRect r = clipPx(x0, y0, x0 + side, y0 + side);
     std::uint32_t* out = pixels();
     for (int y = r.y0; y < r.y1; ++y) {
@@ -395,6 +424,13 @@ void rotatedImage(const Image& im, float cu, float cv, float size, float angle, 
     }
     const float k = scale(), c = std::cos(angle), s = std::sin(angle), half = size * 0.5f;
     const float ext = half * (std::fabs(c) + std::fabs(s));
+    {
+        const void* pixelsAt = im.pixels;
+        if (noteMap(cu - ext, cv - ext, cu + ext, cv + ext,
+                    mixHash(mixHash(0, &pixelsAt, sizeof(pixelsAt)), {3.0f, cu, cv, size, angle, opacity}))) {
+            return;
+        }
+    }
     const PxRect r = clipPx(cu - ext, cv - ext, cu + ext, cv + ext);
     const float tx = float(im.width) / size, ty = float(im.height) / size, op = opacity * alpha();
     std::uint32_t* out = pixels();
@@ -908,6 +944,16 @@ void mapSetPattern(int pattern, const Image& image) {
 // ------------------------------------------------------------ page (painter thread)
 void drawMapPage(const Snapshot& s) {
     const MapSnapshot& m = s.map;
+    {
+        std::uint64_t h = mixHash(1469598103934665603ull, &m, sizeof(m));
+        lockStore();
+        const Picture& p = gStore.shown;
+        const std::uint32_t shown[3] = {p.serial, p.tag, std::uint32_t(p.valid) | (gStore.dropPending ? 2u : 0u)};
+        const void* pix = p.pix;
+        unlockStore();
+        h = mixHash(h, shown, sizeof(shown));
+        gMapHash = mixHash(h, &pix, sizeof(pix));
+    }
     switch (m.mode) {
     case MapMode::field:
     case MapMode::dungeon: {

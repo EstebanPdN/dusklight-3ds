@@ -55,10 +55,11 @@ float cellY(int gy);
 // The 5x5 inventory table: slot per cell (-1 empty cell).
 extern const int INV_CELL_SLOT[25];
 
-void drawDashboard(const Snapshot& s);
+// Repaints the tiles that changed; returns how many rectangles were drawn.
+int drawDashboard(const Snapshot& s);
 // Section times of drawDashboard: background, top bar, window and page,
-// corners, left column, X/Y, tabs, map overlay. gSectionClock unset = off.
-constexpr int SECTION_COUNT = 8;
+// corners, left column, X/Y, tabs, map overlay, dry pass. gSectionClock unset = off.
+constexpr int SECTION_COUNT = 9;  // 8: the dry pass
 extern std::uint64_t (*gSectionClock)();
 extern std::uint64_t gSectionTicks[SECTION_COUNT];
 

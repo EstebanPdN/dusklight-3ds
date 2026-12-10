@@ -101,7 +101,36 @@ void drawTextOutlined(const char* text, float x, float baseline, float size, Rgb
 std::uint32_t* pixels();
 // Allocates the 300 KB canvas on first use; false when the heap is out.
 bool canvasReady();
-// Writes the canvas into the lower framebuffer, `level` 0..256 brightness.
-void present(int level);
+// Writes the canvas into the lower framebuffer, `level` 0..256 brightness:
+// the tiles drawn since the last present, or all of them (`full`, or a new level).
+void present(int level, bool full = true);
+
+// Tiled repaints. A repaint runs its draws twice: first a dry pass
+// (beginDryPass .. endDryPass) in which no pixel is written and every draw
+// mixes its box and everything it reads into the 32x30 tiles it can touch;
+// then, for each rectangle of tiles whose sum changed, the same draws again
+// clipped to that rectangle (setTileClip). Draws must depend only on their
+// arguments and on images whose pixels never change under the same pointer;
+// a writer outside this file reports its work through noteDirect.
+struct PixelRect {
+    int x0, y0, x1, y1;
+};
+void beginDryPass();
+// Returns how many dirty rectangles there are (dirtyRects); `everything`
+// marks every tile dirty.
+int endDryPass(bool everything);
+const PixelRect* dirtyRects();
+bool dryPass();
+// The dry pass's note for a draw made outside this file (pixel box,
+// unclipped); true in the dry pass, where the caller draws nothing.
+bool noteDirect(int x0, int y0, int x1, int y1, std::uint64_t hash);
+void setTileClip(const PixelRect& r);
+void clearTileClip();
+// Every tile dirty at the next endDryPass (the canvas was drawn outside a repaint).
+void invalidateTiles();
+// The clip in pixels as draws see it (setClip within the tile being drawn).
+void effectiveClip(int out[4]);
+// Copies a whole-canvas layer within the clip; `version` names its content.
+void copyLayer(const std::uint32_t* layer, std::uint64_t version);
 
 }  // namespace dusk::native::lower

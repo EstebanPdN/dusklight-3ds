@@ -81,19 +81,21 @@ void painterMain(void*) {
         LightLock_Unlock(&gLock);
         if (repaint) {
             static u64 spent = 0;
-            static unsigned paints = 0;
+            static unsigned paints = 0, rects = 0;
             const u64 t0 = svcGetSystemTick();
-            drawDashboard(gPaint);
+            rects += unsigned(drawDashboard(gPaint));
             spent += svcGetSystemTick() - t0;
             if (++paints == 120) {
                 const double ms = 1000.0 / double(SYSCLOCK_ARM11) / paints;
-                OSReport("Companion: %u repaints, %.1f ms each (background %.1f, bar %.1f, window %.1f, corners %.1f, "
-                         "left %.1f, xy %.1f, tabs %.1f, overlay %.1f)\n",
-                         paints, double(spent) * ms, double(gSectionTicks[0]) * ms, double(gSectionTicks[1]) * ms,
-                         double(gSectionTicks[2]) * ms, double(gSectionTicks[3]) * ms, double(gSectionTicks[4]) * ms,
-                         double(gSectionTicks[5]) * ms, double(gSectionTicks[6]) * ms, double(gSectionTicks[7]) * ms);
+                OSReport("Companion: %u repaints, %.1f ms each, %.1f rectangles (dry %.2f, background %.1f, bar %.1f, "
+                         "window %.1f, corners %.1f, left %.1f, xy %.1f, tabs %.1f, overlay %.1f)\n",
+                         paints, double(spent) * ms, double(rects) / paints, double(gSectionTicks[8]) * ms,
+                         double(gSectionTicks[0]) * ms, double(gSectionTicks[1]) * ms, double(gSectionTicks[2]) * ms,
+                         double(gSectionTicks[3]) * ms, double(gSectionTicks[4]) * ms, double(gSectionTicks[5]) * ms,
+                         double(gSectionTicks[6]) * ms, double(gSectionTicks[7]) * ms);
                 spent = 0;
                 paints = 0;
+                rects = 0;
                 for (auto& t : gSectionTicks) {
                     t = 0;
                 }
@@ -103,7 +105,9 @@ void painterMain(void*) {
         if (gOwns && (repaint || level != gShownLevel)) {
             LightLock_Lock(&gPresentLock);
             if (gOwns) {
-                lower::present(level);
+                // Whole screen after a level change or when the screen was
+                // someone else's (gShownLevel -1); otherwise the tiles drawn.
+                lower::present(level, level != gShownLevel);
             }
             LightLock_Unlock(&gPresentLock);
             gShownLevel = level;
