@@ -160,6 +160,49 @@ blocks::PaletteRows drawRows(const gx::RigidVertexPlan& plan){
     return {std::min<unsigned>(plan.uniformCount(),94),93u,94u};
 }
 
+// ---- the skin palette of a skinned shape ----
+bool placeSkinPalette(const gx::CommandRegisters& r,unsigned position,const blocks::PaletteShape& s,std::uint32_t generation,
+                      const skin::MergedHeader* header,unsigned entries,gx::RigidVertexPlan& p,unsigned* why){
+    auto refuse=[&](unsigned reason){if(why)*why=reason;return false;};
+    // blocks::placePalette's facts of the plan (and the program facts the
+    // skin placement refuses, which a prepared draw never has).
+    p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);p.matrices=0;p.compactPalette=false;p.paletteEnd=0;
+    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.projectedTexture=false;
+    p.normalsUnused=s.normalsUnused;p.pairedUnits=0;p.viewPositionTexgen=false;p.foldedOrigin={};
+    p.multiProjected=false;p.wideRecord=false;p.vertexWarp.enabled=false;p.skinEntries=0;p.skinPaletteBase=0;
+    // nativeReplay: the first matrix, the compact restart, the recorded order.
+    if(position>27||position%3||!gx::addRigidMatrix(r,position,p))return refuse(0);
+    if(s.compactPalette)gx::restartCompactPalette(p);
+    for(unsigned n=0;n<s.matrixCount&&n<s.matrixOrder.size();++n)if(!gx::addRigidMatrix(r,s.matrixOrder[n]*3u,p))return refuse(0);
+    // Then the merged list's palette from the bank, under the list's header.
+    if(!gx::placeReusedSkinPalette(r,generation,p,header))return refuse(1);
+    if(p.skinEntries!=entries)return refuse(2);
+    if(p.matrixOffsets!=s.matrixOffsets||p.normalOffsets!=s.normalOffsets)return refuse(3);
+    // finishCompactRigidUniforms: every row applied to (position,1) takes the
+    // origin into its constant (the slot rows once per distinct row set,
+    // then every skin entry), all or nothing.
+    const double o[3]{double(s.origin[0]),double(s.origin[1]),double(s.origin[2])};
+    if(o[0]!=0||o[1]!=0||o[2]!=0){
+        for(const bool apply:{false,true}){
+            bool finite=true;
+            auto fold=[&](unsigned row){
+                auto& v=p.uniforms[row];
+                const float value=float(double(v[3])+double(v[0])*o[0]+double(v[1])*o[1]+double(v[2])*o[2]);
+                if(apply)v[3]=value;else finite&=std::isfinite(value)&&std::abs(value)<=1e8f;
+            };
+            for(unsigned m=0;m<p.matrixOffsets.size();++m){
+                const int offset=p.matrixOffsets[m];bool earlier=false;
+                for(unsigned k=0;k<m;++k)earlier|=p.matrixOffsets[k]==offset;
+                if(offset>=0&&!earlier)for(unsigned row=0;row<3;++row)fold(unsigned(offset)+row);
+            }
+            for(unsigned k=0;k<p.skinEntries;++k)for(unsigned row=0;row<3;++row)fold(skin::row(k,p.skinPaletteBase)+row);
+            if(!finite)return refuse(4);
+        }
+        p.foldedOrigin=s.origin;
+    }
+    return true;
+}
+
 // ---- the TEV constant colours ----
 namespace {
 constexpr std::array<std::uint32_t,7> konstRegisters{0x0c3,0x0cb,0x0d3,0x0db,0x0f3,0x0fb,0x0fd};
@@ -339,6 +382,16 @@ bool sameTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,con
     }
     return true;
 }
+TexgenChange texgenChange(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept){
+    std::uint32_t at=0;
+    for(unsigned n=0;n<plan.count;++n){
+        const unsigned first=plan.ranges[n].first,count=plan.ranges[n].count;
+        for(unsigned k=0;k<count;++k)
+            if(r.xf[first+k]!=kept[at+k])return first<0x500?changedMatrix:first<0x1000?changedPost:changedWords;
+        at+=count;
+    }
+    return sameTexgenInputs(r,plan,kept)?changedNothing:changedValidity;
+}
 
 // ---- the prepared draws ----
 void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst){
@@ -397,7 +450,14 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     if(!(liveColors(r)==p.colors)&&!live.planKonst(p,*fog))return Miss::konst;
     plan.skinEntries=0;
     const unsigned position=p.firstMatrix!=0xff?p.firstMatrix:r.matrixIndex[0]&63;
-    if(!blocks::placePalette(r,position,p.palette,plan)||!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;
+    if(p.skinEntries){
+        // A skinned shape: its palette from the bank's skin palette words,
+        // which no state key or epoch covers (read in every draw).
+        unsigned why=0;
+        if(!placeSkinPalette(r,position,p.palette,p.generation,live.skinHeader(p),p.skinEntries,plan,&why))
+            return why==1||why==2?Miss::skin:Miss::palette;
+    }else if(!blocks::placePalette(r,position,p.palette,plan))return Miss::palette;
+    if(!(blocks::paletteRows(plan)==p.paletteRows))return Miss::palette;
     placeRows(plan,*model,*fogRows,p.fixedRows);
     if(!(drawRows(plan)==p.rows))return Miss::palette;
     // The program: today's draw of these rows runs the one captured.
@@ -543,10 +603,10 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
     auto rate=[&](std::uint64_t count){return Rate(double(count)/n);};
     auto micro=[](double value){return Rate(value>=0&&value<1e5?value:0);};
     if(line==0){
-        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture;"
+        return std::snprintf(out,size,"Native Link PICA %s, %s pictures: %s shapes %s drawn %s culled a picture (skinned %s, %s of them native);"
                              " kept %u of %u, pool %lu of %lu KiB, textures proven again %s, lost %s\n",
                              modeName(mode),Count(static_cast<std::uint64_t>(std::min(n,1e18))).text,rate(s.seen).text,rate(s.drawn).text,
-                             rate(s.culled).text,store.kept(),store.slots(),
+                             rate(s.culled).text,rate(s.skinSeen).text,rate(s.skinDrawn).text,store.kept(),store.slots(),
                              static_cast<unsigned long>(store.used()/256),static_cast<unsigned long>(store.capacity()/256),
                              Count(s.textureProofs).text,Count(s.surprises).text);
     }
@@ -566,10 +626,10 @@ int formatReport(char* out,std::size_t size,unsigned line,Mode mode,const Statis
     if(line==5){
         // No verdict without verify: a run that drew natively compared nothing.
         if(mode!=Mode::verify)return std::snprintf(out,size,"Native Link PICA verify: not run (mode %s)\n",modeName(mode));
-        return std::snprintf(out,size,"Native Link PICA verify %s: compared %s (%u%%), equal %s (drawn %s, culled %s, runs>1 %s), different %s"
+        return std::snprintf(out,size,"Native Link PICA verify %s: compared %s (%u%%), equal %s (drawn %s, culled %s, runs>1 %s, skinned %s), different %s"
                              " (words %s, cull %s), unavailable %s\n",
                              verifyVerdict(s),Count(s.checked).text,unsigned(verifyCoverage(s)*100.0),Count(s.equal).text,Count(s.equalDrawn).text,Count(s.equalCulled).text,
-                             Count(s.equalRuns).text,Count(s.different).text,Count(s.differentWords).text,Count(s.differentCull).text,
+                             Count(s.equalRuns).text,Count(s.equalSkinned).text,Count(s.different).text,Count(s.differentWords).text,Count(s.differentCull).text,
                              Count(s.verifySkipped).text);
     }
     // Line 1: today's path a picture by reason; line 3: refused captures.

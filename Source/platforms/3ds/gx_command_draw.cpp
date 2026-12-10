@@ -4778,6 +4778,8 @@ struct LinkPicaWork {
     std::array<std::uint64_t,6> partMisses{};
     // Native draws (and verify comparisons) that sent a level of detail's list.
     std::uint64_t levelDraws{},verifyLevels{};
+    // Texgen misses by what moved first (linkpica::texgenChange).
+    std::array<std::uint64_t,linkpica::texgenChangeKinds> texgenMisses{};
 };
 LinkPicaWork* linkWork{};
 // Verify mode only: the BP words of the trimmed key (gx_record_key.hpp, its
@@ -4789,6 +4791,10 @@ std::array<std::uint64_t,256> linkBpRegMisses{};
 unsigned linkBpLines=12;
 // Path refusals by cause: 0 another record or batch, 1 no material epoch, 2 armed and never asked, 3 asked and not kept.
 std::array<std::uint64_t,4> linkPathWhy{};
+// Kind refusals by the first record or plan fact that refused (linkKindNames).
+constexpr std::array<const char*,15> linkKindNames{"split","projected","stand-in","union","interval","projective","geometry","units",
+                                                   "spring","paired","view-position","projected-plan","wide","warp","skin-count"};
+std::array<std::uint64_t,linkKindNames.size()> linkKindWhy{};
 // Never asked, by the list's last record outcome (key-miss-detail.txt keeps them; 14: unknown).
 std::array<std::uint64_t,15> linkNeverAsked{};
 void linkBpWords(const gx::CommandRegisters& r,LinkBpSnap& out){
@@ -5003,6 +5009,8 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     const std::uint32_t picture=gx::textureFrameCounter;
     if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
     ++s.seen;
+    const bool skinned=skin::mergedGeneration(shape.generation);
+    if(skinned)++s.skinSeen;
     // One shape in 32 is timed, from here to its outcome (drawn, culled,
     // missed), and counted under that outcome: no clock read for the others.
     const bool sampled=(++w.drawSerial&31u)==w.phase;
@@ -5078,6 +5086,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         unsigned variant(const gx::RigidVertexPlan& plan,unsigned lights)override{
             return linkPicaVariant(plan.uniforms,lights);
         }
+        const skin::MergedHeader* skinHeader(const linkpica::Prepared& p)override{return skin::headerOf(p.list,p.generation);}
     };
     const std::uint32_t* kept=store.words(*p);
     auto& plan=w.plan;
@@ -5087,6 +5096,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         unsigned part=0;
         const auto why=linkpica::check(*p,r,kept,live,plan,&part);
         if(why==linkpica::Miss::state&&part<w.partMisses.size()){++w.partMisses[part];if(part==0)noteLinkBpMiss((store.wordOf(*p)&0xffu)-1u,r,shape.list);}
+        if(why==linkpica::Miss::texgen)++w.texgenMisses[linkpica::texgenChange(r,p->texgen,kept+p->stateWords)];
         if(why!=linkpica::Miss::count)return miss(why,true);
     }
     // The lists of this picture: the levels of detail today's replay would
@@ -5129,20 +5139,23 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     if(drawn==2)(void)linkpica::noteMiss(p,picture,false);else linkpica::noteDrawn(*p);
     if(drawn==1)++s.culled;
     else{++s.drawn;s.wordsCopied+=p->stateWords;if(drawn==2)++s.surprises;}
+    if(p->skinEntries)++s.skinDrawn;
     // As a replay of the record counts it (nativeReplay, countReplayedFallback).
     nativeChain.valid=false;
     ++context.submitted;++nativeHits;
     if(p->alphaRelaxed){++context.simplifiedByReason[unsigned(DrawVisualFallback::alphaCompare)];++nativeRelaxedAlphaReplays;++context.simplifiedDraws;}
     if(p->compactPalette)++cache->paletteReplays;
+    if(p->skinEntries)++skinDrawState.replayed;
     gxProfileTotals.rigidVertices+=p->vertexCount;gxProfileTotals.compactVertices+=p->vertexCount;gxProfileTotals.vertices+=p->vertexCount;
     timed(drawn==1?linkTimedCulled:linkTimedDrawn);
     return true;
 }
 // nativeReplay, right before its submitNativeRigid: the capture linkPicaDraw
 // armed for this shape, when its record can be prepared (one batch, the
-// multi-texture program, a plain resident rigid draw at full opacity, no
-// levels). True: Citro3D's emission of the submit is captured, the resident
-// cull kept (the words end with the runs a native draw would send).
+// multi-texture program, a plain resident rigid or merged skin draw at full
+// opacity; levels are kept with the capture). True: Citro3D's emission of the
+// submit is captured, the resident cull kept (the words end with the runs a
+// native draw would send).
 bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels){
     auto& q=linkCapture;
     if(!q.armed)return false;
@@ -5154,10 +5167,13 @@ bool armLinkCapture(const NativeShapeRecord& rec,const NativeRigidLevels* levels
     else if(gxDrawFade()!=255||(levels&&levels->foliage))why=linkpica::Refusal::passing;
     else if(!rec.multiTexture)why=linkpica::Refusal::single;
     else if(rec.batchCount!=1)why=linkpica::Refusal::batches;
-    else if(rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.standIn.kind||rec.raster.alphaUnion||
-            rec.raster.alphaInterval.enabled||rec.material.projectiveTexture0||!rec.vertices||!rec.indices||!rec.indexCount||
-            rec.material.textureCount>3||rec.originalTextureCount>rec.material.textureCount||
-            springFoliageCandidate(rec.raster,rec.vertices,rec.indexCount))why=linkpica::Refusal::kind;
+    else{
+        const unsigned kind=rec.splitRuns?0:rec.rigidProjected?1:rec.standIn.kind?2:rec.raster.alphaUnion?3:rec.raster.alphaInterval.enabled?4:
+            rec.material.projectiveTexture0?5:!rec.vertices||!rec.indices||!rec.indexCount?6:
+            rec.material.textureCount>3||rec.originalTextureCount>rec.material.textureCount?7:
+            springFoliageCandidate(rec.raster,rec.vertices,rec.indexCount)?8:~0u;
+        if(kind<linkKindWhy.size()){++linkKindWhy[kind];why=linkpica::Refusal::kind;}
+    }
     if(why!=linkpica::Refusal::count){linkRefused(q,why,gx::textureFrameCounter);return false;}
     // P19: the effect group sent whole carries the blend constant; it
     // starts from zero so that captures of the same state are the same words.
@@ -5198,6 +5214,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
             ++s.equal;
             if(culled)++s.equalCulled;
             else{++s.equalDrawn;if(w.verifyRuns>1)++s.equalRuns;}
+            if(rec.skinEntries)++s.equalSkinned;
             if(auto* p=store.find(*q.word,q.list,q.listBytes,q.generation))linkpica::noteDrawn(*p);
             return;
         }
@@ -5212,8 +5229,11 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     if(!available)return refuse(picaBlockCaptureForeignUnits()?linkpica::Refusal::units:linkpica::Refusal::span);
     if(culled)return refuse(linkpica::Refusal::culled);
     if(!cap.multiTexture||!rigid.multiTexture||!rigid.compact)return refuse(linkpica::Refusal::single);
-    if(rigid.pairedUnits||rigid.viewPositionTexgen||rigid.multiProjected||rigid.projectedTexture||rigid.wideRecord||
-       rigid.vertexWarp.enabled||rigid.skinEntries)return refuse(linkpica::Refusal::kind);
+    {
+        const unsigned kind=rigid.pairedUnits?9:rigid.viewPositionTexgen?10:rigid.multiProjected||rigid.projectedTexture?11:rigid.wideRecord?12:
+            rigid.vertexWarp.enabled?13:rigid.skinEntries!=rec.skinEntries?14:~0u;
+        if(kind<linkKindWhy.size()){++linkKindWhy[kind];return refuse(linkpica::Refusal::kind);}
+    }
     // The words: the state, then the indexed draws, nothing else.
     unsigned kicks=0;
     const int split=linkpica::splitCapture({cap.words,cap.count},kicks);
@@ -5232,7 +5252,12 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     auto& plan=w.plan;
     plan.skinEntries=0;
     const std::uint8_t firstMatrix=rec.first.present&1?rec.first.matrix[0]:0xff;
-    if(!blocks::placePalette(r,firstMatrix!=0xff?firstMatrix:r.matrixIndex[0]&63,palette,plan))return refuse(linkpica::Refusal::palette);
+    const unsigned position=firstMatrix!=0xff?firstMatrix:r.matrixIndex[0]&63;
+    // A merged skin list: its palette from the bank's skin palette as today's
+    // replay placed it (the rows are compared with the ones it sent below).
+    if(rec.skinEntries?!linkpica::placeSkinPalette(r,position,palette,rec.generation,skin::headerOf(rec.list,rec.generation),rec.skinEntries,plan):
+       !blocks::placePalette(r,position,palette,plan))return refuse(linkpica::Refusal::palette);
+    if(plan.skinEntries!=rigid.skinEntries||(rigid.skinEntries&&plan.skinPaletteBase!=rigid.skinPaletteBase))return refuse(linkpica::Refusal::palette);
     const auto paletteRows=blocks::paletteRows(plan);
     if(!(paletteRows==blocks::paletteRows(rigid)))return refuse(linkpica::Refusal::palette);
     // The model and fog rows as a native draw makes them. The colour read
@@ -5365,6 +5390,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.material=rec.material;n.colorMaterial=rec.colorMaterial;
     n.alphaBand=rec.raster.alphaBand;n.alphaBandUpper=rec.raster.alphaBandUpper;n.alphaInterval=rec.raster.alphaInterval.enabled;
     n.alphaRelaxed=rec.raster.alphaRelaxed;n.compactPalette=rec.compactPalette;
+    n.skinEntries=rec.skinEntries;
     // The miss streak stays: a shape captured in every picture rests too.
     n.restUntil=picture;n.lastPicture=picture;
     n.valid=true;
@@ -5419,6 +5445,13 @@ void printLinkPica(linkpica::Mode mode){
      }
      if(m[0]|m[1]|m[2]|m[3])OSReport("Native Link PICA path refusals: other record %llu, no epoch %llu, never asked %llu, asked not kept %llu\n",
         static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
+    {const auto& m=w.texgenMisses;
+     if(m[0]|m[1]|m[2]|m[3])OSReport("Native Link PICA texgen misses by input: texture matrix %llu, post matrix %llu, texgen words %llu, validity %llu\n",
+        static_cast<unsigned long long>(m[0]),static_cast<unsigned long long>(m[1]),static_cast<unsigned long long>(m[2]),static_cast<unsigned long long>(m[3]));}
+    {char text[220];unsigned at=0;
+     for(unsigned k=0;k<linkKindWhy.size()&&at+32<sizeof(text);++k)if(linkKindWhy[k])
+        at+=unsigned(std::snprintf(text+at,sizeof(text)-at," %s %llu",linkKindNames[k],static_cast<unsigned long long>(linkKindWhy[k])));
+     if(at)OSReport("Native Link PICA kind refusals by record fact:%s\n",text);}
     if(w.levelDraws|w.verifyLevels)OSReport("Native Link PICA levels of detail: %llu native draws and %llu verify comparisons sent a level's list\n",
         static_cast<unsigned long long>(w.levelDraws),static_cast<unsigned long long>(w.verifyLevels));
     std::uint64_t marked=0,kept=0,guarded=0;linkPicaStateMarks(marked,kept,guarded);

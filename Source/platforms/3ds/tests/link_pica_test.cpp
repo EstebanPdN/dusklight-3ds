@@ -38,6 +38,7 @@
 #include "../runtime/gx_vertex_transform.hpp"
 #include "../runtime/gx_rigid_vertex.hpp"
 #include "../runtime/gx_raster_color.hpp"
+#include "../runtime/gx_skin_palette.hpp"
 #include <bit>
 #include <cassert>
 #include <chrono>
@@ -134,6 +135,9 @@ std::vector<std::uint32_t> emitCapture(const RigidVertexPlan& p,const std::vecto
     Emitter e;emitCaptureInto(e,p,0,state,address,count);return e.words;
 }
 void setf(CommandRegisters& r,unsigned at,float v){r.xf[at]=std::bit_cast<u32>(v);r.xfValid.set(at);}
+// Merged headers of skin lists (skin::headerOf's answer): palettes from row
+// 35 (four lights) and from row 51 (unused texture selectors), set in main.
+skin::MergedHeader skinHeaders[2];
 // A recorded multi-texture shape (NativeShapeRecord's facts).
 struct Shape {
     PicaMaterialPlan material{},colorMaterial{};
@@ -144,6 +148,9 @@ struct Shape {
     std::array<std::array<float,2>,3> scales{};
     std::array<float,3> origin{};
     float normalScale{},tex0{},tex1{};
+    // A merged skin list (NativeShapeRecord::skinEntries): its entries, its
+    // generation and the list's merged header (null: none).
+    unsigned skinEntries{};std::uint32_t generation{1};const skin::MergedHeader* header{};
     std::uint8_t coordinates()const{std::uint8_t c=0;for(unsigned u=0;u<units;++u)c|=std::uint8_t(1u<<colorMaterial.textures[u].coordinate);return c;}
     unsigned position(const CommandRegisters& r)const{return first.present&1?first.matrix[0]:r.matrixIndex[0]&63;}
 };
@@ -172,6 +179,8 @@ bool todaysPlan(const CommandRegisters& r,const Shape& s,RigidVertexPlan& p,Rast
     todaysStep=6;
     if(s.compact)restartCompactPalette(p);
     for(unsigned n=0;n<s.extra;++n)if(!addRigidMatrix(r,3*n,p))return false;
+    // A merged skin list: its palette from the bank (skinDrawState.replayRefusals where refused).
+    if(s.skinEntries&&!(placeReusedSkinPalette(r,s.generation,p,s.header)&&p.skinEntries==s.skinEntries))return false;
     todaysStep=7;
     p.decodedNormalScale=s.normalScale;p.decodedTex0Scale=s.tex0;p.decodedTex1Scale=s.tex1;p.origin=s.origin;
     if(colorOut)*colorOut=color;
@@ -237,6 +246,8 @@ struct TestLive final:linkpica::Live {
     }
     bool planKonst(linkpica::Prepared& p,const VertexFogPlan&)override{++konstCalls;if(!konstOk)return false;p.konstNow=konst;p.colors=linkpica::liveColors(r);return true;}
     unsigned variant(const gx::RigidVertexPlan&,unsigned)override{return program;}
+    const skin::MergedHeader* skinHeader(const linkpica::Prepared&)override{++headerCalls;return header;}
+    const skin::MergedHeader* header{s.header};unsigned headerCalls=0;
 };
 // The native draw of linkPicaDraw for bank `r`: the real checks
 // (linkpica::check), then the copy, the patch and the indexed draw. False: a
@@ -340,6 +351,53 @@ void sequenceChecks(const CommandRegisters& base,const Shape& s,const Kept& kept
     expect(Miss::count,[](TestLive& l,Kept& k,CommandRegisters&){l.program=2;k.p.programVariant=2;},"captured variant");
     expect(Miss::program,[](TestLive&,Kept& k,CommandRegisters&){k.p.programVariant=2;},"general program now");
     assert(checks==(kept.p.fogEnabled?41u:40u)); // every check above ran
+}
+// The checks of a skinned shape's palette (linkpica::check with
+// p.skinEntries) on their own, from a draw that passes: the bank's skin
+// palette words (header, list, entry count, a matrix word's validity and
+// value), the list's merged header, the first matrix and the skin branch
+// itself. The header is asked once per check that reaches the palette.
+void skinSequenceChecks(const CommandRegisters& base,const Shape& s,const Kept& kept,const std::array<std::uint32_t,7>& konst){
+    using linkpica::Miss;
+    assert(kept.p.skinEntries==s.skinEntries&&s.skinEntries);
+    const unsigned last=skin::xfMatrices+12*(s.skinEntries-1);
+    auto expect=[&](auto&& accept,auto&& change,const char* what){
+        Kept k=kept;CommandRegisters r=base;
+        k.p.konstNow=konst;
+        TestLive live(r,s,k.p);live.konst=konst;
+        change(live,k,r);
+        const auto got=linkpica::check(k.p,r,k.all.data(),live,nativePlan);
+        if(!accept(got)){std::fprintf(stderr,"skin sequence check %s: miss %u\n",what,unsigned(got));assert(false);}
+        return live.headerCalls;
+    };
+    auto is=[](Miss want){return [want](Miss got){return got==want;};};
+    auto none=[](TestLive&,Kept&,CommandRegisters&){};
+    assert(expect(is(Miss::count),none,"pass")==1);
+    expect(is(Miss::skin),[](TestLive&,Kept&,CommandRegisters& r){r.xf[skin::xfHeader]^=1u<<16;},"header magic");
+    expect(is(Miss::skin),[](TestLive&,Kept&,CommandRegisters& r){r.xfValid.reset(skin::xfHeader);},"header word valid");
+    expect(is(Miss::skin),[](TestLive&,Kept&,CommandRegisters& r){r.xf[skin::xfList]^=1;},"another list's palette");
+    expect(is(Miss::skin),[](TestLive&,Kept&,CommandRegisters& r){r.xf[skin::xfHeader]=(skin::headerMagic<<16);},"no entries");
+    // One more entry (valid words): another entry count, or past the rows.
+    expect(is(Miss::skin),[&](TestLive&,Kept&,CommandRegisters& r){
+        ++r.xf[skin::xfHeader];for(unsigned i=0;i<12;++i)setf(r,last+12+i,i%5==0?1.f:0.f);},"another entry count");
+    expect(is(Miss::skin),[&](TestLive&,Kept&,CommandRegisters& r){r.xfValid.reset(last+5);},"matrix word valid");
+    expect(is(Miss::skin),[&](TestLive&,Kept&,CommandRegisters& r){setf(r,last+3,std::nanf(""));},"matrix word not finite");
+    expect(is(Miss::skin),[&](TestLive&,Kept&,CommandRegisters& r){setf(r,skin::xfMatrices+7,3e8f);},"matrix word out of range");
+    // The list's header: per-bone texgen selectors refuse; another palette
+    // row moves the rows (or leaves no room for the lights) once entries sit
+    // past rows 0-5 (one or two entries are the same rows from any row).
+    static skin::MergedHeader selectors;selectors.paletteBase=s.header?s.header->paletteBase:std::uint8_t(skin::paletteRow);selectors.textureSelectors=1;
+    expect(is(Miss::skin),[](TestLive& l,Kept&,CommandRegisters&){l.header=&selectors;},"texture selectors");
+    const auto* other=!s.header||s.header->paletteBase==skin::paletteRow?&skinHeaders[1]:&skinHeaders[0];
+    expect([&](Miss got){return got==Miss::palette||got==Miss::skin||(s.skinEntries<=2&&got==Miss::count);},
+           [&](TestLive& l,Kept&,CommandRegisters&){l.header=other;},"another palette row");
+    // The first matrix today places before the palette (its words must be valid).
+    expect(is(Miss::palette),[&](TestLive&,Kept&,CommandRegisters& r){r.xfValid.reset(4*s.position(base)+1);},"first matrix");
+    // The skin branch: the same record placed as a rigid palette is not today's.
+    assert(expect(is(Miss::palette),[](TestLive&,Kept& k,CommandRegisters&){k.p.skinEntries=0;},"rigid placement")==0);
+    expect(is(Miss::skin),[](TestLive&,Kept& k,CommandRegisters&){++k.p.skinEntries;},"captured entry count");
+    // A changed skin matrix is drawn with it: a hit.
+    assert(expect(is(Miss::count),[&](TestLive&,Kept&,CommandRegisters& r){setf(r,last+3,std::bit_cast<float>(r.xf[last+3])+1.f);},"moved bone")==1);
 }
 // The row cache keys: every input is part of the key.
 void keyChecks(const CommandRegisters& r){
@@ -532,6 +590,13 @@ void texgenChecks(std::mt19937& rng){
         if(linkpica::sameTexgenInputs(changed,plan,kept.data())){std::fprintf(stderr,"texgen word %x not seen\n",at);assert(false);}
         changed=r;changed.xfValid.reset(at);assert(!linkpica::sameTexgenInputs(changed,plan,kept.data()));
     }
+    // The report's kind of change: what moved first.
+    {using linkpica::TexgenChange;
+     assert(linkpica::texgenChange(r,plan,kept.data())==linkpica::changedNothing);
+     auto changed=r;changed.xf[121]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedMatrix);
+     changed=r;changed.xf[0x50d]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedPost);
+     changed=r;changed.xf[0x1052]^=1;assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedWords);
+     changed=r;changed.xfValid.reset(0x1052);assert(linkpica::texgenChange(changed,plan,kept.data())==linkpica::changedValidity);}
     // The third row of a texture matrix and other matrices are not read.
     for(const unsigned at:{128u,131u,140u,152u,0u,30u,0x500u,0x514u}){auto changed=r;changed.xf[at]^=1;assert(linkpica::sameTexgenInputs(changed,plan,kept.data()));}
     // A position matrix slot, an odd slot, an odd post matrix, a missing selector: refused.
@@ -621,6 +686,7 @@ void reportChecks(){
     fill(s.konstPlanned);fill(s.checked);fill(s.equal);fill(s.different);fill(s.verifySkipped);fill(s.recycles);fill(s.evictions);fill(s.clears);
     fill(s.surprises);fill(s.textureProofs);fill(s.orphans);
     fill(s.equalDrawn);fill(s.equalCulled);fill(s.equalRuns);fill(s.differentWords);fill(s.differentCull);
+    fill(s.skinSeen);fill(s.skinDrawn);fill(s.equalSkinned);
     for(auto& m:s.misses)fill(m);
     for(auto& f:s.refusals)fill(f);
     char line[253];
@@ -661,6 +727,13 @@ int main(int argc,char** argv){
     benchCases.reserve(256);
     unsigned cases=0,captured=0,selfChecks=0,matrixHits=0,perturbed=0,perturbedHits=0,perturbedRefused=0,wordsChanged=0,konstHits=0;
     unsigned colorCacheChecks=0,refusedToday=0,hitsChanged=0;
+    // Skinned shapes: captured, entry counts and palette forms seen (bit 0 no
+    // header, 1 row 35, 2 row 51), with a folded origin, matrix-only replays
+    // hit, perturbed skin words and the hits among all their perturbations,
+    // wrong skin rows caught by the verify compare.
+    unsigned skinCaptured=0,skinEntriesSeen=0,skinFormsSeen=0,skinFolded=0,skinMatrixHits=0,skinPerturbed=0,skinPerturbedHits=0,skinWrongCaught=0;
+    bool oneEntryChecked=false; // the skin sequence checks ran on a one-entry list too (rows 3-5 from the first matrix)
+    skinHeaders[0].paletteBase=std::uint8_t(skin::paletteRow);skinHeaders[1].paletteBase=std::uint8_t(skin::eightLightRow);
     std::array<unsigned,unsigned(linkpica::Miss::count)+1> missWhy{};
     static RigidVertexPlan recorded,today;
     for(unsigned iteration=0;iteration<4000;++iteration){
@@ -669,6 +742,21 @@ int main(int argc,char** argv){
         for(unsigned i=0;i<6;++i)setf(r,0x101a+i,std::array{160.f,-120.f,0.f,502.f,462.f,16777215.f}[i]+(i<2?uni(-20,20):0));
         for(unsigned i=0;i<6;++i)setf(r,0x1020+i,std::array{1.2f,0.f,1.6f,0.f,-1.0001f,-0.20001f}[i]*uni(.8f,1.25f));
         r.xf[0x1026]=0;r.xfValid.set(0x1026);
+        // A merged skin list in three cases of ten: 1-17 entries from row 35
+        // (four lights), or 1-12 from row 51 (a list with unused texture
+        // selectors), its header or none (row 35 then).
+        const bool skinned=chance(30);
+        const skin::MergedHeader* header=nullptr;unsigned entries=0;
+        static std::uint32_t skinGeneration=skin::generationBit;
+        if(skinned){
+            const unsigned form=rng()%3;
+            header=form==0?nullptr:form==1?&skinHeaders[0]:&skinHeaders[1];
+            const unsigned base=header?header->paletteBase:skin::paletteRow;
+            entries=1+rng()%(base==skin::paletteRow?17u:12u);
+            ++skinGeneration;
+            r.xf[skin::xfHeader]=(skin::headerMagic<<16)|entries;r.xfValid.set(skin::xfHeader);
+            r.xf[skin::xfList]=skinGeneration;r.xfValid.set(skin::xfList);
+        }
         auto matrices=[&](CommandRegisters& bank){
             for(unsigned m=0;m<12;m+=3){
                 const std::array<float,12> position{uni(.5f,1),uni(-.2f,.2f),uni(-.3f,.3f),uni(-500,500),uni(-.2f,.2f),uni(.5f,1),uni(-.2f,.2f),uni(-50,50),
@@ -676,6 +764,12 @@ int main(int argc,char** argv){
                 for(unsigned k=0;k<12;++k)setf(bank,4*m+k,position[k]);
                 const float scale=(m%2)?1.25f:.75f;
                 for(unsigned k=0;k<9;++k)setf(bank,0x400+3*m+k,position[k/3*4+k%3]*scale);
+            }
+            // The skin palette the game thread wrote for this draw (3x4 position rows).
+            for(unsigned k=0;k<entries;++k){
+                const std::array<float,12> position{uni(.5f,1),uni(-.2f,.2f),uni(-.3f,.3f),uni(-500,500),uni(-.2f,.2f),uni(.5f,1),uni(-.2f,.2f),uni(-50,50),
+                                                    uni(-.3f,.3f),uni(-.2f,.2f),uni(.5f,1),uni(-2000,-20)};
+                for(unsigned i=0;i<12;++i)setf(bank,skin::xfMatrices+12*k+i,position[i]);
             }
         };
         matrices(r);
@@ -708,7 +802,8 @@ int main(int argc,char** argv){
         r.xf[0x1009]=1;r.xfValid.set(0x1009);
         for(unsigned reg:{0x100au,0x100bu,0x100cu,0x100du}){r.xf[reg]=u32(rng());r.xfValid.set(reg);}
         const bool lit=chance(70);
-        const u32 mask=lit?(rng()%255+1):0;
+        // A skin palette from row 35 leaves room for four lights.
+        const u32 mask=lit?(skinned&&(!header||header->paletteBase==skin::paletteRow)?rng()%15+1:rng()%255+1):0;
         const u32 control=(lit?2u:0u)|((mask&15)<<2)|((mask>>4)<<11)|(2u<<7)|(3u<<9)|(chance(30)?1u:0u);
         // The alpha channel: unlit, or reading the vertex alpha.
         const u32 alphaControl=chance(30)?1u:0u;
@@ -736,6 +831,8 @@ int main(int argc,char** argv){
         }else{r.bp[0xf1]=0;r.bpValid.set(0xf1);}
         for(auto& sc:s.scales)sc={uni(.1f,1),uni(.1f,1)};
         s.primaryAlpha=chance(15);s.primaryRed=!s.primaryAlpha&&chance(15);s.compact=chance(40);s.extra=rng()%4;
+        // A merged record: compact, no slot order (its offsets are all -1).
+        if(skinned){s.compact=true;s.extra=0;s.skinEntries=entries;s.generation=skinGeneration;s.header=header;}
         s.origin={chance(50)?0.f:256.f*float(rng()%8),0,chance(50)?0.f:-512.f};
         s.normalScale=std::ldexp(1.f,-14);s.tex0=std::ldexp(1.f,-int(rng()%11));s.tex1=std::ldexp(1.f,-8);
         {VertexFogPlan fog;if(!planVertexFog(r,fog))continue;s.fogEnabled=fog.enabled;}
@@ -759,7 +856,14 @@ int main(int argc,char** argv){
         p.palette=paletteOf(recorded,s);
         for(auto& row:nativePlan.uniforms)for(auto& v:row)v=std::bit_cast<float>(u32(rng()));
         nativePlan.skinEntries=0;
-        assert(blocks::placePalette(r,s.position(r),p.palette,nativePlan));
+        p.skinEntries=std::uint8_t(s.skinEntries);p.generation=s.generation;
+        if(skinned){
+            unsigned why=9;
+            if(!linkpica::placeSkinPalette(r,s.position(r),p.palette,s.generation,s.header,s.skinEntries,nativePlan,&why)){
+                std::fprintf(stderr,"case %u: the skin palette today placed is refused (%u)\n",iteration,why);assert(false);
+            }
+            assert(nativePlan.skinEntries==recorded.skinEntries&&nativePlan.skinPaletteBase==recorded.skinPaletteBase);
+        }else assert(blocks::placePalette(r,s.position(r),p.palette,nativePlan));
         p.paletteRows=blocks::paletteRows(nativePlan);
         assert(p.paletteRows==blocks::paletteRows(recorded));
         // The model and fog rows made the native way from this bank.
@@ -803,6 +907,22 @@ int main(int argc,char** argv){
         k.all=k.words;k.all.insert(k.all.end(),k.texgen.begin(),k.texgen.end());
         ++captured;
         if(captured==1){sequenceChecks(r,s,k,konst1);keyChecks(r);}
+        if(skinned){
+            ++skinCaptured;skinEntriesSeen|=1u<<s.skinEntries;skinFormsSeen|=1u<<(header?header->paletteBase==skin::paletteRow?1:2:0);
+            if(s.origin!=std::array<float,3>{})++skinFolded;
+            if(skinCaptured==1||(s.skinEntries==1&&!oneEntryChecked)){skinSequenceChecks(r,s,k,konst1);oneEntryChecked|=s.skinEntries==1;}
+            // Verify catches a wrong skin row: the native words of this bank
+            // against today's words for a bank whose skin palette differs in
+            // one word (any entry) are different.
+            const unsigned entry=rng()%s.skinEntries;
+            CommandRegisters other=r;setf(other,skin::xfMatrices+12*entry+rng()%12,uni(-3,3));
+            std::vector<std::uint32_t> native;assert(nativeDraw(r,s,k,konst1,native));
+            assert(todaysPlan(other,s,today));
+            const auto wrong=emitCapture(today,state,address,count);
+            assert(linkpica::compareVerify(native,false,true,wrong,false)==linkpica::Verdict::different);
+            assert(linkpica::compareVerify(native,false,true,words,false)==linkpica::Verdict::equal);
+            ++skinWrongCaught;
+        }
         // The capture's own bank: the native words are the captured ones.
         {std::vector<std::uint32_t> out;assert(nativeDraw(r,s,k,konst1,out));assert(out==words);}
         linkpica::ColorInputs inputs;linkpica::takeColorInputs(r,inputs);
@@ -852,7 +972,7 @@ int main(int argc,char** argv){
             bool hit;replay(moved,s.material,hit);
             if(todaysPlan(moved,s,today)&&today.matrixOffsets==recorded.matrixOffsets&&today.normalOffsets==recorded.normalOffsets){
                 if(!hit){std::fprintf(stderr,"case %u: a matrix-only change missed\n",iteration);assert(false);}
-                ++matrixHits;
+                ++matrixHits;skinMatrixHits+=skinned;
             }
         }
         // New TEV colours (an animated material): patched, a hit.
@@ -867,7 +987,14 @@ int main(int argc,char** argv){
         static constexpr std::array<std::pair<unsigned,unsigned>,6> xfAreas{{{0,0x100},{0x400,0x460},{0x500,0x600},{0x600,0x680},{0x100a,0x100e},{0x101a,0x1026}}};
         for(unsigned n=0;n<24;++n){
             CommandRegisters bank=r;
-            if(chance(15)){
+            if(skinned&&chance(30)){
+                // The skin palette words: the header, the list, the entries.
+                const unsigned at=skin::xfHeader+rng()%(skin::xfMatrices+12*s.skinEntries-skin::xfHeader);
+                if(chance(5))bank.xfValid.reset(at);
+                else if(at>=skin::xfMatrices&&chance(50))setf(bank,at,std::bit_cast<float>(bank.xf[at])*uni(.5f,1.5f)+uni(-1,1));
+                else{bank.xf[at]^=1u<<(rng()%32);bank.xfValid.set(at);}
+                ++skinPerturbed;
+            }else if(chance(15)){
                 const unsigned reg=0xe8+rng()%11;
                 // BP 0xf1 bits 20-23 (fog type, projection kind) are key words.
                 bank.bp[reg]^=1u<<(rng()%(reg==0xf1?20:24));bank.bpValid.set(reg);
@@ -881,6 +1008,7 @@ int main(int argc,char** argv){
             ++perturbed;
             bool hit;replay(bank,s.material,hit);
             perturbedHits+=hit;
+            if(skinned)skinPerturbedHits+=hit;
             if(!hit){
                 ++perturbedRefused;
                 if(todaysPlan(bank,s,today)&&emitCapture(today,state,address,count)!=words)++wordsChanged;
@@ -911,16 +1039,20 @@ int main(int argc,char** argv){
     // Every capture checked, every matrix-only change a hit, most single-word
     // changes hits with new words, and the checks do refuse some.
     const bool enough=cases>1000&&captured==cases&&selfChecks==captured&&matrixHits==3*captured&&konstHits==captured&&!refusedToday&&
-                      perturbedHits>perturbed/2&&hitsChanged>perturbed/4&&perturbedRefused>0&&wordsChanged>0;
+                      perturbedHits>perturbed/2&&hitsChanged>perturbed/4&&perturbedRefused>0&&wordsChanged>0&&
+                      skinCaptured>300&&(skinEntriesSeen&0x3fffe)==0x3fffe&&skinFormsSeen==7&&oneEntryChecked&&skinFolded>100&&
+                      skinMatrixHits==3*skinCaptured&&skinPerturbed>500&&skinWrongCaught==skinCaptured;
     char misses[256]{};
     for(unsigned m=0,at=0;m<unsigned(linkpica::Miss::count)&&at<sizeof(misses)-24;++m)
         if(missWhy[m])at+=unsigned(std::snprintf(misses+at,sizeof(misses)-at," %s %u",linkpica::missNames[m],missWhy[m]));
     std::fprintf(stderr,"%s native Link PICA: switch, indexed draw, TEV colour, texgen, store, rest rule, report, check sequence and cache key checks; "
                  "%u shapes captured of %u planned (%u capture self-checks bit for bit); %u matrix-only replays hit and %u TEV colour changes hit, "
                  "word for word today's words; %u single-word changes: %u hits word for word today's words (%u of them with words other than the "
-                 "captured ones), %u misses (%u of them change today's words; by check:%s); %u model-row cache keys proven\n",
+                 "captured ones), %u misses (%u of them change today's words; by check:%s); %u model-row cache keys proven; "
+                 "skinned: %u captured (entries 1-17, %u with the origin folded), %u matrix-only replays hit, %u skin palette words changed "
+                 "(%u skinned hits over all changes, each word for word today's), %u wrong skin rows caught by the verify compare\n",
                  enough?"PASS":"COUNTS",captured,cases,selfChecks,matrixHits,konstHits,perturbed,perturbedHits,hitsChanged,perturbedRefused,wordsChanged,
-                 misses,colorCacheChecks);
+                 misses,colorCacheChecks,skinCaptured,skinFolded,skinMatrixHits,skinPerturbed,skinPerturbedHits,skinWrongCaught);
     assert(enough);
     return 0;
 }
