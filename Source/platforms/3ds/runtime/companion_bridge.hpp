@@ -36,3 +36,17 @@ void flushQueuedSounds();        // UI sounds queued by the companion
 void onSceneChangeReq(int procName, bool isPlayScene);
 
 }  // namespace dusk::companion
+
+// The pause menus' own A/B guide (zelda_collect_soubi_do_icon_parts.blo, drawn
+// over the collection screen and its save, options, letter, fishing, skill and
+// insect pages): left out while the companion owns the lower screen.
+#if defined(DUSK_TARGET_3DS)
+#define DUSK_PAUSE_GUIDE(draw)                       \
+    do {                                             \
+        if (!dusk::companion::hudOnLowerScreen()) {  \
+            draw;                                    \
+        }                                            \
+    } while (0)
+#else
+#define DUSK_PAUSE_GUIDE(draw) draw
+#endif

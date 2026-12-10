@@ -20,6 +20,7 @@
 #include "dusk/version.hpp"
 #include "helpers/string.hpp"
 #endif
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 typedef void (dMenu_Fishing_c::*initFunc)();
 DUSK_GAME_DATA initFunc map_init_process[] = {
@@ -128,7 +129,7 @@ void dMenu_Fishing_c::_draw() {
         #endif
 
         mpScreen->draw(0.0f, 0.0f, grafPort);
-        mpIconScreen->draw(0.0f, 0.0f, grafPort);
+        DUSK_PAUSE_GUIDE(mpIconScreen->draw(0.0f, 0.0f, grafPort));
     }
 }
 

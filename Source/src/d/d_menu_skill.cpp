@@ -25,6 +25,7 @@
 #include "dusk/interp/user_interface.h"
 #include "dusk/menu_pointer.h"
 #endif
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 typedef void (dMenu_Skill_c::*initFunc)();
 static initFunc map_init_process[] = {
@@ -179,7 +180,7 @@ void dMenu_Skill_c::_draw() {
                 mpString->drawOutFont((J2DTextBox*)mpTextPane->getPanePtr(), -1.0f);
             }
         }
-        mpIconScreen->draw(0.0f, 0.0f, context);
+        DUSK_PAUSE_GUIDE(mpIconScreen->draw(0.0f, 0.0f, context));
     }
 }
 
