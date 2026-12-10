@@ -67,11 +67,14 @@ int main(int argc,char** argv){
         assert((output==std::array<u8,32>{})&&pageStats(0,size).committedBytes==prefix);
         // The last 16 bytes on each side must retain their order and content.
         const auto across=prefix-16;
+        ARQPostRequest(&request,1,ARAM_DIR_MRAM_TO_ARAM,0,reinterpret_cast<uintptr_t>(output.data()),across,output.size(),nullptr);
+        assert(pageStats(0,size).committedBytes==prefix);
         ARQPostRequest(&request,1,ARAM_DIR_MRAM_TO_ARAM,0,reinterpret_cast<uintptr_t>(source.data()),across,source.size(),completed);
         read(across);
         assert(callbackRan&&output==source);
         const auto pages=pageStats(0,size);
         assert(pages.committedBytes==size&&pages.zeroBytes==size-8192&&pages.lastNonzeroPageEnd==prefix+4096);
+        assert(pages.tailCommitOffset==prefix&&pages.tailCommitBytes==16);
         read(size-output.size());
         assert((output==std::array<u8,32>{}));
         std::puts("Lazy ARAM tail preserves zero reads, crossing writes, and page accounting");

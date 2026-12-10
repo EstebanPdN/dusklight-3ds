@@ -12,6 +12,7 @@ constexpr u32 tailBytes=1536*1024;
 u8* storage{};
 u8* tail{};
 u32 residentBytes=bytes;
+u32 tailCommitOffset{},tailCommitBytes{};
 u32 cursor=base,*lengths{},entries{},used{};
 struct Mutex {OSMutex m;Mutex(){OSInitMutex(&m);}};
 struct Guard {OSMutex* m;Guard(){static Mutex mutex;m=&mutex.m;OSLockMutex(m);}~Guard(){OSUnlockMutex(m);}};
@@ -35,7 +36,7 @@ namespace dusk::native::aram {
 PageStats pageStats(u32 offset,u32 length){
     Guard guard;
     if(!storage||offset>bytes||length>bytes-offset)return {};
-    PageStats result{0,0,residentBytes+(tail?tailBytes:0)};
+    PageStats result{0,0,residentBytes+(tail?tailBytes:0),tailCommitOffset,tailCommitBytes};
     constexpr u32 page=4096;
     for(u32 at=offset;at+page<=offset+length;at+=page){
         const u32 prefix=prefixLength(at,page);
@@ -77,12 +78,18 @@ void ARQPostRequest(ARQRequest* request,u32 owner,u32 type,u32 priority,uintptr_
         const auto prefix=prefixLength(offset,length);
         const auto remainder=length-prefix;
         if(type==ARAM_DIR_MRAM_TO_ARAM){
-            if(remainder&&!tail){
+            const auto* tailSource=reinterpret_cast<const u8*>(host+prefix);
+            // A zero write cannot change the implicit contents of a tail
+            // that has yet to be committed. Allocating here would keep the
+            // entire tail even when the game only clears a graph buffer.
+            if(remainder&&!tail&&!allZero(tailSource,remainder)){
                 tail=static_cast<u8*>(std::calloc(1,tailBytes));
                 require(tail,"Native ARAM tail allocation failed");
+                tailCommitOffset=offset+prefix;
+                tailCommitBytes=remainder;
             }
             if(prefix)std::memcpy(storage+offset,reinterpret_cast<const void*>(host),prefix);
-            if(remainder)std::memcpy(tail+(offset+prefix-residentBytes),reinterpret_cast<const void*>(host+prefix),remainder);
+            if(remainder&&tail)std::memcpy(tail+(offset+prefix-residentBytes),tailSource,remainder);
         }else{
             if(prefix)std::memcpy(reinterpret_cast<void*>(host),storage+offset,prefix);
             if(remainder&&tail)std::memcpy(reinterpret_cast<void*>(host+prefix),tail+(offset+prefix-residentBytes),remainder);

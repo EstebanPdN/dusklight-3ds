@@ -181,8 +181,10 @@ void write(std::FILE* file) {
         const auto size = ARGetSize();
         const auto storage = aram::pageStats(0, size);
         std::fprintf(file, "aram_bytes=%lu\naram_committed_bytes=%lu\naram_never_written=%lu\naram_last_written_end=%lu\n"
+            "aram_tail_commit_offset=%lu\naram_tail_commit_bytes=%lu\n"
             "aram_audio_bytes=%lu\naram_audio_free_lowest=%lu\naram_graph_bytes=%lu\naram_graph_free_lowest=%lu\n",
             ul(size), ul(storage.committedBytes), ul(storage.zeroBytes), ul(storage.lastNonzeroPageEnd),
+            ul(storage.tailCommitOffset), ul(storage.tailCommitBytes),
             ul(JASKernel::getAramSize()), ul(aramAudioFree.value()),
             ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
             ul(aramGraphFree.value()));
