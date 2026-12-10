@@ -12,6 +12,10 @@
 //   zone's own peak is [memory peaks] resident_index_peak. Full means the
 //   pool starts again at the next picture (records made again), never a
 //   crash.
+// aramtail: reserve the last 1.5 MiB of logical ARAM only on its first write.
+//   Audio addresses stay in the contiguous prefix; ARQ transfers can still
+//   address the entire 16 MiB. The console's zone reports reached 14,880,768
+//   bytes, below the split at 15,204,352 bytes.
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -19,8 +23,8 @@
 #include <string_view>
 
 namespace dusk::native::ramcuts {
-enum class Cut : unsigned { indices, count };
-inline constexpr const char* names[unsigned(Cut::count)]{"indices"};
+enum class Cut : unsigned { indices, aramTail, count };
+inline constexpr const char* names[unsigned(Cut::count)]{"indices", "aramtail"};
 inline std::array<bool, unsigned(Cut::count)> chosen{};
 inline bool on(Cut cut) { return chosen[unsigned(cut)]; }
 // The words of a file: returns how many were not understood (left as they were).

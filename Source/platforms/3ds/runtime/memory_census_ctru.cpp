@@ -24,6 +24,7 @@
 // printed after the malloc lock is released). The scan reads ~30 MB, tens of
 // milliseconds at the end of a zone report; census_ms gives the time taken.
 #include "memory_peaks.hpp"
+#include "aram_profile.hpp"
 #include "gx_worker_sync.hpp"
 #include "JSystem/JAudio2/JASHeapCtrl.h"
 #include "JSystem/JKernel/JKRAram.h"
@@ -148,16 +149,6 @@ void scan(Address from, Address to, Where where, Address container, std::uint32_
         } else if (linear && inLinear(value)) noteLinear(value, at, where, container, containerBytes);
     });
 }
-unsigned neverWritten(const std::uint8_t* from, std::uint32_t bytes) {
-    unsigned pages = 0;
-    for (std::uint32_t at = 0; at + 4096 <= bytes; at += 4096) {
-        const auto* w = reinterpret_cast<const std::uint32_t*>(from + at);
-        unsigned n = 0;
-        while (n < 1024 && !w[n]) ++n;
-        pages += n == 1024;
-    }
-    return pages * 4096u;
-}
 }
 
 void writeCensus(std::FILE* file) {
@@ -246,16 +237,14 @@ void writeCensus(std::FILE* file) {
         std::fputc('\n', file);
     }
     if (ARCheckInit()) {
-        const auto* storage = static_cast<const std::uint8_t*>(ARGetStorageAddress());
-        const ul size = ARGetSize();
         auto* audio = JASKernel::getAramHeap();
         const ul audioAt = ul(reinterpret_cast<Address>(audio->getBase())), audioBytes = audio->getSize();
-        const ul audioNever = audioAt + audioBytes <= size ? neverWritten(storage + audioAt, audioBytes) : 0;
+        const ul audioNever = aram::pageStats(audioAt, audioBytes).zeroBytes;
         ul graphAt = 0, graphBytes = 0, graphNever = 0;
         if (JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr) {
             const auto* graph = JKRAram::getAramHeap();
             graphAt = graph->mHeadAddress; graphBytes = graph->mTailAddress - graph->mHeadAddress;
-            if (graphAt + graphBytes <= size) graphNever = neverWritten(storage + graphAt, graphBytes);
+            graphNever = aram::pageStats(graphAt, graphBytes).zeroBytes;
         }
         std::fprintf(file, "census_aram=audio_at %lu audio_bytes %lu audio_never_written %lu graph_at %lu graph_bytes %lu graph_never_written %lu\n",
             audioAt, audioBytes, audioNever, graphAt, graphBytes, graphNever);
@@ -267,7 +256,7 @@ void writeCensus(std::FILE* file) {
             auto* heap = child->getObject();
             const ul at = ul(reinterpret_cast<Address>(heap->getBase())), bytes = heap->getSize();
             std::fprintf(file, "census_aram_audio_child=offset %lu bytes %lu children %lu free %lu never_written %lu\n", at, bytes,
-                ul(heap->mTree.getNumChildren()), ul(heap->getTotalFreeSize()), at + bytes <= size ? ul(neverWritten(storage + at, bytes)) : 0ul);
+                ul(heap->mTree.getNumChildren()), ul(heap->getTotalFreeSize()), ul(aram::pageStats(at, bytes).zeroBytes));
         }
     }
     std::fprintf(file, "census_unreadable_bytes=%lu\ncensus_ms=%lu\n", ul(state.unreadableBytes),

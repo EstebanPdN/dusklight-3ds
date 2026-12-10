@@ -1,6 +1,7 @@
 #include "memory_peaks.hpp"
 
 #include "application_dump_ctru.hpp"
+#include "aram_profile.hpp"
 
 #include "../gx_geometry_pica.hpp"
 #include "../gx_texture_pica.hpp"
@@ -177,18 +178,12 @@ void write(std::FILE* file) {
     // a lower bound of the use). last_written_end: the end of the highest
     // page with data, what the storage could shrink to without moving a block.
     if (ARCheckInit()) {
-        const auto* bytes = static_cast<const std::uint32_t*>(ARGetStorageAddress());
-        const ul size = ul(ARGetSize()), page = 4096;
-        ul never = 0, lastEnd = 0;
-        for (ul at = 0; at < size; at += page) {
-            bool zero = true;
-            for (ul w = 0; w < page / 4; ++w)
-                if (bytes[(at / 4) + w] != 0) { zero = false; break; }
-            if (zero) never += page; else lastEnd = at + page;
-        }
-        std::fprintf(file, "aram_bytes=%lu\naram_never_written=%lu\naram_last_written_end=%lu\n"
+        const auto size = ARGetSize();
+        const auto storage = aram::pageStats(0, size);
+        std::fprintf(file, "aram_bytes=%lu\naram_committed_bytes=%lu\naram_never_written=%lu\naram_last_written_end=%lu\n"
             "aram_audio_bytes=%lu\naram_audio_free_lowest=%lu\naram_graph_bytes=%lu\naram_graph_free_lowest=%lu\n",
-            size, never, lastEnd, ul(JASKernel::getAramSize()), ul(aramAudioFree.value()),
+            ul(size), ul(storage.committedBytes), ul(storage.zeroBytes), ul(storage.lastNonzeroPageEnd),
+            ul(JASKernel::getAramSize()), ul(aramAudioFree.value()),
             ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
             ul(aramGraphFree.value()));
     }

@@ -7,6 +7,7 @@ features::chosen$|features::reference$|features::manualReference$|features::with
 gx::\(anonymous namespace\)::compiledVerify$	the display-list template verify switch: written once at boot (setCompiledLists, before the front thread exists), read afterwards
 gxNamedProfiles$|gxNamedProfileCount$|gxSparseVertexProfiling$	profile accumulators and their switch (set between pictures): no pointers, a lost tick at worst (as for the second-core worker)
 ^dusk_native_tls_cache$	logic.txt, read once by the game thread before starting the draw worker and second painter; immutable afterwards
+^dusk::native::ramcuts::chosen$	game_startup parses ram-cuts.txt before starting the workers; the front thread and ARInit read the boot choices without changing them
 ::(deferLcdSwaps|deferredLcdSwaps)$	atomics shared by GX completion and the game thread; the queue lifecycle gate pairs the writes and reads
 ::(useSystemCore|selectedRole) \[loader_core\.cpp\.obj\]$	written at boot before loader creation, then read only while creating workers
 gxProcessTicks$|gxProcessCalls$|gxProcessProfiling$	process timers of the measured dump and their switch: set and cleared at a picture boundary; both threads add time: a lost tick at worst

@@ -13,6 +13,7 @@ model_lod::detail::draw[A-Za-z]+$	std::atomic counters of the level-of-detail dr
 gxworker::\(anonymous namespace\)::theQueue$	the queue: its shared members are atomics, the rest belongs to one side each (gx_worker.hpp)
 ^dusk::native::gxWorkerSyncHook$	set once when the queue starts, before the first shape
 ^dusk::native::gpuShadowProfileMode$	game_startup reads the SD option before startGxWorker; shadow control and the render owner only read it thereafter
+^dusk::native::ramcuts::chosen$	game_startup parses ram-cuts.txt once before startGxWorker; ARInit reads the ARAM tail choice and the draw worker reads the index pool choice without changing them
 ^dusk_native_tls_cache$	logic.txt, read once by the game thread before starting the draw worker and second painter; immutable afterwards
 ::(deferLcdSwaps|deferredLcdSwaps)$	atomics shared by GX completion and the game thread; the queue lifecycle gate pairs the writes and reads
 ::(useSystemCore|selectedRole) \[loader_core\.cpp\.obj\]$	written at boot before loader creation, then read only while creating workers

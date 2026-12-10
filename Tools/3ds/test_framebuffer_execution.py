@@ -15,8 +15,12 @@ for name,units in suites.items():
     case={'commands':[cmd],'sha256':{str(x.relative_to(root)):hashlib.sha256(x.read_bytes()).hexdigest() for x in [*paths,*headers,Path(__file__).resolve()]}}
     try:
         with(dest/'build.log').open('w')as log:subprocess.run(cmd,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=90)
-        r=subprocess.run([str(dest/'test')],cwd=dest,capture_output=True,text=True,timeout=30,env={**os.environ,'ASAN_OPTIONS':'halt_on_error=1:abort_on_error=1','UBSAN_OPTIONS':'halt_on_error=1:print_stacktrace=1'})
-        (dest/'test.log').write_text(r.stdout+r.stderr);print(name+': '+r.stdout+r.stderr);r.check_returncode();case['status']='pass'
+        variants=[[],['--aram-tail']] if name=='storage' else [[]]
+        with (dest/'test.log').open('w') as output:
+            for arguments in variants:
+                r=subprocess.run([str(dest/'test'),*arguments],cwd=dest,capture_output=True,text=True,timeout=30,env={**os.environ,'ASAN_OPTIONS':'halt_on_error=1:abort_on_error=1','UBSAN_OPTIONS':'halt_on_error=1:print_stacktrace=1'})
+                output.write(r.stdout+r.stderr);print(name+': '+r.stdout+r.stderr);r.check_returncode()
+        case['status']='pass'
     except (OSError,subprocess.SubprocessError)as e:case.update(status='fail',error=str(e));print((dest/'build.log').read_text())
     rec['suites'][name]=case
 rec['status']='pass' if all(x['status']=='pass'for x in rec['suites'].values())else'fail';(out/'results.json').write_text(json.dumps(rec,indent=2)+'\n');raise SystemExit(rec['status']!='pass')
