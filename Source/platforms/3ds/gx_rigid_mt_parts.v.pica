@@ -133,8 +133,9 @@
         mul r9.y, r9.y, r10.x
     .else
         ; Behind the camera: depth 0 (near fog), no range adjustment.
-        mov r9.x, k.x
-        add r9.y, u[11].y, -r9.x
+        ; r15 already holds +0. Reuse it so the last subroutine's return
+        ; address stays inside the 512-word vertex program store.
+        add r9.y, u[11].y, -r15.x
         rcp r9.y, r9.y
         mul r9.y, u[11].x, r9.y
     .end

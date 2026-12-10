@@ -66,6 +66,11 @@ def assemble(work):
     problems = []
     if len(shbin.code) > 512:
         problems.append('%d code words (the vertex unit holds 512)' % len(shbin.code))
+    for pc, word in enumerate(shbin.code):
+        if word >> 26 in (0x24, 0x25, 0x26):  # CALL, CALLC, CALLU
+            end = ((word >> 10) & 0xfff) + (word & 0xff)
+            if end >= 512:
+                problems.append(f'call at word {pc} returns at {end}, outside the vertex program store')
     if len(shbin.descs) > 128:
         problems.append('%d operand descriptors (128)' % len(shbin.descs))
     first = shbin.programs[0]
