@@ -184,7 +184,8 @@ void submit(unsigned index,std::uint64_t block){
 // before it is still queued or playing, so the output ran dry. The old check
 // looked only at the top of the worker loop, so one fill lasting hundreds of
 // milliseconds (Alpha 6: 363 of them, after the SD log flushes) went unseen.
-void submitChecked(unsigned index,std::uint64_t block,u64 fillTicks){
+struct FillTiming {u64 total{},lockWait{},update{},render{},output{};};
+void submitChecked(unsigned index,std::uint64_t block,const FillTiming& timing){
     const auto now=svcGetSystemTick();
     unsigned inDevice=0;
     for(const auto& wave:waves)inDevice+=wave.status!=NDSP_WBUF_DONE&&wave.status!=NDSP_WBUF_FREE;
@@ -193,8 +194,13 @@ void submitChecked(unsigned index,std::uint64_t block,u64 fillTicks){
         const u64 silent=now>expectedDry?now-expectedDry:0;
         split.longestSilence=std::max(split.longestSilence,silent);
         const auto count=underruns.load(std::memory_order_relaxed);
-        if(count<=8||count%32==0)OSReport("Native audio underrun %lu: NDSP ran dry before block %llu; this fill %.1f ms, silent for at least %.0f ms\n",
-            static_cast<unsigned long>(count),static_cast<unsigned long long>(block),fillTicks*1000.0/SYSCLOCK_ARM11,silent*1000.0/SYSCLOCK_ARM11);
+        if(count<=8||count%32==0){
+            constexpr double ms=1000.0/SYSCLOCK_ARM11;
+            OSReport("Native audio underrun %lu: NDSP ran dry before block %llu; this fill %.1f ms, silent for at least %.0f ms\n",
+                static_cast<unsigned long>(count),static_cast<unsigned long long>(block),timing.total*ms,silent*ms);
+            OSReport("Native audio underrun fill breakdown: JAS wait %.2f update %.2f render %.2f output %.2f ms\n",
+                timing.lockWait*ms,timing.update*ms,timing.render*ms,timing.output*ms);
+        }
     }
     submit(index,block);
     expectedDry=now+u64(inDevice+1)*blockTicks;
@@ -304,7 +310,7 @@ static struct {
 std::array<f32, DSP_SUBFRAME_SIZE * kExtChannels> extDirect;
 
 
-std::uint64_t fill(ndspWaveBuf& wave,u64* fillTicks=nullptr){
+std::uint64_t fill(ndspWaveBuf& wave,FillTiming* timing=nullptr){
     const auto started=svcGetSystemTick();
     auto* pcm=static_cast<s16*>(wave.data_pcm16);
     u64 lockWait=0,update=0,render=0,output=0;
@@ -387,7 +393,7 @@ std::uint64_t fill(ndspWaveBuf& wave,u64* fillTicks=nullptr){
     mixTicks.fetch_add(static_cast<u32>(finished-started),std::memory_order_relaxed);
     split.lockWait+=lockWait;split.update+=update;split.render+=render;split.output+=output;
     split.longestFill=std::max(split.longestFill,u64(finished-started));++split.blocks;
-    if(fillTicks)*fillTicks=finished-started;
+    if(timing)*timing={finished-started,lockWait,update,render,output};
     return block;
 }
 void* run(void*){
@@ -416,8 +422,9 @@ void* run(void*){
             const auto status=waves[i].status;
             observeCompletion(i,status);
             if(status==NDSP_WBUF_DONE||status==NDSP_WBUF_FREE){
-                u64 fillTicks=0;const auto block=fill(waves[i],&fillTicks);
-                submitChecked(i,block,fillTicks);
+                FillTiming timing;
+                const auto block=fill(waves[i],&timing);
+                submitChecked(i,block,timing);
             }
         }
         if(split.blocks>=reportBlocks)reportWorker();
