@@ -82,6 +82,82 @@ bool noteDraw(int x0, int y0, int x1, int y1, Mix m) {
     return true;
 }
 int floorPx(float v) { return int(std::floor(v)); }
+
+// Draws that come out the same in every repaint (plates, frames, icons at a
+// fixed place) keep what they sampled: per pixel the texel (4 bytes) and the
+// coverage (1 byte), or the coverage alone for flat polygons, over their box.
+// A repaint then only tints and blends. Painter thread only; dropped whole
+// when any image is freed (an address may come back with other pixels).
+struct Sampled {
+    std::uint64_t key = 0;
+    unsigned used = 0;
+    int x0 = 0, y0 = 0, w = 0, h = 0;
+    std::uint8_t* px = nullptr;
+    std::size_t bytes = 0;
+};
+constexpr int SAMPLED_SLOTS = 256;
+constexpr std::size_t SAMPLED_BUDGET = 640 * 1024, SAMPLED_LARGEST = 96 * 1024;
+Sampled sampled[SAMPLED_SLOTS];
+std::size_t sampledBytes = 0;
+unsigned sampledClock = 0;
+volatile unsigned imageFrees = 0;
+unsigned imageFreesSeen = 0;
+void dropSampled() {
+    for (auto& e : sampled) {
+        std::free(e.px);
+        e = Sampled{};
+    }
+    sampledBytes = 0;
+}
+Sampled* findSampled(std::uint64_t key) {
+    for (auto& e : sampled) {
+        if (e.px && e.key == key) {
+            e.used = ++sampledClock;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+// A new entry for a box, or null (too large, or the heap is out).
+Sampled* newSampled(std::uint64_t key, int x0, int y0, int w, int h, int perPixel) {
+    const std::size_t bytes = std::size_t(w) * std::size_t(h) * std::size_t(perPixel);
+    if (w <= 0 || h <= 0 || bytes > SAMPLED_LARGEST) {
+        return nullptr;
+    }
+    for (;;) {
+        Sampled* freeSlot = nullptr;
+        Sampled* oldest = nullptr;
+        for (auto& e : sampled) {
+            if (!e.px) {
+                freeSlot = freeSlot ? freeSlot : &e;
+            } else if (!oldest || e.used < oldest->used) {
+                oldest = &e;
+            }
+        }
+        if (freeSlot && sampledBytes + bytes <= SAMPLED_BUDGET) {
+            freeSlot->px = static_cast<std::uint8_t*>(std::malloc(bytes));
+            if (!freeSlot->px) {
+                return nullptr;
+            }
+            freeSlot->key = key;
+            freeSlot->used = ++sampledClock;
+            freeSlot->x0 = x0;
+            freeSlot->y0 = y0;
+            freeSlot->w = w;
+            freeSlot->h = h;
+            freeSlot->bytes = bytes;
+            sampledBytes += bytes;
+            return freeSlot;
+        }
+        if (!oldest) {
+            return nullptr;
+        }
+        sampledBytes -= oldest->bytes;
+        std::free(oldest->px);
+        *oldest = Sampled{};
+    }
+}
+inline int lerp255(int a, int b, int t) { return a + (b - a) * t / 255; }
 int ceilPx(float v) { return int(std::ceil(v)); }
 
 inline std::uint16_t be16(const std::uint8_t* p) { return std::uint16_t(p[0] << 8 | p[1]); }
@@ -299,8 +375,10 @@ Image decodeTimg(const void* timg) {
 void freeImage(Image& image) {
     std::free(image.pixels);
     image = {};
-    // A later image may get the same address: the tiles' sums name images by it.
+    // A later image may get the same address: the tiles' sums and the sampled
+    // draws name images by it.
     invalidateTiles();
+    imageFrees = imageFrees + 1;
 }
 
 // ---------------------------------------------------------------- state
@@ -343,6 +421,10 @@ bool noteDirect(int x0, int y0, int x1, int y1, std::uint64_t hash) {
     return noteDraw(x0, y0, x1, y1, m);
 }
 void beginDryPass() {
+    if (imageFreesSeen != imageFrees) {
+        imageFreesSeen = imageFrees;
+        dropSampled();
+    }
     dry = true;
     for (auto& t : tileSum) {
         t = 0xcbf29ce484222325ull;
@@ -433,6 +515,64 @@ void clear(Rgba c) {
 }
 
 // ---------------------------------------------------------------- shapes
+namespace {
+// The cached coverage (0..255 a pixel) of a polygon in pixels, over its box
+// within the canvas; null when it cannot be cached. `kind` keeps the keys of
+// flat and image polygons apart.
+Sampled* polygonCoverage(const float* pts, int n, float minY, float maxY, std::uint32_t kind) {
+    float minX = 1e9f, maxX = -1e9f;
+    Mix m;
+    m.u(kind).u(std::uint32_t(n));
+    for (int i = 0; i < n; ++i) {
+        minX = std::min(minX, pts[i * 2]);
+        maxX = std::max(maxX, pts[i * 2]);
+        m.f(pts[i * 2]).f(pts[i * 2 + 1]);
+    }
+    if (Sampled* e = findSampled(m.h)) {
+        return e;
+    }
+    const int bx0 = std::max(0, int(std::floor(minX))), bx1 = std::min(W, int(std::ceil(maxX)) + 1);
+    const int by0 = std::max(0, int(std::floor(minY))), by1 = std::min(H, int(std::ceil(maxY)));
+    Sampled* e = newSampled(m.h, bx0, by0, bx1 - bx0, by1 - by0, 1);
+    if (!e) {
+        return nullptr;
+    }
+    std::memset(e->px, 0, e->bytes);
+    // Coverage of the whole polygon: spanCoverage clips to the clip, so widen it.
+    const int saved[4] = {clipX0, clipY0, clipX1, clipY1};
+    clipX0 = 0;
+    clipX1 = W;
+    for (int py = by0; py < by1; ++py) {
+        int lo = W, hi = -1;
+        for (int sub = 0; sub < 4; ++sub) {
+            const float sy = float(py) + (float(sub) + 0.5f) * 0.25f;
+            float xl = 1e9f, xr = -1e9f;
+            for (int i = 0; i < n; ++i) {
+                const float ax = pts[i * 2], ay = pts[i * 2 + 1];
+                const float bx = pts[((i + 1) % n) * 2], by = pts[((i + 1) % n) * 2 + 1];
+                if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
+                    const float x = ax + (sy - ay) * (bx - ax) / (by - ay);
+                    xl = std::min(xl, x);
+                    xr = std::max(xr, x);
+                }
+            }
+            if (xr > xl) {
+                spanCoverage(xl, xr, 0.25f, lo, hi);
+            }
+        }
+        std::uint8_t* out = e->px + (py - by0) * e->w;
+        for (int x = lo; x <= hi; ++x) {
+            if (x >= bx0 && x < bx1) {
+                out[x - bx0] = std::uint8_t(std::clamp(int(std::min(coverage[x], 1.0f) * 255.0f + 0.5f), 0, 255));
+            }
+            coverage[x] = 0;
+        }
+    }
+    clipX0 = saved[0];
+    clipX1 = saved[2];
+    return e;
+}
+}  // namespace
 void fillPolygon(const float* xy, int n, Rgba top, Rgba bottom, float gy0, float gy1) {
     if (n < 3) {
         return;
@@ -460,6 +600,23 @@ void fillPolygon(const float* xy, int n, Rgba top, Rgba bottom, float gy0, float
     }
     const int py0 = std::max(clipY0, int(std::floor(minY))), py1 = std::min(clipY1, int(std::ceil(maxY)));
     const float g0 = gy0 * k, g1 = gy1 * k;
+    if (Sampled* e = polygonCoverage(pts, n, minY, maxY, 2)) {
+        for (int py = std::max(py0, e->y0); py < std::min(py1, e->y0 + e->h); ++py) {
+            float t = g1 > g0 ? (float(py) + 0.5f - g0) / (g1 - g0) : 0.0f;
+            t = std::clamp(t, 0.0f, 1.0f);
+            const int r = int(top.r + (bottom.r - top.r) * t), g = int(top.g + (bottom.g - top.g) * t);
+            const int b = int(top.b + (bottom.b - top.b) * t);
+            const float a = (top.a + (bottom.a - top.a) * t) / 255.0f * globalAlpha / 255.0f;
+            const std::uint8_t* cov = e->px + (py - e->y0) * e->w - e->x0;
+            std::uint32_t* row = canvas + py * W;
+            for (int x = std::max(clipX0, e->x0); x < std::min(clipX1, e->x0 + e->w); ++x) {
+                if (cov[x]) {
+                    blend(row[x], r, g, b, alpha256(a * float(cov[x])));
+                }
+            }
+        }
+        return;
+    }
     for (int py = py0; py < py1; ++py) {
         int minX = W, maxX = -1;
         for (int s = 0; s < 4; ++s) {
@@ -666,6 +823,53 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, Rgba bla
     const int ix0 = std::max(clipX0, int(std::floor(px0))), ix1 = std::min(clipX1, int(std::ceil(px1)));
     const int iy0 = std::max(clipY0, int(std::floor(py0))), iy1 = std::min(clipY1, int(std::ceil(py1)));
     const float op = opacity * globalAlpha / 255.0f;
+    if (ix1 <= ix0 || iy1 <= iy0) {
+        return;
+    }
+    {
+        const std::uint64_t key = Mix().u(4).p(im.pixels).u(std::uint32_t(im.width)).u(std::uint32_t(im.height))
+                                      .f(px0).f(py0).f(px1).f(py1).u(flags).f(u0).f(v0).f(u1).f(v1).h;
+        Sampled* e = findSampled(key);
+        if (!e) {
+            const int bx0 = std::max(0, int(std::floor(px0))), bx1 = std::min(W, int(std::ceil(px1)));
+            const int by0 = std::max(0, int(std::floor(py0))), by1 = std::min(H, int(std::ceil(py1)));
+            if ((e = newSampled(key, bx0, by0, bx1 - bx0, by1 - by0, 5)) != nullptr) {
+                for (int y = by0; y < by1; ++y) {
+                    const float cy = std::min(float(y + 1), py1) - std::max(float(y), py0);
+                    const float v = v0 * im.height + (float(y) + 0.5f - py0) * dv;
+                    std::uint8_t* out = e->px + std::size_t(y - by0) * e->w * 5;
+                    for (int x = bx0; x < bx1; ++x, out += 5) {
+                        const float cx = std::min(float(x + 1), px1) - std::max(float(x), px0);
+                        const float u = u0 * im.width + (float(x) + 0.5f - px0) * du;
+                        float t[4];
+                        sampleArea(im, u, v, du, dv, false, flags & nearest, t);
+                        for (int c = 0; c < 4; ++c) {
+                            out[c] = std::uint8_t(std::clamp(int(t[c] + 0.5f), 0, 255));
+                        }
+                        out[4] = std::uint8_t(std::clamp(int(std::clamp(cx * cy, 0.0f, 1.0f) * 255.0f + 0.5f), 0, 255));
+                    }
+                }
+            }
+        }
+        if (e) {
+            const float scaleA = op / 255.0f;  // A is alpha times 255
+            for (int y = std::max(iy0, e->y0); y < std::min(iy1, e->y0 + e->h); ++y) {
+                const std::uint8_t* in = e->px + (std::size_t(y - e->y0) * e->w) * 5;
+                std::uint32_t* row = canvas + y * W;
+                for (int x = std::max(ix0, e->x0); x < std::min(ix1, e->x0 + e->w); ++x) {
+                    const std::uint8_t* t = in + (x - e->x0) * 5;
+                    const int A = black.a * 255 + (white.a - black.a) * t[3];
+                    const float a = float(A) * scaleA * float(t[4]) / 255.0f;
+                    if (a <= 0.002f) {
+                        continue;
+                    }
+                    blend(row[x], lerp255(black.r, white.r, t[0]), lerp255(black.g, white.g, t[1]),
+                          lerp255(black.b, white.b, t[2]), alpha256(a));
+                }
+            }
+            return;
+        }
+    }
     for (int y = iy0; y < iy1; ++y) {
         const float cy = std::min(float(y + 1), py1) - std::max(float(y), py0);
         const float v = v0 * im.height + (float(y) + 0.5f - py0) * dv;
@@ -714,6 +918,50 @@ void fillPolygonImage(const float* xy, int n, const Image& im, float ix0, float 
     const float du = im.width / ((ix1 - ix0) * k), dv = im.height / ((iy1 - iy0) * k);
     const float op = opacity * globalAlpha / 255.0f;
     const int ry0 = std::max(clipY0, int(std::floor(minY))), ry1 = std::min(clipY1, int(std::ceil(maxY)));
+    if (Sampled* cov = polygonCoverage(pts, n, minY, maxY, 5)) {
+        // The texels under the polygon's box, cached apart from its coverage.
+        const std::uint64_t key = Mix().u(6).p(im.pixels).f(px0).f(py0).f(du).f(dv).u(std::uint32_t(cov->x0))
+                                      .u(std::uint32_t(cov->y0)).u(std::uint32_t(cov->w)).u(std::uint32_t(cov->h)).h;
+        Sampled* tex = findSampled(key);
+        if (!tex && (tex = newSampled(key, cov->x0, cov->y0, cov->w, cov->h, 4)) != nullptr) {
+            for (int y = 0; y < tex->h; ++y) {
+                const float v = (float(tex->y0 + y) + 0.5f - py0) * dv;
+                std::uint8_t* out = tex->px + std::size_t(y) * tex->w * 4;
+                for (int x = 0; x < tex->w; ++x, out += 4) {
+                    const float u = (float(tex->x0 + x) + 0.5f - px0) * du;
+                    float t[4];
+                    sampleArea(im, u, v, du, dv, false, false, t);
+                    for (int c = 0; c < 4; ++c) {
+                        out[c] = std::uint8_t(std::clamp(int(t[c] + 0.5f), 0, 255));
+                    }
+                }
+            }
+        }
+        // `cov` may have been evicted by `tex`'s allocation: look it up again.
+        cov = polygonCoverage(pts, n, minY, maxY, 5);
+        if (tex && cov && cov->x0 == tex->x0 && cov->y0 == tex->y0 && cov->w == tex->w && cov->h == tex->h) {
+            const float scaleA = op / 255.0f;  // A is alpha times 255
+            for (int y = std::max(ry0, cov->y0); y < std::min(ry1, cov->y0 + cov->h); ++y) {
+                const std::uint8_t* c = cov->px + std::size_t(y - cov->y0) * cov->w;
+                const std::uint8_t* tx = tex->px + std::size_t(y - tex->y0) * tex->w * 4;
+                std::uint32_t* row = canvas + y * W;
+                for (int x = std::max(clipX0, cov->x0); x < std::min(clipX1, cov->x0 + cov->w); ++x) {
+                    const int i = x - cov->x0;
+                    if (!c[i]) {
+                        continue;
+                    }
+                    const std::uint8_t* t = tx + i * 4;
+                    const int A = black.a * 255 + (white.a - black.a) * t[3];
+                    const float a = float(A) * scaleA * float(c[i]) / 255.0f;
+                    if (a > 0.002f) {
+                        blend(row[x], lerp255(black.r, white.r, t[0]), lerp255(black.g, white.g, t[1]),
+                              lerp255(black.b, white.b, t[2]), alpha256(a));
+                    }
+                }
+            }
+            return;
+        }
+    }
     for (int py = ry0; py < ry1; ++py) {
         int minX = W, maxX = -1;
         for (int s = 0; s < 4; ++s) {

@@ -402,7 +402,20 @@ int dMeter2_c::_draw() {
         dComIfGd_set2DOpaTop(mpMeterDraw);
     }
 
-    if (mpEmpButton != NULL) {
+    bool empButton = mpEmpButton != NULL;
+#if defined(DUSK_TARGET_3DS)
+    // With the companion on the lower screen, a pause window (collection,
+    // map, options, ...; window status 1 and 3-10) shows no A/B guide on the
+    // top screen: the cluster sits in the screen's corner, over the window's
+    // frame. The item wheel (2) keeps its buttons.
+    {
+        const u8 window = dMeter2Info_getWindowStatus();
+        if (dusk::companion::hudOnLowerScreen() && window != 0 && window != 2) {
+            empButton = false;
+        }
+    }
+#endif
+    if (empButton) {
         dComIfGd_set2DOpaTop(mpEmpButton);
     }
 
