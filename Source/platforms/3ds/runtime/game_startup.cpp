@@ -1984,6 +1984,25 @@ int runOriginalGame(){
         };
         if(J3DNativeLinkDiffConfigure)J3DNativeLinkDiffConfigure(word("diffv")?2:word("diff")?1:0);
     }
+    // Resident room packets (packet_tape.hpp; features.txt bgresident=1, which
+    // needs linknative=1). SD file bg-resident.txt: `v` verify (the record made
+    // from the kept one is compared word for word with the comparison's,
+    // which ships), `kb=N` the kept records' store (4 to 1024 KiB).
+    {
+        char text[32]{};
+        if(auto* file=options.open("bg-resident.txt")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
+        const bool verify=text[0]=='v';
+        unsigned kilobytes=0;
+        if(const char* at=std::strstr(text,"kb="))kilobytes=unsigned(std::strtoul(at+3,nullptr,10));
+        tape::configureResident(verify?tape::ResidentMode::verify:tape::ResidentMode::on,kilobytes);
+        const bool chosen=features::moreChosen[unsigned(features::More::bgResident)];
+        const bool linkNative=features::moreChosen[unsigned(features::More::linkNative)];
+        OSReport("Native bgresident: %s%s\n",!chosen?"off":verify?"verify":"on",
+            !chosen?" (features.txt bgresident=1 turns it on; it needs linknative=1)":
+            !linkNative?" (needs linknative=1: room packets keep the walk)":
+            verify?" (bg-resident.txt v: the kept record is made and compared with the comparison's, which ships)":
+            " (room packets ship their kept record without the comparison; bg-resident.txt: v verify, kb=N)");
+    }
     // Native Link PICA (link_pica.hpp; features.txt linkpica=1, which needs
     // linknative=1). SD file link-pica.txt: `0` off, `1` on, `v` verify (the
     // native words are built and compared with today's, nothing native is
