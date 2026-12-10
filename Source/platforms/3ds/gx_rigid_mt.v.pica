@@ -140,6 +140,8 @@
                 add r3.xyz, r3, r8
             .end
         .end
+        ; farlights (b1): the far lights after the loop's (gx_rigid_mt_parts).
+        callu b1, farLights
         max r3.xyz, k.x, r3
         min r3.xyz, k.y, r3
         mov r10, u[93]
@@ -253,10 +255,12 @@
                 mul r10.xy, u[92].ww, r13.xy
                 mul r10.xy, r4.zz, r10.xy
                 add r4.xy, r4.xy, r10.xy
+                ; Both forms scale t first (the same product on the same
+                ; value; one word less of the 512 the programs share).
+                mul r4.y, u[92].y, r4.y
                 cmp u[92].z, gt, gt, r15.x
                 ifc cmp.x
                     mul r5.x, u[92].x, r4.x
-                    mul r4.y, u[92].y, r4.y
                     add r5.y, r4.z, -r4.y
                     mov r5.z, r4.z
                 .else
@@ -264,7 +268,6 @@
                     rcp r4.w, r4.z
                     mul r4.x, u[92].x, r4.x
                     mul r5.x, r4.x, r4.w
-                    mul r4.y, u[92].y, r4.y
                     mul r4.y, r4.y, r4.w
                     add r5.y, k.y, -r4.y
                 .end

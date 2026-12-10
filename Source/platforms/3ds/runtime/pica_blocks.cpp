@@ -167,7 +167,7 @@ WordPlace describeWord(std::span<const std::uint32_t> run,std::uint32_t where){
 
 bool placePalette(const gx::CommandRegisters& r,unsigned position,const PaletteShape& s,gx::RigidVertexPlan& p){
     p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);p.matrices=0;p.compactPalette=false;p.paletteEnd=0;
-    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.projectedTexture=false;
+    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.farLights=s.farLights;p.projectedTexture=false;
     p.normalsUnused=s.normalsUnused;p.pairedUnits=0;p.viewPositionTexgen=false;p.foldedOrigin={};
     if(position>27||position%3||!gx::addRigidMatrix(r,position,p))return false;
     if(s.compactPalette)gx::restartCompactPalette(p);

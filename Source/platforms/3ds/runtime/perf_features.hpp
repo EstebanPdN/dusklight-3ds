@@ -601,9 +601,24 @@ inline void setStage(const char* stage,bool everywhere){
 //   generated-level textures are half a level softer (sheet against the
 //   GameCube references). Counter: `world_mips_even_binds=`. Off until a
 //   console A/B (features.txt mipeven=1, then ab=mipeven) and visual_gate.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - farLights (`farlights`; runtime/gx_rigid_vertex.hpp farLightOf and
+//   writeRigidLightRows, gx_rigid_mt_parts.v.pica farLights; GPU batch
+//   2026-12-10 `litcost`): a light of a multi-texture plan's mask that is
+//   at least 40,000 units from the camera, spot off, with an attenuation
+//   that moves less than 1/512 over 5,000 units around that distance (TP's
+//   sun and moon: placed 80,000-94,000 units from the eye, STEEP at 10,000)
+//   leaves the per-vertex loop: its rows become the unit direction from the
+//   camera and the colour times the attenuation there, and a second loop
+//   (i1, under b1) adds max(0, N.L) x colour, 4 instructions a vertex
+//   instead of 20-26. Not the same pixels: the direction is the camera's,
+//   not each vertex's (angle <= D / (d - D) for a vertex D units from the
+//   eye, 0.6 % for D = 500 at d = 80,000) and the far lights are summed after
+//   the others. Every multi-texture program tests b1 once a vertex, switch
+//   on or off (one instruction). Counter: `far_lights=`. Off until a console
+//   A/B (features.txt farlights=1, then ab=farlights) and visual_gate.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

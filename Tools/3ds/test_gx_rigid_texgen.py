@@ -148,6 +148,11 @@ class Machine:
                 return True
             op, rest = line.split(' ', 1)
             args = [x.strip() for x in rest.split(',')]
+            if op == 'callu':
+                # farlights (b1): the proc lives in gx_rigid_mt_parts.v.pica;
+                # the CPU route plans these cases with the switch off.
+                assert not self.condition(args[0]), ('call not modelled', line)
+                continue
             if op == 'cmp':
                 a, b = self.read(args[0]), self.read(args[3])
                 tests = {'eq': lambda x, y: x == y, 'ne': lambda x, y: x != y, 'lt': lambda x, y: x < y,
@@ -273,7 +278,12 @@ def main():
         picasso = devkitpro/'tools/bin/picasso'
         if picasso.exists():
             shbin = out/'gx_rigid_mt.shbin'
-            subprocess.run([str(picasso), '-o', str(shbin), str(SHADER)], check=True, capture_output=True, timeout=60)
+            # The general program calls a proc of the parts file (farlights):
+            # assemble the same file set as the build.
+            parts = [NATIVE/f'gx_rigid_mt_{name}.v.pica' for name in
+                     ('tex_fog', 'tex_ramp', 'projected_ramp', 'projected_tex2', 'parts')]
+            subprocess.run([str(picasso), '-o', str(shbin), str(SHADER), *map(str, parts)],
+                           check=True, capture_output=True, timeout=60)
             check = subprocess.run(['python3', '-I', str(ROOT/'Tools/3ds/check_pica_shader.py'), str(shbin)],
                                    capture_output=True, text=True, timeout=60)
             if check.returncode: raise AssertionError('check_pica_shader: '+check.stderr)

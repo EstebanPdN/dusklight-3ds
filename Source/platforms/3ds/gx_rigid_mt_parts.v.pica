@@ -11,6 +11,7 @@
 .nodvle
 .fvec u[94]
 .ivec lightLoop
+.ivec farLoop
 .constf k(0.0,1.0,0.5,9.0)
 .constf epsilon(0.0000000001,0.000001,0.99609375,0.001953125)
 
@@ -67,6 +68,7 @@
             add r3.xyz, r3, r8
         .end
     .end
+    callu b1, farLights
     max r3.xyz, k.x, r3
     min r3.xyz, k.y, r3
     mov r10, u[93]
@@ -160,4 +162,22 @@
     mul r4.y, u[92].y, r4.y
     mul r4.y, r4.y, r4.w
     add r5.y, k.y, -r4.y
+.end
+
+; Far lights (perf_features.hpp More::farLights, `farlights`; b1 set): lights
+; so far from the camera that their direction and attenuation are the same
+; for every vertex of the picture within the bound of gx_rigid_vertex.hpp
+; farLightOf (the sun and the moon, about 80,000 units away). Their rows
+; follow the loop's: u[aL+19].xyz the unit direction to the light in camera
+; space, u[aL+20].xyz the colour times the attenuation, both made once per
+; draw on the CPU. Per light 4 instructions instead of the loop's 20 to 26.
+; In: r1 the unit normal, r3 the light sum. Uses r8. The loop register is
+; i1 (farLoop: count - 1, the first far light's offset, 4).
+.proc farLights
+    for farLoop
+        dp3 r8.y, u[aL+19], r1
+        max r8.y, k.x, r8.y
+        mul r8.xyz, u[aL+20], r8.y
+        add r3.xyz, r3, r8
+    .end
 .end

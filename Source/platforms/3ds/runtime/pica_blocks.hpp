@@ -96,6 +96,9 @@ struct PaletteShape {
     std::array<std::int8_t,10> matrixOffsets{},normalOffsets{};
     std::array<std::uint8_t,10> matrixOrder{};
     std::uint8_t matrixCount{},multiRowUnits{3},lights{};
+    // farLights (gx_rigid_vertex.hpp): the far ones among `lights`; the kept
+    // words carry the loop counts and b1 for this split.
+    std::uint8_t farLights{};
     bool compactPalette{},multiTexture{},normalsUnused{};
     std::array<float,3> origin{};
 };

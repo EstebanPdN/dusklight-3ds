@@ -3987,7 +3987,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
                 const auto& now=immediateCapturedPlan();
                 bool same=kept->fogged&&kept->fogRamp==fogRamp&&kept->fogFunction==fog.function&&kept->textureCount==originalTextureCount&&
                     !std::memcmp(&kept->raster,&raster,sizeof(raster))&&sameMaterial(kept->material,material)&&kept->scales==scales&&
-                    kept->plan.lights==now.lights&&kept->plan.multiRowUnits==now.multiRowUnits&&kept->plan.unitSource==now.unitSource;
+                    kept->plan.lights==now.lights&&kept->plan.farLights==now.farLights&&kept->plan.multiRowUnits==now.multiRowUnits&&kept->plan.unitSource==now.unitSource;
                 // Every planned row but the palette (rows 0-5, placed per draw).
                 for(unsigned row=6;same&&row<94;++row)
                     same=row>=immediateUnitRowBase&&row<immediateUnitRowBase+immediateUnitRowCount?
@@ -4353,6 +4353,7 @@ void finishBlockCapture(const NativeShapeRecord& rec,const gx::CommandRegisters&
     blocks::PaletteShape shape;
     shape.matrixOffsets=rec.matrixOffsets;shape.normalOffsets=rec.normalOffsets;shape.matrixOrder=rec.matrixOrder;
     shape.matrixCount=std::uint8_t(rec.matrixCount);shape.multiRowUnits=rigid.multiRowUnits;shape.lights=std::uint8_t(rigid.lights);
+    shape.farLights=std::uint8_t(rigid.farLights);
     shape.compactPalette=rec.compactPalette;shape.multiTexture=rigid.multiTexture;shape.normalsUnused=rigid.normalsUnused;shape.origin=rec.origin;
     // A replay of the block places exactly the palette rows this draw sent.
     if(!blocks::placePalette(r,blockPosition(rec,r),shape,blockPlan))return refuse(blocks::Refusal::rows);
@@ -4511,7 +4512,7 @@ bool submitBlockRows(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     const auto rows=blocks::uploadRows(rigid);
     // The same rows as the kept words upload, the same light loop count
     // (an int uniform in the words), the same textures and storage.
-    if(!b||!b->rowsMode||!(rows==b->uploaded)||rigid.multiTexture!=b->palette.multiTexture||rigid.lights!=b->palette.lights||!rigid.compact||
+    if(!b||!b->rowsMode||!(rows==b->uploaded)||rigid.multiTexture!=b->palette.multiTexture||rigid.lights!=b->palette.lights||rigid.farLights!=b->palette.farLights||!rigid.compact||
        rigid.pairedUnits||rigid.viewPositionTexgen||rigid.multiProjected||rigid.projectedTexture||rigid.wideRecord||rigid.vertexWarp.enabled||
        rigid.matrixOffsets!=b->palette.matrixOffsets||rigid.normalOffsets!=b->palette.normalOffsets||
        b->storageSerial!=gxTextureStorageSerial){++s.rowsRefused;return false;}
@@ -4560,7 +4561,7 @@ const char* retainedDifference(const RetainedProbe& a,const RetainedProbe& b){
        (a.indices!=b.indices&&std::memcmp(a.indices,b.indices,a.indexCount*sizeof(std::uint16_t))))return "geometry";
     if(a.handles!=b.handles||a.scales!=b.scales)return "textures";
     const auto& p=a.plan;const auto& q=b.plan;
-    if(p.multiTexture!=q.multiTexture||p.compact!=q.compact||p.lights!=q.lights||p.matrices!=q.matrices||p.skinEntries!=q.skinEntries||
+    if(p.multiTexture!=q.multiTexture||p.compact!=q.compact||p.lights!=q.lights||p.farLights!=q.farLights||p.matrices!=q.matrices||p.skinEntries!=q.skinEntries||
        p.compactPalette!=q.compactPalette||p.paletteEnd!=q.paletteEnd||p.multiRowUnits!=q.multiRowUnits||p.multiProjected!=q.multiProjected||
        p.projectedTexture!=q.projectedTexture||p.wideRecord!=q.wideRecord||p.pairedUnits!=q.pairedUnits||p.litAlpha!=q.litAlpha||
        p.viewPositionTexgen!=q.viewPositionTexgen||p.normalsUnused!=q.normalsUnused||p.unitSource!=q.unitSource||
@@ -4865,7 +4866,7 @@ std::uint32_t linkSwitches(const CommandDrawContext& context){
         (std::uint32_t(features::applies(Id::affineShadeMips))<<10)|(std::uint32_t(features::on(Id::affineShadeMips))<<11)|
         (std::uint32_t(baseOptions())<<12)| // wide palette, normal texgen, lit alpha, constant fog ramp
         (std::uint32_t(features::on(features::More::keyTrim))<<16)|
-        (std::uint32_t(features::on(features::More::mipEven))<<17);
+        (std::uint32_t(features::on(features::More::mipEven))<<17)|(std::uint32_t(features::on(features::More::farLights))<<18);
 }
 std::uint32_t linkMipBias(){return std::bit_cast<std::uint32_t>(gxWorldMipBias());}
 // A capture that was not kept: counted, and the shape's slot holds no words.
@@ -5249,6 +5250,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     blocks::PaletteShape palette;
     palette.matrixOffsets=rec.matrixOffsets;palette.normalOffsets=rec.normalOffsets;palette.matrixOrder=rec.matrixOrder;
     palette.matrixCount=std::uint8_t(rec.matrixCount);palette.multiRowUnits=rigid.multiRowUnits;palette.lights=std::uint8_t(rigid.lights);
+    palette.farLights=std::uint8_t(rigid.farLights);
     palette.compactPalette=rec.compactPalette;palette.multiTexture=true;palette.normalsUnused=rigid.normalsUnused;palette.origin=rec.origin;
     auto& plan=w.plan;
     plan.skinEntries=0;
@@ -5294,6 +5296,8 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     // (linkPicaDraw asks it of them).
     if(gx::vertexPlanKey(plan.uniforms,rigid.lights,false)!=gx::vertexPlanKey(rigid.uniforms,rigid.lights,false))
         return refuse(linkpica::Refusal::rows);
+    // farLights: the words carry today's loop counts and b1.
+    if(plan.farLights!=rigid.farLights)return refuse(linkpica::Refusal::rows);
     // The draws: exactly the runs the production draw sends under these rows
     // (linkPicaRuns, the cull of submitLinkPica), at the addresses it writes.
     std::uint32_t address{};
@@ -5378,7 +5382,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.vertices=rec.vertices;n.indices=rec.indices;n.indexCount=rec.indexCount;n.vertexCount=rec.vertexCount;n.indexAddress=address;
     n.stateWords=stateWords;n.layout=layout;n.uniformBase=std::uint16_t(cap.uniformBase);
     n.palette=palette;n.paletteRows=paletteRows;n.rows=rows;n.firstMatrix=firstMatrix;n.fixedRows=fixed;
-    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.programLights=std::uint8_t(rigid.lights);n.programVariant=std::uint8_t(cap.variant);
+    n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.farLights=std::uint8_t(model->farLights);n.programLights=std::uint8_t(rigid.lights);n.programVariant=std::uint8_t(cap.variant);
     n.fogPrimaryAlpha=rec.fogPrimaryAlpha;n.fogPrimaryRed=rec.fogPrimaryRed;n.fogEnabled=rec.fogEnabled;
     n.fogUnit=rec.fogEnabled&&!rec.fogPrimaryAlpha&&!rec.fogPrimaryRed;
     n.texgen=texgen;

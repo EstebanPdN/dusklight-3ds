@@ -168,6 +168,10 @@ struct ModelRows {
     std::array<std::array<float,4>,32> lights{};
     float vertexColor{},vertexAlpha{},litFlag{}; // rows 14.w, 15.w, 17.w
     unsigned lightCount{};
+    // farLights (gx_rigid_vertex.hpp): the far ones among the light rows
+    // (their rows already moved behind the others): the words' loop counts
+    // and b1 hold for this split only.
+    unsigned farLights{};
     ColorShape shape{};
 };
 // False where today's planner refuses the draw (a light with a negative
@@ -381,7 +385,7 @@ struct Prepared {
     // `programVariant`: the vertex variant program the capture ran (0: the
     // general program); the draw binds it and is made only while today's
     // draw would run the same one.
-    ColorShape color{};std::uint8_t required{},lights{},programLights{},programVariant{};
+    ColorShape color{};std::uint8_t required{},lights{},farLights{},programLights{},programVariant{};
     bool fogPrimaryAlpha{},fogPrimaryRed{},fogUnit{},fogEnabled{};
     // Texgen inputs (their snapshot follows the state words).
     TexgenInputs texgen{};
