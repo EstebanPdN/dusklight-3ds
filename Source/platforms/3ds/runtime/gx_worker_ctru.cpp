@@ -1,5 +1,6 @@
 #include "gx_worker_runtime.hpp"
 #include "gx_worker_sync.hpp"
+#include "gx_heap_overlap.hpp"
 #include "gx_front.hpp"
 #include "native_packets.hpp"
 #include "packet_tape.hpp"
@@ -44,6 +45,23 @@ constexpr int workerPriority=12;
 OSThread workerRecord;
 OSThread* gameRecord{};
 bool threadRunning{};
+void reportHeapOverlap(const HeapOverlapSite& site){
+    auto& queue=gxworker::queue();
+    const bool trace=entry::active()&&threadRunning&&OSGetCurrentThread()==gameRecord&&queue.overlapping()&&!gxworker::Queue::consuming();
+    if(!trace){gxOverlapSync(1);return;}
+    constexpr const char* operations[]{"attach","detach","destroy","free","freeAll","freeTail","resize"};
+    const auto before=queue.counters().drawnByGame;
+    const auto begin=gxProfileTick();
+    gxOverlapSync(1);
+    const auto elapsed=gxProfileTick()-begin;
+    const auto shapes=queue.counters().drawnByGame-before;
+    if(elapsed>SYSCLOCK_ARM11/200||shapes>=16){
+        OSReport("Native GX heap handoff: op=%s caller=%p heap=%p block=%p tick=%llu ms=%.2f draws=%llu\n",
+                 operations[unsigned(site.mutation)],site.caller,site.heap,site.block,
+                 static_cast<unsigned long long>(begin),double(elapsed)*1000.0/SYSCLOCK_ARM11,
+                 static_cast<unsigned long long>(shapes));
+    }
+}
 Handle wakeEvent{},progressEvent{};
 std::uint32_t gameFpscr{};
 // The game thread's core (startGxWorker, before the worker thread is created).
@@ -334,6 +352,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         gxSessionWords(frontWord);
     }
     gxWorkerSyncHook=+[]{syncAt(__builtin_return_address(0));};
+    gxHeapOverlapHook=reportHeapOverlap;
     fatalRelayHook=relayWorkerFatal;gpuHangRelayHook=relayWorkerGpuHang;
     gxWorkerConsumingHook=+[]{return gxworker::Queue::consuming();};
     reportTick=svcGetSystemTick();
