@@ -2150,7 +2150,7 @@ int runOriginalGame(){
     OSReport("Native frame pacing: %s; GPU submission: %s; frame-end flush: %s\n",
         stackedWaits?"legacy stacked retrace waits (SD switch)":"single display deadline",
         gpuChunksOff?"whole frame at frame end (SD switch)":"incremental, in parts of N draws and after the painter",
-        flushAllLinear?"complete linear heap":"command list and written ranges (SD switch)");
+        flushAllLinear&&!features::on(features::More::rangeFlush)?"complete linear heap":"command list and written ranges (SD switch)");
     // Game speed: 30 logic ticks per second of real time (see LogicPace).
     // real-speed-off.txt restores one tick per picture (Alpha 0, slow motion);
     // draw-every-tick.txt also enters the draw lists on the extra ticks.
@@ -2648,7 +2648,7 @@ int runOriginalGame(){
             // Every CPU-written GPU input (geometry arena, resident caches,
             // textures) is flushed where it is written; the whole-heap flush
             // stays the default until a console run confirms the cheaper path.
-            const u8 endFlags=flushAllLinear?0:GX_CMDLIST_FLUSH;
+            const u8 endFlags=(flushAllLinear&&!features::on(features::More::rangeFlush))?0:GX_CMDLIST_FLUSH;
 #endif
             if(!(lockPicture?platformEndGpuFramePaced(endFlags,picturePace):platformEndGpuFrame(endFlags)))
                 fatal("Native GPU frame completion unavailable");

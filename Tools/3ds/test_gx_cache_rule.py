@@ -255,7 +255,7 @@ def owner_paths():
     if not re.search(r'option\(DUSK_PICA_GAME_DRAW "[^"]*" OFF\)', cmake):
         problems.append('I-MEM-2: DUSK_PICA_GAME_DRAW (frame end without the whole-heap flush) is no longer off by default')
     if 'const bool flushAllLinear=!options.present("flush-ranges-only.txt");' not in startup or \
-            'const u8 endFlags=flushAllLinear?0:GX_CMDLIST_FLUSH;' not in startup:
+            'const u8 endFlags=(flushAllLinear&&!features::on(features::More::rangeFlush))?0:GX_CMDLIST_FLUSH;' not in startup:
         problems.append('I-MEM-2: the game frame end no longer flushes the whole linear heap by default')
     if len(re.findall(r'platformEndGpuFrame\(0\)', main_text)) != 3:
         problems.append('I-MEM-2: main.cpp frame ends changed (expected 3 whole-heap platformEndGpuFrame(0))')
