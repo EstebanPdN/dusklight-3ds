@@ -173,6 +173,7 @@ void write(std::FILE* file) {
             ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
             ul(aramGraphFree.value()));
     }
+    writeCensus(file);
 }
 
 void log() {
