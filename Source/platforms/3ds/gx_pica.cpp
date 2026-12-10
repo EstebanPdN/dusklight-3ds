@@ -355,7 +355,7 @@ bool initializeGxPica() {
     if(R_FAILED(shaderProgramSetVsh(&rigidMtProgram,&rigidMtShader->DVLE[0]))){destroyGxPica();return reject("GX multi-texture vertex shader failed");}
     rigidMtUniforms=shaderInstanceGetUniformLocation(rigidMtProgram.vertexShader,"u");
     rigidMtLoop=shaderInstanceGetUniformLocation(rigidMtProgram.vertexShader,"lightLoop");
-    if(rigidMtUniforms<0||rigidMtUniforms+94>96||rigidMtLoop<0x60||rigidMtLoop>0x63){destroyGxPica();return reject("GX multi-texture uniforms absent");}
+    if(rigidMtUniforms<0||rigidMtUniforms+94>96||rigidMtLoop!=0x60){destroyGxPica();return reject("GX multi-texture uniforms absent");}
     variantsReady=createVertexVariants();
     OSReport("Native vertex variants: %s\n",variantsReady?"ready (features.txt vertex=1 selects them)":"unavailable, the general program draws every plan");
     casterShader=DVLB_ParseFile(reinterpret_cast<u32*>(const_cast<unsigned char*>(gx_caster_shader)),gx_caster_shader_size);
@@ -625,8 +625,23 @@ static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,in
     // the rows below (palette or unused) need not be sent.
     if(mt){for(unsigned n=std::max(count,rigid.paletteLimit());n<94;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);}
     else if(rigid.compact||rigid.color.ambientVertex)setUniformRow(uniforms+93,rigid.uniforms[93],fresh);
-    const C3D_IVec want=IVec_Pack(rigid.lights-1,0,4,0);
+    // farLights: the loop (i0) over the lights before the far ones, the far
+    // loop (i1, gx_rigid_mt_parts.v.pica farLights) over the rest, under b1.
+    // Every multi-texture program tests b1; the single-texture one never has
+    // far lights (its plans do not come from writeRigidLightRows).
+    const unsigned far=mt&&rigid.farLights<rigid.lights?rigid.farLights:0;
+    const C3D_IVec want=IVec_Pack(rigid.lights-far-1,0,4,0);
     if(!stableRows&&(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]!=want))*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop)=want;
+    if(mt&&!stableRows){
+        constexpr int farBool=0x69; // PICA b1 (b0 is the fog-only pass, 0x68)
+        if(far){
+            const C3D_IVec farWant=IVec_Pack(far-1,4*(rigid.lights-far),4,0);
+            if(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop+1-0x60]!=farWant)*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop+1)=farWant;
+        }
+        // Only on a change: Citro3D re-sends the bool register whenever it is
+        // set, and with the switch off b1 stays 0 (no word more than before).
+        if(bool(C3D_BoolUnifs[GPU_VERTEX_SHADER]>>(farBool-0x68)&1)!=(far!=0))C3D_BoolUnifSet(GPU_VERTEX_SHADER,farBool,far!=0);
+    }
 }
 // The program a rigid draw runs (the one place it is chosen). A multi-texture
 // plan whose key a variant accepts runs that variant while
@@ -691,6 +706,7 @@ void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigi
                      bool recordable=true){
     const std::uint32_t key=program.key;
     programIndices[program.variant].fetch_add(drawn,std::memory_order_relaxed);
+    if(rigid.farLights)gx::farLightCounters.lightIndices.fetch_add(std::uint64_t(rigid.farLights)*drawn,std::memory_order_relaxed);
     unsigned slot=(key*0x9E3779B1u)>>26;
     bool counted=false;
     for(unsigned probe=0;probe<vertexPlanCounts.size()&&!counted;++probe,slot=(slot+1)&63){
@@ -1783,7 +1799,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             return true;
         };
         stableRows=matches(6,10)&&matches(19,rigid.projectionBase())&&
-            C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]==IVec_Pack(rigid.lights-1,0,4,0);
+            C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]==IVec_Pack(rigid.lights-rigid.farLights-1,0,4,0);
         if(!stableRows)OSReport("Native replay lighting verify mismatch in stable uniform rows\n");
     }
     bindProgram(bound);uniformOwner=chosen.layout;

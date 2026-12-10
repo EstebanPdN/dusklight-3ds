@@ -5,10 +5,86 @@
 #include "gx_gpu_geometry.hpp"
 #include "perf_features.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 
 namespace dusk::native::gx {
+// farLights (perf_features.hpp More::farLights). A light of the mask whose
+// direction and attenuation are the same for every vertex near the camera
+// within a fixed bound is summed by a 4-instruction loop of its own
+// (gx_rigid_mt_parts.v.pica farLights) instead of the per-vertex loop's
+// 20-26 instructions. The bound, for a vertex D <= farLightReach units from
+// the eye (the light rows and the vertex are in camera space):
+// - direction: the unit vector to the light from the eye instead of from the
+//   vertex; the angle between them is at most asin(D / d) for a light at
+//   distance d >= farLightDistance (0.0063 rad for D = 500, d = 80,000: 1.6
+//   of 255 on a white light at most; 0.13 rad at D = 5,000, d = 40,000);
+// - attenuation: GX's 1 / (k0 + k1 x + k2 x^2), spot off (angle terms 1, 0,
+//   0), taken at x = d; it may move by at most 1/512 of itself between
+//   d - farLightReach and d + farLightReach (a light that fails stays in the
+//   loop).
+// TP's sun and moon pass (80,000-94,000 units from the eye, STEEP at 10,000:
+// k2 = 1e-13, the attenuation moves by about 1e-4 over that range); its
+// room and point lights (a few thousand units) do not.
+inline constexpr double farLightDistance=40000.0,farLightReach=5000.0;
+// Counted by the planners (any thread, relaxed); the zone report prints them
+// (game_startup.cpp `far_lights=`): lights the masks asked for, far lights
+// among them, plans with one at least; with gx_pica.cpp the indices drawn
+// times the far lights of each draw (each skips 16-22 instructions).
+struct FarLightCounters {std::atomic<std::uint32_t> lights{},far{},plans{};std::atomic<std::uint64_t> lightIndices{};};
+inline FarLightCounters farLightCounters;
+// The far light's rows (direction, folded colour) for light rows n..n+3 as
+// writeRigidLightRows wrote them (position xyz, colour, direction, distance
+// coefficients; the angle coefficients in the w of rows n, n+2 and n+3).
+// False: not a far light, the rows are left as they are.
+inline bool farLightOf(const std::array<std::array<float,4>,94>& u,unsigned n,std::array<float,4>& direction,std::array<float,4>& colour){
+    const auto& position=u[n];const auto& k=u[n+3];
+    if(!(position[3]==1.f&&u[n+2][3]==0.f&&k[3]==0.f))return false; // spot off: angle terms (1, 0, 0)
+    const double x=position[0],y=position[1],z=position[2];
+    const double d=std::sqrt(x*x+y*y+z*z);
+    if(!(d>=farLightDistance)||!std::isfinite(d))return false;
+    auto denominator=[&](double at){return double(k[0])+double(k[1])*at+double(k[2])*at*at;};
+    const double at=denominator(d),near=denominator(d-farLightReach),far=denominator(d+farLightReach);
+    // Positive coefficients (the planner refused others): the denominator
+    // grows with the distance, so its extremes over the range are its ends.
+    if(!(near>0)||!(far>=near)||!std::isfinite(far)||(far-near)>near/512.0)return false;
+    const double attenuation=1.0/at;
+    direction={float(x/d),float(y/d),float(z/d),0.f};
+    const auto& c=u[n+1];
+    colour={float(c[0]*attenuation),float(c[1]*attenuation),float(c[2]*attenuation),0.f};
+    for(float v:colour)if(!std::isfinite(v))return false;
+    return true;
+}
+// Moves the far lights of `lights` records from row 19 behind the others (in
+// their order) and returns how many; the loop keeps one light at least.
+inline unsigned placeFarLights(std::array<std::array<float,4>,94>& u,unsigned lights){
+    if(lights<2||lights>8)return 0;
+    using Record=std::array<std::array<float,4>,4>;
+    std::array<Record,8> original{},near{},far{};
+    unsigned nearCount=0,farCount=0,firstFar=8;
+    for(unsigned i=0;i<lights;++i){
+        const unsigned n=19+4*i;
+        original[i]={u[n],u[n+1],u[n+2],u[n+3]};
+        std::array<float,4> direction,colour;
+        if(farLightOf(u,n,direction,colour)){
+            if(firstFar==8)firstFar=i;
+            far[farCount++]={direction,colour,u[n+2],u[n+3]};
+        }else near[nearCount++]=original[i];
+    }
+    if(!farCount)return 0;
+    // The loop runs once at least: with every light far, the first one stays
+    // in it as it was.
+    if(!nearCount){
+        near[nearCount++]=original[firstFar];
+        std::copy(far.begin()+1,far.begin()+farCount,far.begin());--farCount;
+    }
+    unsigned row=19;
+    for(unsigned i=0;i<nearCount;++i)for(const auto& r:near[i])u[row++]=r;
+    for(unsigned i=0;i<farCount;++i)for(const auto& r:far[i])u[row++]=r;
+    return farCount;
+}
 // Per-vertex warp of a draw whose indirect warp is on the GPU route
 // (gx_indirect_gpu.hpp, planVertexWarp). The constant-offset plan gives every
 // warped unit the warp's mean; the rest, what the warp map adds at each
@@ -148,6 +224,11 @@ struct RigidVertexPlan {
     float decodedNormalScale{},decodedTex0Scale{1},decodedTex1Scale{1},decodedTex2Scale{1};
     RasterColorPlan color;
     unsigned lights{};
+    // Multi-texture, farLights (perf_features.hpp More::farLights): the last
+    // farLights of the `lights` records are far lights (direction and folded
+    // colour, read by gx_rigid_mt_parts.v.pica farLights under b1); the loop
+    // (i0) runs over the lights - farLights before them. 0: as before.
+    unsigned farLights{};
     unsigned projectionBase() const { return 19+4*lights; }
     // First row after the palette.
     unsigned paletteLimit() const { return multiTexture?81u+4u*(3u-multiRowUnits):93u; }
@@ -503,7 +584,7 @@ inline bool replayTexgenMask(const CommandRegisters& r,std::uint8_t requested,st
 inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,bool litAlpha,bool unlit,bool noNormals){
     const auto& channel=color.channels[litAlpha?1:0];
     auto& u=p.uniforms;
-    p.lights=0;
+    p.lights=0;p.farLights=0;
     if(noNormals){
         if(unlit)u[10]={1,1,1,1};
         const unsigned n=19+4*p.lights++;
@@ -523,6 +604,11 @@ inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,
         // Mark lights whose angular term is one and whose distance term
         // depends only on squared distance. Keep the quadratic coefficient.
         u[n+1][3]=cosine[0]==1&&cosine[1]==0&&cosine[2]==0&&distance[1]==0?-1.f:0.f;
+    }
+    if(!noNormals&&features::on(features::More::farLights)){
+        p.farLights=placeFarLights(u,p.lights);
+        farLightCounters.lights.fetch_add(p.lights,std::memory_order_relaxed);
+        if(p.farLights){farLightCounters.far.fetch_add(p.farLights,std::memory_order_relaxed);farLightCounters.plans.fetch_add(1,std::memory_order_relaxed);}
     }
     return true;
 }

@@ -1116,6 +1116,14 @@ void developerReport(std::FILE* file){
             ull(m.refusedShape),ull(m.refusedAlpha),ull(m.refusedCap),ull(m.refusedLinear),ull(m.refusedAllocation));
         // mipeven (perf_features.hpp More): generated-level binds read at bias 0 since start.
         std::fprintf(file,"world_mips_even_binds=%llu\n",ull(m.evenBinds));
+        // farlights (perf_features.hpp More): since start, lights the masks
+        // asked for in multi-texture plans, far lights among them, plans with
+        // one at least, and indices drawn x far lights (each skips 16-22
+        // vertex instructions; 0 with the switch off).
+        const auto& far=gx::farLightCounters;
+        std::fprintf(file,"far_lights=asked:%lu far:%lu plans:%lu light_indices:%llu\n",
+            static_cast<unsigned long>(far.lights.load(std::memory_order_relaxed)),static_cast<unsigned long>(far.far.load(std::memory_order_relaxed)),
+            static_cast<unsigned long>(far.plans.load(std::memory_order_relaxed)),ull(far.lightIndices.load(std::memory_order_relaxed)));
     }
     std::fprintf(file,"game_heap_free=%lu\nzelda_heap_free=%lu\narchive_heap_free=%lu\ngpu_texture_bytes=%lu\nowned_bti_bytes=%lu\n"
         "font_page_bytes=%lu\ncopy_image_bytes=%lu\noffscreen_bytes=%lu\ntransient_geometry_bytes=%lu\n",
