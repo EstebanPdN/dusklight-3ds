@@ -9,6 +9,10 @@
 #include "gx_state.hpp"
 #include "texture_resources.hpp"
 #include "JSystem/JKernel/JKRExpHeap.h"
+#include "JSystem/JKernel/JKRAram.h"
+#include "JSystem/JKernel/JKRAramHeap.h"
+#include "JSystem/JAudio2/JASHeapCtrl.h"
+#include <dolphin/ar.h>
 #include "JSystem/JKernel/JKRHeap.h"
 #include "m_Do/m_Do_ext.h"
 #include <3ds.h>
@@ -43,7 +47,7 @@ Watched watched[] = {
     {"system", +[]() -> JKRHeap* { return JKRHeap::getSystemHeap(); }, false, {}, {}},
     {"root", +[]() -> JKRHeap* { return JKRHeap::getRootHeap(); }, false, {}, {}},
 };
-Lowest linearFree, vramFree;
+Lowest linearFree, vramFree, aramAudioFree, aramGraphFree;
 Highest textures, geometry, copies, offscreen, fontPages, textureResources, textureObjects, staticGeometry;
 bool eachPicture;
 unsigned samples;
@@ -90,6 +94,13 @@ bool everyPicture() { return eachPicture; }
 void sample() {
     ++samples;
     linearFree.note(linearSpaceFree());
+    // The ARAM stand-in (aram.cpp, 16 MiB of the libc heap): the audio heap
+    // (JASKernel, 10 MiB) and the graph heap (JKRAram) inside it.
+    if (ARCheckInit()) {
+        aramAudioFree.note(std::uint32_t(JASKernel::getAramHeap()->getTotalFreeSize()));
+        if (JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr)
+            aramGraphFree.note(std::uint32_t(JKRAram::getAramHeap()->getTotalFreeSize()));
+    }
     vramFree.note(vramSpaceFree());
     for (auto& entry : watched)
         if (auto* heap = entry.heap()) read(entry, heap);
@@ -142,6 +153,26 @@ void write(std::FILE* file) {
         ul(textures.highest), ul(geometry.highest), ul(copies.highest), ul(offscreen.highest), ul(fontPages.highest),
         ul(textureResources.highest), ul(textureObjects.highest), objectCapacity, ul(staticGeometry.highest),
         ul(cache ? cache->capacity() : 0));
+    // ARAM: the storage is calloc'd and only transfers write it, so a page of
+    // zeros was never used (wave data of silence would read as unused too:
+    // a lower bound of the use). last_written_end: the end of the highest
+    // page with data, what the storage could shrink to without moving a block.
+    if (ARCheckInit()) {
+        const auto* bytes = static_cast<const std::uint32_t*>(ARGetStorageAddress());
+        const ul size = ul(ARGetSize()), page = 4096;
+        ul never = 0, lastEnd = 0;
+        for (ul at = 0; at < size; at += page) {
+            bool zero = true;
+            for (ul w = 0; w < page / 4; ++w)
+                if (bytes[(at / 4) + w] != 0) { zero = false; break; }
+            if (zero) never += page; else lastEnd = at + page;
+        }
+        std::fprintf(file, "aram_bytes=%lu\naram_never_written=%lu\naram_last_written_end=%lu\n"
+            "aram_audio_bytes=%lu\naram_audio_free_lowest=%lu\naram_graph_bytes=%lu\naram_graph_free_lowest=%lu\n",
+            size, never, lastEnd, ul(JASKernel::getAramSize()), ul(aramAudioFree.value()),
+            ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
+            ul(aramGraphFree.value()));
+    }
 }
 
 void log() {
