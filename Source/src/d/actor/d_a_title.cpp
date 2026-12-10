@@ -42,14 +42,17 @@ namespace {
 // credit as one centred block; the credit uses the game's message font like
 // the copyright. Lower screen (runtime/beta_screen.cpp): the crest with
 // "Press any button" in the same font; any button or a tap starts the game.
-// Measured in the emulator: the logo sits a little below the centre with the
-// copyright (a texture of the logo model, "_07_nintendo") and the credit under it.
-const f32 l_logoOffsetY = -127.0f;
+// Measured in the emulator: the logo sits a little below the centre, the
+// copyright and the credit under it. The logo model's own copyright (joint
+// "_07_nintendo") is hidden; both lines are drawn with the same font instead.
+const f32 l_logoOffsetY = -107.5f; // about 0.37 screen pixels per unit
 const f32 l_logoScale = 0.88f;
 const f32 l_creditPosX = 390.0f;  // n_all's origin is left of its centre
-const f32 l_creditPosY = 437.0f;
-const f32 l_creditSize = 17.0f;   // matches the copyright's letter height
-const f32 l_creditOutline = 1.6f; // the copyright texture has a one-pixel black outline
+const f32 l_creditPosY = 415.0f;
+const f32 l_creditLine = 20.5f;   // the copyright sits one line above the credit
+const f32 l_creditSize = 17.0f;
+const f32 l_creditOutline = 1.6f; // one-pixel black outline
+const char l_copyright[] = "\xA9" "2006 Nintendo"; // 0xA9 is the font's copyright sign
 const char l_credit[] = "Ported by EstebanPdN";
 const char l_prompt[] = "Press any button";
 
@@ -157,10 +160,10 @@ void sendPrompt(JUTFont* anyFont, const char* text) {
     std::free(mask);
 }
 
-// One layer of the credit; the outline is the same string in black around it.
-J2DTextBox* creditLayer(JUTFont* font, f32 dx, f32 dy, u32 color) {
+// One layer of a credit line; the outline is the same string in black around it.
+J2DTextBox* creditLayer(JUTFont* font, const char* text, f32 dx, f32 dy, u32 color) {
     J2DTextBox* box = JKR_NEW J2DTextBox(MULTI_CHAR('t_port'),
-        JGeometry::TBox2<f32>(-300.0f + dx, -20.0f + dy, 300.0f + dx, 20.0f + dy), NULL, l_credit, -1,
+        JGeometry::TBox2<f32>(-300.0f + dx, -20.0f + dy, 300.0f + dx, 20.0f + dy), NULL, text, -1,
         HBIND_CENTER, VBIND_CENTER);
     box->setFont(font);
     box->setFontSize(l_creditSize, l_creditSize);
@@ -272,6 +275,18 @@ int daTitle_c::CreateHeap() {
     if (mpModel == NULL) {
         return 0;
     }
+#if defined(DUSK_TARGET_3DS)
+    // The copyright is drawn as text under the logo, in the credit's font.
+    const int copyright = modelData->getJointName()->getIndex("_07_nintendo");
+    if (copyright >= 0) {
+        for (J3DMaterial* mesh = modelData->getJointNodePointer(copyright)->getMesh(); mesh != NULL;
+             mesh = mesh->getNext()) {
+            mesh->getShape()->hide();
+        }
+    } else {
+        OSReport("Title screen: logo joint _07_nintendo not found\n");
+    }
+#endif
 
     int res = mBck.init((J3DAnmTransform*)dComIfG_getObjectRes(l_arcName, 7), 1, 0, 2.0f, 0, -1, false);
     JUT_ASSERT(276, res == 1);
@@ -471,15 +486,22 @@ void daTitle_c::loadWait_proc() {
         }
 #if defined(DUSK_TARGET_3DS)
         {
-            // The credit rides on the PRESS START group, so it fades in with it:
-            // white letters over a black outline, like the copyright texture.
+            // The copyright and the credit ride on the PRESS START group, so they
+            // fade in with it: white letters over a black outline.
             J2DPane* group = mTitle.Scr->search(MULTI_CHAR('n_all'));
             const f32 o = l_creditOutline, d = l_creditOutline * 0.7f;
             const f32 ring[8][2] = {{-o, 0}, {o, 0}, {0, -o}, {0, o}, {-d, -d}, {d, -d}, {-d, d}, {d, d}};
-            for (int i = 0; i < 8; i++) {
-                group->appendChild(creditLayer(mpFont, ring[i][0], ring[i][1], 0x000000FF));
+            const char* lines[2] = {l_copyright, l_credit};
+            const f32 lineY[2] = {-l_creditLine, 0.0f};
+            for (int l = 0; l < 2; l++) {
+                for (int i = 0; i < 8; i++) {
+                    group->appendChild(
+                        creditLayer(mpFont, lines[l], ring[i][0], lineY[l] + ring[i][1], 0x000000FF));
+                }
             }
-            group->appendChild(creditLayer(mpFont, 0.0f, 0.0f, 0xFFFFFFFF));
+            for (int l = 0; l < 2; l++) {
+                group->appendChild(creditLayer(mpFont, lines[l], 0.0f, lineY[l], 0xFFFFFFFF));
+            }
             sendPrompt(mpFont, l_prompt);
         }
 #endif
