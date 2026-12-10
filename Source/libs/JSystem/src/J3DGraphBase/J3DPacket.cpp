@@ -65,6 +65,16 @@ extern "C" bool duskNativeLinkTexture(dusk::native::linknative::Notes* notes, vo
 // entered it, plus one (gx_profile.hpp gxEntryOwner). Link, the wolf and what
 // they hold are entered by the player actor, profile ALINK.
 static const unsigned nativeLinkOwner = unsigned(fpcNm_ALINK_e) + 1;
+// `nativeall` (perf_features.hpp More::nativeAll, off by default): the same
+// direct path for the packets of every actor's models, not only the player's.
+// The packet's owner is the one its first shape's model was entered with; a
+// chain that mixes owners is refused as for Link (Fallback::packetData).
+static unsigned sNativeDirectOwner = 0;
+static bool nativeDirectOwner(unsigned owner) {
+    if (owner == nativeLinkOwner)
+        return true;
+    return owner != 0 && dusk::native::features::on(dusk::native::features::More::nativeAll);
+}
 // Rule "fade" (include/d/d_native_lod.h): the opacity the packet's model was
 // entered with in the latest draw phase, given to the draws of its shape
 // (255, the original draw, asks nothing of the native layer).
@@ -543,8 +553,10 @@ void J3DMatPacket::draw() {
     int linkMode = 0;
     if (!nativePacket && (linkMode = duskNativeLinkMode()) != 0) {
         const J3DShapePacket* first = getShapePacket();
-        if (first == NULL || first->mpModel == NULL || first->mpModel->mNativeOwner != nativeLinkOwner)
+        if (first == NULL || first->mpModel == NULL || !nativeDirectOwner(first->mpModel->mNativeOwner))
             linkMode = 0;
+        else
+            sNativeDirectOwner = first->mpModel->mNativeOwner;
     }
     int linkEnd = int(dusk::native::linknative::End::walk);
     if (linkMode != 0) {
@@ -865,7 +877,7 @@ unsigned J3DShapePacket::drawNativeLink(dusk::native::linknative::Notes* notes) 
         return 0;
     // Another actor's model in the chain (packets of one material may be
     // joined when they are entered) is not admitted.
-    if (mpModel == NULL || mpMtxBuffer == NULL || mpBaseMtxPtr == NULL || mpModel->mNativeOwner != nativeLinkOwner)
+    if (mpModel == NULL || mpMtxBuffer == NULL || mpBaseMtxPtr == NULL || mpModel->mNativeOwner != sNativeDirectOwner)
         return unsigned(Fallback::packetData);
     prepareDraw();
 

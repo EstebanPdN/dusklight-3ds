@@ -553,9 +553,9 @@ inline void setStage(const char* stage,bool everywhere){
 //   same draws (32 quads = 128 vertices divides the 1,024-vertex merge limit),
 //   so the PICA gets the same draws. The snow's stage name test of every
 //   flake is made once per picture. Off until a console A/B.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
