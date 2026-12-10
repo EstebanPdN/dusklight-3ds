@@ -36,6 +36,12 @@ unsigned hudTapePictures();
 // vertices in the retained screens' buffer, so they call this when that
 // buffer is recycled: the kept tape is not run again.
 void dropHudTape();
+// Alpha 32 (item wheel freeze): a retained screen is about to record over
+// [at, at + bytes) of that buffer (byte offsets), on the thread that draws.
+// True: in place is safe (a kept tape that may read there is dropped first).
+// False: the tape already ran in this frame and may read those vertices; the
+// recording must go elsewhere.
+bool hudTapeScreenRewrite(std::size_t at,std::size_t bytes);
 // Alpha 26 image pins, called by the retained screens (screen_tape_ctru.cpp)
 // with the worker idle or on the thread that draws: at a frame begin the
 // tape is dropped when a pool it may read restarted, and (pin: keep on) the

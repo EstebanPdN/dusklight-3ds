@@ -58,7 +58,19 @@ struct Tape {
     // the tape's or the retained screens' own vertex memory.
     TapeImageList images{};
     bool imagesKnown{},ownGeometry{};
+    // Alpha 32 (item wheel freeze): the physical range of the retained
+    // screens' vertex memory its draws may read (empty: none). A pass that
+    // replayed a retained screen keeps that screen's words, which name the
+    // screen's vertices by address (hudTapeScreenRewrite).
+    std::uint32_t screenFirst{},screenEnd{};
 } tape;
+// Drawing side: the kept tape's words went into this frame's command list
+// (runTape); cleared at the frame begin (pinHudTapeImages, worker idle).
+bool sentThisFrame{};
+// Report: retained screens written elsewhere (the tape ran in this frame and
+// may read their old vertices) and tapes dropped before a screen was written
+// over in place (hudTapeScreenRewrite).
+std::uint64_t screenRewritesMoved{},screenRewriteDrops{};
 // Three since 2026-12-01 (was two): a recording costs the painter about
 // 13 ms on the console (forge.test, D_SB10 and Faron Woods), so pictures
 // alternated around 30 and 43 ms and a scene that fit in 33 ms between
@@ -267,6 +279,7 @@ bool runTape(bool reclaim=false){
     // A replay counts as a use of the images it reads (gxTextureTouchSlot).
     if(tape.imagesKnown)for(unsigned n=0;n<tape.images.count;++n)gxTextureTouchSlot(tape.images.slot[n],tape.images.data[n]);
     GPUCMD_AddRawCommands(tape.words,tape.count);
+    sentThisFrame=true;
     platformMarkGpuRawDraws();
     gpuCanaryHudTapeList();
     markContextChanged();
@@ -415,6 +428,20 @@ void finishRecording(bool flushed){
     const unsigned regionCount=ownRegions(regions);
     const auto refs=hudReferences(tape.words,count,regions,regionCount);
     tape.images=refs.images;tape.imagesKnown=refs.imagesComplete;tape.ownGeometry=refs.buffersComplete&&refs.buffersInRegions;
+    // Alpha 32: where in the retained screens' vertex memory its draws may
+    // read. Buffers not all known: the whole of it.
+    tape.screenFirst=tape.screenEnd=0;
+    {
+        std::size_t bytes{};
+        if(const void* const memory=gxScreenGeometryMemory(bytes);memory&&bytes){
+            const std::uint32_t first=osConvertVirtToPhys(memory),end=first+std::uint32_t(bytes);
+            if(first&&!refs.buffersComplete){tape.screenFirst=first;tape.screenEnd=end;}
+            else if(first&&refs.draws){
+                const std::uint32_t low=std::max(first,refs.lowestBuffer),high=std::min(end,refs.highestBuffer+1u);
+                if(low<high){tape.screenFirst=low;tape.screenEnd=high;}
+            }
+        }
+    }
     findImageSlots(tape.images);
     // Alpha 26: replayed in the next picture; pinned from here (this thread
     // draws), again at its frame begin (pinHudTapeImages), with keep.
@@ -477,7 +504,30 @@ void setHudTapePictures(unsigned pictures){
 unsigned hudTapePictures(){return picturesPerRecording;}
 std::uint32_t hudTapeCurrentPicture(){return std::uint32_t(picture);}
 void dropHudTape(){drop();}
+// Alpha 32, the item wheel freeze (console job ccc7dbd3, gpu-hang-01): with the
+// ring open the meter leaves the HUD pass (d_meter2.cpp, 2DOpa instead of
+// 2DOpaTop) and its retained screen was recorded again over its own vertices.
+// The kept HUD tape still held that screen's older replay words and ran them
+// in the same picture: 31 draws read the new vertex bytes as indices and the
+// PICA stopped. Called by the retained screens just before a recording that
+// would write over [at, at + bytes) of their vertex memory (drawing side:
+// beginSynced after its sync, drawRecordingBegin). True: write in place (the
+// tape, when it may read there, is dropped first). False: the tape's words
+// already went into this frame's list and may read those vertices: the
+// recording goes elsewhere and the old vertices stay as they are.
+bool hudTapeScreenRewrite(std::size_t at,std::size_t bytes){
+    if(tape.screenFirst>=tape.screenEnd)return true;
+    std::size_t total{};
+    const void* const memory=gxScreenGeometryMemory(total);
+    if(!memory)return true;
+    const std::uint32_t first=osConvertVirtToPhys(memory)+std::uint32_t(at),end=first+std::uint32_t(bytes);
+    if(end<=tape.screenFirst||first>=tape.screenEnd)return true;
+    if(sentThisFrame){++screenRewritesMoved;return false;}
+    if(tape.valid){drop();++screenRewriteDrops;}
+    return true;
+}
 void pinHudTapeImages(bool pin){
+    sentThisFrame=false;
     promiseState.store(promiseNone,std::memory_order_relaxed);promiseBroken=false;
     if(!tape.valid)return;
     // The resident index pool and the resident compact vertex cache restart
@@ -534,6 +584,9 @@ void reportHudTape(){
         static_cast<unsigned long long>(frameBeginStorageDrops),static_cast<unsigned long long>(hudBankCollected),
         static_cast<unsigned long long>(hudBankApplied),static_cast<unsigned long long>(hudBankWordsApplied),
         static_cast<unsigned long long>(hudBankFailed));
+    if(screenRewritesMoved||screenRewriteDrops)
+        OSReport("Native HUD tape and retained screens (item wheel fix): screens written elsewhere %llu, tapes dropped before a screen rewrite %llu\n",
+            static_cast<unsigned long long>(screenRewritesMoved),static_cast<unsigned long long>(screenRewriteDrops));
 }
 void kept::configureKeptWork() {
     char text[96]{};

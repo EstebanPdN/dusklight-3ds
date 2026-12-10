@@ -837,7 +837,10 @@ namespace {
     if(!recording.verify&&!slot){++stats.plain;return 0;}
     // Its old vertices are written over when they are not in this frame's
     // command lists and the region is a real one.
-    const bool inPlace=slot&&slot->owner==screen&&slot->usedFrame!=frameSerial&&slot->geometryCapacity>=256;
+    // Alpha 32: and not under a HUD tape that already ran this frame with the
+    // old words of this screen (hudTapeScreenRewrite; the item wheel freeze).
+    const bool inPlace=slot&&slot->owner==screen&&slot->usedFrame!=frameSerial&&slot->geometryCapacity>=256&&
+        hudTapeScreenRewrite(slot->geometryAt,slot->geometryCapacity);
     if(!(inPlace?beginGxScreenGeometry(slot->geometryAt,slot->geometryCapacity):beginGxScreenGeometry())){
         if(!inPlace)recyclePending=true;
         ++stats.plain;return 0;
@@ -1067,7 +1070,9 @@ void drawRecordingBegin(const ScreenJob& job){
     if(slot&&!(job.flags&jobSameOwner)){slot->first=slot->capacity=0;slot->geometryAt=slot->geometryCapacity=0;}
     // Its old vertices are written over when they are not in this frame's
     // command lists and the region is a real one (as beginSynced).
-    const bool inPlace=slot&&(job.flags&jobInPlace)&&slot->geometryCapacity>=256;
+    // Alpha 32: hudTapeScreenRewrite as beginSynced (the item wheel freeze).
+    const bool inPlace=slot&&(job.flags&jobInPlace)&&slot->geometryCapacity>=256&&
+        hudTapeScreenRewrite(slot->geometryAt,slot->geometryCapacity);
     if(!(inPlace?beginGxScreenGeometry(slot->geometryAt,slot->geometryCapacity):beginGxScreenGeometry())){
         if(!inPlace)drawingRecycle=true;
         ++drawingStats.plain;return;
