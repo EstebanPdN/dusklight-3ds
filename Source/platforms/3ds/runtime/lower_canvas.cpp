@@ -610,6 +610,75 @@ float fittedTextSize(float size, float minSize, float maxWidth, const char* text
     return std::max(size, minSize);
 }
 namespace {
+// Glyph coverage at one pixel scale, built on first use: every glyph is
+// snapped to whole pixels, so its coverage depends only on the character and
+// the scale, and a repaint reads one byte a pixel instead of area-sampling the
+// 24-pixel cell again (text with an outline is drawn nine times).
+struct GlyphScale {
+    float s = 0;
+    int w = 0, h = 0;
+    unsigned used = 0;
+    std::uint8_t* coverage[256] = {};
+    bool built[256] = {};
+};
+constexpr int GLYPH_SCALES = 12;
+GlyphScale glyphScales[GLYPH_SCALES];
+unsigned glyphClock = 0;
+
+GlyphScale& glyphScale(float s) {
+    GlyphScale* oldest = &glyphScales[0];
+    for (auto& g : glyphScales) {
+        if (g.s == s) {
+            g.used = ++glyphClock;
+            return g;
+        }
+        if (g.used < oldest->used) {
+            oldest = &g;
+        }
+    }
+    for (auto*& c : oldest->coverage) {
+        std::free(c);
+        c = nullptr;
+    }
+    std::memset(oldest->built, 0, sizeof(oldest->built));
+    oldest->s = s;
+    oldest->w = int(std::ceil(font.cellW * s));
+    oldest->h = int(std::ceil(font.cellH * s));
+    oldest->used = ++glyphClock;
+    return *oldest;
+}
+
+const std::uint8_t* glyphCoverage(GlyphScale& scale, const FontGlyph& g, int code) {
+    if (scale.built[code]) {
+        return scale.coverage[code];
+    }
+    scale.built[code] = true;
+    auto* out = static_cast<std::uint8_t*>(std::malloc(std::size_t(scale.w) * scale.h));
+    if (!out) {
+        return nullptr;
+    }
+    const float footprint = 1.0f / scale.s;
+    for (int y = 0; y < scale.h; ++y) {
+        for (int xx = 0; xx < scale.w; ++xx) {
+            // Area-average the source cell texels under this pixel.
+            const float sx0 = xx * footprint, sy0 = y * footprint;
+            const float sx1 = sx0 + footprint, sy1 = sy0 + footprint;
+            float sum = 0;
+            for (int ty = int(sy0); ty < int(std::ceil(sy1)) && ty < font.cellH; ++ty) {
+                const float wy = std::min(sy1, float(ty + 1)) - std::max(sy0, float(ty));
+                for (int tx = int(sx0); tx < int(std::ceil(sx1)) && tx < font.cellW; ++tx) {
+                    const float wx = std::min(sx1, float(tx + 1)) - std::max(sx0, float(tx));
+                    sum += g.mask[ty * font.cellW + tx] * wx * wy;
+                }
+            }
+            const float cov = sum / (footprint * footprint);
+            out[y * scale.w + xx] = std::uint8_t(std::clamp(int(cov + 0.5f), 0, 255));
+        }
+    }
+    scale.coverage[code] = out;
+    return out;
+}
+
 void drawGlyphs(const char* text, float x, float baseline, float size, Rgba color, float dx, float dy, TextAlign align) {
     if (!font.ready || !text) {
         return;
@@ -621,39 +690,26 @@ void drawGlyphs(const char* text, float x, float baseline, float size, Rgba colo
         pen -= align == alignCenter ? w * 0.5f : w;
     }
     const float top = std::round(baseline * k - float(font.ascent) * s + dy);
-    const float footprint = 1.0f / s;
-    const float a = color.a / 255.0f * globalAlpha;
+    const int a256 = alpha256(color.a / 255.0f * globalAlpha);
+    GlyphScale& scale = glyphScale(s);
     for (const char* c = text; *c; ++c) {
-        const FontGlyph& g = font.glyphs[std::uint8_t(*c)];
+        const int code = std::uint8_t(*c);
+        const FontGlyph& g = font.glyphs[code];
         if (g.mask) {
             // The pen keeps its fraction; each glyph snaps to a whole pixel, so the
             // rounding error spreads evenly instead of piling up per letter.
-            const float gx = std::round(pen + float(g.left) * s);
-            const int w = int(std::ceil(font.cellW * s)), h = int(std::ceil(font.cellH * s));
-            for (int y = 0; y < h; ++y) {
-                const int py = int(top) + y;
-                if (py < clipY0 || py >= clipY1) {
-                    continue;
-                }
-                for (int xx = 0; xx < w; ++xx) {
-                    const int px = int(gx) + xx;
-                    if (px < clipX0 || px >= clipX1) {
-                        continue;
-                    }
-                    // Area-average the source cell texels under this pixel.
-                    const float sx0 = xx * footprint, sy0 = y * footprint;
-                    const float sx1 = sx0 + footprint, sy1 = sy0 + footprint;
-                    float sum = 0;
-                    for (int ty = int(sy0); ty < int(std::ceil(sy1)) && ty < font.cellH; ++ty) {
-                        const float wy = std::min(sy1, float(ty + 1)) - std::max(sy0, float(ty));
-                        for (int tx = int(sx0); tx < int(std::ceil(sx1)) && tx < font.cellW; ++tx) {
-                            const float wx = std::min(sx1, float(tx + 1)) - std::max(sx0, float(tx));
-                            sum += g.mask[ty * font.cellW + tx] * wx * wy;
+            const int gx = int(std::round(pen + float(g.left) * s));
+            const std::uint8_t* cov = glyphCoverage(scale, g, code);
+            if (cov) {
+                const int y0 = std::max(0, clipY0 - int(top)), y1 = std::min(scale.h, clipY1 - int(top));
+                const int x0 = std::max(0, clipX0 - gx), x1 = std::min(scale.w, clipX1 - gx);
+                for (int y = y0; y < y1; ++y) {
+                    const std::uint8_t* row = cov + y * scale.w;
+                    std::uint32_t* out = canvas + (int(top) + y) * W + gx;
+                    for (int xx = x0; xx < x1; ++xx) {
+                        if (row[xx]) {
+                            blend(out[xx], color.r, color.g, color.b, (a256 * (row[xx] + (row[xx] >> 7))) >> 8);
                         }
-                    }
-                    const float cov = sum / (footprint * footprint) / 255.0f;
-                    if (cov > 0.004f) {
-                        blend(canvas[py * W + px], color.r, color.g, color.b, alpha256(a * cov));
                     }
                 }
             }
