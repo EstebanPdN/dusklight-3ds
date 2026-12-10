@@ -165,8 +165,9 @@ void write(std::FILE* file) {
         // The GX worker's record ring (libc, 1 MiB at gx-overlap level 1-2):
         // the most bytes queued at once since the start.
         const auto& queue = gxworker::queue();
-        std::fprintf(file, "gx_worker_ring_peak=%lu of %lu\n", ul(queue.counters().ringPeakWords * 4),
-                     ul(std::size_t(queue.capacityWords()) * 4));
+        std::fprintf(file, "gx_worker_ring_peak=%lu of %lu\ngx_worker_ring_full=%llu\n",
+                     ul(queue.counters().ringPeakWords * 4),ul(std::size_t(queue.capacityWords()) * 4),
+                     static_cast<unsigned long long>(queue.counters().ringFull));
     }
     std::fprintf(file, "texture_cache_peak=%lu\ngeometry_peak=%lu\ncopy_images_peak=%lu\noffscreen_peak=%lu\n"
         "font_pages_peak=%lu\ntexture_resources_peak=%lu\ntexture_objects_peak=%lu of %u\nstatic_geometry_peak=%lu of %lu\n",

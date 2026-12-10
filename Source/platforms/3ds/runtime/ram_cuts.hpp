@@ -16,6 +16,9 @@
 //   Audio addresses stay in the contiguous prefix; ARQ transfers can still
 //   address the entire 16 MiB. The console's zone reports reached 14,880,768
 //   bytes, below the split at 15,204,352 bytes.
+// gxring: reserve 512 KiB for GX worker records instead of 1 MiB. The first
+//   seven sampled zone reports peaked at 310,932 B. A full ring still follows
+//   the worker's existing partial drain path.
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -23,8 +26,8 @@
 #include <string_view>
 
 namespace dusk::native::ramcuts {
-enum class Cut : unsigned { indices, aramTail, count };
-inline constexpr const char* names[unsigned(Cut::count)]{"indices", "aramtail"};
+enum class Cut : unsigned { indices, aramTail, gxRing, count };
+inline constexpr const char* names[unsigned(Cut::count)]{"indices", "aramtail", "gxring"};
 inline std::array<bool, unsigned(Cut::count)> chosen{};
 inline bool on(Cut cut) { return chosen[unsigned(cut)]; }
 // The words of a file: returns how many were not understood (left as they were).
