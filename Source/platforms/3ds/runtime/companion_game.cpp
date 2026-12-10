@@ -851,7 +851,16 @@ void readState() {
             lastFps = now;
         }
     }
-    std::snprintf(gState.release, sizeof(gState.release), "%s", DUSKLIGHT_RELEASE);
+    // The release in capitals and the room being played (stage code and
+    // room number), so the owner can name the exact place from the screen.
+    {
+        const char* stage = dComIfGp_getStartStageName();
+        const int room = dComIfGp_roomControl_getStayNo();
+        if (stage != nullptr && stage[0] != '\0' && room >= 0)
+            std::snprintf(gState.release, sizeof(gState.release), "%s  %.8s R%d", DUSKLIGHT_RELEASE_UPPER, stage, room);
+        else
+            std::snprintf(gState.release, sizeof(gState.release), "%s", DUSKLIGHT_RELEASE_UPPER);
+    }
     readButtons(md);
     // Meter: oxygen first, then lantern oil (companion.cpp:288-369).
     gState.meter = Meter::none;
