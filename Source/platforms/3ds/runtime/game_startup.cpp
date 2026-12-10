@@ -2672,9 +2672,10 @@ int runOriginalGame(){
             if((frame+1)%300==0)reportResidentRigidStrips();
             if((frame+1)%300==0){
                 const auto transfers=aram_scratch::stackTransfers.exchange(0,std::memory_order_relaxed);
+                const auto direct=aram_scratch::directTransfers.exchange(0,std::memory_order_relaxed);
                 const auto decodes=aram_scratch::reusedDecodes.exchange(0,std::memory_order_relaxed);
-                if(transfers||decodes)OSReport("Native ARAM scratch: %lu stack transfers, %lu reused decodes\n",
-                    static_cast<unsigned long>(transfers),static_cast<unsigned long>(decodes));
+                if(transfers||direct||decodes)OSReport("Native ARAM scratch: %lu direct, %lu queued stack transfers, %lu reused decodes\n",
+                    static_cast<unsigned long>(direct),static_cast<unsigned long>(transfers),static_cast<unsigned long>(decodes));
             }
             if((frame+1)%300==0)memory_peaks::log();
             ++frame;

@@ -118,6 +118,7 @@ void* JKRAram::run(void) {
             // The callback may wake the owner and end both stack lifetimes.
             // All message fields were read before starting the transfer.
             JKRAramPiece::startDMA(command);
+            dusk::native::aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
             continue;
         }
 #endif
@@ -126,6 +127,9 @@ void* JKRAram::run(void) {
         switch (result) {
         case JKRAramCommand::ownedTransfer:
             JKRAramPiece::startDMA(command);
+#if defined(DUSK_TARGET_3DS)
+            dusk::native::aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
+#endif
             break;
         }
     } while (true);
