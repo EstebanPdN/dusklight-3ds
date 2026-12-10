@@ -122,7 +122,44 @@ extern "C" void duskGxJobMarkAssumed(void);
 extern "C" void duskGxJobTimesTake(void* out,unsigned bytes);
 extern "C" volatile u32 duskGxQueueTag;
 extern "C" volatile u32 duskGxQueueOwner;
+extern "C" volatile u32 duskGxQueueTexClass;
 namespace {
+// GPU time by texture state (the gpu stage of a measured dump, one draw per
+// list): the open list is read just before it is closed, keeping a copy of
+// the texture unit 0 and blend registers it writes, and the list is tagged
+// with a class of the state its draw ran with. 0: texture unit 0 off; else
+// 1+2*(size*6+mips*3+depth)+blend, size 0..4 = largest side <=32/64/128/256/
+// more, depth 0..2 = 24-32/16/4-8 bits per texel. measured_dump.hpp prints
+// the sums as [measure gpu textures]. Diagnostic only: never with drawTimes off.
+struct TextureShadow{u32 config{},dim{},lod{},type{},colorOp{};};
+TextureShadow textureShadow;
+void shadowWrite(unsigned reg,u32 value,u32 mask){
+    u32 bits{};for(unsigned b=0;b<4;++b)if(mask&(1u<<b))bits|=0xFFu<<(8*b);
+    u32* target=reg==0x80?&textureShadow.config:reg==0x82?&textureShadow.dim:reg==0x84?&textureShadow.lod:
+        reg==0x8E?&textureShadow.type:reg==0x100?&textureShadow.colorOp:nullptr;
+    if(target)*target=(*target&~bits)|(value&bits);
+}
+void readOpenList(){
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    for(u32 at=0;buffer&&at+1<offset;){
+        const u32 header=buffer[at+1];
+        const unsigned reg=header&0xFFFF,mask=(header>>16)&15,extra=(header>>20)&255;
+        const bool consecutive=header>>31;
+        if(at+2+extra>offset)break;
+        shadowWrite(reg,buffer[at],mask);
+        for(unsigned i=0;i<extra;++i)shadowWrite(consecutive?reg+1+i:reg,buffer[at+2+i],mask);
+        at+=2+extra+(extra&1);
+    }
+    const auto& s=textureShadow;
+    if(!(s.config&1)){duskGxQueueTexClass=0;return;}
+    const unsigned side=std::max((s.dim>>16)&0x7FF,s.dim&0x7FF);
+    const unsigned sideClass=side<=32?0:side<=64?1:side<=128?2:side<=256?3:4;
+    const unsigned mips=((s.lod>>16)&15)!=0;
+    const unsigned format=s.type&15;
+    const unsigned depth=format<=1?0:format<=6?1:2;
+    const unsigned blend=(s.colorOp>>8)&1;
+    duskGxQueueTexClass=1+2*(sideClass*6+mips*3+depth)+blend;
+}
 struct GxJobTimes {
     std::uint64_t busy[4];
     std::uint64_t idle,turnaround,longestList;
@@ -672,6 +709,7 @@ bool submitGpu(bool force){
     if(!force&&validQueue(input)&&input->numEntries-input->lastEntry>=2)return true;
     if(platformReserveGpuEntries(1,500000000)!=GpuCompletion::complete)return false;
     if(!flushGxGeometry()){noteFailure(GpuCompletion::exhausted);return false;}
+    if(drawTimes)readOpenList();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);++spanSerial;
     // C3D_FrameBegin leaves the queue stopped; start it without waiting. The
     // IRQ gate is held only for the SDK call; a busy gate means the event
@@ -753,6 +791,7 @@ static bool endGpuFrame(std::uint8_t flags,PicturePace* pace){
     // Queue all final work while stopped. C3D sets all LCD swap flags, then
     // runs the queue. No finish callback can observe partially assembled state.
     if(pace)deferLcdSwaps.store(true,std::memory_order_relaxed);
+    if(drawTimes)readOpenList();
     C3D_FrameEnd(flags);
     LightLock_Unlock(&lifecycleGate);
     if(!pace)return true;
@@ -806,6 +845,7 @@ GpuCompletion completeGpu(GpuCompleteReason reason,const void* caller,std::uint6
     const auto reserved=reserveEntries(input,1,start,ticks);
     if(reserved!=GpuCompletion::complete)return noteFailure(reserved);
     if(!flushGxGeometry())return noteFailure(GpuCompletion::exhausted);
+    if(drawTimes)readOpenList();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);++spanSerial;
     const auto result=idleAndLock(input,start,ticks);
     if(result==GpuCompletion::complete)LightLock_Unlock(&lifecycleGate);

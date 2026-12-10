@@ -4864,7 +4864,8 @@ std::uint32_t linkSwitches(const CommandDrawContext& context){
         (std::uint32_t(features::on(Id::worldMips))<<8)|(std::uint32_t(features::on(Id::mipSharp))<<9)|
         (std::uint32_t(features::applies(Id::affineShadeMips))<<10)|(std::uint32_t(features::on(Id::affineShadeMips))<<11)|
         (std::uint32_t(baseOptions())<<12)| // wide palette, normal texgen, lit alpha, constant fog ramp
-        (std::uint32_t(features::on(features::More::keyTrim))<<16);
+        (std::uint32_t(features::on(features::More::keyTrim))<<16)|
+        (std::uint32_t(features::on(features::More::mipEven))<<17);
 }
 std::uint32_t linkMipBias(){return std::bit_cast<std::uint32_t>(gxWorldMipBias());}
 // A capture that was not kept: counted, and the shape's slot holds no words.

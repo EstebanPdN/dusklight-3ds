@@ -118,6 +118,9 @@ struct GxWorldMipStatistics {
     // after the last one the bind reads (gxLastLevelRead): sampled exactly as
     // the game samples it.
     std::uint64_t gameLimited{};
+    // Sampled binds read at the game's own level of detail by `mipeven`
+    // (perf_features.hpp More::mipEven) instead of the sharper world bias.
+    std::uint64_t evenBinds{};
 };
 GxWorldMipStatistics gxWorldMipStatistics();
 // The checksum the cache keeps of an image the game can rewrite (header,

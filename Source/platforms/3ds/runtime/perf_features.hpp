@@ -588,9 +588,22 @@ inline void setStage(const char* stage,bool everywhere){
 //   the buffer the last queued cape draw reads (a tick without a picture, a
 //   tick the draw did not follow). Same draws in the same order: same
 //   pixels expected. Off until a console A/B (`ab=mantqueue`).
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - mipEven (`mipeven`; gx_texture_pica.cpp bindGxTexture,
+//   runtime/gx_world_mip_bias.hpp; GPU batch 2026-12-10): levels the port
+//   generated for an image the game authored with one level are read at the
+//   game's own level of detail (bias 0, the way the GameCube reads the chains
+//   it was given) instead of half a level sharper (worldMipDefaultBias -0.5,
+//   or texture-levels-bias.txt when it is lower than 0). Chains the game
+//   authored keep their own bias as before. Fill on this GPU follows how far
+//   apart neighbouring pixels read: `mipsharp` going from -1 to -0.5 took
+//   4.5-5.2 ms off the heaviest Forest Temple views on the console
+//   (2026-12-02); this is the next half level. Not the same pixels: distant
+//   generated-level textures are half a level softer (sheet against the
+//   GameCube references). Counter: `world_mips_even_binds=`. Off until a
+//   console A/B (features.txt mipeven=1, then ab=mipeven) and visual_gate.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

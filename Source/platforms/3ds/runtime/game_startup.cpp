@@ -1114,6 +1114,8 @@ void developerReport(std::FILE* file){
             "world_mips_refused=shape %llu alpha %llu cap %llu linear %llu allocation %llu\n",
             m.images,static_cast<unsigned long>(m.bytes),ull(m.made),ull(m.worldBinds),ull(m.sampledBinds),ull(m.levelBaseBinds),ull(m.residentWithout),
             ull(m.refusedShape),ull(m.refusedAlpha),ull(m.refusedCap),ull(m.refusedLinear),ull(m.refusedAllocation));
+        // mipeven (perf_features.hpp More): generated-level binds read at bias 0 since start.
+        std::fprintf(file,"world_mips_even_binds=%llu\n",ull(m.evenBinds));
     }
     std::fprintf(file,"game_heap_free=%lu\nzelda_heap_free=%lu\narchive_heap_free=%lu\ngpu_texture_bytes=%lu\nowned_bti_bytes=%lu\n"
         "font_page_bytes=%lu\ncopy_image_bytes=%lu\noffscreen_bytes=%lu\ntransient_geometry_bytes=%lu\n",
