@@ -33,6 +33,7 @@
 #include <dolphin/ar.h>
 #include <malloc.h>
 #include <reent.h>
+#include <algorithm>
 #include <cstdint>
 
 extern "C" {
@@ -59,6 +60,7 @@ struct State {
     std::uint64_t inUse, freeBytes, smallBytes; unsigned chunkTotal, smallCount;
     std::uint32_t topBytes; bool broken;
     Address libcLow, libcTop, arenaAt, aramAt;
+    std::uint32_t unreadableBytes;
 };
 State state; // the image scan skips this object: its words are census data
 
@@ -97,6 +99,31 @@ Listed* listedBlock(Address value) {
 bool inLibc(std::uint32_t value) { return value - state.libcLow < state.libcTop - state.libcLow; }
 bool inLinear(std::uint32_t value) { return value - __ctru_linear_heap < __ctru_linear_heap_size; }
 
+template<typename Visit> void scanReadableWords(Address from, Address to, Visit&& visit) {
+    const auto skipFrom = reinterpret_cast<Address>(&state), skipTo = skipFrom + sizeof(state);
+    for (Address at = (from + 3) & ~Address(3); at < to;) {
+        // A live malloc chunk can span a page the kernel has protected. Heap
+        // headers alone cannot tell us which parts of its payload can be read.
+        MemInfo info{};
+        PageInfo page{};
+        const auto result = svcQueryMemory(&info, &page, at);
+        const auto regionEnd = std::uint64_t(info.base_addr) + info.size;
+        if (R_FAILED(result) || info.base_addr > at || regionEnd <= at) {
+            state.unreadableBytes += to - at;
+            return;
+        }
+        const auto end = Address(std::min<std::uint64_t>(to, regionEnd));
+        if (info.state != MEMSTATE_FREE && (info.perm & MEMPERM_READ)) {
+            for (; end - at >= sizeof(std::uint32_t); at += sizeof(std::uint32_t)) {
+                if (at < skipFrom || at >= skipTo) visit(at, word(at));
+            }
+        } else {
+            state.unreadableBytes += end - at;
+        }
+        at = end;
+    }
+}
+
 // A word that names a linear block start: list the block (16 KiB or more),
 // owned by `owner` unless the word lies in one of libctru's tree nodes.
 void noteLinear(std::uint32_t value, Address owner, Where where, Address container, std::uint32_t containerBytes) {
@@ -114,15 +141,12 @@ void noteLinear(std::uint32_t value, Address owner, Where where, Address contain
 // One pass over [from, to): words that point into a listed chunk without an
 // owner yet, and (`linear`) words that hold a linear block start.
 void scan(Address from, Address to, Where where, Address container, std::uint32_t containerBytes, bool linear) {
-    const auto skipFrom = reinterpret_cast<Address>(&state), skipTo = skipFrom + sizeof(state);
-    for (Address at = (from + 3) & ~Address(3); at + 4 <= to; at += 4) {
-        if (at >= skipFrom && at < skipTo) { at = skipTo - 4; continue; }
-        const auto value = word(at);
+    scanReadableWords(from, to, [&](Address at, std::uint32_t value) {
         if (inLibc(value)) {
             if (auto* c = listedChunk(value); c && c->where == none && !(at >= c->at && at < c->at + c->bytes))
                 *c = {c->at, c->bytes, at, container, containerBytes, std::uint8_t(where)};
         } else if (linear && inLinear(value)) noteLinear(value, at, where, container, containerBytes);
-    }
+    });
 }
 unsigned neverWritten(const std::uint8_t* from, std::uint32_t bytes) {
     unsigned pages = 0;
@@ -174,7 +198,7 @@ void writeCensus(std::FILE* file) {
         });
         if (state.arenaAt) {
             const auto* c = listedChunk(state.arenaAt);
-            scan(state.arenaAt, state.arenaAt + (c ? c->bytes : 0), arena, 0, 0, false);
+            if (c) scan(c->at, c->at + c->bytes - 8, arena, 0, 0, false);
         }
         // The containers that are not listed themselves: their static owners.
         for (unsigned n = 0; n < state.chunkCount; ++n) {
@@ -186,16 +210,14 @@ void writeCensus(std::FILE* file) {
                 state.containers[state.containerCount++] = {c.container, c.containerBytes - 8, 0};
         }
         if (state.containerCount) {
-            const auto skipFrom = reinterpret_cast<Address>(&state), skipTo = skipFrom + sizeof(state);
-            for (Address at = reinterpret_cast<Address>(__exidx_end); at + 4 <= reinterpret_cast<Address>(__end__); at += 4) {
-                if (at >= skipFrom && at < skipTo) { at = skipTo - 4; continue; }
-                const auto value = word(at);
-                if (!inLibc(value)) continue;
-                for (unsigned k = 0; k < state.containerCount; ++k) {
-                    auto& c = state.containers[k];
-                    if (!c.owner && value - c.at < c.bytes) c.owner = at;
-                }
-            }
+            scanReadableWords(reinterpret_cast<Address>(__exidx_end), reinterpret_cast<Address>(__end__),
+                [](Address at, std::uint32_t value) {
+                    if (!inLibc(value)) return;
+                    for (unsigned k = 0; k < state.containerCount; ++k) {
+                        auto& c = state.containers[k];
+                        if (!c.owner && value - c.at < c.bytes) c.owner = at;
+                    }
+                });
         }
     }
     __malloc_unlock(_REENT);
@@ -248,6 +270,7 @@ void writeCensus(std::FILE* file) {
                 ul(heap->mTree.getNumChildren()), ul(heap->getTotalFreeSize()), at + bytes <= size ? ul(neverWritten(storage + at, bytes)) : 0ul);
         }
     }
-    std::fprintf(file, "census_ms=%lu\n", ul((svcGetSystemTick() - started) / (SYSCLOCK_ARM11 / 1000)));
+    std::fprintf(file, "census_unreadable_bytes=%lu\ncensus_ms=%lu\n", ul(state.unreadableBytes),
+        ul((svcGetSystemTick() - started) / (SYSCLOCK_ARM11 / 1000)));
 }
 }
