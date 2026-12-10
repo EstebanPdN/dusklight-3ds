@@ -330,6 +330,10 @@ void loadAssets() {
         if (const ResTIMG* base = md->getButtonBaseTimg()) {
             a.buttonBase = lower::decodeTimg(base);
         }
+        if (const ResTIMG* face = md->getMidnaIconTimg()) {
+            gIcons[ICON_MIDNA].image = lower::decodeTimg(face);
+            gIcons[ICON_MIDNA].tried = true;
+        }
         bool tint = true;
         for (int xy = 0; xy < 2; ++xy) {
             u32 c[6];
@@ -604,7 +608,6 @@ void touchDown(float x, float y) {
     gTouch.pageTouch = false;
     if ((gState.ui.page == Page::map && mapModalTouch(gState, x, y)) ||
         (gState.ui.page == Page::collection && collectModalTouch(gState, x, y))) {
-        OSReport("Companion: touch taken by a page picker\n");
         return;
     }
     // Transform (only once unlocked), Z, slots I/II, X/Y, context tab, tabs.
@@ -641,7 +644,6 @@ void touchDown(float x, float y) {
     for (int i = 0; i < 3; ++i) {
         const float tx = WX0 + float(i) * (TAB_W + 3);
         if (inRect(x, y, tx, TAB_TOP - 8, tx + TAB_W, H)) {
-            OSReport("Companion: tab %d\n", i);
             setPage(Page(i));
             return;
         }
@@ -756,8 +758,6 @@ void readTouch() {
     const bool down = (in.held & KEY_TOUCH) != 0;
     const float x = float(in.touchX) / K, y = float(in.touchY) / K;
     if (down && !gTouch.wasDown) {
-        OSReport("Companion: touch %d,%d event=%d page=%d\n", in.touchX, in.touchY, dComIfGp_event_runCheck() ? 1 : 0,
-                 int(gState.ui.page));
         gTouch.downX = x;
         gTouch.downY = y;
         touchDown(x, y);
@@ -860,7 +860,9 @@ void readState() {
     daAlink_c* l = link();
     gState.transformUnlocked = dComIfGs_isEventBit(dSv_event_flag_c::M_077);  // Midna lets Link transform
     gState.transformOk = l && !anyMenuOpen() && l->checkQuickTransformOK();
-    gState.midnaAvailable = false;
+    // Midna rides along from the first twilight on: the Z corner shows her
+    // portrait once she can be called or Link can transform.
+    gState.midnaAvailable = gState.transformUnlocked || (md && md->isMidnaButtonLit());
     gState.midnaLit = md && md->isMidnaButtonLit();
     // Rupees roll toward the wallet (companion_functional.cpp:51-96).
     gState.rupees = dComIfGs_getRupee();
@@ -874,6 +876,10 @@ void readState() {
     stage_stag_info_class* info = dComIfGp_getStageStagInfo();
     const int keys = dComIfGs_getKeyNum();
     gState.keys = keys;
+    // Tears of Light: the twilight vessel the top screen also shows.
+    gState.vesselNeed = dComIfGp_getNeedLightDropNum();
+    gState.vessel = gState.vesselNeed > 0;
+    gState.vesselHave = gState.vessel ? dComIfGs_getLightDropNum(dComIfGp_getStartStageDarkArea()) : 0;
     gState.keyVisible = info && dStage_stagInfo_ChkKeyDisp(info) && (dStage_stagInfo_GetSTType(info) != ST_FIELD || keys != 0);
     gState.inDungeon = info && dStage_stagInfo_GetSTType(info) == ST_DUNGEON;
     gState.dungeonItems = gState.inDungeon;
@@ -1030,6 +1036,11 @@ void startCompanion() {
     OSReport("Companion: lower-screen painter %s (core %d)\n", gThread ? "started" : "unavailable", core);
 }
 
+// In-run A/B (dev_console.cpp abApply "companion"): held off, the lower
+// screen goes back to the dev console and the top screen to the full HUD.
+bool gHeldOff = false;
+void setCompanionHeldOff(bool off) { gHeldOff = off; }
+
 bool companionFrame() {
     startCompanion();
     if (!gThread) {
@@ -1043,7 +1054,7 @@ bool companionFrame() {
     if (ready && !leftGameplay) {
         everLive = true;
     }
-    const bool owns = everLive && !leftGameplay && !titleStage;
+    const bool owns = everLive && !leftGameplay && !titleStage && !gHeldOff;
     if (!owns) {
         if (gOwns) {
             LightLock_Lock(&gPresentLock);

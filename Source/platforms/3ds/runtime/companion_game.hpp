@@ -9,5 +9,7 @@ void startCompanion();
 // painter. Returns true while the companion owns the lower screen.
 bool companionFrame();
 bool companionOwnsLowerScreen();
+// Game thread: holds the companion off (the in-run A/B switch "companion").
+void setCompanionHeldOff(bool off);
 
 }  // namespace dusk::companion

@@ -1169,6 +1169,9 @@ bool abApply(unsigned sw,bool flipped){
     const char* name=harness.ab[sw];
     caseRun.abFlipped=flipped;
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
+    // The lower-screen companion: flipped, it is held off (lower screen to the
+    // console, the whole HUD back on the top screen with its minimap).
+    if(!std::strcmp(name,"companion")){dusk::companion::setCompanionHeldOff(flipped);return true;}
     if(!std::strncmp(name,"logic:",6))return hooks.logicSwitch&&hooks.logicSwitch(name+6,flipped);
     if(!std::strncmp(name,"pace:",5))return hooks.paceSwitch&&hooks.paceSwitch(name+5,flipped);
     // A paint switch of `More` (pktskip, selskin, keytrim, recstore,

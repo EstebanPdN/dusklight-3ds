@@ -29,11 +29,21 @@
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_meter2.h"
 #include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#include <algorithm>
+#include <cmath>
 
 // Item-button usability (X, Y, slots I/II), snapshot per frame in
 // setButtonIconAlpha and read by the companion through isItemUsable: the
 // live dMeter2Info bits are reset before the companion paints.
 static bool sItemUsable[4] = {true, true, true, true};
+
+// The A/B cluster's corner offset while the companion owns the lower screen:
+// its top on the first heart's top, its right edge as far from the screen's
+// right as that heart is from the left. Measured from the drawn panes
+// (drawScreenWithCompanionPartition) until two pictures agree, then kept;
+// exec adds it to the cluster's position.
+static f32 sCornerDX = 0.0f, sCornerDY = 0.0f;
+static int sCornerStable = 0, sCornerTries = 0;
 #endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
@@ -793,13 +803,14 @@ void dMeter2Draw_c::exec(u32 i_status) {
             mpButtonParent->scale(g_drawHIO.mRingHUDButtonsScale, g_drawHIO.mRingHUDButtonsScale);
         }
     } else {
-        if (mButtonsPosX != g_drawHIO.mMainHUDButtonsPosX ||
-            mButtonsPosY != g_drawHIO.mMainHUDButtonsPosY)
-        {
-            mButtonsPosX = g_drawHIO.mMainHUDButtonsPosX;
-            mButtonsPosY = g_drawHIO.mMainHUDButtonsPosY;
+        const bool corner = dusk::companion::hudOnLowerScreen();
+        const f32 mainPosX = g_drawHIO.mMainHUDButtonsPosX + (corner ? sCornerDX : 0.0f);
+        const f32 mainPosY = g_drawHIO.mMainHUDButtonsPosY + (corner ? sCornerDY : 0.0f);
+        if (mButtonsPosX != mainPosX || mButtonsPosY != mainPosY) {
+            mButtonsPosX = mainPosX;
+            mButtonsPosY = mainPosY;
 
-            mpButtonParent->paneTrans(g_drawHIO.mMainHUDButtonsPosX, g_drawHIO.mMainHUDButtonsPosY);
+            mpButtonParent->paneTrans(mainPosX, mainPosY);
         }
 
         if (mButtonsScale != g_drawHIO.mMainHUDButtonsScale) {
@@ -1059,6 +1070,53 @@ void dMeter2Draw_c::drawScreenWithCompanionPartition(J2DGrafContext* i_graf) {
             lowerPanes[i]->getPanePtr()->show();
         }
     }
+    measureCompanionCorner();
+}
+
+// See sCornerDX. The panes' global vertices are the ones this draw computed.
+void dMeter2Draw_c::measureCompanionCorner() {
+    if (sCornerStable >= 2 || sCornerTries >= 24 || mButtonsPosX != g_drawHIO.mMainHUDButtonsPosX + sCornerDX ||
+        mButtonsPosY != g_drawHIO.mMainHUDButtonsPosY + sCornerDY)
+    {
+        return;  // kept, or the ring's position is in use
+    }
+    J2DPane* const heart = mpLifeParts[0] != NULL ? mpLifeParts[0]->getPanePtr() : NULL;
+    J2DPane* const cluster[] = {mpButtonA != NULL ? mpButtonA->getPanePtr() : NULL,
+                                mpButtonB != NULL ? mpButtonB->getPanePtr() : NULL,
+                                mpUzu != NULL ? mpUzu->getPanePtr() : NULL};
+    if (heart == NULL || !heart->isVisible() || mpLifeParent->getAlphaRate() <= 0.0f ||
+        mpButtonParent->getAlphaRate() <= 0.0f)
+    {
+        return;
+    }
+    f32 right = -1.0e9f, top = 1.0e9f;
+    for (J2DPane* pane : cluster) {
+        if (pane == NULL || !pane->isVisible()) {
+            continue;
+        }
+        for (u8 v = 0; v < 4; v++) {
+            const Vec at = pane->getGlbVtx(v);
+            right = std::max(right, at.x);
+            top = std::min(top, at.y);
+        }
+    }
+    if (right < -1.0e8f) {
+        return;
+    }
+    const Vec h0 = heart->getGlbVtx(0), h3 = heart->getGlbVtx(3);
+    const f32 heartLeft = std::min(h0.x, h3.x), heartTop = std::min(h0.y, h3.y);
+    const f32 dx = (mDoGph_gInf_c::getMaxXF() - (heartLeft - mDoGph_gInf_c::getMinXF())) - right;
+    const f32 dy = heartTop - top;
+    if (std::fabs(dx) < 0.5f && std::fabs(dy) < 0.5f) {
+        sCornerStable++;
+        return;
+    }
+    sCornerStable = 0;
+    sCornerTries++;
+    // The cluster moves in its parent's space (n_all, scaled by mParentScale).
+    const f32 parentScale = g_drawHIO.mParentScale > 0.0f ? g_drawHIO.mParentScale : 1.0f;
+    sCornerDX += dx / parentScale;
+    sCornerDY += dy / parentScale;
 }
 
 bool dMeter2Draw_c::isItemUsable(int i_btn) {
@@ -1153,6 +1211,18 @@ const ResTIMG* dMeter2Draw_c::getButtonBaseTimg() {
         return NULL;
     }
     const ResTIMG* timg = circle->getTexture(0)->getTexInfo();
+    if (timg == NULL || timg->width == 0 || timg->height == 0) {
+        return NULL;
+    }
+    return timg;
+}
+
+const ResTIMG* dMeter2Draw_c::getMidnaIconTimg() {
+    J2DPicture* face = companionBestPicture(mpButtonMidona);
+    if (face == NULL || face->getTexture(0) == NULL) {
+        return NULL;
+    }
+    const ResTIMG* timg = face->getTexture(0)->getTexInfo();
     if (timg == NULL || timg->width == 0 || timg->height == 0) {
         return NULL;
     }
