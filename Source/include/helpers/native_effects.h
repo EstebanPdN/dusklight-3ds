@@ -41,7 +41,6 @@ extern float particleCullPixels;
 struct Counters {
     unsigned simpleShadows;        // blob quads drawn
     unsigned simpleShadowDraws;    // GX draws used for them
-    unsigned linkContactShadows;   // quads drawn by the Link-only experiment
     unsigned realShadows;          // model shadows with an image
     unsigned realShadowTriangles;  // receiver triangles after clipping
     unsigned realShadowDemoted;    // model shadows drawn as a blob (over the limit)
