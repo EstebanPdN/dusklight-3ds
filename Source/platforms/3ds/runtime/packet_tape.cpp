@@ -1726,7 +1726,7 @@ void reportDirect(unsigned pictures,void (*print)(const char*)){
         const std::uint64_t timed=rs.packetCount[0]-rw.packetCount[0];
         say(std::snprintf(line,sizeof(line),"Native bgresident %s, last %u pictures, per picture: room packets offered %.1f, from the kept record %.1f (%.1f %%), "
             "compared instead %.2f, ring refused %.2f; records kept %.2f, not kept %.2f, no room %.2f, evicted %.2f; store %lu of %lu KiB (peak %lu)\n",
-            verify?"verify":"on",pictures,double(offered)/n,double(replayed)/n,offered?100.0*double(replayed)/double(offered):0.0,double(instead)/n,
+            game.directMode==linknative::Mode::verify?"idle (the Link verify mode ships the walk's records)":verify?"verify":"on",pictures,double(offered)/n,double(replayed)/n,offered?100.0*double(replayed)/double(offered):0.0,double(instead)/n,
             per(rs.ringRefused,rw.ringRefused),per(rs.made,rw.made),per(rs.notKept,rw.notKept),per(rs.noRoom,rw.noRoom),per(rs.evicted,rw.evicted),
             static_cast<unsigned long>(rs.storeUsedWords/256),static_cast<unsigned long>(rs.storeWords/256),static_cast<unsigned long>(rs.storePeakWords/256)));
         if(instead){

@@ -1959,12 +1959,14 @@ int runOriginalGame(){
     // link-native.txt: `v` verify mode (the direct notes are built and
     // compared with the walk's, nothing is shipped), `nohandoff` each direct
     // record is applied to the game thread's bank at once.
+    bool linkNativeVerify=false;  // bgresident below: nothing ships, so no record is kept
     {
         char text[48]{};
         if(auto* file=options.open("link-native.txt")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
         const bool chosen=features::moreChosen[unsigned(features::More::linkNative)],verify=text[0]=='v',handoff=!std::strstr(text,"nohandoff");
         const auto mode=!chosen?linknative::Mode::off:verify?linknative::Mode::verify:linknative::Mode::on;
         tape::configureDirect(mode,handoff);
+        linkNativeVerify=mode==linknative::Mode::verify;
         OSReport("Native Link: %s%s%s\n",mode==linknative::Mode::off?"off":mode==linknative::Mode::verify?"verify":"on",
             mode==linknative::Mode::off?" (features.txt linknative=1 turns it on)":
             mode==linknative::Mode::verify?" (link-native.txt v: direct notes compared with the walk's, nothing shipped)":
@@ -1987,7 +1989,10 @@ int runOriginalGame(){
     // Resident room packets (packet_tape.hpp; features.txt bgresident=1, which
     // needs linknative=1). SD file bg-resident.txt: `v` verify (the record made
     // from the kept one is compared word for word with the comparison's,
-    // which ships), `kb=N` the kept records' store (4 to 1024 KiB).
+    // which ships), `kb=N` the kept records' store (4 to 1024 KiB). Idle under
+    // link-native.txt v: that mode ships the walk's record, so there is no
+    // comparison to keep a record from (the room notes are still checked
+    // against the walk there).
     {
         char text[32]{};
         if(auto* file=options.open("bg-resident.txt")){(void)std::fread(text,1,sizeof(text)-1,file);std::fclose(file);}
@@ -2000,6 +2005,8 @@ int runOriginalGame(){
         OSReport("Native bgresident: %s%s\n",!chosen?"off":verify?"verify":"on",
             !chosen?" (features.txt bgresident=1 turns it on; it needs linknative=1)":
             !linkNative?" (needs linknative=1: room packets keep the walk)":
+            linkNativeVerify?" but idle: link-native.txt v ships the walk's records, so none is kept (room notes are checked against the walk; "
+                             "take v out of link-native.txt to keep and verify records)":
             verify?" (bg-resident.txt v: the kept record is made and compared with the comparison's, which ships)":
             " (room packets ship their kept record without the comparison; bg-resident.txt: v verify, kb=N)");
     }
