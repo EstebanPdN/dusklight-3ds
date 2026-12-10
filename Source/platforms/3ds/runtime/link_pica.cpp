@@ -67,7 +67,7 @@ bool makeModelRows(const gx::RasterColorPlan& color,const std::array<float,16>& 
     if(scratch.lights<1||scratch.lights>8)return false;
     u[10][3]=0;
     out.ambient=u[10];
-    out.lightCount=scratch.lights;
+    out.lightCount=scratch.lights;out.farLights=scratch.farLights;
     for(unsigned n=0;n<4*scratch.lights;++n){
         out.lights[n]=u[19+n];
         if(!rowValid(out.lights[n]))return false;
@@ -154,6 +154,7 @@ void placeRows(gx::RigidVertexPlan& plan,const ModelRows& model,const FogRows& f
     }
     u[14][3]=model.vertexColor;u[15][3]=model.vertexAlpha;u[17][3]=model.litFlag;
     for(unsigned n=0;n<4*model.lightCount;++n)u[19+n]=model.lights[n];
+    plan.farLights=model.farLights;
     u[93]=model.material;
 }
 blocks::PaletteRows drawRows(const gx::RigidVertexPlan& plan){
@@ -167,7 +168,7 @@ bool placeSkinPalette(const gx::CommandRegisters& r,unsigned position,const bloc
     // blocks::placePalette's facts of the plan (and the program facts the
     // skin placement refuses, which a prepared draw never has).
     p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);p.matrices=0;p.compactPalette=false;p.paletteEnd=0;
-    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.projectedTexture=false;
+    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.farLights=s.farLights;p.projectedTexture=false;
     p.normalsUnused=s.normalsUnused;p.pairedUnits=0;p.viewPositionTexgen=false;p.foldedOrigin={};
     p.multiProjected=false;p.wideRecord=false;p.vertexWarp.enabled=false;p.skinEntries=0;p.skinPaletteBase=0;
     // nativeReplay: the first matrix, the compact restart, the recorded order.
@@ -440,7 +441,7 @@ Miss check(Prepared& p,const gx::CommandRegisters& r,const std::uint32_t* kept,L
     if(!sameTexgenInputs(r,p.texgen,kept+p.stateWords))return Miss::texgen;
     // The rows of this picture.
     const ModelRows* model=live.modelRows(p.required);
-    if(!model||!(model->shape==p.color)||model->lightCount!=p.lights)return Miss::rows;
+    if(!model||!(model->shape==p.color)||model->lightCount!=p.lights||model->farLights!=p.farLights)return Miss::rows;
     const gx::VertexFogPlan* fog=live.fog();
     if(!fog||fog->enabled!=p.fogEnabled)return Miss::fog;
     // The fog ramp image the words sample is the one of this curve.
