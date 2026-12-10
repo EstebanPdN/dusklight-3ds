@@ -47,6 +47,7 @@ public:
 };
 
 struct JKRAramCommand {
+    enum Kind : s32 { ownedTransfer = 1, borrowedTransfer = 2 };
     s32 field_0x00;
     void* command;
 

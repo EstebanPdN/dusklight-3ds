@@ -1,6 +1,7 @@
 #include "gx_worker_runtime.hpp"
 #include "gx_worker_sync.hpp"
 #include "gx_heap_overlap.hpp"
+#include "aram_scratch.hpp"
 #include "gx_front.hpp"
 #include "native_packets.hpp"
 #include "packet_tape.hpp"
@@ -57,10 +58,11 @@ void reportHeapOverlap(const HeapOverlapSite& site){
     const auto elapsed=gxProfileTick()-begin;
     const auto shapes=queue.counters().drawnByGame-before;
     if(elapsed>SYSCLOCK_ARM11/200||shapes>=16){
-        OSReport("Native GX heap handoff: op=%s caller=%p heap=%p block=%p tick=%llu ms=%.2f draws=%llu\n",
+        constexpr const char* aramKinds[]{"none","sync-command","decoder"};
+        OSReport("Native GX heap handoff: op=%s caller=%p heap=%p block=%p tick=%llu ms=%.2f draws=%llu aram=%s\n",
                  operations[unsigned(site.mutation)],site.caller,site.heap,site.block,
                  static_cast<unsigned long long>(begin),double(elapsed)*1000.0/SYSCLOCK_ARM11,
-                 static_cast<unsigned long long>(shapes));
+                 static_cast<unsigned long long>(shapes),aramKinds[unsigned(aram_scratch::release)]);
     }
 }
 Handle wakeEvent{},progressEvent{};

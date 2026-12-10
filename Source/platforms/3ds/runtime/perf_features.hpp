@@ -621,9 +621,10 @@ inline void setStage(const char* stage,bool everywhere){
 // - sceneScale (`scenescale`): opt into a 320x192 world with a native HUD.
 // - beastPrepared (`beastprepared`): prepare E_S2 material packets and native
 //   PICA draws in the Mirror Chamber, with the same checked replay fallback.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - aramScratch (`aramscratch`): stack-owned ARAM transfers and reusable decoder buffers.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

@@ -53,6 +53,7 @@
 #include "../gx_command_draw.hpp"
 #include "gx_worker_runtime.hpp"
 #include "gx_heap_overlap.hpp"
+#include "aram_scratch.hpp"
 #include "gx_front_runtime.hpp"
 #include "gx_worker_sync.hpp"
 #include "helpers/native_effects.h"
@@ -2482,6 +2483,7 @@ int runOriginalGame(){
             if(developerExitRequested(frame)){OSReport("Native developer exit after frame %llu\n",static_cast<unsigned long long>(frame));break;}
             // Reported frame numbers start at 1 after the first completed frame.
             setDeveloperFrame(frame+1);
+            aram_scratch::enabled.store(features::on(features::More::aramScratch),std::memory_order_relaxed);
             if(gpuCanaryAutoAdvance()&&dComIfGp_getStartStageName()[0])gpuCanaryWorldEntered();
             if(copyprobe::enabled)copyprobe::setFrame(frame+1);
             // The game's display wait (JFWDisplay::beginRender) is the single
@@ -2666,6 +2668,12 @@ int runOriginalGame(){
             reportGxWorker(false);reportGxFront(false);gxFrontPictureEnd();reportGxCulling();reportGxFade();reportVertexPlans();
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
             if((frame+1)%300==0)reportPicturePace();
+            if((frame+1)%300==0){
+                const auto transfers=aram_scratch::stackTransfers.exchange(0,std::memory_order_relaxed);
+                const auto decodes=aram_scratch::reusedDecodes.exchange(0,std::memory_order_relaxed);
+                if(transfers||decodes)OSReport("Native ARAM scratch: %lu stack transfers, %lu reused decodes\n",
+                    static_cast<unsigned long>(transfers),static_cast<unsigned long>(decodes));
+            }
             if((frame+1)%300==0)memory_peaks::log();
             ++frame;
             {
