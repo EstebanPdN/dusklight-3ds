@@ -80,11 +80,12 @@ bool beginFramebufferFrame(){
 #if defined(__3DS__)
 void requestReducedScene(bool enabled){reduceScene=enabled;}
 bool reducedSceneRequested(){return reduceScene&&!reducedUnavailable;}
-bool selectFramebufferScene(bool eligible){
+namespace {
+[[gnu::noinline]] bool selectFramebufferSceneSynced(bool eligible){
+    settle();
     auto* selected=&mainSurface;
     if(reduceScene&&eligible&&!alphaIntervalTargets.enabled&&!reducedUnavailable){
         if(!reducedSurface.handle){
-            settle();
             if(prepareSceneScaleCopy())reducedSurface.handle=platformCreateFramebuffer(320,192);
             reducedUnavailable=!reducedSurface.handle;
         }
@@ -100,6 +101,11 @@ bool selectFramebufferScene(bool eligible){
     previousDepth=selected;
     sceneSelected=true;
     return true;
+}
+}
+bool selectFramebufferScene(bool eligible){
+    if(!eligible&&sceneSurface==&mainSurface){sceneSelected=true;return true;}
+    return selectFramebufferSceneSynced(eligible);
 }
 bool composeFramebufferScene(){
     if(sceneSurface==&mainSurface)return true;

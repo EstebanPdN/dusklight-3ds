@@ -39,6 +39,8 @@ barrier	^dusk::native::(registerFontPage|releaseFontPages)\(	its own borrower ta
 barrier	^dusk::native::gx::(registerTexture|unregisterTexture|aliasTextureImage|aliasTexturePalette)\(	syncGxWorker() first (gx_state.cpp, the note at handleIndex)
 barrier	^dusk::native::(clearFramebufferForRender|beginFramebufferRender|endFramebufferFrame|beginOffscreenFramebuffer|restoreMainFramebuffer|deferMainFramebufferClear|beginFramebufferFrame)\(	settle() first (gx_framebuffer.cpp)
 barrier	\(anonymous namespace\)::configureMainFramebufferSynced\(	gx_framebuffer.cpp: settle() first (Alpha 15: configureMainFramebuffer returns at once, without a sync, when the size and the binding are unchanged)
+barrier	\(anonymous namespace\)::selectFramebufferSceneSynced\(	gx_framebuffer.cpp: settle() before selecting or allocating the target for the 3D scene
+barrier	^dusk::native::composeFramebufferScene\(	gx_framebuffer.cpp: native path returns without GPU calls, reduced path settles before the transfer and composite
 barrier	\(anonymous namespace\)::armGxShadowCastersNow\(	gx_pica.cpp: syncGxWorker() first; armGxShadowCasters queues the start (gxJobShadowArm) or calls it
 barrier	^dusk::native::screenTapeTextureSum\(	syncGxWorker() first
 stop	^dusk::native::gpuHang\(	a stopped GPU is recorded and the program ends
