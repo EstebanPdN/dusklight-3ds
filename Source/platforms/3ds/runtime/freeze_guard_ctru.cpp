@@ -802,6 +802,39 @@ void freezeGuardExitStep(const char* step){
     last_resort::put(line,n,sizeof(line),"\n");
     durableAppendText("/3ds/forge.test/out/exit-steps.txt",line);
 }
+// Item wheel trace (Alpha 32, the D-pad Up freeze of job 0aa08e25): with
+// sdmc:/3ds/DuskLight/ring-trace.txt present, opening the wheel and the next
+// steps of its screen capture each append one durable line (FS_WRITE_FLUSH) to
+// /3ds/forge.test/out/ring-steps.txt, so a whole-console freeze still names
+// its last step. Each line costs one SD write (tens of ms): test builds only.
+namespace {
+int ringTraceOn=-1;
+unsigned ringTraceLeft{},ringTraceOpens{};
+void ringTraceLine(const char* what){
+    char line[160];
+    std::size_t n=last_resort::putUnsigned(line,0,sizeof(line),lastResortNowMs());
+    n=last_resort::put(line,n,sizeof(line)," open ");
+    n=last_resort::putUnsigned(line,n,sizeof(line),ringTraceOpens);
+    n=last_resort::put(line,n,sizeof(line)," ");
+    n=last_resort::put(line,n,sizeof(line),what);
+    last_resort::put(line,n,sizeof(line),"\n");
+    durableAppendText("/3ds/forge.test/out/ring-steps.txt",line);
+}
+}
+extern "C" void duskRingTraceArm(const char* what){
+    if(ringTraceOn<0){
+        FILE* file=std::fopen("sdmc:/3ds/DuskLight/ring-trace.txt","rb");
+        ringTraceOn=file!=nullptr;if(file)std::fclose(file);
+    }
+    if(!ringTraceOn)return;
+    ++ringTraceOpens;ringTraceLeft=12;
+    ringTraceLine(what);
+}
+extern "C" void duskRingTraceStep(const char* step){
+    if(ringTraceOn<=0||!ringTraceLeft)return;
+    --ringTraceLeft;
+    ringTraceLine(step);
+}
 // The Mac's close order (forge.test heartbeat) and the port's time limit.
 // A stuck game: the last resort writes the record and reboots at once. ft_abort's exit (aptExit,
 // svcExitProcess) is never given time first: with the GX worker, the GPU and the DSP live it

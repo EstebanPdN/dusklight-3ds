@@ -2057,6 +2057,10 @@ bool copyCaptureBack(const C3D_Tex& source,const C3D_Tex& destination){
     return true;
 }
 }
+// The item wheel trace (freeze_guard_ctru.cpp, SD ring-trace.txt): weak, so
+// host builds without the game runtime link this file unchanged.
+extern "C" void duskRingTraceStep(const char* step) __attribute__((weak));
+namespace {void ringTrace(const char* step){if(duskRingTraceStep)duskRingTraceStep(step);}}
 bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& plan,unsigned orient){
     if(!ready||!framebuffer||!alphaIntervalCopySafe()||plan.redChannel||plan.format!=6)return captureFail(1);
     unsigned dw{},dh{};auto* dst=static_cast<C3D_Tex*>(gpuCaptureTexture(handle,dw,dh));
@@ -2108,8 +2112,10 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     // Earlier draws must reach the queue before the transfer reads the target.
     if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return captureFail(9);
     const u32 line=fb.width*8*4/16,gap=(sw-fb.width)*8*4/16;
+    ringTrace("capture: transfer submit");
     C3D_SyncTextureCopy(static_cast<u32*>(fb.colorBuf),GX_BUFFER_DIM(line,0),static_cast<u32*>(captureScratch.data),
                         GX_BUFFER_DIM(line,gap),std::size_t(fb.width)*fb.height*4,8);
+    ringTrace("capture: transfer queued");
     if(!platformPrepareGpuDraw()||!C3D_FrameDrawOn(captureTarget))return captureFail(10);
     invalidatePicaCommandState();
     disableStencil();
@@ -2121,6 +2127,11 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
     C3D_TexSetFilter(&captureScratch,GPU_NEAREST,GPU_NEAREST);C3D_TexSetWrap(&captureScratch,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     C3D_TexBind(0,&captureScratch);
+    // Units 1 and 2 may still hold the last draw's samplers, and under water
+    // that is this very surface (the scene capture sampled by the refraction):
+    // the quad below would then render into a texture an enabled unit reads.
+    // Only unit 0 is read here; detach ours (Alpha 32, item wheel freeze hunt).
+    (void)pruneUnusedGxTextureUnits(1);
     C3D_TexEnv* env=C3D_GetTexEnv(0);C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,GPU_PRIMARY_COLOR,GPU_PRIMARY_COLOR);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
     for(int stage=1;stage<6;++stage)C3D_TexEnvInit(C3D_GetTexEnv(stage));
@@ -2173,6 +2184,7 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     if(padBottom)rectangle(0,fh,fw,th);
     if(padRight&&padBottom)rectangle(fw,fh,tw,th);
     const bool drawn=submitGxGeometry(batch);
+    ringTrace(drawn?"capture: quad submitted":"capture: quad refused");
     if(drawn&&quads>1)++capturePaddingFills;
     if(!drawn)cancelGxGeometry(batch);
     if(drawn&&direct){

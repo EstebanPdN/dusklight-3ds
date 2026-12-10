@@ -154,6 +154,17 @@ unsigned lostTransfers{};
 // the guard writes its evidence whatever the helper does.
 constexpr unsigned lostListLimit=4;
 constexpr std::uint64_t probeWaitNanoseconds=700000000ull;
+// The probe above is OFF unless the SD has gpu-probe-on.txt (Alpha 32,
+// 2026-12-09). GSPGPU_ReadHWRegs runs in GSP on core 1, with every other
+// system module; on a stopped PICA it can stall there (Alpha 3: the dump's
+// read of the same registers froze the console). A stalled core 1 takes FS,
+// sockets, ptm and the MCU with it, so the guard's evidence and every reboot
+// route die too: the item wheel freeze of job 0aa08e25 (F_SP108, D-pad Up,
+// 16:09) left no heartbeat, no agent, no Wi-Fi and no Luma dump. The probe's
+// gain never showed on hardware: no "PPF event lost" or "completion event
+// recovered" line in 806 console logs. Without it a silent job goes straight
+// to gpuHang: evidence (the last 32 GSP jobs), then the stuck-game reboot.
+bool probeAllowed{};
 unsigned lostLists{};
 u32* probeList{}; // 16 bytes of linear memory (two FINALIZE writes), made at GX_BindQueue
 struct ProbeHelper {
@@ -218,6 +229,7 @@ bool completedTransfer(const dusk::native::GpuListProbe& probe,const gxCmdEntry_
 // returned block independently, and never copy a block still being filled.
 bool probeSilentJob(gxCmdQueue_s* input,const gxCmdEntry_s& entry,unsigned index,std::uint64_t submitted,unsigned waited,bool final){
     using dusk::native::GpuListProbe;
+    if(!probeAllowed)return false;
     const unsigned type=entry.data[0]&0xff;
     const bool transfer=type==3||type==4;
     GpuListProbe snapshot{};
@@ -377,6 +389,10 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
         }
         if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-present-flush-off.txt","rb")){
             flushRawPresent=false;std::fclose(file);
+        }
+        if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-probe-on.txt","rb")){
+            probeAllowed=true;std::fclose(file);
+            OSReport("Native GPU guard: gpu-probe-on.txt, a silent job is probed through GSP before its evidence\n");
         }
         if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-lost-list-test.txt","rb")){
             char text[64]{};std::fread(text,1,sizeof(text)-1,file);std::fclose(file);
