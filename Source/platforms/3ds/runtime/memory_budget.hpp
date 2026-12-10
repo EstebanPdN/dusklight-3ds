@@ -36,7 +36,9 @@ inline constexpr std::uint32_t linearHeapBytes = 22 * MiB;
 
 // Decoded vertices of unmodified models, bound by the GPU where they lie
 // (linear memory). Full means: empty it and decode the scene again.
-inline constexpr std::uint32_t staticGeometryBytes = 4 * MiB;
+// 4 MiB until 2026-12-09: the console peak over 55 zone reports was 2.08 MB
+// with no reset, so 3 MiB keeps 30 % free and gives 1 MiB back to linear.
+inline constexpr std::uint32_t staticGeometryBytes = 3 * MiB;
 
 inline constexpr std::uint32_t mainStackBytes = 256 * 1024;
 
