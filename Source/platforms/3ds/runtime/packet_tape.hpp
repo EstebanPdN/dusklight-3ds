@@ -147,6 +147,12 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
 linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t stateHash);
 // The notes were given up (a case they do not cover): nothing happened.
 void directFallback(linknative::Fallback why);
+// `nativeall` (J3DPacket.cpp): whether the packet about to go the direct way
+// is the player's (rests 30 pictures after three give-ups) or another
+// actor's (300); and whether a packet rests now (walked with the ordinary
+// tape then, not a full one).
+void directOwner(bool player);
+bool directResting(const void* packet,std::uint32_t slot,std::uint32_t picture);
 
 // ---- consumer (Adapter::tape) ----
 using DrawShape=void(*)(const gxworker::QueuedShape&,const gx::CommandRegisters&,const gx::CommandProcessor::ArrayBindings&,

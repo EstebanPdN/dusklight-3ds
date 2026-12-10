@@ -6839,6 +6839,10 @@ extern "C" int duskNativeLinkEnd(const void* packet,std::uint32_t* slot,std::uin
 }
 // A linknative::Fallback: the notes were given up.
 extern "C" void duskNativeLinkFallback(unsigned why){dusk::native::tape::directFallback(dusk::native::linknative::Fallback(why));}
+extern "C" void duskNativeDirectOwner(int player){dusk::native::tape::directOwner(player!=0);}
+extern "C" int duskNativeDirectResting(const void* packet,std::uint32_t* slot,std::uint32_t picture){
+    return dusk::native::tape::directResting(packet,*slot,picture)?1:0;
+}
 // duskNativeTapeBegin for an admitted packet: a full tape in every mode.
 extern "C" int duskNativeLinkTapeBegin(const void* packet,std::uint32_t* slot,std::uint32_t picture){
     return dusk::native::tape::begin(packet,*slot,picture,true);

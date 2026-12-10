@@ -877,10 +877,16 @@ Ship ship(Tape& t,CommandStream& s,std::uint32_t words,unsigned shapes,std::uint
 // would pay for them and for the walk in every picture: after three in a row
 // it rests for a second, and after that one more failure rests it again.
 constexpr std::uint32_t directRestPictures=30;
+// `nativeall`: a packet of another actor than the player that gives up three
+// times rests ten times longer, and while it rests it is walked with the
+// ordinary tape (begin without `full`), not with a full one made again in
+// every picture (J3DPacket.cpp asks directResting).
+constexpr std::uint32_t directRestOtherPictures=300;
+bool directOwnerIsPlayer=true;
 void directGaveUp(Tape* t){
     if(!t)return;
     if(t->directStreak<3)++t->directStreak;
-    if(t->directStreak>=3)t->directRest=game.picture+directRestPictures;
+    if(t->directStreak>=3)t->directRest=game.picture+(directOwnerIsPlayer?directRestPictures:directRestOtherPictures);
 }
 // A new picture: the tapes' own count of them, and the sweep.
 void turnPicture(std::uint32_t picture){
@@ -1210,6 +1216,12 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
     game.directStream=s;game.directPacket=packet;game.directOpen=true;game.directTape=t;
     wantsState=game.directMode==linknative::Mode::verify||game.mode==Mode::verify;
     return &game.notes;
+}
+void directOwner(bool player){directOwnerIsPlayer=player;}
+bool directResting(const void* packet,std::uint32_t slot,std::uint32_t picture){
+    if(!game.installed)return false;
+    const Tape* t=tapeOf(packet,slot);
+    return t&&t->directRest-picture<0x80000000u&&t->directRest!=picture;
 }
 void directFallback(linknative::Fallback why){
     if(game.directOpen)directGaveUp(game.directTape);

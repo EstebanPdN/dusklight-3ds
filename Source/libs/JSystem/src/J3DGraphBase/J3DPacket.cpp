@@ -60,6 +60,8 @@ extern "C" dusk::native::linknative::Notes* duskNativeLinkBegin(const void* pack
 extern "C" int duskNativeLinkEnd(const void* packet, u32* slot, u32 stateHash);
 extern "C" void duskNativeLinkFallback(unsigned why);
 extern "C" int duskNativeLinkTapeBegin(const void* packet, u32* slot, u32 picture);
+extern "C" void duskNativeDirectOwner(int player);
+extern "C" int duskNativeDirectResting(const void* packet, u32* slot, u32 picture);
 extern "C" bool duskNativeLinkTexture(dusk::native::linknative::Notes* notes, void* object, unsigned unit);
 // J3DModel::entry labels a model with the profile name of the actor that
 // entered it, plus one (gx_profile.hpp gxEntryOwner). Link, the wolf and what
@@ -559,8 +561,16 @@ void J3DMatPacket::draw() {
             sNativeDirectOwner = first->mpModel->mNativeOwner;
     }
     int linkEnd = int(dusk::native::linknative::End::walk);
+    // `nativeall`: another actor's packet rests 300 pictures after three
+    // give-ups (packet_tape.cpp directGaveUp) and, while it rests, its walk
+    // takes the ordinary tape: a full one would be made again every picture.
+    bool linkRestWalk = false;
     if (linkMode != 0) {
+        const bool player = sNativeDirectOwner == nativeLinkOwner;
+        duskNativeDirectOwner(player ? 1 : 0);
         linkEnd = drawNativeLink();
+        linkRestWalk = !player && linkEnd == int(dusk::native::linknative::End::walk) &&
+                       duskNativeDirectResting(this, &mNativeTape, dNativeLod::drawPhase) != 0;
         if (linkEnd == int(dusk::native::linknative::End::shipped))
             return;
     }
@@ -568,7 +578,7 @@ void J3DMatPacket::draw() {
     // 1: the packet's GX calls are noted; 2: the same in the tapes' verify
     // mode, which runs the packet a second time on the original path.
     const int tape = nativePacket || linkTapeVerify ? 0 :
-                     linkMode != 0 ? duskNativeLinkTapeBegin(this, &mNativeTape, dNativeLod::drawPhase) :
+                     linkMode != 0 && !linkRestWalk ? duskNativeLinkTapeBegin(this, &mNativeTape, dNativeLod::drawPhase) :
                                      duskNativeTapeBegin(this, &mNativeTape, dNativeLod::drawPhase);
     // The J3D state hash goes with the end of a noted walk in the tapes'
     // verify mode and where direct notes wait to be compared with it.
