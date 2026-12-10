@@ -2609,6 +2609,7 @@ struct JointSlot {
     s16 prof;
     u16 jointNum;
     bool banned, noGain, ready;
+    bool callbacks;          // a joint has a callback (taken only by culljoints' reviewed profiles)
     u8 learned;              // whole calcs whose reads were recorded
     u32 served, verified;    // partial calcs served, verify calcs
     unsigned long long read; // joints read (learning), then the set made
@@ -2628,6 +2629,8 @@ struct JointRecord {
     u32 tick;
     u8 slot;
     bool deferEnvelope;
+    bool cull;          // culljoints: the actor was not drawn in the last picture
+    fpc_ProcID owner;   // culljoints: the actor whose execute made the calc
 };
 JointRecord l_jointRecords[kJointRecords];
 unsigned l_jointRecordNext;
@@ -2662,9 +2665,10 @@ JointSlot* jointSlot(J3DModelData* data, s16 prof, int* index) {
             e.prof = prof;
             e.jointNum = jointNum;
             // Joint callbacks run inside the calc and may keep what they read:
-            // such a model data is never taken (its calc stays whole).
+            // such a model data is never taken (its calc stays whole), but by
+            // culljoints for a profile whose callbacks were reviewed.
             for (u16 j = 0; j < data->getJointNum(); j++) {
-                if (data->getJointNodePointer(j)->getCallBack() != NULL) e.banned = true;
+                if (data->getJointNodePointer(j)->getCallBack() != NULL) e.callbacks = true;
             }
             *index = i;
             return &e;
@@ -2781,16 +2785,64 @@ void settle(J3DModel* model) {
 
 JointRecord* newRecord() {
     // A record still pending after 64 ticks is given up (its model was not
-    // calculated or drawn again; a later catch-up counts as lost).
+    // calculated or drawn again; a later catch-up counts as lost). A culljoints
+    // record is made whole first while its actor lives (an actor that stops
+    // calculating while out of view, E_TT far away): its model and morph are
+    // the actor's own (the model its culling box follows).
     for (unsigned n = 0; n < kJointRecords; n++) {
         const unsigned i = (l_jointRecordNext + n) % kJointRecords;
         JointRecord& r = l_jointRecords[i];
         if (r.model == NULL || jointTick() - r.tick > 64) {
+            if (r.model != NULL && r.cull) {
+                fopAc_ac_c* owner = fopAcM_SearchByID(r.owner);
+                if (owner != NULL && r.morf->getModel() == r.model && fopAcM_GetMtx(owner) == r.model->getBaseTRMtx() &&
+                    r.model->mNativeJointState == 2 && recordOf(r.model) == &r)
+                {
+                    catchUp(r.model, r);
+                    dNativeLogic::census.cjOld++;
+                }
+                r.model = NULL;
+            }
             l_jointRecordNext = (i + 1) % kJointRecords;
             return &r;
         }
     }
     return NULL;
+}
+
+// culljoints (include/d/d_native_logic.h): the profiles reviewed for it.
+// - Every read of a joint matrix outside the calc goes through getAnmMtx (it
+//   is learned or caught up), or an emitter keeps the pointer of a joint that
+//   the actor asks for again on every execute that keeps the emitter (E_BA
+//   fire and ice 18, E_TT death effects 0 and 9, E_YR and E_KR wings), or
+//   the joint is pinned below (E_HM 4: its emitters keep joint 4 for their
+//   whole life, set once by Particle_Set).
+// - Joint callbacks (E_TT ctrlJoint, E_HM ctrlJoint, E_YR and E_KR
+//   nodeCallBack) only rotate their own joint by actor fields that only the
+//   actor's own execute writes, and write that joint's matrix and
+//   J3DSys::mCurrentMtx; their scratch (mDoMtx_stack_c, calc_mtx) is written
+//   again before any read after the calc. So a joint left out loses nothing
+//   but its own matrix, and a catch-up in the same tick's draw sees the same
+//   fields.
+// E_BA and E_RB have no joint callbacks.
+bool cullReviewed(s16 prof) {
+    switch (prof) {
+    case fpcNm_E_BA_e:
+    case fpcNm_E_RB_e:
+    case fpcNm_E_TT_e:
+    case fpcNm_E_HM_e:
+    case fpcNm_E_YR_e:
+    case fpcNm_E_KR_e:
+        return true;
+    default:
+        return false;
+    }
+}
+bool cullCallbacksReviewed(s16 prof) {
+    return prof == fpcNm_E_TT_e || prof == fpcNm_E_HM_e || prof == fpcNm_E_YR_e || prof == fpcNm_E_KR_e;
+}
+unsigned long long cullPinned(s16 prof) {
+    return prof == fpcNm_E_HM_e ? 1ull << 4 : 0;
 }
 }  // namespace
 
@@ -2802,13 +2854,31 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
     if (model->mNativeJointState != 0) {
         settle(model);
     }
-    const unsigned mode = dNativeLogic::config().jointMask;
-    if (mode == dNativeLogic::Off || !J3DModel::sNativeTickNoDraw || dNativeLogic::g_execProcess == NULL) {
+    if (dNativeLogic::g_execProcess == NULL) {
+        return false;
+    }
+    const s16 prof = ((base_process_class*)dNativeLogic::g_execProcess)->profname;
+    // culljoints: a drawing tick, the executing actor's own model, and the
+    // actor was not drawn in the last picture.
+    bool cull = false;
+    unsigned mode = dNativeLogic::config().jointMask;
+    if (!J3DModel::sNativeTickNoDraw) {
+        mode = dNativeLogic::config().cullJoints;
+        if (mode == dNativeLogic::Off || !cullReviewed(prof)) {
+            return false;
+        }
+        fopAc_ac_c* actor = (fopAc_ac_c*)dNativeLogic::g_execProcess;
+        if (!fopAcM_CheckCondition(actor, fopAcCnd_NODRAW_e) || fopAcM_GetMtx(actor) != model->getBaseTRMtx()) {
+            return false;
+        }
+        cull = true;
+    }
+    if (mode == dNativeLogic::Off) {
         return false;
     }
     dNativeLogic::Census& census = dNativeLogic::census;
     census.jmAsked++;
-    const s16 prof = ((base_process_class*)dNativeLogic::g_execProcess)->profname;
+    census.cjAsked += cull;
     if ((prof == fpcNm_E_RD_e && dNativeLogic::config().rdJoints != dNativeLogic::Off) || prof == fpcNm_MIDNA_e ||
         prof == fpcNm_ALINK_e)
     {
@@ -2836,7 +2906,7 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
         census.jmEvent++;
         return false;
     }
-    if (slot->banned || slot->noGain) {
+    if (slot->banned || slot->noGain || (slot->callbacks && !(cull && cullCallbacksReviewed(prof)))) {
         census.jmBanned++;
         return false;
     }
@@ -2847,12 +2917,14 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
         model->mNativeJointState = 1;
         model->mNativeJointIndex = u8(slotIndex + 1);
         census.jmLearn++;
+        census.cjLearn += cull;
         return true;
     }
     if (!slot->ready) {
-        // The joints read after the learning calcs, their parents and the root.
+        // The joints read after the learning calcs, their parents and the root
+        // (and culljoints' pinned joints of the profile).
         J3DJoint* root = data->getJointTree().getRootNode();
-        slot->visit = root != NULL ? root->nativeRequiredJoints(slot->read | 1ull) : allJoints(data);
+        slot->visit = root != NULL ? root->nativeRequiredJoints(slot->read | 1ull | cullPinned(prof)) : allJoints(data);
         slot->ready = true;
         // Fewer than a quarter of the joints left out: not worth it.
         if (popCount(allJoints(data) & ~slot->visit) * 4 < int(data->getJointNum())) {
@@ -2878,6 +2950,7 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
         // would keep, against the original's.
         slot->verified++;
         census.jmVerify++;
+        census.cjVerify += cull;
         const u16 joints = data->getJointNum();
         Mtx made[64];
         if (!nativeModelCalcPartial(visit)) {
@@ -2973,6 +3046,7 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
     }
     slot->served++;
     census.jmServed++;
+    census.cjServed += cull;
     const int made = popCount(visit & allJoints(data));
     census.jmJointsMade += made;
     census.jmJointsLeft += data->getJointNum() - made;
@@ -2986,6 +3060,8 @@ bool mDoExt_McaMorfSO::nativeJointRule() {
     record->tick = jointTick();
     record->slot = u8(slotIndex);
     record->deferEnvelope = deferEnvelope;
+    record->cull = cull;
+    record->owner = cull ? fopAcM_GetID((fopAc_ac_c*)dNativeLogic::g_execProcess) : fpcM_ERROR_PROCESS_ID_e;
     model->mNativeJointState = 2;
     model->mNativeJointIndex = u8(record - l_jointRecords + 1);
     return true;
@@ -3020,6 +3096,7 @@ void dNativeJoints_Access(J3DModel* model, int joint, bool write) {
             // A joint the partial calc left out: the whole calc first; the
             // slot's reads were not all learned.
             dNativeLogic::census.jmLateRead++;
+            dNativeLogic::census.cjCatchRead += r->cull;
             banSlot(r->slot, 3);
             catchUp(model, *r);
         }
@@ -3036,6 +3113,7 @@ void dNativeJoints_BeforeDraw(J3DModel* model) {
     if (model->mNativeJointState == 2) {
         JointRecord* r = recordOf(model);
         if (r != NULL) {
+            dNativeLogic::census.cjCatchDraw += r->cull;
             catchUp(model, *r);
             dNativeLogic::census.jmCatchDraw++;
             return;
@@ -3054,11 +3132,11 @@ void dNativeJoints_Report() {
                            l_jointSlotResets);
     for (int i = 0; i < kJointSlots && at < int(sizeof(line)) - 48; i++) {
         const JointSlot& e = l_jointSlots[i];
-        if (e.data == NULL || (e.served == 0 && e.verified == 0 && !e.banned)) continue;
+        if (e.data == NULL || (e.served == 0 && e.verified == 0 && !e.banned && !e.callbacks)) continue;
         at += std::snprintf(line + at, sizeof(line) - at, " %d:%d/%d %u %u %u/%u%s%s", int(e.prof),
                             popCount(e.visit & (e.jointNum >= 64 ? ~0ull : (1ull << e.jointNum) - 1)), int(e.jointNum), unsigned(e.served),
                             unsigned(e.verified), unsigned(e.checks), unsigned(e.mismatches),
-                            e.banned ? (e.banReason ? "B" : "c") : "", e.noGain ? "n" : "");
+                            e.banned ? "B" : (e.callbacks && e.served == 0 && e.verified == 0 ? "c" : ""), e.noGain ? "n" : "");
         if (e.banReason) at += std::snprintf(line + at, sizeof(line) - at, "%u", unsigned(e.banReason));
     }
     dNativeLogic::reportLine(line);

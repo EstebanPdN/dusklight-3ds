@@ -225,7 +225,7 @@ const Config& config() {
         char line[640];
         std::snprintf(line, sizeof(line), "Native logic procindex=%s actorindex=%s envelope=%s frsqrte=%s fmaf=%s rnd=%s kytag12=%s "
                  "ccpre=%s crrskip=%s gdwrite=%s drawcalc=%s anmcache=%s anmheap=%s calcwait=%s rdjoints=%s crowd=%s census=%s split=%s "
-                 "jointmask=%s restdeco=%s pcensus=%s tobylist=%s nodrawtick=%s%s%s (SD switch logic.txt: none, verify, key=0|1|2)",
+                 "jointmask=%s culljoints=%s restdeco=%s pcensus=%s tobylist=%s nodrawtick=%s%s%s (SD switch logic.txt: none, verify, key=0|1|2)",
                  names[l_config.procIndex], names[l_config.actorIndex], names[l_config.envelope],
                  names[l_config.frsqrte], names[l_config.fmaf], names[l_config.rnd],
                  names[l_config.kytag12], names[l_config.ccPre], names[l_config.crrSkip], names[l_config.gdWrite],
@@ -234,7 +234,7 @@ const Config& config() {
                  l_config.crowdVerify == Verify ? "verify" : "features",
                  l_config.census ? "on" : "off",
                  l_config.split ? "on" : "off",
-                 names[l_config.jointMask], names[l_config.restDeco], l_config.profileCensus ? "on" : "off",
+                 names[l_config.jointMask], names[l_config.cullJoints], names[l_config.restDeco], l_config.profileCensus ? "on" : "off",
                  names[l_config.tobyList], names[l_config.noDrawTick], present ? "" : "; no logic.txt", refused ? "; words refused in logic.txt" : "");
         reportLine(line);
     }
@@ -405,6 +405,12 @@ void reportSections(float n) {
              c.jmCatchDraw * n, c.jmPoseKept * n, c.jmLost * n, c.jmChecks, c.jmMismatches, c.jmReadMismatches,
              c.jmCatchChecks, c.jmCatchMismatches);
     reportLine(jm);
+    if (l_config.cullJoints != Off) {
+        OSReport("Native logic culljoints, per picture: asked %.1f, learn %.1f served %.1f verify %.1f; whole calcs "
+                 "owed: draw %.2f read %.2f old %.2f (logic.txt culljoints=%d; also counted in the jointmask line)\n",
+                 c.cjAsked * n, c.cjLearn * n, c.cjServed * n, c.cjVerify * n, c.cjCatchDraw * n, c.cjCatchRead * n,
+                 c.cjOld * n, int(l_config.cullJoints));
+    }
     dNativeJoints_Report();
     OSReport("Native logic restdeco, per picture: mane updates of shadow beasts not drawn %.1f, rested %.1f; verify "
              "checks %u mismatches %u (logic.txt restdeco=%d)\n",

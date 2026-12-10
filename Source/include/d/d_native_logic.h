@@ -177,6 +177,21 @@
 //              are counted ("Native logic nodrawtick"), nothing is written.
 //              Not exact against today's 3DS by design: it changes the game
 //              state toward the GameCube's (Tools/3ds/test_not_drawn_ticks.py).
+//   culljoints (2026-12-10, off by default) jointmask on a logic tick that
+//              draws, for an actor that was not drawn in the last picture
+//              (fopAcCnd_NODRAW_e at its execute): the morph of its own model
+//              (the one its culling box follows, fopAcM_GetMtx) makes only the
+//              joints the game reads and their parents. Same learning, verify
+//              and catch-up as jointmask: an entry, viewCalc or calcMaterial of
+//              the model (the actor came into view, or anyone draws it), a read
+//              of a joint left out, or a blend start first makes the whole calc
+//              of that tick from the recorded animation, frame, base matrix and
+//              scale. Only profiles reviewed for reads that bypass getAnmMtx
+//              (emitters that keep a joint matrix pointer) and for joint
+//              callbacks that touch only their own joint (m_Do_ext.cpp
+//              cullReviewed): E_BA, E_RB, E_TT, E_HM, E_YR, E_KR. A pending
+//              record older than 64 ticks is made whole before it is reused
+//              when its actor still lives. 2 = verify every eligible calc.
 //   pcensus    measurement only (default 0): the per-profile census (execute
 //              and joint calc time of every process profile, drawn and undrawn
 //              ticks apart) and the section timers (particles, collider and
@@ -188,7 +203,7 @@
 // by spaces or lines. "none" turns every rule off (Alpha 14), "verify" turns
 // every rule on in verify mode; then "key=value" for one rule:
 // procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip crrall gdwrite drawcalc anmcache
-// anmheap calcwait rdjoints jointmask restdeco tobylist nodrawtick, each =0|1|2
+// anmheap calcwait rdjoints jointmask culljoints restdeco tobylist nodrawtick, each =0|1|2
 // (0 off: the original code path; 1 on; 2 verify). Every rule's state
 // before logic.txt is read (boot, first actors) is off., census=0|1 (one
 // log line every 300 drawn pictures, "Native logic ..."), pcensus=0|1.
@@ -233,6 +248,8 @@ struct Config {
     unsigned char tobyList = On;
     // P63: off until the console's same-run A/B (ab=logic:nodrawtick).
     unsigned char noDrawTick = Off;
+    // 2026-12-10: off until a verify tour (culljoints=2) shows 0 mismatches.
+    unsigned char cullJoints = Off;
 };
 
 inline int parseConfig(const char* text, Config& c) {
@@ -261,6 +278,7 @@ inline int parseConfig(const char* text, Config& c) {
             c.tlsCache = false;
             c.jointMask = c.restDeco = c.tobyList = Off;
             c.noDrawTick = Off;
+            c.cullJoints = Off;
             continue;
         }
         if (!std::strcmp(word, "verify")) {
@@ -268,6 +286,7 @@ inline int parseConfig(const char* text, Config& c) {
                 c.crrSkip = c.crrAll = c.gdWrite = c.drawCalc = c.anmCache = c.anmHeap = c.calcWait = c.rdJoints = c.crowdVerify = Verify;
             c.jointMask = c.tobyList = c.restDeco = Verify;
             c.noDrawTick = Verify;
+            c.cullJoints = Verify;
             continue;
         }
         const char* eq = std::strchr(word, '=');
@@ -329,6 +348,8 @@ inline int parseConfig(const char* text, Config& c) {
             c.tobyList = value;
         } else if (keyLength == 10 && !std::memcmp(word, "nodrawtick", 10)) {
             c.noDrawTick = value;
+        } else if (keyLength == 10 && !std::memcmp(word, "culljoints", 10)) {
+            c.cullJoints = value;
         } else {
             refused++;
         }
@@ -406,6 +427,11 @@ struct Census {
     // set or cleared by the test (in mode 2: that would be), one-tick
     // statuses cleared.
     unsigned noDrawPasses, noDrawActors, noDrawSet, noDrawCleared, noDrawStatus;
+    // culljoints: morph calcs of reviewed actors not drawn in the last picture
+    // on drawing ticks (also counted in jm*): asked, served partial, learning,
+    // verify calcs, whole calcs owed to a draw or a read of a joint left out,
+    // and old records made whole before reuse.
+    unsigned cjAsked, cjServed, cjLearn, cjVerify, cjCatchDraw, cjCatchRead, cjOld;
 };
 extern Census census;
 

@@ -529,6 +529,14 @@ void testConfig() {
         assert(dNativeLogic::parseConfig("none", k) == 0 && k.noDrawTick == 0);
         assert(dNativeLogic::parseConfig("verify", k) == 0 && k.noDrawTick == 2);
         assert(dNativeLogic::parseConfig("nodrawtick=3", k) == 1 && k.noDrawTick == 2);
+        // culljoints (2026-12-10): off by default, its own word, verify with verify.
+        dNativeLogic::Config m;
+        assert(m.cullJoints == 0 && m.jointMask == 1);
+        assert(dNativeLogic::parseConfig("culljoints=1", m) == 0 && m.cullJoints == 1 && m.jointMask == 1);
+        assert(dNativeLogic::parseConfig("culljoints=2", m) == 0 && m.cullJoints == 2);
+        assert(dNativeLogic::parseConfig("none", m) == 0 && m.cullJoints == 0 && m.jointMask == 0);
+        assert(dNativeLogic::parseConfig("verify", m) == 0 && m.cullJoints == 2);
+        assert(dNativeLogic::parseConfig("culljoints=3", m) == 1 && m.cullJoints == 2);
     }
     std::printf("logic.txt parser ok\n");
 }
