@@ -1697,6 +1697,8 @@ struct NativeShadowCaster {
     f32 size, height;
 };
 NativeShadowCaster l_nativeShadowCaster[8];
+dDlst_shadowSimple_c l_linkContactShadow;
+bool l_linkContactReady;
 // Shadow geometry is pulled towards the eye by this fraction of its distance
 // so it wins the depth test against the floor it lies on.
 constexpr f32 l_nativeShadowBias = 0.004f;
@@ -1834,6 +1836,9 @@ void dDlst_shadowControl_c::init() {
 
 
 void dDlst_shadowControl_c::reset() {
+#if defined(DUSK_TARGET_3DS)
+    l_linkContactReady = false;
+#endif
     dDlst_shadowReal_c* shadowReal = mReal;
 
     for (int i = 0; i < 8; i++) {
@@ -1869,7 +1874,8 @@ void dDlst_shadowControl_c::imageDraw(Mtx param_0) {
     // tagged so that the PICA draws the scene makes for them are remembered;
     // draw() replays those draws into the shadow image after the scene's
     // opaque lists (see shadow_casters.hpp).
-    if (dusk::native_effects::shadows < 2) {
+    if (dusk::native_effects::shadows < 2 ||
+        dusk::native::features::on(dusk::native::features::More::linkContactShadow)) {
         return;
     }
     int tile = 0;
@@ -1973,8 +1979,12 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
     if (dusk::native_effects::shadows == 0) {
         return;
     }
+    const bool linkOnly = dusk::native::features::on(dusk::native::features::More::linkContactShadow);
+    const bool projected = dusk::native_effects::shadows >= 2 && !linkOnly;
+    auto* simpleShadows = linkOnly ? &l_linkContactShadow : mSimple;
+    const int simpleCount = linkOnly ? int(l_linkContactReady) : mSimpleNum;
     bool real = false;
-    if (dusk::native_effects::shadows >= 2) {
+    if (projected) {
         for (dDlst_shadowReal_c* i = field_0x4; i != NULL; i = i->getZsortNext()) {
             if (i->isUse() && i->mShadowRealPoly.mCount != 0) {
                 real = true;
@@ -1982,7 +1992,7 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
             }
         }
     }
-    if (dusk::native_effects::shadows >= 2) {
+    if (projected) {
         // Caster pass: replay the remembered draws of every tagged model into
         // its tile, seen from its light.
         dusk::native::ShadowCasterView views[8] = {};
@@ -2037,7 +2047,7 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
         }
     }
 
-    if (!real && mSimpleNum == 0) {
+    if (!real && simpleCount == 0) {
         return;
     }
 
@@ -2145,17 +2155,17 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
 
     // Blob shadows: one draw for every run of quads with the same texture.
     static u8 l_done[128];
-    for (int i = 0; i < mSimpleNum; i++) {
+    for (int i = 0; i < simpleCount; i++) {
         l_done[i] = 0;
     }
-    for (int first = 0; first < mSimpleNum; first++) {
+    for (int first = 0; first < simpleCount; first++) {
         if (l_done[first]) {
             continue;
         }
-        TGXTexObj* tex = mSimple[first].mpTexObj;
+        TGXTexObj* tex = simpleShadows[first].mpTexObj;
         int count = 0;
-        for (int i = first; i < mSimpleNum; i++) {
-            count += mSimple[i].mpTexObj == tex;
+        for (int i = first; i < simpleCount; i++) {
+            count += simpleShadows[i].mpTexObj == tex;
         }
         f32 repeat = 1.0f;
         nativeShadowMaterial(tex != NULL);
@@ -2166,8 +2176,8 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
             }
         }
         GXBegin(GX_QUADS, GX_VTXFMT0, count * 4);
-        for (int i = first; i < mSimpleNum; i++) {
-            dDlst_shadowSimple_c& simple = mSimple[i];
+        for (int i = first; i < simpleCount; i++) {
+            dDlst_shadowSimple_c& simple = simpleShadows[i];
             if (simple.mpTexObj != tex) {
                 continue;
             }
@@ -2194,6 +2204,7 @@ void dDlst_shadowControl_c::draw(Mtx param_0) {
         GXEnd();
         dusk::native_effects::counters.simpleShadows += count;
         dusk::native_effects::counters.simpleShadowDraws++;
+        dusk::native_effects::counters.linkContactShadows += linkOnly;
     }
 
     J3DShape::resetVcdVatCache();
@@ -2284,7 +2295,8 @@ int dDlst_shadowControl_c::setReal(u32 param_1, s8 param_2, J3DModel* param_3, c
     };
 
 #if defined(DUSK_TARGET_3DS)
-    if (dusk::native_effects::shadows == 0) {
+    if (dusk::native_effects::shadows == 0 ||
+        dusk::native::features::on(dusk::native::features::More::linkContactShadow)) {
         return 0;
     }
     // A caster as large as a landscape (the wall of light of the title screen
@@ -2505,6 +2517,11 @@ bool dDlst_shadowControl_c::addReal(u32 i_key, J3DModel* param_1) {
     if (i_key == 0) {
         return false;
     }
+#if defined(DUSK_TARGET_3DS)
+    if (dusk::native::features::on(dusk::native::features::More::linkContactShadow)) {
+        return false;
+    }
+#endif
 
     for (dDlst_shadowReal_c* i = field_0x4; i != NULL; i = i->getZsortNext()) {
         if (!i->isNoUse() && i->checkKey(i_key)) {
@@ -2519,7 +2536,8 @@ int dDlst_shadowControl_c::setSimple(cXyz* param_0, f32 param_1, f32 param_2, cX
                                      s16 param_4, f32 param_5, TGXTexObj* param_6) {
     DUSK_TICK_PROFILE(tick_profile, "draw.shadowSimple");
 #if defined(DUSK_TARGET_3DS)
-    if (dusk::native_effects::shadows == 0) {
+    if (dusk::native_effects::shadows == 0 ||
+        dusk::native::features::on(dusk::native::features::More::linkContactShadow)) {
         return 0;
     }
 #endif
@@ -2549,6 +2567,14 @@ DUSK_GAME_DATA TGXTexObj dDlst_shadowControl_c::mSimpleTexObj;
 void dDlst_shadowControl_c::setSimpleTex(ResTIMG const* i_timg) {
     mDoLib_setResTimgObj(i_timg, &mSimpleTexObj, 0, NULL);
 }
+
+#if defined(DUSK_TARGET_3DS)
+void dDlst_shadowControl_c::setLinkContact(cXyz* position, f32 ground, cXyz* normal,
+                                         f32 radius, f32 opacity) {
+    l_linkContactShadow.set(position, ground, radius, normal, 0, -opacity, &mSimpleTexObj);
+    l_linkContactReady = true;
+}
+#endif
 
 int dDlst_peekZ_c::newData(s16 x, s16 y, u32* dst) {
     if (mCount >= 64 || x < 0 || x > 607 || y < 0 || y > 447) {

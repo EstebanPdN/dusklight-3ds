@@ -2975,6 +2975,7 @@ int runOriginalGame(){
                     e.simpleShadows,e.simpleShadowDraws,e.realShadows,e.realShadowTriangles,e.realShadowDemoted,e.particleEmitters,e.particleBatches,e.particleBatched,e.particleCulled,e.particleDirect,e.particleSingle,
                     e.particleUnbatched[0],e.particleUnbatched[1],e.particleUnbatched[2],e.particleUnbatched[3],e.bloomPasses);
                  OSReport("Native particle batches since last report: extra-draws env=%u texture=%u refraction=%u\n",e.particleBreaks[0],e.particleBreaks[1],e.particleRefraction);
+                 if(e.linkContactShadows)OSReport("Native Link contact shadows: %u\n",e.linkContactShadows);
                  // The profiled frame's particle resources, most expensive first (flags: see native_effects.h).
                  {auto* rows=native_effects::emitterRows;const unsigned count=native_effects::emitterRowCount;
                   std::sort(rows,rows+count,[](const auto& a,const auto& b){return a.ticks>b.ticks;});

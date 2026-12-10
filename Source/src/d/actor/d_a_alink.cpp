@@ -14,6 +14,7 @@
 #include "d/d_meter2.h"
 #include "../../../platforms/3ds/runtime/companion_bridge.hpp"
 #include "../../../platforms/3ds/runtime/companion_game_hooks.hpp"
+#include "../../../platforms/3ds/runtime/perf_features.hpp"
 #endif
 #include "JSystem/J2DGraph/J2DAnmLoader.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
@@ -19463,6 +19464,21 @@ void daAlink_c::shadowDraw() {
             tevStr.field_0x344 = field_0x3484;
         }
 
+#if defined(DUSK_TARGET_3DS)
+        if (dusk::native::features::on(dusk::native::features::More::linkContactShadow)) {
+            field_0x31a4 = 0;
+            const f32 ground = mLinkAcch.GetGroundH();
+            const f32 height = current.pos.y - ground;
+            cM3dGPla plane;
+            if (ground > -G_CM3D_F_INF && height < 250.0f && mLinkAcch.m_gnd.ChkSetInfo() &&
+                dComIfG_Bgsp().GetTriPla(mLinkAcch.m_gnd, &plane) && plane.mNormal.y > 0.25f) {
+                const f32 opacity = 0.46f * (1.0f - (height > 0.0f ? height : 0.0f) / 250.0f);
+                dDlst_shadowControl_c::setLinkContact(&current.pos, ground, &plane.mNormal,
+                                                    checkWolf() ? 52.0f : 44.0f, opacity);
+            }
+            return;
+        }
+#endif
         u32 shadowID;
         if (checkHorseRide()) {
             shadowID = ((daHorse_c*)dComIfGp_getHorseActor())->getShadowID();

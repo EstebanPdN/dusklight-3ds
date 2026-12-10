@@ -298,6 +298,9 @@ public:
     bool addReal(u32, J3DModel*);
     int setSimple(cXyz*, f32, f32, cXyz*, s16, f32, TGXTexObj*);
     static void setSimpleTex(ResTIMG const*);
+#if defined(DUSK_TARGET_3DS)
+    static void setLinkContact(cXyz* position, f32 ground, cXyz* normal, f32 radius, f32 opacity);
+#endif
 
     static TGXTexObj* getSimpleTex() { return &mSimpleTexObj; }
 
