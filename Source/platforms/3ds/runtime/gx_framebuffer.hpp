@@ -47,7 +47,9 @@ void requestReducedScene(bool enabled);
 bool reducedSceneRequested();
 bool selectFramebufferScene(bool eligible);
 bool composeFramebufferScene();
+void runFramebufferSceneComposite();
 bool lastSceneWasReduced();
+unsigned sceneScaleQueuedPictures();
 #endif
 // Outer frame begin retains previous depth for the game's queued peeks. The
 // renderer must cross this boundary before its first new draw, after peeks and

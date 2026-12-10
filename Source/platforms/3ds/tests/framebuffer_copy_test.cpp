@@ -3,6 +3,7 @@
 #include "../runtime/texture_gx.hpp"
 #include "../runtime/gx_pica_math.hpp"
 #include "../runtime/alpha_interval_target.hpp"
+#include "../runtime/gx_worker_sync.hpp"
 #include "../gx_pica.hpp"
 #include "gx_copy_reference.hpp"
 #include <cassert>
@@ -18,6 +19,7 @@ bool failBind{},failClear{};
 FramebufferHandle bound{};
 unsigned compositions{};
 bool failScaleAllocation{};
+bool consuming{},compositeQueued{};
 #endif
 }
 // Isolated framebuffer/pixel mock: no alpha interval or GPU owner is linked.
@@ -38,6 +40,7 @@ bool dusk::native::platformClearFramebuffer(FramebufferHandle h,uint32_t,uint32_
 // is required by the pixel encoder's optional profiling scopes.
 extern "C" { unsigned char dusk_native_tls_cache=0; }
 namespace dusk::native { std::uint64_t gxProfileTick(){return 0;} }
+namespace dusk::native { [[noreturn]] void fatal(const char*){std::abort();} }
 bool dusk::native::prepareSceneScaleCopy(){return !failScaleAllocation;}
 bool dusk::native::compositeSceneScale(void* source,void* destination){
     assert(source==bound&&source!=destination);
@@ -61,10 +64,26 @@ void scaleTransitions(){
     assert(endFramebufferFrame());
     assert(beginFramebufferFrame()&&activeFramebuffer()==reduced);
     assert(endFramebufferFrame()&&compositions==1&&mainFramebuffer()==native);
+    gxWorkerJobHook=+[](unsigned job,const void*,std::size_t bytes){
+        assert(job==gxJobSceneComposite&&bytes==sizeof(unsigned));
+        compositeQueued=true;
+        return true;
+    };
+    gxWorkerConsumingHook=+[]{return consuming;};
+    assert(beginFramebufferFrame()&&selectFramebufferScene(true));
+    assert(composeFramebufferScene()&&compositeQueued&&compositions==1&&activeFramebuffer()==native);
+    consuming=true;
+    assert(mainFramebuffer()==reduced&&activeFramebuffer()==reduced);
+    runFramebufferSceneComposite();
+    assert(mainFramebuffer()==native&&activeFramebuffer()==native&&compositions==2);
+    consuming=false;
+    gxWorkerConsumingHook=nullptr;
+    gxWorkerJobHook=nullptr;
+    assert(endFramebufferFrame());
     requestReducedScene(false);
     assert(beginFramebufferFrame()&&activeFramebuffer()==reduced); // queued depth peeks
     assert(selectFramebufferScene(false)&&activeFramebuffer()==native&&!lastSceneWasReduced());
-    assert(composeFramebufferScene()&&compositions==1&&endFramebufferFrame());
+    assert(composeFramebufferScene()&&compositions==2&&endFramebufferFrame());
     releaseFramebufferRecords();
 
     assert(initializeFramebuffers(native,400,240)&&beginFramebufferFrame());

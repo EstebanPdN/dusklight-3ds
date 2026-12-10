@@ -3,6 +3,9 @@
 #include "alpha_interval_target.hpp"
 #include "gx_worker_sync.hpp"
 #include "../gx_pica.hpp"
+#if defined(__3DS__)
+#include "bootstrap.hpp"
+#endif
 #include <array>
 #include <cstring>
 namespace dusk::native {
@@ -13,7 +16,12 @@ Surface* sceneSurface=&mainSurface;
 Surface* previousDepth=&mainSurface;
 #if defined(__3DS__)
 Surface reducedSurface{};
+// The producer needs the final HUD extent as soon as the composite is
+// queued. The GPU owner keeps the world binding through the earlier jobs.
+Surface* renderedScene=&mainSurface;
+Surface* renderedActive{};
 bool reduceScene{},reducedUnavailable{},sceneSelected{};
+unsigned sceneCompositesQueued{};
 #endif
 std::array<Surface,8> surfaces{};
 std::size_t usedBytes{};
@@ -29,7 +37,11 @@ void settle(){syncGxWorker();}
 bool bind(Surface& s){
     settle();
     if(!alphaIntervalCopySafe()||!s.handle||!s.extent.valid()||!platformBindFramebuffer(s.handle))return false;
-    active=&s;gx::currentTargetExtent=s.extent;return true;
+    active=&s;gx::currentTargetExtent=s.extent;
+#if defined(__3DS__)
+    renderedActive=&s;
+#endif
+    return true;
 }
 bool beginOffscreen(Surface& s){
     // Clear takes an explicit handle and flushes prior geometry before its
@@ -73,6 +85,7 @@ bool beginFramebufferFrame(){
     if(inFrame||!bind(*previousDepth))return false;
     sceneSurface=previousDepth;
 #if defined(__3DS__)
+    renderedScene=previousDepth;
     sceneSelected=false;
 #endif
     inFrame=true;return true;
@@ -99,6 +112,7 @@ namespace {
         sceneSurface=selected;
     }
     previousDepth=selected;
+    renderedScene=selected;
     sceneSelected=true;
     return true;
 }
@@ -107,15 +121,33 @@ bool selectFramebufferScene(bool eligible){
     if(!eligible&&sceneSurface==&mainSurface){sceneSelected=true;return true;}
     return selectFramebufferSceneSynced(eligible);
 }
+namespace {
+bool compositeOnRenderOwner(){
+    if(renderedScene!=&reducedSurface||renderedActive!=renderedScene||
+       !compositeSceneScale(renderedScene->handle,mainSurface.handle))return false;
+    renderedActive=renderedScene=&mainSurface;
+    return true;
+}
+[[gnu::noinline]] bool compositeSynchronously(){
+    settle();
+    return compositeOnRenderOwner();
+}
+}
+void runFramebufferSceneComposite(){
+    if(!compositeOnRenderOwner())fatal("Native queued scene composition failed");
+}
 bool composeFramebufferScene(){
     if(sceneSurface==&mainSurface)return true;
-    settle();
-    if(!inFrame||active!=sceneSurface||!compositeSceneScale(sceneSurface->handle,mainSurface.handle))return false;
+    if(!inFrame||active!=sceneSurface)return false;
+    const unsigned boundary=0;
+    if(queueGxJob(gxJobSceneComposite,&boundary,sizeof(boundary)))++sceneCompositesQueued;
+    else if(!compositeSynchronously())return false;
     active=sceneSurface=&mainSurface;
     gx::currentTargetExtent=mainSurface.extent;
     return true;
 }
 bool lastSceneWasReduced(){return sceneSelected&&previousDepth==&reducedSurface;}
+unsigned sceneScaleQueuedPictures(){return sceneCompositesQueued;}
 #endif
 bool beginFramebufferRender(){
     settle();
@@ -139,11 +171,15 @@ bool endFramebufferFrame(){
 #if defined(__3DS__)
     if(inFrame&&!sceneSelected&&active==&reducedSurface){
         if(!bind(mainSurface))return false;
-        sceneSurface=&mainSurface;
+        renderedScene=sceneSurface=&mainSurface;
     }
 #endif
     if(!alphaIntervalCopySafe()||!inFrame||active!=&mainSurface)return false;
-    inFrame=false;active=nullptr;return true;
+    inFrame=false;active=nullptr;
+#if defined(__3DS__)
+    renderedActive=nullptr;
+#endif
+    return true;
 }
 bool beginOffscreenFramebuffer(unsigned width,unsigned height){
     settle();
@@ -163,8 +199,20 @@ bool beginOffscreenFramebuffer(unsigned width,unsigned height){
 }
 bool restoreMainFramebuffer(){settle();return alphaIntervalCopySafe()&&inFrame&&active&&active!=sceneSurface&&bind(*sceneSurface);}
 // The second painter: the front end is taken back first (gx_front.hpp).
-FramebufferHandle activeFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return inFrame&&active?active->handle:nullptr;}
-FramebufferHandle mainFramebuffer(){dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);return sceneSurface->handle;}
+FramebufferHandle activeFramebuffer(){
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);
+#if defined(__3DS__)
+    if(drawingQueuedShape())return renderedActive?renderedActive->handle:nullptr;
+#endif
+    return inFrame&&active?active->handle:nullptr;
+}
+FramebufferHandle mainFramebuffer(){
+    dusk::native::front::claimFrontEnd(dusk::native::front::EndCause::claim);
+#if defined(__3DS__)
+    if(drawingQueuedShape())return renderedScene->handle;
+#endif
+    return sceneSurface->handle;
+}
 bool deferMainFramebufferClear(std::uint32_t color,std::uint32_t depth){
     settle();
     if(!alphaIntervalCopySafe()||!inFrame||active!=sceneSurface)return false;
@@ -175,7 +223,9 @@ void releaseFramebufferRecords(){
     alphaIntervalTargets.release();mainSurface={};surfaces={};active=nullptr;inFrame=false;pendingClear=false;usedBytes=0;gx::currentTargetExtent={};
     sceneSurface=previousDepth=&mainSurface;
 #if defined(__3DS__)
+    renderedActive=nullptr;renderedScene=&mainSurface;
     reducedSurface={};reduceScene=false;reducedUnavailable=false;
+    sceneCompositesQueued=0;
 #endif
 }
 bool sampleFramebufferDepthImage(const gx::TargetExtent& extent,std::span<const std::byte> snapshot,

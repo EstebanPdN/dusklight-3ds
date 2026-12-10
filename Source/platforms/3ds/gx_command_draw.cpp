@@ -6398,6 +6398,9 @@ void drawQueuedShape(const gxworker::QueuedShape& shape,const gx::CommandRegiste
         else if(shape.job==gxJobShadowArm)runGxShadowArmJob();
         else if(shape.job==gxJobHudTape)runHudTapeJob(shape.list,shape.listBytes);
         else if(shape.job==gxJobScreenTape)runScreenTapeJob(shape.list,shape.listBytes);
+#if defined(__3DS__)
+        else if(shape.job==gxJobSceneComposite)runFramebufferSceneComposite();
+#endif
         gx::currentTargetExtent=savedExtent;
         return;
     }

@@ -2700,7 +2700,8 @@ int runOriginalGame(){
                 sample.gpu=platformTakeGpuTelemetry();sample.gpuTailMilliseconds=C3D_GetDrawingTime();
                 if(lastSceneWasReduced())++reducedScenePictures;
                 if(reducedScenePictures&&frame%300==0)
-                    OSReport("Native reduced scene pictures: %u / %llu\n",reducedScenePictures,static_cast<unsigned long long>(frame));
+                    OSReport("Native reduced scene pictures: %u / %llu, queued=%u\n",reducedScenePictures,
+                             static_cast<unsigned long long>(frame),sceneScaleQueuedPictures());
                 if(autoSceneScale&&!transitionHeld()&&!transitionWarming()&&!dComIfGp_isPauseFlag()&&sample.gpu.gpuJobs){
                     const auto busy=sample.gpu.gpuListTicks+sample.gpu.gpuCopyTicks+sample.gpu.gpuFillTicks;
                     sceneScale.observe(float(busy*1000.0/nativeTickFrequency));
