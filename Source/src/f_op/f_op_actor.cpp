@@ -415,14 +415,30 @@ void fopAc_LogicOnlyNotDrawn(int i_mode) {
 // lets an actor with the NOEXEC status rest while it was not drawn (culled);
 // a reviewed profile rests the same way when its own rule (in its actor
 // file) says the player can neither see, reach nor hear it. Asked at each
-// execute, so the switch can change between two pictures.
+// execute, so the switch can change between two pictures. The profiles
+// reviewed later sit under logic.txt farrest (off by default, not exact,
+// include/d/d_native_logic.h).
 bool daMg_Fish_FarRest(fopAc_ac_c* i_actor);
+bool daE_SG_FarRest(fopAc_ac_c* i_actor);
 static bool fopAc_farLogicRests(fopAc_ac_c* actor) {
+    const s16 name = fopAcM_GetName(actor);
+    if (name == fpcNm_E_SG_e) {
+        const unsigned mode = dNativeLogic::config().farRest;
+        if (mode == dNativeLogic::Off) {
+            return false;
+        }
+        const bool would = daE_SG_FarRest(actor);
+        dNativeLogic::census.farRestAsked++;
+        dNativeLogic::census.farRestWould += would;
+        const bool rest = would && mode == dNativeLogic::On;
+        dNativeLogic::census.farRestRested += rest;
+        return rest;
+    }
     if (!dusk::native::features::on(dusk::native::features::Id::farLogic)) {
         return false;
     }
     bool rests = false;
-    switch (fopAcM_GetName(actor)) {
+    switch (name) {
     case fpcNm_MG_FISH_e:
         rests = daMg_Fish_FarRest(actor);
         break;

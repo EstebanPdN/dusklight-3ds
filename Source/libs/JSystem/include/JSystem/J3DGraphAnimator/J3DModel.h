@@ -174,8 +174,9 @@ public:
     bool mNativeFarSheen;  // Material LOD chosen at entry for this view.
     // logic.txt jointmask (m_Do_ext.cpp; in the padding before
     // mNativeCalcSerial): 0 nothing, 1 the reads of the joints are watched
-    // (learning or verify calc), 2 a partial calc is pending; with the rule's
-    // slot (1) or record (2) index + 1.
+    // (learning or verify calc), 2 a partial calc is pending, 3 watched after a
+    // culljoints calc until the draw phase; with the rule's slot (1, 3) or
+    // record (2) index + 1.
     u8 mNativeJointState;
     u8 mNativeJointIndex;
     // logic.txt calcwait (include/d/d_native_logic.h): sNativePaintSerial when

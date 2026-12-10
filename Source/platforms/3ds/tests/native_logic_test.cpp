@@ -529,6 +529,25 @@ void testConfig() {
         assert(dNativeLogic::parseConfig("none", k) == 0 && k.noDrawTick == 0);
         assert(dNativeLogic::parseConfig("verify", k) == 0 && k.noDrawTick == 2);
         assert(dNativeLogic::parseConfig("nodrawtick=3", k) == 1 && k.noDrawTick == 2);
+        // culljoints (2026-12-10): off by default, its own word, verify with verify.
+        dNativeLogic::Config m;
+        assert(m.cullJoints == 0 && m.jointMask == 1);
+        assert(dNativeLogic::parseConfig("culljoints=1", m) == 0 && m.cullJoints == 1 && m.jointMask == 1);
+        assert(dNativeLogic::parseConfig("culljoints=2", m) == 0 && m.cullJoints == 2);
+        assert(dNativeLogic::parseConfig("none", m) == 0 && m.cullJoints == 0 && m.jointMask == 0);
+        assert(dNativeLogic::parseConfig("verify", m) == 0 && m.cullJoints == 2);
+        assert(dNativeLogic::parseConfig("culljoints=3", m) == 1 && m.cullJoints == 2);
+        // rodground (2026-12-10): off by default.
+        dNativeLogic::Config r;
+        assert(r.rodGround == 0);
+        assert(dNativeLogic::parseConfig("rodground=1", r) == 0 && r.rodGround == 1 && r.cullJoints == 0);
+        assert(dNativeLogic::parseConfig("verify", r) == 0 && r.rodGround == 2);
+        assert(dNativeLogic::parseConfig("none", r) == 0 && r.rodGround == 0);
+        // farrest (2026-12-10, not exact): off by default, 2 counts only.
+        dNativeLogic::Config fr;
+        assert(fr.farRest == 0);
+        assert(dNativeLogic::parseConfig("farrest=2", fr) == 0 && fr.farRest == 2 && fr.rodGround == 0);
+        assert(dNativeLogic::parseConfig("none farrest=1", fr) == 0 && fr.farRest == 1 && fr.jointMask == 0);
     }
     std::printf("logic.txt parser ok\n");
 }
