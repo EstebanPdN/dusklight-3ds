@@ -44,7 +44,6 @@ SCENARIOS=['ordon-colors','on','off','census','verify','queue-verify','small-sto
            'link-switch','link-off','link-on','link-on-tapes','link-runs','link-nohandoff','link-verify','link-verify-tapes','link-verify-plant','link-queue-closed','link-tapes-off',
            'link-tape-verify','link-queue-verify','link-small-store','link-hash-on','link-hash-off',
            'link-epoch','link-epoch-control',
-           'link-inline-form','link-inline-form-verify',
            'threads-link','threads-link-runs','threads-link-verify',
            'resident-on','resident-runs','resident-nohandoff','resident-verify','resident-verify-plant','resident-tape-verify',
            'resident-small-store','resident-hash-on','resident-epoch','threads-resident','threads-resident-runs','threads-resident-verify']

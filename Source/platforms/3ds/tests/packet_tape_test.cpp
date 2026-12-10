@@ -1068,13 +1068,6 @@ int main(int argc,char** argv){
         if(is("link-switch"))linkSwitch();
         else if(is("link-off")){run("native Link off",Mode::deferred,false,inputs,false,160);}
         else if(is("link-on")){linkMode=linknative::Mode::on;linkFormEvery=61;run("native Link on",Mode::deferred,false,inputs,false,240);}
-        else if(is("link-inline-form")||is("link-inline-form-verify")){
-            CHECK(features::parse("inlineform=1")==0);
-            const bool verifyForm=is("link-inline-form-verify");
-            linkMode=verifyForm?linknative::Mode::verify:linknative::Mode::on;
-            linkFormEvery=verifyForm?0:61;
-            run("native Link inline packet form",Mode::deferred,false,inputs,false,240);
-        }
         else if(is("link-on-tapes")){linkMode=linknative::Mode::on;linkFormEvery=61;run("native Link on, every packet taped",Mode::deferred,false,tape::Mode::on,false,240);}
         else if(is("link-runs")){linkMode=linknative::Mode::on;linkEveryPacket=false;run("native Link on, runs left to the worker",Mode::deferred,false,inputs,false,240);}
         else if(is("link-nohandoff")){linkMode=linknative::Mode::on;linkHandoff=false;run("native Link on, no hand-off",Mode::deferred,false,inputs,false,200);}

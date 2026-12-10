@@ -303,7 +303,7 @@ bool valueOp(PacketOp kind,const std::uint32_t* a){
 // load is not held against the tape), so direct notes are held against the
 // form of the walk the tape last saw: of another form they never ship.
 std::uint32_t formOf(const std::uint32_t* words,std::uint32_t used){
-    std::uint32_t h=linknative::formSeed;
+    std::uint32_t h=0x811C9DC5u;
     Reader r{words,words+used};
     while(r.next()){
         const std::uint32_t* a=r.op;std::uint32_t detail=0;
@@ -312,9 +312,9 @@ std::uint32_t formOf(const std::uint32_t* words,std::uint32_t used){
         case PacketOp::list:case PacketOp::diff:detail=a[3];break;
         default:break;
         }
-        h=linknative::formStep(h,a[0],detail);
+        h=(h^a[0])*16777619u;h=(h^detail)*16777619u;
     }
-    return linknative::finishForm(h);
+    return h?h:1;
 }
 
 bool storage(){
@@ -1468,7 +1468,6 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
         if(!game.keptBody)return notNow(NotNow::memory);
     }
     game.notes={};game.notes.words=game.directWords;game.notes.capacity=captureCapacity;
-    game.notes.trackForm=features::on(features::More::inlineForm);
     game.directStream=s;game.directPacket=packet;game.directOpen=true;game.directTape=t;
     wantsState=game.directMode==linknative::Mode::verify||game.mode==Mode::verify;
     return &game.notes;
@@ -1584,7 +1583,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
     // The notes as a capture's: the comparison reads nothing else of it.
     gx::PacketCapture c{};
     c.words=n.words;c.capacity=n.capacity;c.used=n.used;c.ops=n.ops;c.shapes=n.shapes;c.tape=true;
-    const bool sameForm=(n.trackForm?linknative::finishForm(n.formHash):formOf(n.words,n.used))==t->form;
+    const bool sameForm=formOf(n.words,n.used)==t->form;
     static const auto compareIndex=registerGxNamedProfile("tape.compare");
     // What a hit's comparison moves in the tape (the count towards keeping
     // changed values again): put back unless this record ships, so that the
