@@ -553,6 +553,107 @@ static dmg_rod_HIO_c l_HIO;
 
 static cXyz old_line_pos[100];
 
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+// logic.txt rodground (include/d/d_native_logic.h): the ground height under
+// each line point, kept from the tick before for a byte-identical query while
+// no collision object that could answer in the box of the kept queries changed.
+namespace {
+struct RodGroundPoint {
+    Vec pos;
+    f32 ground;
+    bool kept, seen;
+};
+RodGroundPoint l_rodGround[100];
+u32 l_rodGroundClock;
+u32 l_rodGroundMask[8];
+int l_rodGroundEnd;
+dBgS_NativeColumn l_rodGroundColumn;
+bool l_rodGroundValid;
+
+struct RodGroundPass {
+    unsigned mode;
+    bool usable, any;
+    u32 clock;
+    dBgS_NativeColumn box;
+};
+
+void rodGroundBegin(RodGroundPass& t) {
+    t.mode = dNativeLogic::config().rodGround;
+    t.usable = false;
+    t.any = false;
+    t.clock = dBgS_NativeClock();
+    if (t.mode == dNativeLogic::Off) {
+        l_rodGroundValid = false;
+        return;
+    }
+    if (l_rodGroundValid) {
+        int slot = -1;
+        t.usable = dBgS_NativeUnchanged(dComIfG_Bgsp(), l_rodGroundClock, l_rodGroundMask, l_rodGroundEnd,
+                                        l_rodGroundColumn, &slot);
+        dNativeLogic::census.rodWorld += !t.usable;
+    }
+    for (RodGroundPoint& e : l_rodGround) {
+        e.kept = e.kept && t.usable;
+        e.seen = false;
+    }
+}
+
+// dComIfG_Bgsp().GroundCross(&i_chk) for line point i, whose check was set at i_pos.
+f32 rodGroundCross(RodGroundPass& t, int i, const Vec& i_pos, dBgS_GndChk& i_chk) {
+    if (t.mode == dNativeLogic::Off) {
+        return dComIfG_Bgsp().GroundCross(&i_chk);
+    }
+    dNativeLogic::census.rodPoints++;
+    RodGroundPoint& e = l_rodGround[i];
+    if (!t.any) {
+        t.box = dBgS_NativeColumn{i_pos.x, i_pos.x, i_pos.z, i_pos.z};
+        t.any = true;
+    } else {
+        t.box.minX = i_pos.x < t.box.minX ? i_pos.x : t.box.minX;
+        t.box.maxX = i_pos.x > t.box.maxX ? i_pos.x : t.box.maxX;
+        t.box.minZ = i_pos.z < t.box.minZ ? i_pos.z : t.box.minZ;
+        t.box.maxZ = i_pos.z > t.box.maxZ ? i_pos.z : t.box.maxZ;
+    }
+    e.seen = true;
+    const bool same = e.kept && std::memcmp(&e.pos, &i_pos, sizeof(Vec)) == 0;
+    if (same && t.mode == dNativeLogic::On) {
+        dNativeLogic::census.rodServed++;
+        return e.ground;
+    }
+    const f32 ground = dComIfG_Bgsp().GroundCross(&i_chk);
+    if (same) {
+        dNativeLogic::census.rodChecks++;
+        if (std::memcmp(&ground, &e.ground, sizeof(f32)) != 0 && dNativeLogic::census.rodMismatches++ < 8) {
+            OSReport("Native logic rodground mismatch: point %d kept %f made %f\n", i, e.ground, ground);
+        }
+    }
+    e.pos = i_pos;
+    e.ground = ground;
+    e.kept = true;
+    return ground;
+}
+
+// End of the line pass: the answers kept are those of this pass, valid from
+// the clock at its start (no query changes the world).
+void rodGroundEnd(RodGroundPass& t) {
+    if (t.mode == dNativeLogic::Off) {
+        return;
+    }
+    if (!t.any || dBgS_NativeClock() != t.clock) {
+        for (RodGroundPoint& e : l_rodGround) e.kept = false;
+        l_rodGroundValid = false;
+        return;
+    }
+    for (RodGroundPoint& e : l_rodGround) e.kept = e.kept && e.seen;
+    l_rodGroundClock = t.clock;
+    l_rodGroundColumn = t.box;
+    dBgS_NativeTouchMask(dComIfG_Bgsp(), l_rodGroundColumn, l_rodGroundMask, &l_rodGroundEnd);
+    l_rodGroundValid = true;
+}
+}  // namespace
+#endif
+
 static void line_control1(dmg_rod_class* i_this) {
     fopAc_ac_c* actor = &i_this->actor;
     int i;
@@ -615,6 +716,10 @@ static void line_control1(dmg_rod_class* i_this) {
     var_f31 = i_this->field_0xf64;
 
     s16 spA, sp8;
+#if defined(DUSK_TARGET_3DS)
+    RodGroundPass rodGround;
+    rodGroundBegin(rodGround);
+#endif
     for (i = 1; i < 100; i++, linePos++) {
         var_f29 = sp28.x + (linePos[0].x - linePos[-1].x);
         var_f28 = sp28.z + (linePos[0].z - linePos[-1].z);
@@ -625,7 +730,11 @@ static void line_control1(dmg_rod_class* i_this) {
             sp34.z = linePos->z;
             sp6C.SetPos(&sp34);
 
+#if defined(DUSK_TARGET_3DS)
+            var_f30 = KREG_F(7) + (2.0f + rodGroundCross(rodGround, i, sp34, sp6C));
+#else
             var_f30 = KREG_F(7) + (2.0f + dComIfG_Bgsp().GroundCross(&sp6C));
+#endif
             if (var_f30 < i_this->water_surface_y) {
                 var_f30 = i_this->water_surface_y;
             }
@@ -668,6 +777,9 @@ static void line_control1(dmg_rod_class* i_this) {
             i_this->field_0x764 = *linePos;
         }
     }
+#if defined(DUSK_TARGET_3DS)
+    rodGroundEnd(rodGround);
+#endif
 }
 
 static void line_control2(dmg_rod_class* i_this) {
@@ -866,6 +978,10 @@ static void line_control1_u(dmg_rod_class* i_this) {
     fopAcM_getWaterStream(&actor->current.pos, i_this->acchcir, &speed, &waterStreamPower, 0);
 
     f32 var_f31;
+#if defined(DUSK_TARGET_3DS)
+    RodGroundPass rodGround;
+    rodGroundBegin(rodGround);
+#endif
     for (i = 1; i < 100; i++, linePos++) {
         if (windPower > 0.01f && linePos[0].y > (20.0f + i_this->water_surface_y)) {
             fVar14 = 0.1f + (0.003f * i);
@@ -890,7 +1006,11 @@ static void line_control1_u(dmg_rod_class* i_this) {
         gnd_chk_pos.z = linePos[0].z;
         gnd_chk.SetPos(&gnd_chk_pos);
 
+#if defined(DUSK_TARGET_3DS)
+        fVar5 = KREG_F(7) + (2.0f + rodGroundCross(rodGround, i, gnd_chk_pos, gnd_chk));
+#else
         fVar5 = KREG_F(7) + (2.0f + dComIfG_Bgsp().GroundCross(&gnd_chk));
+#endif
         if (i >= 50 && i <= 90) {
             var_f31 = (0.07f + KREG_F(9)) * (20.0f - fabsf(i - 70.0f));
             if (var_f31 > 1.0f) {
@@ -944,6 +1064,9 @@ static void line_control1_u(dmg_rod_class* i_this) {
             i_this->field_0x764 = *linePos;
         }
     }
+#if defined(DUSK_TARGET_3DS)
+    rodGroundEnd(rodGround);
+#endif
 }
 
 static void line_control2_u(dmg_rod_class* i_this) {

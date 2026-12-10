@@ -192,6 +192,16 @@
 //              cullReviewed): E_BA, E_RB, E_TT, E_HM, E_YR, E_KR. A pending
 //              record older than 64 ticks is made whole before it is reused
 //              when its actor still lives. 2 = verify every eligible calc.
+//   rodground  (2026-12-10, off by default) the fishing line (MG_ROD,
+//              line_control1 and line_control1_u) asks the ground height under
+//              each of its 99 points on every tick (dBgS_GndChk from the point's
+//              last position plus 50). A point whose query position is
+//              byte-identical to its query of the tick before gets that
+//              tick's answer while no collision object that could answer in
+//              the XZ box of the stored queries has changed (slot versions,
+//              d_bg_s.cpp, as crrskip). The check object is a local one whose
+//              only use is the returned height. 2 = verify: every query is made
+//              and a stored answer that would have been served is compared.
 //   pcensus    measurement only (default 0): the per-profile census (execute
 //              and joint calc time of every process profile, drawn and undrawn
 //              ticks apart) and the section timers (particles, collider and
@@ -203,7 +213,7 @@
 // by spaces or lines. "none" turns every rule off (Alpha 14), "verify" turns
 // every rule on in verify mode; then "key=value" for one rule:
 // procindex actorindex envelope frsqrte fmaf rnd math kytag12 ccpre crrskip crrall gdwrite drawcalc anmcache
-// anmheap calcwait rdjoints jointmask culljoints restdeco tobylist nodrawtick, each =0|1|2
+// anmheap calcwait rdjoints jointmask culljoints restdeco tobylist nodrawtick rodground, each =0|1|2
 // (0 off: the original code path; 1 on; 2 verify). Every rule's state
 // before logic.txt is read (boot, first actors) is off., census=0|1 (one
 // log line every 300 drawn pictures, "Native logic ..."), pcensus=0|1.
@@ -250,6 +260,7 @@ struct Config {
     unsigned char noDrawTick = Off;
     // 2026-12-10: off until a verify tour (culljoints=2) shows 0 mismatches.
     unsigned char cullJoints = Off;
+    unsigned char rodGround = Off;
 };
 
 inline int parseConfig(const char* text, Config& c) {
@@ -279,6 +290,7 @@ inline int parseConfig(const char* text, Config& c) {
             c.jointMask = c.restDeco = c.tobyList = Off;
             c.noDrawTick = Off;
             c.cullJoints = Off;
+            c.rodGround = Off;
             continue;
         }
         if (!std::strcmp(word, "verify")) {
@@ -287,6 +299,7 @@ inline int parseConfig(const char* text, Config& c) {
             c.jointMask = c.tobyList = c.restDeco = Verify;
             c.noDrawTick = Verify;
             c.cullJoints = Verify;
+            c.rodGround = Verify;
             continue;
         }
         const char* eq = std::strchr(word, '=');
@@ -350,6 +363,8 @@ inline int parseConfig(const char* text, Config& c) {
             c.noDrawTick = value;
         } else if (keyLength == 10 && !std::memcmp(word, "culljoints", 10)) {
             c.cullJoints = value;
+        } else if (keyLength == 9 && !std::memcmp(word, "rodground", 9)) {
+            c.rodGround = value;
         } else {
             refused++;
         }
@@ -432,6 +447,10 @@ struct Census {
     // verify calcs, whole calcs owed to a draw or a read of a joint left out,
     // and old records made whole before reuse.
     unsigned cjAsked, cjServed, cjLearn, cjVerify, cjCatchDraw, cjCatchRead, cjOld;
+    // rodground: ground queries of the fishing line asked, answered from the
+    // tick before, line passes whose kept answers the world change dropped,
+    // verify checks and mismatches.
+    unsigned rodPoints, rodServed, rodWorld, rodChecks, rodMismatches;
 };
 extern Census census;
 

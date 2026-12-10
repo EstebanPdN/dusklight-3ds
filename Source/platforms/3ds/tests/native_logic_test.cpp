@@ -537,6 +537,12 @@ void testConfig() {
         assert(dNativeLogic::parseConfig("none", m) == 0 && m.cullJoints == 0 && m.jointMask == 0);
         assert(dNativeLogic::parseConfig("verify", m) == 0 && m.cullJoints == 2);
         assert(dNativeLogic::parseConfig("culljoints=3", m) == 1 && m.cullJoints == 2);
+        // rodground (2026-12-10): off by default.
+        dNativeLogic::Config r;
+        assert(r.rodGround == 0);
+        assert(dNativeLogic::parseConfig("rodground=1", r) == 0 && r.rodGround == 1 && r.cullJoints == 0);
+        assert(dNativeLogic::parseConfig("verify", r) == 0 && r.rodGround == 2);
+        assert(dNativeLogic::parseConfig("none", r) == 0 && r.rodGround == 0);
     }
     std::printf("logic.txt parser ok\n");
 }

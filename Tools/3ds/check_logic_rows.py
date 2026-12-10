@@ -58,6 +58,8 @@ JUDGED = {
     'd/actor/d_a_e_s1.cpp::ke_control': 'fur offset from sin/cos instead of a rotation matrix (I-LOGIC-18); no random draw replaced',
     'd/actor/d_a_e_yg.cpp::ke_control': 'same direct offset as d_a_e_s1 ke_control',
     'd/actor/d_a_mant.cpp::daMant_Create': 'a texture dirty flag instead of GXInitTlutObjData',
+    'd/actor/d_a_mg_rod.cpp::line_control1_u': 'rodground (off by default): a kept ground height replaces only the '
+                                                 'GroundCross call; the wind random draw above it is untouched',
     'd/actor/d_a_mg_fshop.cpp::daFshop_Execute': 'the weed loop (I-LOGIC-17) replaces fpcM_Search(s_fish_sub), which draws no random number',
     'd/actor/d_a_midna.cpp::daMidna_Execute': 'a timing wrapper around the same execute call',
     'd/d_kankyo_rain.cpp::dKyr_drawRain': 'GX channel set-up of the rain quads',
