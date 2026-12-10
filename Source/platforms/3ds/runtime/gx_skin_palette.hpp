@@ -36,12 +36,6 @@ inline bool placeSkinPalette(const CommandRegisters& r,std::uint32_t generation,
     if(!p.multiTexture||p.projectedTexture||p.multiProjected||p.pairedUnits||p.viewPositionTexgen||p.wideRecord||p.vertexWarp.enabled)
         return refuse(SkinRefusal::program);
     if(p.paletteBase()>base)return refuse(SkinRefusal::lights);
-    // darkLights leaves black lights out of the rows; the palette still goes
-    // only where it went before (the light rows the masks ask for), so the
-    // same draws take it with the switch on and off.
-    if(features::on(features::More::darkLights)&&
-       19u+4u*(p.normalsUnused?1u:unsigned(__builtin_popcount(p.color.channels[p.litAlpha?1:0].mask&255u)))>base)
-        return refuse(SkinRefusal::lights);
     if(skin::rowsReached(n,base)>p.paletteLimit()||skin::rowsReached(n,base)>p.uniforms.size())return refuse(SkinRefusal::rows);
     for(unsigned k=0;k<n;++k){
         const unsigned at=skin::xfMatrices+12*k,row=skin::row(k,base);

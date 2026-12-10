@@ -5,27 +5,10 @@
 #include "gx_gpu_geometry.hpp"
 #include "perf_features.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstring>
 
 namespace dusk::native::gx {
-// darkLights (perf_features.hpp More::darkLights): a light of the channel
-// mask whose colour row, as the vertex program reads it (RGB; the lit alpha's
-// alpha in all lanes), is black adds +0 to the light sum and is left out of
-// the rows. Planners and kept plans count it here (any thread, relaxed):
-// lights asked by the masks, lights left out, plans with one left out at
-// least; the zone report prints them (game_startup.cpp `dark_lights=`).
-struct DarkLightCounters {std::atomic<std::uint32_t> lights{},dropped{},plans{};};
-inline DarkLightCounters darkLightCounters;
-inline bool darkLightRow(const std::array<float,4>& row){return row[0]==0.0f&&row[1]==0.0f&&row[2]==0.0f;}
-// The one row set of a plan whose every light is black: the program runs its
-// loop once at least, and this light adds +0 (a positive denominator).
-inline void writeBlackLightRows(std::array<std::array<float,4>,94>& u,unsigned n){u[n]={0,0,0,0};u[n+1]={0,0,0,0};u[n+2]={0,0,0,0};u[n+3]={1,0,0,0};}
-inline void countDarkLights(unsigned asked,unsigned dropped){
-    darkLightCounters.lights.fetch_add(asked,std::memory_order_relaxed);
-    if(dropped){darkLightCounters.dropped.fetch_add(dropped,std::memory_order_relaxed);darkLightCounters.plans.fetch_add(1,std::memory_order_relaxed);}
-}
 // Per-vertex warp of a draw whose indirect warp is on the GPU route
 // (gx_indirect_gpu.hpp, planVertexWarp). The constant-offset plan gives every
 // warped unit the warp's mean; the rest, what the warp map adds at each
@@ -410,16 +393,6 @@ inline void restartCompactPalette(RigidVertexPlan& p){
     p.matrices=0;for(auto offset:p.matrixOffsets)if(offset==0)p.matrices=1;
     p.compactPalette=true;p.paletteEnd=p.paletteBase();
 }
-// The light rows planRigidVertex writes for `color` (channel 0's mask; with
-// darkLights the black ones left out, one at least): the palette after them
-// starts at 19 + 4 x this (gx_rigid_decode.cpp checks the offsets with it).
-inline unsigned rigidLightRowsFor(const RasterColorPlan& color){
-    const unsigned mask=color.channels[0].mask&255u;
-    if(!features::on(features::More::darkLights))return unsigned(__builtin_popcount(mask));
-    unsigned kept=0;
-    for(unsigned i=0;i<8;++i)if(mask&(1u<<i))kept+=!darkLightRow(color.lights[i].color);
-    return kept?kept:mask?1u:0u;
-}
 inline bool planRigidVertex(const CommandRegisters& r,const DecodedVertex& first,
     const VertexTransformPlan& transform,const RasterColorPlan& color,
     const VertexFogPlan& fog,bool primaryAlpha,unsigned logicalWidth,RigidVertexPlan& out,bool projectedTexture=false){
@@ -461,24 +434,14 @@ inline bool planRigidVertex(const CommandRegisters& r,const DecodedVertex& first
         u[13]={float(-double(logicalWidth)/fog.viewportWidth),float((logicalWidth-2*fog.rangeCenter)/fog.viewportWidth),0,0};
         for(unsigned i=0;i<5;++i)u[14+i]={float(fog.rangeK[2*i]),float(fog.rangeK[2*i+1]),float(fog.rangeK[std::min(2*i+2,9u)]),0};
     }
-    const bool dropDark=features::on(features::More::darkLights);
-    unsigned asked=0,dropped=0;
     for(unsigned i=0;i<8;++i)if(color.channels[0].mask&(1u<<i)){
-        const auto& l=color.lights[i];
-        // Prove the spot denominator is positive for every finite distance
-        // (a black light too: the plan is refused exactly as before).
+        const auto& l=color.lights[i];const unsigned n=19+4*p.lights++;
+        // Prove the spot denominator is positive for every finite distance.
         if(l.distance[0]<=0||l.distance[1]<0||l.distance[2]<0)return false;
-        ++asked;
-        if(dropDark&&darkLightRow(l.color)){++dropped;continue;}
-        const unsigned n=19+4*p.lights++;
         // Pack the three spot coefficients into otherwise unused vector w.
         for(unsigned c=0;c<3;++c){u[n][c]=l.position[c];u[n+2][c]=l.direction[c];u[n+3][c]=l.distance[c];}
         u[n][3]=l.cosine[0];u[n+2][3]=l.cosine[1];u[n+3][3]=l.cosine[2];
         u[n+1]=l.color;
-    }
-    if(dropDark){
-        if(!p.lights&&asked)writeBlackLightRows(u,19+4*p.lights++);
-        countDarkLights(asked,dropped);
     }
     u[14][3]=float(color.vertex&1);
     u[17][3]=float(color.ambientVertex&1);
@@ -545,34 +508,21 @@ inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,
         if(unlit)u[10]={1,1,1,1};
         const unsigned n=19+4*p.lights++;
         u[n]={0,0,0,0};u[n+1]={0,0,0,0};u[n+2]={0,0,0,0};u[n+3]={1,0,0,0};
-    }else{
-    const bool dropDark=features::on(features::More::darkLights);
-    unsigned asked=0,dropped=0;
-    for(unsigned i=0;i<8;++i)if(channel.mask&(1u<<i)){
-        const auto& l=color.lights[i];
+    }else for(unsigned i=0;i<8;++i)if(channel.mask&(1u<<i)){
+        const auto& l=color.lights[i];const unsigned n=19+4*p.lights++;
         auto distance=l.distance;auto cosine=l.cosine;
         // All-zero distance coefficients: GX divides by zero and the light is
         // not attenuated (see evaluateRasterColor). With a constant positive
         // angle term that is exactly a factor of one.
         if(distance[0]==0&&distance[1]==0&&distance[2]==0&&cosine[0]>0&&cosine[1]==0&&cosine[2]==0){distance={1,0,0};cosine={1,0,0};}
         if(distance[0]<=0||distance[1]<0||distance[2]<0)return false;
-        const auto colour=litAlpha?std::array{l.color[3],l.color[3],l.color[3],l.color[3]}:l.color;
-        ++asked;
-        // darkLights: checked above like any other light (same refusals).
-        if(dropDark&&darkLightRow(colour)){++dropped;continue;}
-        const unsigned n=19+4*p.lights++;
         for(unsigned c=0;c<3;++c){u[n][c]=l.position[c];u[n+2][c]=l.direction[c];u[n+3][c]=distance[c];}
         u[n][3]=cosine[0];u[n+2][3]=cosine[1];u[n+3][3]=cosine[2];
-        u[n+1]=colour;
+        u[n+1]=litAlpha?std::array{l.color[3],l.color[3],l.color[3],l.color[3]}:l.color;
         // The multi-texture shader reads only RGB from this light colour.
         // Mark lights whose angular term is one and whose distance term
         // depends only on squared distance. Keep the quadratic coefficient.
         u[n+1][3]=cosine[0]==1&&cosine[1]==0&&cosine[2]==0&&distance[1]==0?-1.f:0.f;
-    }
-    if(dropDark){
-        if(!p.lights&&asked)writeBlackLightRows(u,19+4*p.lights++);
-        countDarkLights(asked,dropped);
-    }
     }
     return true;
 }
