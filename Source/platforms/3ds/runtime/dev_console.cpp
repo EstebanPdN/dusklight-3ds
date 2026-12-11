@@ -258,12 +258,13 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //                         collection screen: D-pad Up or Down, the circle pad turns the
 //                         wheel, X or Y sets the item, B closes it (players' wheel freeze)
 //   route_log=1           a per-tick route.csv in each room case's folder
+//   hero_tunic=1          use the hero's clothes with the usual seeded equipment
 //   export=DIR            copies of per-case files (case-NNN-report.txt, -measure.txt,
 //                         -route.csv) and, at the end, ab.csv view-results.csv sweep.csv story.csv
 //   cases=N[,N...]|frames run these one-based cases in this order in one boot
 //                         (frames: forge.test's run frame count names the case)
 struct HarnessOptions {
-    bool ticks{true},reseed{true},viewShots{},abShots{},sweep{},routeLog{},caseFromFrames{};
+    bool ticks{true},reseed{true},viewShots{},abShots{},sweep{},routeLog{},caseFromFrames{},heroTunic{};
     unsigned views{},viewTicks{100},turnTicks{240},sweepTicks{600},targetTicks{300},menuTicks{},tickScale{150};
     unsigned targetPictures{150},actionSlots{6},viewBody{1},idleCores{},eventHold{600};
     unsigned abPictures{60},abBlocks{3},abSettle{2},abCount{},ring{};
@@ -474,6 +475,7 @@ void readHarnessOptions(const char* text){
     harness.menuTicks=std::min(route::optionNumber(text,"menu_ticks=",0),3000u);
     harness.ring=std::min(route::optionNumber(text,"ring=",0),60u);
     harness.routeLog=route::optionNumber(text,"route_log=",0)!=0;
+    harness.heroTunic=route::optionNumber(text,"hero_tunic=",0)!=0;
     harness.abPictures=std::clamp(route::optionNumber(text,"ab_pictures=",60),8u,unsigned(route::AbBlock::capacity));
     harness.abBlocks=route::optionNumber(text,"ab_blocks=",3)>=5?5u:3u;
     harness.abSettle=std::min(route::optionNumber(text,"ab_settle=",2),8u);
@@ -505,6 +507,8 @@ void harnessText(char* out,std::size_t size){
     const auto add=[&](const char* format,auto... values){
         if(n>=0&&std::size_t(n)<size)n+=std::snprintf(out+n,size-std::size_t(n),format,values...);
     };
+    if(harness.heroTunic)add(" hero_tunic=1");
+    if(harness.abShots)add(" ab_shots=1");
     for(unsigned i=0;i<harness.abCount;++i)add(i?",%s":" ab=%s",harness.ab[i]);
     if(harness.exportDir[0])add(" export=%s",harness.exportDir);
     for(unsigned i=0;i<harness.caseCount;++i)add(i?",%u":" cases=%u",harness.cases[i]);
@@ -2762,6 +2766,7 @@ DevZoneLoadout devConsoleZoneLoadout(){
 }
 bool devConsoleTourVisualActive(){return tour.mode==modeEverything&&tour.state!=tourIdle&&!cadenceSurvey();}
 bool devConsoleTourRunning(){return tour.state!=tourIdle;}
+bool devConsoleHeroTunicRequested(){return harnessBuilt&&devConsoleTourRunning()&&harness.heroTunic;}
 void labelDevConsoleFrameTelemetry(){
     const bool running=tour.state!=tourIdle;
     const unsigned step=running?tour.index+1:0;

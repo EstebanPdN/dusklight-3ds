@@ -273,6 +273,7 @@ bool requestDevRoomGpuLists();
 bool devConsoleTourVisualActive();
 // The automatic test is running (any mode, from its first warp to its end).
 bool devConsoleTourRunning();
+bool devConsoleHeroTunicRequested();
 void labelDevConsoleFrameTelemetry();
 // Before the boot stage is read and before the log file is first opened.
 void initializeDevConsole(const DevGameHooks&);

@@ -755,7 +755,8 @@ void randomLoadout(int form,std::uint32_t seed){
         {dItemNo_HVY_BOOTS_e,0,"Iron Boots"},{dItemNo_COPY_ROD_e,0,"Dominion Rod"},{dItemNo_PACHINKO_e,0,"slingshot"},{dItemNo_FISHING_ROD_1_e,0,"fishing rod"}};
     constexpr unsigned itemCount=sizeof(items)/sizeof(*items);
     std::uint32_t state=seed;
-    const auto& cloth=clothes[loadoutRandom(state)%4];
+    const unsigned clothRoll=loadoutRandom(state)%4;
+    const auto& cloth=clothes[devConsoleHeroTunicRequested()?1:clothRoll];
     const auto& sword=swords[loadoutRandom(state)%4];
     const auto& shield=shields[loadoutRandom(state)%3];
     dComIfGs_setCollectClothes(KOKIRI_CLOTHES_FLAG);dComIfGs_setSelectEquipClothes(cloth.item);
