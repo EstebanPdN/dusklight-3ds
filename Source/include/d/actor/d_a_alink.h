@@ -1847,11 +1847,7 @@ public:
     void shadowDraw();
 #if defined(DUSK_TARGET_3DS)
     bool isShadowProfileBody(const J3DModel* model) const { return model && model == mpLinkModel; }
-    bool isHeroTunicBody(const J3DModel* model) const {
-        return isShadowProfileBody(model) && !checkWolf() && !checkCasualWearFlg() &&
-               !checkZoraWearFlg() && !checkMagicArmorWearFlg() && !checkNoResetFlg2(FLG2_UNK_80000) &&
-               !checkNoResetFlg2(FLG2_UNK_200000);
-    }
+    bool isPlayingSumou() const { return mProcID >= PROC_SUMOU_MOVE && mProcID <= PROC_SUMOU_STAGGER; }
     bool isShadowProfileEquipment(const J3DModel* model) const;
 #endif
     void modelCalc(J3DModel* i_model);

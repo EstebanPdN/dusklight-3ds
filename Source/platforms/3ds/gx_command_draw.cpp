@@ -1761,7 +1761,7 @@ std::span<const u16> queuedSceneIndices(unsigned vertices,std::span<const u16> f
     const unsigned selection=interpretedShape->lodLevels;
     // The interpreter cannot separate the two lists. With a caster, draw
     // the same scene level that this fallback used before the body switch.
-    const unsigned level=interpretedShape->casterSlot&&(selection&model_lod::queuedHeroBody)?
+    const unsigned level=interpretedShape->casterSlot&&(selection&model_lod::queuedLinkBody)?
         (selection>>9)&3:selection&15;
     const auto* group=static_cast<const model_lod::Group*>(interpretedShape->lodGroup);
     if(!level || level>model_lod::levels || !group || group->list!=hint.list ||
@@ -5876,7 +5876,7 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
     const unsigned scene=selection&15,shadow=caster?(selection>>4)&15:0;
     if(!group||group->list!=rec.list||group->batches!=rec.batchCount||!(scene||shadow))return levels;
     auto& batch=group->batch[rec.batch-1];
-    levels.heroBody=(selection&model_lod::queuedHeroBody)!=0;
+    levels.linkBody=(selection&model_lod::queuedLinkBody)!=0;
     ++counted.batches;
     if (batch.foliage || scene==model_lod::foliageSelection) {
         if (batch.foliage && scene==model_lod::foliageSelection && lodBatchMatches(batch,rec,counted)) {
@@ -5887,7 +5887,7 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
         return levels;
     }
     levels.scene=lodIndices(batch,scene,rec,levels.sceneCount,counted);
-    if(levels.heroBody){
+    if(levels.linkBody){
         levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
     }else{
         if(shadow>scene)levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
@@ -6844,8 +6844,8 @@ void setNativeLodState(const void* group,unsigned levels){nativeLodGroup=group;n
 extern "C" void duskNativeLodSelect(const void* group,unsigned sceneLevel,unsigned shadowLevel){
     dusk::native::nativeLodGroup=group;
     dusk::native::nativeLodLevels=(sceneLevel&15)|((shadowLevel&15)<<4)|
-        (shadowLevel&dusk::native::model_lod::separateHeroCaster?
-            dusk::native::model_lod::queuedHeroBody|(((shadowLevel>>4)&3u)<<9):0u);
+        (shadowLevel&dusk::native::model_lod::separateLinkCaster?
+            dusk::native::model_lod::queuedLinkBody|(((shadowLevel>>4)&3u)<<9):0u);
 }
 #if defined(__3DS__)
 // J3DMatPacket::draw around a material packet (runtime/native_packets.hpp).

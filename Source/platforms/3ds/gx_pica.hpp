@@ -69,7 +69,7 @@ struct NativeRigidLevels {
     const std::uint16_t* scene{};unsigned sceneCount{};
     const std::uint16_t* caster{};unsigned casterCount{};
     const std::uint16_t* foliage{};unsigned foliageWords{}, vertexCount{};
-    bool heroBody{};
+    bool linkBody{};
 };
 bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RigidVertexPlan&,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained=false,
                        const NativeRigidLevels* levels=nullptr,bool verifyStableUniformRows=false);
@@ -164,7 +164,7 @@ struct LinkPicaList {
     const std::uint16_t* indices{};unsigned count{};std::uint32_t address{};
     bool bounded{};gx::resident_cull::Runs runs{};
     const std::uint16_t* caster{};unsigned casterCount{};
-    bool levels{},heroBody{};unsigned reduced{},saved{},shadowReduced{},shadowSaved{};
+    bool levels{},linkBody{};unsigned reduced{},saved{},shadowReduced{},shadowSaved{};
 };
 // False: a level's list has no index buffer word (the draw is left to today's path).
 bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,

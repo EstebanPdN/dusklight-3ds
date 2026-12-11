@@ -369,7 +369,32 @@ struct LodPicture {
 };
 LodPicture l_lodPicture;
 unsigned mirrorMeshCandidates{}, mirrorMeshSelected{};
-unsigned heroBodyCandidates{}, heroBodySelected{};
+unsigned linkBodyCandidates{}, linkBodySelected{};
+
+float linkBodyPixelLimit(J3DShape* shape) {
+    const auto* material = shape->getMaterial();
+    const char* name = material != NULL ? material->mMaterialName : NULL;
+    if (name == NULL)
+        return 0.0f;
+    if (std::strcmp(name, "wl_body_m") == 0)
+        return 1.75f;  // The wolf's head contour is part of its body mesh.
+    // The six body resources also carry some hands, ears and equipment.
+    // Keep their original lists, together with the Zora face mask.
+    static constexpr const char* bodyMaterials[] = {
+        "al_upbody_m", "al_lowbody_m", "al_pants_m", "al_skirt_m", "al_inner_m",
+        "al_boots_m", "al_armL_m", "al_armR_m", "al_arm_m", "al_eri_m",
+        "bl_upbody_m", "bl_lowbody_m", "bl_skin_m",
+        "zl_body_m", "zl_up_armor_m", "zl_low_armor_m", "zl_bootsA_m",
+        "zl_bootsB_m", "zl_uroko_m", "zl_arm_m",
+        "ml_body_m", "ml_armor_m", "ml_arm_m", "ml_leg_m", "ml_boots_m",
+        "blS_upbody_m", "blS_lowbody_m",
+    };
+    for (const char* body : bodyMaterials) {
+        if (std::strcmp(name, body) == 0)
+            return 2.25f;
+    }
+    return 0.0f;
+}
 
 bool lodOwnerEligible() {
     LodPicture& p = l_lodPicture;
@@ -583,9 +608,10 @@ void lodChooseLevels(J3DModel* i_model) {
     const bool mirrorLink = features::mirrorChamber && !p.event && owner != NULL && owner == p.player;
     const bool mirrorChain = features::mirrorChamber && !p.event && dNativeLod::drawOwnerName == fpcNm_Obj_MirrorChain_e;
     const bool mirrorMesh = mirrorChain && features::on(features::More::mirrorLod);
-    const bool heroBody = !p.event && owner != NULL && owner == p.player && dNativeLod::drawOwnerName == fpcNm_ALINK_e &&
-                          features::on(features::More::linkBodyLod) &&
-                          static_cast<const daAlink_c*>(owner)->isHeroTunicBody(i_model);
+    const auto* link = owner != NULL && owner == p.player && dNativeLod::drawOwnerName == fpcNm_ALINK_e
+                           ? static_cast<const daAlink_c*>(owner) : NULL;
+    const bool linkBody = features::on(features::More::linkBodyLod) && link != NULL &&
+                          (!p.event || link->isPlayingSumou()) && link->isShadowProfileBody(i_model);
     const bool beastBody = features::mirrorChamber && features::on(features::More::beastBodyLod) &&
                           dNativeLod::drawOwnerName == fpcNm_E_S1_e && owner != NULL && owner != p.lockon &&
                           !p.event && levels->shapes == 2;
@@ -611,11 +637,12 @@ void lodChooseLevels(J3DModel* i_model) {
         unsigned level = 0;
         const bool mirrorPart = mirrorMesh && i == 0 && !lod.protectedRim && lod.error[0] > 0.0f && lod.error[0] <= 18.0f;
         const unsigned previous = packet->mNativeLod;
-        const unsigned previousOriginal = previous & (model_lod::mirrorSceneOnly | model_lod::heroBodySelection)
+        const unsigned previousOriginal = previous & (model_lod::mirrorSceneOnly | model_lod::linkBodySelection)
                                               ? (previous >> 4) & 3u : previous;
         f32 radius, depth, scale, boxDepth = 0.0f;
-        const bool heroPart = heroBody && scene && i_model->getMtxCalcMode() == 0 && !lod.foliage && !lod.protectedRim;
-        const bool measured = (eligible || cfg.census || heroPart) &&
+        const float bodyLimit = linkBody && scene && i_model->getMtxCalcMode() == 0 && !lod.foliage && !lod.protectedRim
+                                    ? linkBodyPixelLimit(shape) : 0.0f;
+        const bool measured = (eligible || cfg.census || bodyLimit > 0.0f) &&
             lodShapeBound(i_model, data, shape, place, view, radius, depth, scale, false,
                           mirrorPart ? &boxDepth : nullptr);
         const bool bound = measured && depth > 1.0f;
@@ -641,18 +668,18 @@ void lodChooseLevels(J3DModel* i_model) {
                 ++mirrorMeshSelected;
             }
         }
-        if (heroPart && bound) {
-            ++heroBodyCandidates;
+        if (bodyLimit > 0.0f && bound) {
+            ++linkBodyCandidates;
             // Close to the camera a whole model unit spans more than a
             // pixel. Keep the normal body there, and on invalid bounds.
             if (depth > scale * p.unitPixels) {
-                const unsigned previousBody = previous & model_lod::heroBodySelection ? previous & 15u : level;
+                const unsigned previousBody = previous & model_lod::linkBodySelection ? previous & 15u : level;
                 const unsigned bodyLevel = dNativeLod::chooseLevel(lod.error.data(), lod.levels,
-                    scale * p.unitPixels / depth, 2.25f, u8(previousBody));
+                    scale * p.unitPixels / depth, bodyLimit, u8(previousBody));
                 if (bodyLevel > level) {
-                    selection = model_lod::heroBodySelection | (level << 4) | bodyLevel;
+                    selection = model_lod::linkBodySelection | (level << 4) | bodyLevel;
                     level = bodyLevel;
-                    ++heroBodySelected;
+                    ++linkBodySelected;
                 }
             }
         }
@@ -885,10 +912,10 @@ void nativeInstancesPicture() {
                  mirrorMeshCandidates, mirrorMeshSelected);
         mirrorMeshCandidates = mirrorMeshSelected = 0;
     }
-    if (heroBodyCandidates != 0) {
+    if (linkBodyCandidates != 0) {
         OSReport("Native Link body LOD: %u shapes eligible, %u lower meshes chosen\n",
-                 heroBodyCandidates, heroBodySelected);
-        heroBodyCandidates = heroBodySelected = 0;
+                 linkBodyCandidates, linkBodySelected);
+        linkBodyCandidates = linkBodySelected = 0;
     }
     if (nativeInstancesMode() != 0) {
         J3DNativeInstanceStats& s = J3DNativeInstancesStats();
