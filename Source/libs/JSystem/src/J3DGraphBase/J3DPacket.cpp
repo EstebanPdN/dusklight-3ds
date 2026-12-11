@@ -1165,10 +1165,17 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
             lod.scene = dusk::native::model_lod::foliageSelection;
         return lod;
     }
+    unsigned baselineScene = 0;
+    bool heroLower = false;
     if (features::on(features::Id::modelLod)) {
         unsigned scene = packet.mNativeLod;
         if (scene & dusk::native::model_lod::mirrorSceneOnly)
             scene = casterSlot != 0 ? (scene >> 4) & 7u : scene & 15u;
+        else if (scene & dusk::native::model_lod::heroBodySelection) {
+            baselineScene = (scene >> 4) & 3u;
+            scene &= 15u;
+            heroLower = true;
+        }
         lod.scene = shape.protectedRim ? std::max(scene, unsigned(std::min(shape.levels, packet.mRoomProxyLevel))) : scene;
     }
     if (casterSlot != 0 && features::on(features::Id::shadowLod)) {
@@ -1181,8 +1188,12 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
                                                 dNativeLod::config().shadowLevelPixels, shape.levels));
         dusk::native::model_lod::Counters& counted = dusk::native::model_lod::counters();
         counted.shadowShapes++;
-        counted.shadowReduced += lod.shadow > lod.scene;
+        counted.shadowReduced += lod.shadow > (heroLower ? baselineScene : lod.scene);
     }
+    // A body draw can be submitted to the screen and also remembered for
+    // the shadow atlas. The latter keeps the decision of the original path.
+    if (heroLower)
+        lod.shadow = u8(std::max(baselineScene, unsigned(lod.shadow)) | dusk::native::model_lod::separateHeroCaster);
     return lod;
 }
 

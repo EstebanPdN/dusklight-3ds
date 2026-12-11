@@ -368,6 +368,7 @@ struct LodPicture {
 };
 LodPicture l_lodPicture;
 unsigned mirrorMeshCandidates{}, mirrorMeshSelected{};
+unsigned heroBodyCandidates{}, heroBodySelected{};
 
 bool lodOwnerEligible() {
     LodPicture& p = l_lodPicture;
@@ -581,6 +582,9 @@ void lodChooseLevels(J3DModel* i_model) {
     const bool mirrorLink = features::mirrorChamber && !p.event && owner != NULL && owner == p.player;
     const bool mirrorChain = features::mirrorChamber && !p.event && dNativeLod::drawOwnerName == fpcNm_Obj_MirrorChain_e;
     const bool mirrorMesh = mirrorChain && features::on(features::More::mirrorLod);
+    const bool heroBody = !p.event && owner != NULL && owner == p.player && dNativeLod::drawOwnerName == fpcNm_ALINK_e &&
+                          features::on(features::More::linkBodyLod) &&
+                          static_cast<const daAlink_c*>(owner)->isHeroTunicBody(i_model);
     const bool beastBody = features::mirrorChamber && features::on(features::More::beastBodyLod) &&
                           dNativeLod::drawOwnerName == fpcNm_E_S1_e && owner != NULL && owner != p.lockon &&
                           !p.event && levels->shapes == 2;
@@ -606,10 +610,13 @@ void lodChooseLevels(J3DModel* i_model) {
         unsigned level = 0;
         const bool mirrorPart = mirrorMesh && i == 0 && !lod.protectedRim && lod.error[0] > 0.0f && lod.error[0] <= 18.0f;
         const unsigned previous = packet->mNativeLod;
-        const unsigned previousOriginal = previous & model_lod::mirrorSceneOnly ? (previous >> 4) & 7u : previous;
+        const unsigned previousOriginal = previous & (model_lod::mirrorSceneOnly | model_lod::heroBodySelection)
+                                              ? (previous >> 4) & 3u : previous;
         f32 radius, depth, scale, boxDepth = 0.0f;
-        const bool measured = (eligible || cfg.census) &&
-            lodShapeBound(i_model, data, shape, place, view, radius, depth, scale, false, mirrorPart ? &boxDepth : nullptr);
+        const bool heroPart = heroBody && scene && i_model->getMtxCalcMode() == 0 && !lod.foliage && !lod.protectedRim;
+        const bool measured = (eligible || cfg.census || heroPart) &&
+            lodShapeBound(i_model, data, shape, place, view, radius, depth, scale, false,
+                          mirrorPart ? &boxDepth : nullptr);
         const bool bound = measured && depth > 1.0f;
         if (eligible && bound) {
             level = dNativeLod::chooseLevel(lod.error.data(), lod.levels, scale * p.unitPixels / depth,
@@ -631,6 +638,21 @@ void lodChooseLevels(J3DModel* i_model) {
                 selection = model_lod::mirrorSceneOnly | (level << 4) | 1;
                 level = 1;
                 ++mirrorMeshSelected;
+            }
+        }
+        if (heroPart && bound) {
+            ++heroBodyCandidates;
+            // Close to the camera a whole model unit spans more than a
+            // pixel. Keep the normal body there, and on invalid bounds.
+            if (depth > scale * p.unitPixels) {
+                const unsigned previousBody = previous & model_lod::heroBodySelection ? previous & 15u : level;
+                const unsigned bodyLevel = dNativeLod::chooseLevel(lod.error.data(), lod.levels,
+                    scale * p.unitPixels / depth, 2.25f, u8(previousBody));
+                if (bodyLevel > level) {
+                    selection = model_lod::heroBodySelection | (level << 4) | bodyLevel;
+                    level = bodyLevel;
+                    ++heroBodySelected;
+                }
             }
         }
         if (cfg.census && bound) {
@@ -861,6 +883,11 @@ void nativeInstancesPicture() {
         OSReport("Native Mirror scene mesh: %u eligible, %u lower meshes chosen\n",
                  mirrorMeshCandidates, mirrorMeshSelected);
         mirrorMeshCandidates = mirrorMeshSelected = 0;
+    }
+    if (heroBodyCandidates != 0) {
+        OSReport("Native Link body LOD: %u shapes eligible, %u lower meshes chosen\n",
+                 heroBodyCandidates, heroBodySelected);
+        heroBodyCandidates = heroBodySelected = 0;
     }
     if (nativeInstancesMode() != 0) {
         J3DNativeInstanceStats& s = J3DNativeInstancesStats();

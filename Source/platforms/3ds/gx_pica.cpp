@@ -1281,6 +1281,7 @@ std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
 std::atomic<std::uint32_t> mirrorPlaneBuilds{},mirrorPlaneHits{};
 std::atomic<std::uint32_t> mirrorClipHits{},mirrorClipMisses{},mirrorIndexCuts{},mirrorIndexCompactions{};
 std::atomic<std::uint32_t> mirrorLodDraws{},mirrorLodIndices{};
+std::atomic<std::uint32_t> heroLodNative{},heroLodPrepared{},heroLodIndices{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1719,6 +1720,10 @@ void reportGxCulling(){
     if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,gateCuts);
     const unsigned lodDraws=take(mirrorLodDraws),lodIndices=take(mirrorLodIndices);
     if(lodDraws)OSReport("Native Mirror mechanism mesh: %u reduced draws, %u indices saved\n",lodDraws,lodIndices);
+    const unsigned heroNative=take(heroLodNative),heroPrepared=take(heroLodPrepared),heroCut=take(heroLodIndices);
+    if(heroNative||heroPrepared)
+        OSReport("Native Link body reduced mesh: %u native, %u prepared PICA draws, %u visible indices saved\n",
+                 heroNative,heroPrepared,heroCut);
 #if defined(__3DS__)
     const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
     if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
@@ -1862,13 +1867,12 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         const bool mirrorMesh=chooseLevel&&!caster&&owner==mirrorChainOwner&&features::on(features::More::mirrorLod);
         residentCull::Runs levelRuns;
         bool levelBounded=false;
-        if(mirrorMesh&&cullOn&&rigid.compact&&bounded&&submittedForLevel){
-            // The original mechanism often has only half its triangles
-            // inside the view. Compare its visible cost with the lower mesh's
-            // visible cost, using the same live palette and clip tests.
+        if((mirrorMesh||(chooseLevel&&levels->heroBody))&&cullOn&&rigid.compact&&bounded&&submittedForLevel){
+            // Compare visible cost, including the off-screen cut on the lower
+            // mesh. Both meshes share the original vertices and live matrices.
             const auto* lower=levels->scene;
             if(auto* entry=cullEntry(vertices,lower,levels->sceneCount,sizeof(gx::CompactRigidVertex),false)){
-                if(entry->row<0)
+                if(mirrorMesh&&entry->row<0)
                     levelBounded=cullPaletteRuns(rigid,mt,*entry,levelRuns,nullptr);
                 if(!levelBounded)levelBounded=cullRuns(rigid,mt,*entry,levelRuns);
             }
@@ -1889,6 +1893,9 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             if(owner==features::shadowBeastOwner&&features::mirrorChamber&&features::on(features::More::beastBodyLod)){
                 beastBodyLodDraws.fetch_add(1,std::memory_order_relaxed);
                 beastBodyLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }else if(levels->heroBody){
+                heroLodNative.fetch_add(1,std::memory_order_relaxed);
+                heroLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
             }else{
                 casterIndices=indices;casterIndexCount=indexCount;
             }
@@ -2047,13 +2054,16 @@ bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned ind
 bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,
                   const gx::RigidVertexPlan& plan,const NativeRigidLevels* levels,unsigned caster,LinkPicaList& out){
     out.indices=indices;out.count=indexCount;out.address=address;out.bounded=false;out.runs.size=out.runs.indices=0;
-    out.levels=levels!=nullptr;out.reduced=out.saved=out.shadowReduced=out.shadowSaved=0;
+    out.levels=levels!=nullptr;out.heroBody=levels&&levels->heroBody;out.reduced=out.saved=out.shadowReduced=out.shadowSaved=0;
     if(!(levels&&levels->scene))out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
     else{
         // As submitNativeRigid with a scene level: the plain cull decides,
         // the ordered runs refine the full list only when it wins.
         unsigned submitted=indexCount;
-        if(cullOn&&indices&&indexCount>=3&&indexCount%3==0){
+        if(out.heroBody){
+            out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
+            if(out.bounded)submitted=out.runs.indices;
+        }else if(cullOn&&indices&&indexCount>=3&&indexCount%3==0){
             static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
             if(auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
                 out.bounded=cullRuns(plan,true,*entry,out.runs);
@@ -2068,15 +2078,20 @@ bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned ind
                 }
             }
         }
-        if(levels->sceneCount<submitted){
+        residentCull::Runs lower;
+        const bool lowerBounded=out.heroBody&&out.bounded&&submitted&&
+            linkPicaRuns(vertices,levels->scene,levels->sceneCount,plan,lower);
+        const unsigned lowerCount=lowerBounded?lower.indices:levels->sceneCount;
+        if(lowerCount<submitted){
             std::uint32_t word{};
             if(!gxIndexBufferWord(levels->scene,word))return false;
-            out.reduced=1;out.saved=submitted-levels->sceneCount;
-            out.indices=levels->scene;out.count=levels->sceneCount;out.address=word;out.bounded=false;
-            out.runs.size=out.runs.indices=0;
+            out.reduced=1;out.saved=submitted-lowerCount;
+            out.indices=levels->scene;out.count=levels->sceneCount;out.address=word;out.bounded=lowerBounded;
+            out.runs.size=lower.size;out.runs.indices=lower.indices;
+            std::copy_n(lower.ranges,lower.size,out.runs.ranges);
         }
     }
-    out.caster=out.indices;out.casterCount=out.count;
+    out.caster=out.heroBody?indices:out.indices;out.casterCount=out.heroBody?indexCount:out.count;
     if(levels){
         if(levels->caster&&levels->casterCount<out.casterCount){out.caster=levels->caster;out.casterCount=levels->casterCount;}
         if(caster&&out.casterCount<indexCount){out.shadowReduced=1;out.shadowSaved=indexCount-out.casterCount;}
@@ -2098,6 +2113,10 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
         counted.reduced=list.reduced;counted.indicesSaved=list.saved;
         counted.shadowReduced=list.shadowReduced;counted.shadowIndicesSaved=list.shadowSaved;
         model_lod::countDraw(counted);
+        if(list.heroBody&&list.reduced){
+            heroLodPrepared.fetch_add(1,std::memory_order_relaxed);
+            heroLodIndices.fetch_add(list.saved,std::memory_order_relaxed);
+        }
     };
     if(bounded&&!runs.size){
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);

@@ -1759,6 +1759,9 @@ std::span<const u16> queuedSceneIndices(unsigned vertices,std::span<const u16> f
     const auto& hint=gx::staticGeometryHint;
     if(!interpretedShape || !hint.generation || interpretedShape->list!=hint.list)return {};
     const unsigned level=interpretedShape->lodLevels&15;
+    // An interpreted draw cannot give its caster an independent list. Keep
+    // the original geometry in that fallback.
+    if(interpretedShape->casterSlot&&(interpretedShape->lodLevels&model_lod::queuedHeroBody))return {};
     const auto* group=static_cast<const model_lod::Group*>(interpretedShape->lodGroup);
     if(!level || level>model_lod::levels || !group || group->list!=hint.list ||
        group->listBytes!=interpretedShape->listBytes || !hint.batch || hint.batch>group->batches)return {};
@@ -5872,6 +5875,7 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
     const unsigned scene=selection&15,shadow=caster?(selection>>4)&15:0;
     if(!group||group->list!=rec.list||group->batches!=rec.batchCount||!(scene||shadow))return levels;
     auto& batch=group->batch[rec.batch-1];
+    levels.heroBody=(selection&model_lod::queuedHeroBody)!=0;
     ++counted.batches;
     if (batch.foliage || scene==model_lod::foliageSelection) {
         if (batch.foliage && scene==model_lod::foliageSelection && lodBatchMatches(batch,rec,counted)) {
@@ -5882,8 +5886,12 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
         return levels;
     }
     levels.scene=lodIndices(batch,scene,rec,levels.sceneCount,counted);
-    if(shadow>scene)levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
-    if(caster&&!levels.caster){levels.caster=levels.scene;levels.casterCount=levels.sceneCount;}
+    if(levels.heroBody){
+        levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
+    }else{
+        if(shadow>scene)levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
+        if(caster&&!levels.caster){levels.caster=levels.scene;levels.casterCount=levels.sceneCount;}
+    }
     return levels;
 }
 // On a stock-key miss submit through the regular translator, then record the
@@ -6834,7 +6842,8 @@ void setNativeLodState(const void* group,unsigned levels){nativeLodGroup=group;n
 }
 extern "C" void duskNativeLodSelect(const void* group,unsigned sceneLevel,unsigned shadowLevel){
     dusk::native::nativeLodGroup=group;
-    dusk::native::nativeLodLevels=(sceneLevel&15)|((shadowLevel&15)<<4);
+    dusk::native::nativeLodLevels=(sceneLevel&15)|((shadowLevel&15)<<4)|
+        (shadowLevel&dusk::native::model_lod::separateHeroCaster?dusk::native::model_lod::queuedHeroBody:0u);
 }
 #if defined(__3DS__)
 // J3DMatPacket::draw around a material packet (runtime/native_packets.hpp).

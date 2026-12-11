@@ -21,6 +21,9 @@ namespace dusk::native::model_lod {
 inline constexpr unsigned levels = 3;
 inline constexpr unsigned foliageSelection = 15; // packed scene nibble
 inline constexpr unsigned mirrorSceneOnly = 0x80; // packet flag before packing
+inline constexpr unsigned heroBodySelection = 0x40; // packet flag, with original scene level in bits 4–5
+inline constexpr unsigned separateHeroCaster = 0x80; // shadow choice before packing
+inline constexpr unsigned queuedHeroBody = 0x100; // scene and caster choices stay independent
 // One draw (batch) of a display list.
 struct Batch {
     std::uint16_t vertexCount{};
