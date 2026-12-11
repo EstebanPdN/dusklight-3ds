@@ -17,6 +17,7 @@
 #include "tour_visual_capture.hpp"
 #include "measured_dump.hpp"
 #include "model_lod.hpp"
+#include "mirror_draw_probe.hpp"
 #include "helpers/native_effects.h"
 #include "tour_route.hpp"
 #include "core_idle.hpp"
@@ -234,7 +235,8 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //   sweep_ticks=          longest sweep (600 ticks)
 //   ab=NAME[,NAME...]     in-run A/B of up to four switches at the end of the still
 //                         phase: a features.txt name, logic:NAME (logic.txt), pace:capN or
-//                         pace:debtN (tick-pace.txt, needs real speed on), or effects
+//                         pace:debtN (tick-pace.txt, needs real speed on), effects,
+//                         omitlink, omitmirror or omitroom (Mirror Chamber probes)
 //   ab_pictures= ab_blocks=3|5 ab_settle=  pictures per block (60), blocks, pictures
 //                         left out of each block after a toggle (2)
 //   target_ticks=         the target phase's length before the tour's scale (300 ticks at the
@@ -1172,10 +1174,27 @@ bool harnessMovement(unsigned phase,unsigned f,unsigned n,std::uint32_t& keys,st
 }
 // ---- in-run A/B ----
 bool abWasChosen;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+unsigned mirrorProbeOwner(const char* name){
+    if(!std::strcmp(name,"omitlink"))return 0xfd+1; // fpcNm_ALINK_e
+    if(!std::strcmp(name,"omitmirror"))return features::mirrorChainOwner;
+    if(!std::strcmp(name,"omitroom"))return features::mirrorRoomOwner;
+    return 0;
+}
+#endif
 // Sets one switch of ab= to the build's value (false) or the opposite (true).
 bool abApply(unsigned sw,bool flipped){
     const char* name=harness.ab[sw];
     caseRun.abFlipped=flipped;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    if(const unsigned owner=mirrorProbeOwner(name)){
+        mirrorDrawProbe={};
+        if(last.room!=4||!last.stage||std::strcmp(last.stage,"F_SP125"))return false;
+        mirrorDrawProbe.owner=owner;
+        mirrorDrawProbe.omit=flipped;
+        return true;
+    }
+#endif
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
     // The lower-screen companion: flipped, it is held off (lower screen to the
     // console, the whole HUD back on the top screen with its minimap).
@@ -1215,15 +1234,28 @@ void abBeginSwitch(unsigned sw){
         OSReport("Native test A/B: %s is no switch or is off in this session; left out\n",harness.ab[sw]);
     }
     caseRun.abSwitch=harness.abCount;caseRun.abFlipped=false;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    mirrorDrawProbe={};
+#endif
 }
 // Back to the build's state (a case that ends or a test that stops in a block).
 void abRestore(){
     if constexpr(!harnessBuilt)return;
     if(caseRun.step==abRun&&caseRun.abSwitch<harness.abCount&&caseRun.abFlipped)abApply(caseRun.abSwitch,false);
     caseRun.abFlipped=false;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    mirrorDrawProbe={};
+#endif
 }
 void abFinishBlock(){
     auto& run=caseRun;auto& b=run.block;
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    if(mirrorDrawProbe.owner){
+        const auto& p=mirrorDrawProbe;
+        OSReport("Native Mirror draw probe: %s block=%u state=%u owner=%u packets=%u shapes=%u mixed=%u omitted=%u\n",
+                 harness.ab[run.abSwitch],run.abBlock,route::abState(run.abBlock),p.owner,p.packets,p.shapes,p.mixed,p.omitted);
+    }
+#endif
     if(run.abResults<sizeof(run.ab)/sizeof(*run.ab)){
         const auto& t=run.tick;
         run.ab[run.abResults++]={run.abSwitch,run.abBlock,route::abState(run.abBlock),b.firstFrame,b.lastFrame,b.pictures,b.ticks,
@@ -1237,6 +1269,11 @@ bool abStep(const DevGameStatus& status,float interval){
     auto& run=caseRun;
     if(run.abSwitch>=harness.abCount)return false;
     if(!run.abPicture&&!run.abBlock&&measured::active())return true; // a measurement owns the switches
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    if(mirrorDrawProbe.owner&&harness.abSettle&&run.abPicture+1==harness.abSettle){
+        mirrorDrawProbe.packets=mirrorDrawProbe.shapes=mirrorDrawProbe.mixed=mirrorDrawProbe.omitted=0;
+    }
+#endif
     if(run.abPicture>=harness.abSettle)
         run.block.add(unsigned(status.frame),interval,status.execMs,status.updateMs,status.paintMs,status.drawMs,status.gpuMs,
                       status.gpuWaitMs,status.draws,status.ticks);

@@ -16,6 +16,7 @@
 #include "../../../../include/d/d_native_lod.h"
 #include "../../../../include/f_pc/f_pc_name.h"
 #include "../../../../platforms/3ds/runtime/link_native.hpp"
+#include "../../../../platforms/3ds/runtime/mirror_draw_probe.hpp"
 #include "JSystem/J3DGraphBase/J3DNativeInstances.h"
 #include "JSystem/J3DGraphBase/J3DTexture.h"
 #if defined(DUSK_TARGET_3DS)
@@ -534,6 +535,30 @@ bool J3DMatPacket::isSame(J3DMatPacket* pOther) const {
 }
 
 void J3DMatPacket::draw() {
+#if defined(DUSK_TARGET_3DS) && defined(DUSK_GAME_DIAGNOSTICS)
+    auto& probe = dusk::native::mirrorDrawProbe;
+    if (probe.owner != 0) {
+        unsigned matching = 0, shapes = 0;
+        for (const auto* packet = getShapePacket(); packet != NULL && shapes < 1024;
+             packet = static_cast<const J3DShapePacket*>(packet->getNextPacket())) {
+            ++shapes;
+            const auto* model = packet->getModel();
+            matching += model != NULL && model->mNativeOwner == probe.owner;
+        }
+        if (matching != 0) {
+            ++probe.packets;
+            probe.shapes += matching;
+            // A joined packet can carry another actor's shape. Leave that
+            // packet intact so the probe removes only the chosen geometry.
+            if (matching != shapes || shapes == 1024) {
+                ++probe.mixed;
+            } else if (probe.omit) {
+                ++probe.omitted;
+                return;
+            }
+        }
+    }
+#endif
 #if defined(DUSK_PICA_GAME_DRAW)
     j3dSys.setTexture(mpTexture); // High-level game identity only, no GPU load.
     unsigned packets=0;
