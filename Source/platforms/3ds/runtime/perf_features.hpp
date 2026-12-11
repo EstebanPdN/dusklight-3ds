@@ -626,9 +626,10 @@ inline void setStage(const char* stage,bool everywhere){
 // - workerFinish (`workerfinish`): bounded wait for core 2 at the picture boundary.
 // - beastBodyLod (`beastbodylod`): test the first body LOD of non-targeted E_S2 at distance.
 // - beastCasters (`beastcasters`): batch resident E_S2 silhouette draws per atlas tile.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - mirrorPlanes (`mirrorplanes`): reuse clip planes for recurring matrices in a Mirror Chamber list.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an

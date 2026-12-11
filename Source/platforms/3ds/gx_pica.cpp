@@ -1269,6 +1269,7 @@ bool cullRefine{},cullUnavailable{};
 // Counters for reportGxCulling (game thread): atomics, written by the drawing side.
 std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIndicesCut{},cullDrawCalls{},cullMisses{},cullFull{};
 std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
+std::atomic<std::uint32_t> mirrorPlaneBuilds{},mirrorPlaneHits{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1578,18 +1579,28 @@ bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEn
     const auto* spans = paletteRuns.get() + entry.paletteOffset - 1;
     residentCull::OrderedRuns selected;
     residentCull::Planes planes;
+    constexpr unsigned rows=std::tuple_size_v<gx::UniformRows>;
+    residentCull::DrawPlaneCache<rows,skin::maxMatrices> cache;
+    const bool reusePlanes=features::on(features::More::mirrorPlanes);
     unsigned previousRow = residentCull::mixedRows, first = 0;
-    bool canCull = false;
+    const residentCull::Planes* prepared=nullptr;
     for (unsigned i = 0; i < entry.paletteCount; ++i) {
         const auto& [bound, end] = spans[i];
         if (bound.row != previousRow) {
             previousRow = bound.row;
-            canCull = bound.row < rigid.uniforms.size() && placedRow(rigid, bound.row) &&
-                residentCull::makePlanes(rigid.uniforms, bound.row, mask, planes);
+            prepared=nullptr;
+            if (bound.row < rows && placedRow(rigid, bound.row)) {
+                if (reusePlanes) prepared=cache.find(rigid.uniforms,bound.row,mask);
+                else if (residentCull::makePlanes(rigid.uniforms,bound.row,mask,planes)) prepared=&planes;
+            }
         }
-        if (!canCull || !residentCull::classify(planes, bound.box, mask).outside)
+        if (!prepared || !residentCull::classify(*prepared, bound.box, mask).outside)
             selected.keep(first, end);
         first = end;
+    }
+    if (reusePlanes) {
+        mirrorPlaneBuilds.fetch_add(cache.count,std::memory_order_relaxed);
+        mirrorPlaneHits.fetch_add(cache.reused,std::memory_order_relaxed);
     }
     selected.finish(runs);
     return true;
@@ -1647,6 +1658,8 @@ void reportGxCulling(){
     const unsigned candidates=take(foliageBatches),changed=take(foliageChanged),removed=take(foliageRemoved);
     const auto beastLevels=take(beastBodyLodDraws),beastSaved=take(beastBodyLodIndices);
     if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
+    const auto planeBuilds=take(mirrorPlaneBuilds),planeHits=take(mirrorPlaneHits);
+    if(planeBuilds)OSReport("Native Mirror Chamber clip planes: %u built, %u reused\n",planeBuilds,planeHits);
 #if defined(__3DS__)
     const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
     if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);

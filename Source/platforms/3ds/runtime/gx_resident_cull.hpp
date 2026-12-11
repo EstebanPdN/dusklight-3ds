@@ -131,6 +131,32 @@ inline bool makePlanes(std::span<const Uniform> uniforms, unsigned row, unsigned
     return true;
 }
 
+// Interleaved runs can revisit a bone after a different bone or a mixed
+// triangle. All runs of this draw see the same projection and palette.
+template<unsigned Rows, unsigned Matrices>
+struct DrawPlaneCache {
+    static_assert(Matrices <= 254);
+    std::array<std::uint8_t, Rows> slots{};
+    std::array<Planes, Matrices> planes;
+    unsigned count{}, reused{};
+
+    const Planes* find(std::span<const Uniform> uniforms, unsigned row, unsigned mask) {
+        if (row >= Rows) return nullptr;
+        auto& slot = slots[row];
+        if (slot > 1) {
+            ++reused;
+            return &planes[slot - 2];
+        }
+        if (slot == 1 || count == Matrices) return nullptr;
+        if (!makePlanes(uniforms, row, mask, planes[count])) {
+            slot = 1;
+            return nullptr;
+        }
+        slot = count + 2;
+        return &planes[count++];
+    }
+};
+
 struct Classification {
     unsigned outside{}, crossing{};
 };

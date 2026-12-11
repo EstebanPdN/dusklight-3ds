@@ -75,6 +75,26 @@ static void checkPalette() {
     assert(runs[1].bound.row == rc::mixedRows && runs[1].end == 6);
     assert(runs[2].bound.row == 31 && runs[2].end == 9);
     assert(rc::buildPaletteRuns(indices, vertex, std::span(runs).first(2)) == 0);
+
+    rc::DrawPlaneCache<94, 2> cache;
+    for (const auto row : {0u, 31u, rc::mixedRows, 0u, 31u, 0u}) {
+        const auto* cached = cache.find(uniforms, row, rc::allPlanes);
+        if (row == rc::mixedRows) {
+            assert(cached == nullptr);
+            continue;
+        }
+        rc::Planes live;
+        assert(cached && rc::makePlanes(uniforms, row, rc::allPlanes, live));
+        for (unsigned q = 0; q < live.size(); ++q) {
+            assert((*cached)[q].coeff == live[q].coeff);
+            assert((*cached)[q].magnitude == live[q].magnitude);
+        }
+    }
+    assert(cache.count == 2 && cache.reused == 3);
+    rc::DrawPlaneCache<94, 1> invalid;
+    assert(invalid.find(uniforms, 92, rc::allPlanes) == nullptr);
+    assert(invalid.find(uniforms, 0, rc::allPlanes));
+    assert(invalid.find(uniforms, 31, rc::allPlanes) == nullptr);
 }
 
 static void checkRuns() {
