@@ -186,6 +186,12 @@ public:
         pool=bytes;gpuResident=resident;flush=flushRange;clear();lastClear=Clear::start;return true;
     }
     bool resident()const{return gpuResident;}
+    bool contains(const void* data,std::size_t bytes)const{
+        if(!gpuResident||!data||!bytes||pool.empty())return false;
+        const auto begin=reinterpret_cast<std::uintptr_t>(pool.data());
+        const auto at=reinterpret_cast<std::uintptr_t>(data);
+        return at>=begin&&at-begin<=cursor&&bytes<=cursor-(at-begin);
+    }
     // A new play scene: the deleted scene's models never draw again (their
     // generations are not reused); models kept across scenes decode once
     // more. Emptied at the next frameBegin, behind the loading fade, instead

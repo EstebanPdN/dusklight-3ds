@@ -69,6 +69,10 @@ struct SpringFoliageList {
 };
 std::array<SpringFoliageList,spring::foliageBatchCount> springFoliage;
 std::atomic<std::uint32_t> springThinDraws{},springThinFresh{},springThinIndices{};
+#if defined(__3DS__)
+void* beastCasterStorage{};
+std::atomic<std::uint32_t> beastCasterBatches{},beastCasterSaved{};
+#endif
 
 int springFoliageSlot(const gx::RasterPlan& raster,const void* vertices,unsigned count){
     if(features::ordonStage!=features::OrdonStage::spring||gxDrawOwnerNow()!=roomModelOwner||
@@ -383,6 +387,10 @@ void destroyGxPica() {
         if(kept.indices)linearFree(kept.indices);
         kept={};
     }
+#if defined(__3DS__)
+    if(beastCasterStorage)linearFree(beastCasterStorage);
+    beastCasterStorage=nullptr;
+#endif
     // C3D_Fini owns render targets. The texture owns its separate VRAM.
     if(screenProjectorTexture.data)C3D_TexDelete(&screenProjectorTexture);
     screenProjectorTexture={};screenProjectorTarget=nullptr;screenProjectorKey={};
@@ -1639,6 +1647,10 @@ void reportGxCulling(){
     const unsigned candidates=take(foliageBatches),changed=take(foliageChanged),removed=take(foliageRemoved);
     const auto beastLevels=take(beastBodyLodDraws),beastSaved=take(beastBodyLodIndices);
     if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
+#if defined(__3DS__)
+    const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
+    if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
+#endif
     if(candidates)OSReport("Native distant foliage over %u pictures: candidate batches=%u changed=%u removed indices=%u\n",
         unsigned(n),candidates,changed,removed);
     if(thinDraws)OSReport("Native SP104 reduced foliage: %u draws (%u fresh), %u source indices removed over 300 pictures\n",thinDraws,thinFresh,thinIndices);
@@ -2797,6 +2809,76 @@ struct CasterProfileTag {
     void set(unsigned next){tag=next;platformSetGpuShadowTag(next);}
     ~CasterProfileTag(){if(tag)platformSetGpuShadowTag(0);}
 };
+#if defined(__3DS__)
+constexpr unsigned casterBatchSources=4,casterBatchMatrices=24;
+struct BeastCasterSource {
+    const void* vertices{};
+    const std::uint16_t* indices{};
+    unsigned count{},matrices{};
+    std::array<std::int8_t,skin::maxMatrices> rows{};
+    bool operator==(const BeastCasterSource&)const=default;
+};
+struct BeastCasterBatch {
+    std::array<BeastCasterSource,casterBatchSources> source{};
+    const gx::CompactRigidVertexMT* vertices{};
+    const std::uint16_t* indices{};
+    unsigned count{};
+};
+const BeastCasterBatch* prepareBeastCaster(std::span<const CasterDraw* const> draws,const gx::StaticCompactCache& vertices){
+    static_assert(offsetof(gx::CompactRigidVertex,matrix)==offsetof(gx::CompactRigidVertexMT,matrix));
+    static std::array<BeastCasterBatch,32> batches{};
+    static unsigned count{},cursor{};
+    static std::uint32_t vertexEpoch{},indexEpoch{};
+    constexpr unsigned capacity=192*1024;
+    if(!beastCasterStorage||vertexEpoch!=vertices.epoch||indexEpoch!=residentIndexEpoch()){
+        count=cursor=0;
+        vertexEpoch=vertices.epoch;
+        indexEpoch=residentIndexEpoch();
+    }
+    BeastCasterBatch next;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        next.source[i]={d.vertices,d.indices,d.indexCount,d.matrices,d.offsets};
+    }
+    for(unsigned i=0;i<count;++i)if(batches[i].source==next.source)return &batches[i];
+    if(count==batches.size())return nullptr;
+    std::array<unsigned,casterBatchSources> spans{};
+    unsigned totalVertices=0;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        if(!residentIndexRange(d.indices,d.indexCount))return nullptr;
+        spans[i]=1+*std::max_element(d.indices,d.indices+d.indexCount);
+        if(!vertices.contains(d.vertices,spans[i]*sizeof(gx::CompactRigidVertexMT)))return nullptr;
+        totalVertices+=spans[i];next.count+=d.indexCount;
+    }
+    const auto vertexBytes=totalVertices*sizeof(gx::CompactRigidVertexMT);
+    const auto bytes=(vertexBytes+next.count*sizeof(std::uint16_t)+31u)&~std::size_t(31);
+    if(totalVertices>65535||bytes>capacity-cursor)return nullptr;
+    if(!beastCasterStorage)beastCasterStorage=linearMemAlign(capacity,32);
+    if(!beastCasterStorage)return nullptr;
+    auto* at=static_cast<std::byte*>(beastCasterStorage)+cursor;
+    auto* outVertices=reinterpret_cast<gx::CompactRigidVertexMT*>(at);
+    auto* outIndices=reinterpret_cast<std::uint16_t*>(at+vertexBytes);
+    next.vertices=outVertices;next.indices=outIndices;
+    unsigned base=0,matrix=0;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        for(unsigned j=0;j<d.indexCount;++j){
+            const auto source=d.indices[j];
+            gx::CompactRigidVertexMT v;
+            std::memcpy(&v,static_cast<const std::byte*>(d.vertices)+source*sizeof(v),sizeof(v));
+            const auto* offset=std::find(d.offsets.data(),d.offsets.data()+d.matrices,v.matrix[0]);
+            if(offset==d.offsets.data()+d.matrices)return nullptr;
+            v.matrix[0]=std::int8_t(10+3*(matrix+unsigned(offset-d.offsets.data())));
+            outVertices[base+source]=v;
+            *outIndices++=std::uint16_t(base+source);
+        }
+        base+=spans[i];matrix+=d.matrices;
+    }
+    if(R_FAILED(GSPGPU_FlushDataCache(at,bytes)))return nullptr;
+    cursor+=bytes;batches[count]=next;return &batches[count++];
+}
+#endif
 // The thread that draws: every shape issued before the pass has been drawn.
 bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span<const ShadowCasterView> views,
                    GpuShadowProfileMode profile){
@@ -2863,11 +2945,18 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
         C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,GPU_CONSTANT,GPU_CONSTANT);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
         C3D_TexEnvColor(env,0xffffffff);
         unsigned scissorSlot=0;
+#if defined(__3DS__)
+        std::array<bool,casterDrawCapacity> covered{};
+        const bool mergeBeasts=!profiling&&features::mirrorChamber&&features::on(features::More::beastCasters);
+#endif
         const float fw=float(width),fh=float(height);
         const bool outerReplaying=gxReplaying;const std::uint16_t outerOwner=gxReplayOwner;
         gxCasterPassNow=true;
         for(unsigned n=0;n<draws&&okay;++n){
             const auto& d=casterDraws[n];
+#if defined(__3DS__)
+            if(covered[n])continue;
+#endif
             if(!d.slot||d.slot>views.size()||!views[d.slot-1].used)continue;
             const auto& view=views[d.slot-1];
             if(passTag==DUSK_SHADOW_GPU_SHARED_CLEAR){
@@ -2900,6 +2989,34 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
             setUniformRow(uniforms+7,{sy*view.st[1][0],sy*view.st[1][1],sy*view.st[1][2],sy*view.st[1][3]+oy},false);
             setUniformRow(uniforms+8,{0,0,0,-0.5f},false);
             setUniformRow(uniforms+9,{0,0,0,1},false);
+#if defined(__3DS__)
+            if(mergeBeasts&&d.owner==features::shadowBeastOwner&&!d.retained&&d.matrices<=casterBatchMatrices){
+                std::array<const CasterDraw*,casterBatchSources> sources{&d};
+                std::array<unsigned,casterBatchSources> places{n};
+                unsigned take=1,matrices=d.matrices;
+                for(unsigned other=n+1;other<draws&&take<sources.size();++other){
+                    const auto& next=casterDraws[other];
+                    if(covered[other]||next.owner!=d.owner||next.slot!=d.slot||next.retained||
+                       next.matrices>casterBatchMatrices-matrices)continue;
+                    sources[take]=&next;places[take++]=other;matrices+=next.matrices;
+                }
+                const auto* cache=gx::staticCompactCache();
+                const auto* batch=take>1&&cache?prepareBeastCaster({sources.data(),take},*cache):nullptr;
+                if(batch){
+                    unsigned row=10;
+                    for(unsigned k=0;k<take;++k){
+                        const auto& src=*sources[k];
+                        covered[places[k]]=true;
+                        for(unsigned r=0;r<3u*src.matrices;++r)setUniformRow(uniforms+row++,casterRows[src.firstRow+r],false);
+                    }
+                    okay=drawResidentRigid(batch->vertices,batch->indices,batch->count,true);
+                    beastCasterBatches.fetch_add(1,std::memory_order_relaxed);
+                    beastCasterSaved.fetch_add(take-1,std::memory_order_relaxed);
+                    ++drawCount;
+                    continue;
+                }
+            }
+#endif
             bool drawn=false;
 #if defined(__3DS__)
             if(features::stripShadowBeast(d.owner))drawn=drawResidentRigidStrip(d.vertices,d.indices,d.indexCount,mt);

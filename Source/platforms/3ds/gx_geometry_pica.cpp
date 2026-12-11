@@ -914,9 +914,7 @@ bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigne
 }
 #if defined(__3DS__)
 bool drawResidentRigidStrip(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture){
-    const auto start=reinterpret_cast<std::uintptr_t>(indexPool),at=reinterpret_cast<std::uintptr_t>(indices);
-    const auto usedBytes=indexPoolUsed*sizeof(*indices);
-    if(!indexPool||at<start||at-start>usedBytes||indexCount>(usedBytes-(at-start))/sizeof(*indices)||indexCount<48)return false;
+    if(indexCount<48||!residentIndexRange(indices,indexCount))return false;
     const ResidentStrip* cached=nullptr;
     for(unsigned k=0;k<residentStripCount;++k){
         const auto& entry=residentStrips[k];
@@ -1050,6 +1048,12 @@ void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes){
     peakBytes=indexPoolPeak*sizeof(std::uint16_t);capacityBytes=indexPoolCapacity*sizeof(std::uint16_t);
 }
 std::uint32_t residentIndexEpoch(){return indexPoolEpoch;}
+bool residentIndexRange(const std::uint16_t* indices,unsigned count){
+    if(!indexPool||!indices||!count)return false;
+    const auto start=reinterpret_cast<std::uintptr_t>(indexPool),at=reinterpret_cast<std::uintptr_t>(indices);
+    const auto usedBytes=indexPoolUsed*sizeof(*indices);
+    return at>=start&&at-start<=usedBytes&&count<=(usedBytes-(at-start))/sizeof(*indices);
+}
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
     auto* pool=static_cast<u8*>(linearMemAlign(bytes,16));
     if(!pool)return false;
