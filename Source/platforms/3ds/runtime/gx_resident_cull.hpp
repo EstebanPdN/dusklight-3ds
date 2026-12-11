@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace dusk::native::gx::resident_cull {
@@ -292,6 +293,35 @@ inline constexpr unsigned mixedRows = ~0u;
 struct PaletteRun {
     MatrixBox bound;
     unsigned end;
+};
+
+// A repeated list uses the same clip decision if its position transforms and
+// projection agree bit for bit. Lighting and TEV rows do not enter the test.
+struct PaletteClipInputs {
+    std::array<std::uint8_t,94> rows;
+    std::array<Uniform,94> values;
+    unsigned count{};
+
+    void save(std::span<const PaletteRun> runs,const std::array<Uniform,94>& uniforms) {
+        std::array<bool,94> used{};
+        for(unsigned n=6;n<10;++n) used[n]=true;
+        for(const auto& run:runs){
+            const auto row=run.bound.row;
+            if(row+std::uint64_t(3)<=used.size())
+                for(unsigned n=row;n<row+3;++n) used[n]=true;
+        }
+        count=0;
+        for(unsigned n=0;n<used.size();++n) if(used[n]){
+            rows[count]=n;
+            values[count++]=uniforms[n];
+        }
+    }
+
+    bool matches(const std::array<Uniform,94>& uniforms) const {
+        for(unsigned n=0;n<count;++n)
+            if(std::memcmp(&values[n],&uniforms[rows[n]],sizeof(Uniform)))return false;
+        return count!=0;
+    }
 };
 
 template<class Vertex>

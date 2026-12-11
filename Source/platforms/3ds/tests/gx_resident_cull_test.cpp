@@ -76,6 +76,20 @@ static void checkPalette() {
     assert(runs[2].bound.row == 31 && runs[2].end == 9);
     assert(rc::buildPaletteRuns(indices, vertex, std::span(runs).first(2)) == 0);
 
+    rc::PaletteClipInputs input;
+    input.save(runs,uniforms);
+    assert(input.count==10&&input.matches(uniforms));
+    auto changed=uniforms;
+    changed[19][2]=3.f;
+    assert(input.matches(changed));
+    changed[33][1]=1.f;
+    assert(!input.matches(changed));
+    changed=uniforms;
+    changed[6][0]=2.f;
+    assert(!input.matches(changed));
+    input.save(runs,changed);
+    assert(input.matches(changed)&&!input.matches(uniforms));
+
     rc::DrawPlaneCache<94, 2> cache;
     for (const auto row : {0u, 31u, rc::mixedRows, 0u, 31u, 0u}) {
         const auto* cached = cache.find(uniforms, row, rc::allPlanes);

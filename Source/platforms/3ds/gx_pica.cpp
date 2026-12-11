@@ -1261,6 +1261,15 @@ constexpr unsigned paletteRunsCapacity=4096;
 std::unique_ptr<residentCull::PaletteRun[]> paletteRuns;
 unsigned paletteRunsUsed{};
 bool paletteRunsUnavailable{};
+struct PaletteCullResult {
+    const CullEntry* source{};
+    residentCull::PaletteClipInputs inputs;
+    residentCull::Runs runs,exact;
+    std::array<std::int8_t,10> offsets;
+    unsigned skinEntries{},mask{};
+    bool requestedExact{};
+};
+std::unique_ptr<std::array<PaletteCullResult,16>> cachedPaletteResults;
 std::uint32_t cullVertexEpoch{};
 constexpr unsigned edgeRefinementCapacity=2048;
 constexpr unsigned minEdgeIndices=8*residentCull::coarseIndices;
@@ -1270,6 +1279,7 @@ bool cullRefine{},cullUnavailable{};
 std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIndicesCut{},cullDrawCalls{},cullMisses{},cullFull{};
 std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
 std::atomic<std::uint32_t> mirrorPlaneBuilds{},mirrorPlaneHits{};
+std::atomic<std::uint32_t> mirrorClipHits{},mirrorClipMisses{},mirrorIndexCuts{},mirrorIndexCompactions{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1428,6 +1438,8 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
             orderedCullUsed=0;
         }
         paletteRunsUsed=0;
+        if(cachedPaletteResults)
+            for(auto& result:*cachedPaletteResults)result.source=nullptr;
     }
     unsigned slot=unsigned((reinterpret_cast<std::uintptr_t>(indices)>>4)*2654435761u)%cullEntryCapacity;
     for(unsigned probe=0;probe<16;++probe,slot=(slot+1)%cullEntryCapacity){
@@ -1552,7 +1564,8 @@ bool cullOrderedRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const 
         residentCull::orderedRuns(planes, mask, ordered.bounds, {cullBlocks + entry.first, entry.blocks},
                                   {orderedCull->boxes + ordered.offset - 1, count}, entry.count, runs, exact);
 }
-bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEntry& entry, residentCull::Runs& runs) {
+bool cullPaletteRuns(const gx::RigidVertexPlan& rigid,bool multiTexture,CullEntry& entry,
+                     residentCull::Runs& runs,residentCull::Runs* exact) {
     if (paletteRunsUnavailable) return false;
     if (!paletteRuns) {
         paletteRuns.reset(new(std::nothrow) residentCull::PaletteRun[paletteRunsCapacity]);
@@ -1577,11 +1590,35 @@ bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEn
     const unsigned mask = multiTexture && rigid.uniforms[10][3] > 0 ?
         residentCull::sidePlanes : residentCull::allPlanes;
     const auto* spans = paletteRuns.get() + entry.paletteOffset - 1;
+    const auto copyRuns=[](residentCull::Runs& out,const residentCull::Runs& in){
+        std::copy_n(in.ranges,in.size,out.ranges);
+        out.size=in.size;
+        out.indices=in.indices;
+    };
+    PaletteCullResult* saved=nullptr;
+    if(features::on(features::More::mirrorClipReuse)){
+        if(!cachedPaletteResults)
+            cachedPaletteResults.reset(new(std::nothrow) std::array<PaletteCullResult,16>);
+        if(cachedPaletteResults){
+            unsigned slot=unsigned(&entry-cullEntries)%cachedPaletteResults->size();
+            saved=&(*cachedPaletteResults)[slot];
+            if(saved->source==&entry&&saved->requestedExact==bool(exact)&&saved->mask==mask&&
+               saved->offsets==rigid.matrixOffsets&&saved->skinEntries==rigid.skinEntries&&
+               saved->inputs.matches(rigid.uniforms)){
+                copyRuns(runs,saved->runs);
+                if(exact)copyRuns(*exact,saved->exact);
+                mirrorClipHits.fetch_add(1,std::memory_order_relaxed);
+                return true;
+            }
+            mirrorClipMisses.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
     residentCull::OrderedRuns selected;
     residentCull::Planes planes;
     constexpr unsigned rows=std::tuple_size_v<gx::UniformRows>;
     residentCull::DrawPlaneCache<rows,skin::maxMatrices> cache;
     const bool reusePlanes=features::on(features::More::mirrorPlanes);
+    auto* exactOut=exact;
     unsigned previousRow = residentCull::mixedRows, first = 0;
     const residentCull::Planes* prepared=nullptr;
     for (unsigned i = 0; i < entry.paletteCount; ++i) {
@@ -1594,8 +1631,13 @@ bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEn
                 else if (residentCull::makePlanes(rigid.uniforms,bound.row,mask,planes)) prepared=&planes;
             }
         }
-        if (!prepared || !residentCull::classify(*prepared, bound.box, mask).outside)
+        if (!prepared || !residentCull::classify(*prepared, bound.box, mask).outside) {
             selected.keep(first, end);
+            if(exactOut&&!exactOut->add(first,end)){
+                exactOut->size=exactOut->indices=0;
+                exactOut=nullptr;
+            }
+        }
         first = end;
     }
     if (reusePlanes) {
@@ -1603,6 +1645,16 @@ bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEn
         mirrorPlaneHits.fetch_add(cache.reused,std::memory_order_relaxed);
     }
     selected.finish(runs);
+    if(saved){
+        saved->source=&entry;
+        saved->requestedExact=bool(exact);
+        saved->mask=mask;
+        saved->offsets=rigid.matrixOffsets;
+        saved->skinEntries=rigid.skinEntries;
+        saved->inputs.save({spans,entry.paletteCount},rigid.uniforms);
+        copyRuns(saved->runs,runs);
+        if(exact)copyRuns(saved->exact,*exact);
+    }
     return true;
 }
 bool cullRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEntry& entry, residentCull::Runs& runs) {
@@ -1660,6 +1712,10 @@ void reportGxCulling(){
     if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
     const auto planeBuilds=take(mirrorPlaneBuilds),planeHits=take(mirrorPlaneHits);
     if(planeBuilds)OSReport("Native Mirror Chamber clip planes: %u built, %u reused\n",planeBuilds,planeHits);
+    const auto clipHits=take(mirrorClipHits),clipMisses=take(mirrorClipMisses);
+    if(clipHits||clipMisses)OSReport("Native Mirror Chamber clip results: %u reused, %u rebuilt\n",clipHits,clipMisses);
+    const auto packs=take(mirrorIndexCompactions),cuts=take(mirrorIndexCuts);
+    if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,cuts);
 #if defined(__3DS__)
     const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
     if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
@@ -1736,8 +1792,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
         auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
         if(entry) {
+            const bool packMirrorPalette=mirrorGeometry&&entry->row<0&&!chooseLevel&&!capturing&&
+                features::on(features::More::mirrorGatePack);
             if(mirrorGeometry&&entry->row<0){
-                bounded=cullPaletteRuns(rigid,mt,*entry,runs);
+                bounded=cullPaletteRuns(rigid,mt,*entry,runs,packMirrorPalette?&exact:nullptr);
             }else if((wantOrdered||compactFoliage||mirrorGeometry)&&!chooseLevel) {
                 bounded=cullOrderedRuns(rigid,mt,*entry,runs,(compactFoliage||mirrorGeometry)?&exact:nullptr);
                 // Compare with the submission this switch replaces. Leave
@@ -1770,6 +1828,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             }else if(useExact){
                 compactIndices=stageGxIndexRuns({indices,indexCount},exact);
                 compactCount=exact.indices;
+                if(compactIndices&&packMirrorPalette){
+                    mirrorIndexCompactions.fetch_add(1,std::memory_order_relaxed);
+                    mirrorIndexCuts.fetch_add(originalCount-compactCount,std::memory_order_relaxed);
+                }
             }
             if(compactIndices)bounded=false;
             if(chooseLevel) {
