@@ -239,6 +239,7 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //                         omitlink, omitmirror or omitroom (Mirror Chamber probes)
 //   ab_pictures= ab_blocks=3|5 ab_settle=  pictures per block (60), blocks, pictures
 //                         left out of each block after a toggle (2)
+//   ab_shots=1            save the settled control and first variant view (10 and 11)
 //   target_ticks=         the target phase's length before the tour's scale (300 ticks at the
 //                         protocol's scale=250)
 //   target_pictures=150   the target phase is then held until it had this many pictures
@@ -262,7 +263,7 @@ std::uint64_t elapsedSeconds(){return tour.elapsedBefore+seconds(svcGetSystemTic
 //   cases=N[,N...]|frames run these one-based cases in this order in one boot
 //                         (frames: forge.test's run frame count names the case)
 struct HarnessOptions {
-    bool ticks{true},reseed{true},viewShots{},sweep{},routeLog{},caseFromFrames{};
+    bool ticks{true},reseed{true},viewShots{},abShots{},sweep{},routeLog{},caseFromFrames{};
     unsigned views{},viewTicks{100},turnTicks{240},sweepTicks{600},targetTicks{300},menuTicks{},tickScale{150};
     unsigned targetPictures{150},actionSlots{6},viewBody{1},idleCores{},eventHold{600};
     unsigned abPictures{60},abBlocks{3},abSettle{2},abCount{},ring{};
@@ -476,6 +477,7 @@ void readHarnessOptions(const char* text){
     harness.abPictures=std::clamp(route::optionNumber(text,"ab_pictures=",60),8u,unsigned(route::AbBlock::capacity));
     harness.abBlocks=route::optionNumber(text,"ab_blocks=",3)>=5?5u:3u;
     harness.abSettle=std::min(route::optionNumber(text,"ab_settle=",2),8u);
+    harness.abShots=route::optionNumber(text,"ab_shots=",0)!=0;
     if(route::optionWord(text,"ab=",word,sizeof(word))){
         for(char* at=word;*at&&harness.abCount<4;){
             const std::size_t n=std::strcspn(at,",");
@@ -1265,6 +1267,7 @@ void abFinishBlock(){
     b={};
 }
 // One picture of the A/B step; false when every switch is done.
+void viewShot(unsigned view);
 bool abStep(const DevGameStatus& status,float interval){
     auto& run=caseRun;
     if(run.abSwitch>=harness.abCount)return false;
@@ -1279,6 +1282,7 @@ bool abStep(const DevGameStatus& status,float interval){
                       status.gpuWaitMs,status.draws,status.ticks);
     if(++run.abPicture<harness.abSettle+harness.abPictures)return true;
     abFinishBlock();run.abPicture=0;
+    if(harness.abShots&&run.abBlock<=1)viewShot(10+run.abSwitch*2+run.abBlock);
     if(++run.abBlock>=harness.abBlocks){
         abApply(run.abSwitch,false);
         abBeginSwitch(run.abSwitch+1);

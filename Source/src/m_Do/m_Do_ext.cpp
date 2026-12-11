@@ -30,6 +30,7 @@
 #include "../../platforms/3ds/runtime/gx_leaf_wire.hpp"
 #include "../../platforms/3ds/runtime/gx_stream.hpp"
 #include "JSystem/J3DGraphBase/J3DShapeMtx.h"
+#include "d/actor/d_a_alink.h"
 #include "d/d_native_lod.h"
 #include "d/d_native_logic.h"
 #include "f_pc/f_pc_base.h"
