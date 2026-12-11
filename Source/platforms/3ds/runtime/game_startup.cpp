@@ -2071,7 +2071,8 @@ int runOriginalGame(){
         unsigned kilobytes=0;
         if(const char* at=std::strstr(text,"kb="))kilobytes=unsigned(std::strtoul(at+3,nullptr,10));
         tape::configureResident(verify?tape::ResidentMode::verify:tape::ResidentMode::on,kilobytes);
-        const bool chosen=features::moreChosen[unsigned(features::More::bgResident)];
+        const bool chosen=features::moreChosen[unsigned(features::More::bgResident)]||
+            features::moreChosen[unsigned(features::More::mirrorPackets)];
         const bool linkNative=features::moreChosen[unsigned(features::More::linkNative)];
         OSReport("Native bgresident: %s%s\n",!chosen?"off":verify?"verify":"on",
             !chosen?" (features.txt bgresident=1 turns it on; it needs linknative=1)":

@@ -1280,6 +1280,7 @@ std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIn
 std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
 std::atomic<std::uint32_t> mirrorPlaneBuilds{},mirrorPlaneHits{};
 std::atomic<std::uint32_t> mirrorClipHits{},mirrorClipMisses{},mirrorIndexCuts{},mirrorIndexCompactions{};
+std::atomic<std::uint32_t> mirrorLodDraws{},mirrorLodIndices{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1716,6 +1717,8 @@ void reportGxCulling(){
     if(clipHits||clipMisses)OSReport("Native Mirror Chamber clip results: %u reused, %u rebuilt\n",clipHits,clipMisses);
     const unsigned packs=take(mirrorIndexCompactions),gateCuts=take(mirrorIndexCuts);
     if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,gateCuts);
+    const unsigned lodDraws=take(mirrorLodDraws),lodIndices=take(mirrorLodIndices);
+    if(lodDraws)OSReport("Native Mirror mechanism mesh: %u reduced draws, %u indices saved\n",lodDraws,lodIndices);
 #if defined(__3DS__)
     const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
     if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
@@ -1859,6 +1862,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         if(chooseLevel&&levels->sceneCount<submittedForLevel){
             counted.reduced=1;counted.indicesSaved=submittedForLevel-levels->sceneCount;
             indices=levels->scene;indexCount=levels->sceneCount;bounded=false;
+            if(owner==mirrorChainOwner&&features::on(features::More::mirrorLod)){
+                mirrorLodDraws.fetch_add(1,std::memory_order_relaxed);
+                mirrorLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }
             if(owner==features::shadowBeastOwner&&features::mirrorChamber&&features::on(features::More::beastBodyLod)){
                 beastBodyLodDraws.fetch_add(1,std::memory_order_relaxed);
                 beastBodyLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);

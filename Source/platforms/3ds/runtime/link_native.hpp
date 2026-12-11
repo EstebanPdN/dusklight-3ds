@@ -57,6 +57,9 @@ inline constexpr const char* fallbackNames[unsigned(Fallback::count)]{
 struct Notes {
     std::uint32_t* words{};std::uint32_t capacity{},used{},ops{},shapes{};
     bool full{};
+    // An owned, versioned GD material list in these notes. Differential
+    // lists, vertex setup and externally supplied lists use the old proof.
+    std::uint32_t materialAt{}, materialRevision{};
     std::uint32_t* take(std::uint32_t op,std::uint32_t count){
         if(capacity-used<count){full=true;return nullptr;}
         std::uint32_t* const at=words+used;

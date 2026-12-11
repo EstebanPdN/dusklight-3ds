@@ -130,6 +130,9 @@ public:
 
 #if defined(DUSK_TARGET_3DS)
     static thread_local GDLObj sGDLObj;
+    u32 nativeMaterialRevision();
+    u32 mNativeMaterialRevision = 0;
+    bool mNativeOwnsList = false;
 #else
     static DUSK_GAME_DATA GDLObj sGDLObj;
     static DUSK_GAME_DATA s32 sInterruptFlag;

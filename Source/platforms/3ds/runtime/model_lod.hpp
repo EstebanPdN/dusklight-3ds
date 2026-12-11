@@ -20,6 +20,7 @@ class J3DModelData;
 namespace dusk::native::model_lod {
 inline constexpr unsigned levels = 3;
 inline constexpr unsigned foliageSelection = 15; // packed scene nibble
+inline constexpr unsigned mirrorSceneOnly = 0x80; // packet flag before packing
 // One draw (batch) of a display list.
 struct Batch {
     std::uint16_t vertexCount{};

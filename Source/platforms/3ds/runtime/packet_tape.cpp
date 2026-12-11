@@ -1080,7 +1080,8 @@ void residentMake(Tape& t,const linknative::Notes& n,std::uint32_t bodyWords){
             case PacketOp::list:case PacketOp::diff:
                 open=-1;
                 if(r.kind==PacketOp::diff)++referencedDiffs;
-                if(!push({stepList,0,std::uint8_t(r.kind==PacketOp::diff),0,offset,r.words,0,e.a,r.op[0],r.op[3],0}))return refuse();
+                if(!push({stepList,0,std::uint8_t(r.kind==PacketOp::diff),0,offset,r.words,0,e.a,r.op[0],r.op[3],
+                          r.kind==PacketOp::list&&offset==n.materialAt?n.materialRevision:0}))return refuse();
                 break;
             case PacketOp::bp:case PacketOp::bpMasked:case PacketOp::cp:case PacketOp::bind:{
                 // compare()'s full mask after this call.
@@ -1171,7 +1172,9 @@ ResidentWhy residentReplay(const Tape& t,const linknative::Notes& n,const Comman
                 const auto* bp=bytes+s.lastBp;
                 mask=bp[1]!=0xfe||(bp[2]==255&&bp[3]==255&&bp[4]==255);
             }
-            const bool same=!std::memcmp(bytes,s.bytes(),s.size);
+            const bool publishedMaterial=step->spare&&step->notesAt==n.materialAt&&step->spare==n.materialRevision;
+            if(publishedMaterial)++game.resident.versionedMaterialHits;
+            const bool same=publishedMaterial||!std::memcmp(bytes,s.bytes(),s.size);
             if(!step->bodyAt){
                 if(!same)return ResidentWhy::listBytes;
             }else{
@@ -1432,7 +1435,8 @@ linknative::Notes* directBegin(const void* packet,std::uint32_t slot,std::uint32
     wantsState=false;
     ++ds.admitted;
     // A room packet's (bgresident): directEnd may ship its kept record.
-    game.directResident=game.residentPending&&features::on(features::More::bgResident);
+    game.directResident=game.residentPending&&
+        (features::on(features::More::bgResident)||features::on(features::More::mirrorPackets));
     game.residentPending=false;game.residentReplayed=false;
     // Verify mode: the walk the notes of the last packet waited for did not come.
     if(game.kept){game.kept=false;++ds.verifySkipped;}
@@ -1717,6 +1721,9 @@ void reportDirect(unsigned pictures,void (*print)(const char*)){
     game.directReported=ds;
     // Resident room packets (bgresident): only when room packets came.
     const ResidentStatistics& rs=residentStatistics();const ResidentStatistics& rw=game.residentReported;
+    if(rs.versionedMaterialHits!=rw.versionedMaterialHits)
+        say(std::snprintf(line,sizeof(line),"Native Mirror versioned materials: %llu template hits total\n",
+            static_cast<unsigned long long>(rs.versionedMaterialHits)));
     if(rs.offered!=rw.offered||rs.packetCount[2]!=rw.packetCount[2]){
         const bool verify=game.residentMode==ResidentMode::verify;
         std::uint64_t instead=0;

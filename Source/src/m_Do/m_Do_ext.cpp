@@ -364,6 +364,7 @@ struct LodPicture {
     bool ownerEligible = false;
 };
 LodPicture l_lodPicture;
+unsigned mirrorMeshCandidates{}, mirrorMeshSelected{};
 
 bool lodOwnerEligible() {
     LodPicture& p = l_lodPicture;
@@ -411,7 +412,7 @@ void lodModelPlace(J3DModel* i_model, LodModelPlace& o_place) {
     o_place.rootOffset = std::sqrt(rx * rx + ry * ry + rz * rz);
 }
 bool lodShapeBound(J3DModel* i_model, J3DModelData* data, J3DShape* shape, LodModelPlace& place, MtxP view,
-                   f32& o_radius, f32& o_depth, f32& o_scale, bool radial = false) {
+                   f32& o_radius, f32& o_depth, f32& o_scale, bool radial = false, f32* boxDepth = nullptr) {
     const Vec& mn = *shape->getMin();
     const Vec& mx = *shape->getMax();
     const f32 dx = mx.x - mn.x, dy = mx.y - mn.y, dz = mx.z - mn.z;
@@ -457,6 +458,17 @@ bool lodShapeBound(J3DModel* i_model, J3DModelData* data, J3DShape* shape, LodMo
         o_depth = std::sqrt(x*x + y*y + z*z) - o_radius - slack;
     } else {
         o_depth = -z - o_radius - slack;
+    }
+    if (boxDepth != nullptr) {
+        // Project the authored box along the direction the camera actually
+        // looks. Preserve the animated shape's expansion and root slack.
+        const f32 halfExtents[] = {dx * 0.5f, dy * 0.5f, dz * 0.5f};
+        f32 reach = 0.0f;
+        for (unsigned k = 0; k < 3; ++k) {
+            const f32 alongView = view[2][0] * at[0][k] + view[2][1] * at[1][k] + view[2][2] * at[2][k];
+            reach += std::fabs(alongView) * halfExtents[k];
+        }
+        *boxDepth = -z - (slack > 0.0f || at == place.base ? 1.5f : 1.0f) * reach - slack;
     }
     return true;
 }
@@ -565,6 +577,7 @@ void lodChooseLevels(J3DModel* i_model) {
     const bool demo = owner != NULL && p.event && dNativeLod::drawOwnerName == fpcNm_DEMO00_e;
     const bool mirrorLink = features::mirrorChamber && !p.event && owner != NULL && owner == p.player;
     const bool mirrorChain = features::mirrorChamber && !p.event && dNativeLod::drawOwnerName == fpcNm_Obj_MirrorChain_e;
+    const bool mirrorMesh = mirrorChain && features::on(features::More::mirrorLod);
     const bool beastBody = features::mirrorChamber && features::on(features::More::beastBodyLod) &&
                           dNativeLod::drawOwnerName == fpcNm_E_S1_e && owner != NULL && owner != p.lockon &&
                           !p.event && levels->shapes == 2;
@@ -588,22 +601,39 @@ void lodChooseLevels(J3DModel* i_model) {
         packet->mNativeLodShape = &lod;
         packet->mNativeLodPhase = dNativeLod::drawPhase;
         unsigned level = 0;
-        f32 radius, depth, scale;
-        const bool bound = (eligible || cfg.census) && lodShapeBound(i_model, data, shape, place, view, radius, depth, scale) &&
-                           depth > 1.0f;
+        const bool mirrorPart = mirrorMesh && i == 0 && !lod.protectedRim && lod.error[0] > 0.0f && lod.error[0] <= 18.0f;
+        const unsigned previous = packet->mNativeLod;
+        const unsigned previousOriginal = previous & model_lod::mirrorSceneOnly ? (previous >> 4) & 7u : previous;
+        f32 radius, depth, scale, boxDepth = 0.0f;
+        const bool measured = (eligible || cfg.census) &&
+            lodShapeBound(i_model, data, shape, place, view, radius, depth, scale, false, mirrorPart ? &boxDepth : nullptr);
+        const bool bound = measured && depth > 1.0f;
         if (eligible && bound) {
             level = dNativeLod::chooseLevel(lod.error.data(), lod.levels, scale * p.unitPixels / depth,
-                                            limit, packet->mNativeLod);
+                                            limit, previousOriginal);
             // s2.bmd shape 0 is the alpha-tested marks. Leave it, the locked
             // target and enemies near the camera on the ordinary detail rules.
             if (beastBody && i == 1 && depth > 650.0f && level == 0 &&
-                dNativeLod::chooseLevel(lod.error.data(), 1, scale * p.unitPixels / depth, 3.0f, packet->mNativeLod))
+                dNativeLod::chooseLevel(lod.error.data(), 1, scale * p.unitPixels / depth, 3.0f, previousOriginal))
                 level = 1;
+        }
+        unsigned selection = level;
+        if (eligible && measured && mirrorPart) {
+            ++mirrorMeshCandidates;
+            // The first reduction keeps the joints and material seams. Use
+            // the original when its projected error becomes visible close up.
+            if (level == 0 && boxDepth > 1.0f &&
+                dNativeLod::chooseLevel(lod.error.data(), 1, scale * p.unitPixels / boxDepth,
+                                       3.5f, (previous & model_lod::mirrorSceneOnly) != 0)) {
+                selection = model_lod::mirrorSceneOnly | (level << 4) | 1;
+                level = 1;
+                ++mirrorMeshSelected;
+            }
         }
         if (cfg.census && bound) {
             lodCountLevels(lod, scale * p.unitPixels / depth, censusOwner);
         }
-        packet->mNativeLod = u8(level);
+        packet->mNativeLod = u8(selection);
         counted.shapesSeen++;
         counted.shapesReduced += level != 0;
         counted.levelChoices[level]++;
@@ -823,6 +853,11 @@ void nativeInstancesPicture() {
     NativeInstanceCounts& c = l_nativeInstances;
     if (++c.pictures < 300) {
         return;
+    }
+    if (mirrorMeshCandidates != 0) {
+        OSReport("Native Mirror scene mesh: %u eligible, %u lower meshes chosen\n",
+                 mirrorMeshCandidates, mirrorMeshSelected);
+        mirrorMeshCandidates = mirrorMeshSelected = 0;
     }
     if (nativeInstancesMode() != 0) {
         J3DNativeInstanceStats& s = J3DNativeInstancesStats();

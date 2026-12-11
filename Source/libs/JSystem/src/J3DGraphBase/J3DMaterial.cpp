@@ -312,8 +312,10 @@ constexpr unsigned linkDiffDifferencesSaid = 4;
 
 struct LinkDiff {
     linkdiff::Mode mode = linkdiff::Mode::off;
-    // True inside J3DModel::diff of a model the player actor draws.
+    // True inside J3DModel::diff of an admitted model.
     bool admitted = false;
+    bool mirror = false;
+    unsigned mirrorLists = 0, mirrorListsKept = 0;
     LinkDiffStorage* storage = nullptr;
     u32 use = 0;
     linkdiff::Counters counters;
@@ -614,7 +616,7 @@ extern "C" void J3DNativeLinkDiffConfigure(int mode) {
 // player is no longer drawn.
 extern "C" void J3DNativeLinkDiffReport(int always) {
     LinkDiff& d = linkDiff;
-    if (d.mode == linkdiff::Mode::off)
+    if (d.mode == linkdiff::Mode::off && !d.mirrorLists)
         return;
     if (always == 0 && ++d.pictures < linkDiffReportPictures)
         return;
@@ -622,7 +624,10 @@ extern "C" void J3DNativeLinkDiffReport(int always) {
     const bool counts = c.lists != 0 || c.original != 0 || c.reference != 0 || c.shared != 0 || c.evicted != 0;
     if (counts || (always != 0 && d.verify.checked + d.verify.skipped != 0))
         linkDiffSay(d.pictures, counts);
+    if (d.mirrorLists != 0)
+        OSReport("Native Mirror material deltas: %u lists, %u wholly reused\n", d.mirrorLists, d.mirrorListsKept);
     d.counters = linkdiff::Counters{};
+    d.mirrorLists = d.mirrorListsKept = 0;
     d.pictures = 0;
 }
 
@@ -633,7 +638,9 @@ extern "C" void J3DNativeLinkDiffReport(int always) {
 // a shape packet.
 bool J3DNativeLinkDiffEnter(J3DModel* model) {
     LinkDiff& d = linkDiff;
-    if (d.mode == linkdiff::Mode::off || dusk::native::gxEntryOwner != linkDiffOwner)
+    const auto owner = dusk::native::gxEntryOwner;
+    const bool mirror = dusk::native::features::preparedMirrorPacket(owner);
+    if (!mirror && (d.mode == linkdiff::Mode::off || owner != linkDiffOwner))
         return false;
     if (dusk::native::features::reference || dusk::native::features::manualReference) {
         ++d.counters.reference;
@@ -645,13 +652,19 @@ bool J3DNativeLinkDiffEnter(J3DModel* model) {
         ++d.counters.shared;
         return false;
     }
+    if (d.storage == nullptr)
+        d.storage = new (std::nothrow) LinkDiffStorage();
+    if (d.storage == nullptr)
+        return false;
     d.admitted = true;
+    d.mirror = mirror;
     d.lightSerial = 0;
     return true;
 }
 
 void J3DNativeLinkDiffLeave() {
     linkDiff.admitted = false;
+    linkDiff.mirror = false;
 }
 
 // J3DMatPacket::beginDiff: the original diff writes `packet`'s lists.
@@ -679,6 +692,10 @@ void J3DMaterial::diff(u32 diffFlags) {
             LinkDiffList writer{list, this, diffFlags};
             linkdiff::Record& record = *linkDiffRecord(packet, list);
             const unsigned keptParts = linkdiff::write(record, inputs, writer, linkDiff.counters);
+            if (linkDiff.mirror) {
+                ++linkDiff.mirrorLists;
+                linkDiff.mirrorListsKept += keptParts == (1u << linkdiff::parts) - 1u;
+            }
             if (linkDiff.mode == linkdiff::Mode::verify)
                 linkDiffVerify(this, diffFlags, packet, list, record, keptParts);
             return;

@@ -404,9 +404,17 @@ struct NoteCalls {
     linknative::Notes& n;
     linknative::Fallback why{linknative::Fallback::none};
     bool otherForm{},plant{},planted{};
+    const std::vector<u8>* ownedMaterial{};
+    u32 materialRevision{};
     bool palettes(){why=linknative::Fallback::texture;return false;}
     void bp(u8 reg,u32 value){n.bp(reg,value);}
-    void list(const std::vector<u8>& v,bool differential){n.list(v.data(),std::uint32_t(v.size()),differential);}
+    void list(const std::vector<u8>& v,bool differential){
+        if(&v==ownedMaterial){
+            n.materialAt=n.used;
+            n.materialRevision=materialRevision;
+        }
+        n.list(v.data(),std::uint32_t(v.size()),differential);
+    }
     bool wild(unsigned){why=linknative::Fallback::packetData;return false;}
     void current(u32 a,u32 b){const u32 both[2]{a,b};n.cp(0x30,a);n.cp(0x40,b);n.xf(0x1018,both,2);}
     bool endEarly(unsigned){why=linknative::Fallback::cpuArrays;return false;}
@@ -680,6 +688,13 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
                 if(auto* notes=tape::directBegin(&m,m.slot,frameNumber,wantsState)){
                     CHECK(wantsState==(linkMode==linknative::Mode::verify||tapeMode==tape::Mode::verify));
                     NoteCalls out{*notes};
+                    if(residentScenario&&step.material%2==0){
+                        out.ownedMaterial=&m.list;
+                        // Some packets have no proof, and fresh buffer words
+                        // can be published with a different revision.
+                        out.materialRevision=picture%7==0?0:1+unsigned(step.material)+
+                            unsigned(materials.size())*(picture/13);
+                    }
                     ++linkDirectPackets;
                     out.otherForm=linkFormEvery&&linkDirectPackets%linkFormEvery==0;
                     out.plant=linkPlantPicture&&!linkPlanted&&frameNumber>=linkPlantPicture;
@@ -937,6 +952,7 @@ void run(const char* name,gxworker::Mode mode,bool queueVerify,tape::Mode tapeMo
         if(residentKilobytes)CHECK(rs.noRoom+rs.evicted>0);
         if(residentMode==tape::ResidentMode::verify){
             CHECK(rs.replayed==0&&rs.verifyChecked>100&&rs.verifyEqual+rs.verifyDifferent==rs.verifyChecked);
+            CHECK(rs.versionedMaterialHits>0);
             if(residentPlantPicture){
                 if(!residentPlanted||rs.verifyDifferent!=1||!std::strstr(rs.firstDifference,"record word")){
                     std::printf("FAIL %s: one planted wrong word (planted %d) gave %llu differences: %s\n",name,int(residentPlanted),

@@ -274,6 +274,10 @@ struct NativeJ3DState {
 #endif
 
 J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
+#if defined(DUSK_TARGET_3DS)
+    mNativeOwnsList = true;
+    mNativeMaterialRevision = 0;
+#endif
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = JKR_NEW_ARRAY_ARGS(char, mMaxSize, 0x20);
     mpDisplayList[1] = JKR_NEW_ARRAY_ARGS(char, mMaxSize, 0x20);
@@ -286,6 +290,10 @@ J3DError J3DDisplayListObj::newDisplayList(u32 maxSize) {
 }
 
 J3DError J3DDisplayListObj::newSingleDisplayList(u32 maxSize) {
+#if defined(DUSK_TARGET_3DS)
+    mNativeOwnsList = true;
+    mNativeMaterialRevision = 0;
+#endif
     mMaxSize = ALIGN_NEXT(maxSize, 0x20);
     mpDisplayList[0] = JKR_NEW_ARRAY_ARGS(char, mMaxSize, 0x20);
     mpDisplayList[1] = mpDisplayList[0];
@@ -314,6 +322,10 @@ int J3DDisplayListObj::single_To_Double() {
 void J3DDisplayListObj::setSingleDisplayList(void* pDLData, u32 size) {
     J3D_ASSERT_NULLPTR(148, pDLData != NULL);
 
+#if defined(DUSK_TARGET_3DS)
+    mNativeOwnsList = false;
+    mNativeMaterialRevision = 0;
+#endif
     mMaxSize = ALIGN_NEXT(size, 0x20);
     mpDisplayList[0] = pDLData;
     mpDisplayList[1] = mpDisplayList[0];
@@ -321,6 +333,11 @@ void J3DDisplayListObj::setSingleDisplayList(void* pDLData, u32 size) {
 }
 
 void J3DDisplayListObj::swapBuffer() {
+#if defined(DUSK_TARGET_3DS)
+    // All writes to an owned GD list start with beginDL/beginPatch.
+    // A swap also changes which buffer the packet would read.
+    mNativeMaterialRevision = 0;
+#endif
     void* pTmp = mpDisplayList[0];
     mpDisplayList[0] = mpDisplayList[1];
     mpDisplayList[1] = pTmp;
@@ -337,6 +354,17 @@ void J3DDisplayListObj::callDL() const {
 
 #if defined(DUSK_TARGET_3DS)
 thread_local GDLObj J3DDisplayListObj::sGDLObj;
+
+u32 J3DDisplayListObj::nativeMaterialRevision() {
+    if (!mNativeOwnsList || !mpDisplayList[0] || !mSize)
+        return 0;
+    // Only the game-side packet compiler assigns proofs. Zero leaves the
+    // normal byte comparison in place for borrowed lists and after overflow.
+    static u32 nextRevision = 1;
+    if (!mNativeMaterialRevision && nextRevision)
+        mNativeMaterialRevision = nextRevision++;
+    return mNativeMaterialRevision;
+}
 #else
 DUSK_GAME_DATA GDLObj J3DDisplayListObj::sGDLObj;
 
@@ -567,8 +595,9 @@ void J3DMatPacket::draw() {
     if (!nativePacket && (linkMode = duskNativeLinkMode()) != 0) {
         const J3DShapePacket* first = getShapePacket();
         const unsigned owner = first != NULL && first->mpModel != NULL ? first->mpModel->mNativeOwner : 0;
-        roomResident = owner != 0 && (mNativeFlags & J3DDrawPacket::NATIVE_ROOM_MODEL) != 0 &&
-                       dusk::native::features::on(dusk::native::features::More::bgResident);
+        roomResident = dusk::native::features::preparedMirrorPacket(owner) ||
+                       (owner != 0 && (mNativeFlags & J3DDrawPacket::NATIVE_ROOM_MODEL) != 0 &&
+                        dusk::native::features::on(dusk::native::features::More::bgResident));
         if (first == NULL || first->mpModel == NULL || !(nativeDirectOwner(owner) || roomResident))
             linkMode = 0;
         else
@@ -891,6 +920,10 @@ unsigned J3DMatPacket::nativeLinkNotes(dusk::native::linknative::Notes* notes) {
     // current matrix, then every shape packet: its differential list (this
     // picture's bytes are read when the notes are compared and shipped) and
     // its shape.
+    if (dusk::native::features::preparedMirrorPacket(sNativeDirectOwner)) {
+        notes->materialAt = notes->used;
+        notes->materialRevision = mpDisplayListObj->nativeMaterialRevision();
+    }
     notes->list(mpDisplayListObj->mpDisplayList[0], mpDisplayListObj->mSize, false);
     NATIVE_J3D_PROFILE("linknative.shapes");
     packet->mpModel->getVertexBuffer()->setArray();
@@ -1107,9 +1140,12 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
             lod.scene = dusk::native::model_lod::foliageSelection;
         return lod;
     }
-    if (features::on(features::Id::modelLod))
-        lod.scene = shape.protectedRim ? std::max(packet.mNativeLod, std::min(shape.levels, packet.mRoomProxyLevel))
-                                       : packet.mNativeLod;
+    if (features::on(features::Id::modelLod)) {
+        unsigned scene = packet.mNativeLod;
+        if (scene & dusk::native::model_lod::mirrorSceneOnly)
+            scene = casterSlot != 0 ? (scene >> 4) & 7u : scene & 15u;
+        lod.scene = shape.protectedRim ? std::max(scene, unsigned(std::min(shape.levels, packet.mRoomProxyLevel))) : scene;
+    }
     if (casterSlot != 0 && features::on(features::Id::shadowLod)) {
         const Vec& scale = *packet.mpModel->getBaseScale();
         f32 s = std::fabs(scale.x);

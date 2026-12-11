@@ -210,6 +210,7 @@ struct ResidentStatistics {
     // Kept records made (from a comparison that shipped), refused (a
     // changed call or list in it), no room in their store.
     std::uint64_t made{},notKept{},noRoom{},evicted{};
+    std::uint64_t versionedMaterialHits{};
     // Ticks (Hooks::now) of the kept record's check and copy, replayed only.
     std::uint64_t replayTicks{};
     // J3DMatPacket::draw ticks of room packets in profiled pictures, by

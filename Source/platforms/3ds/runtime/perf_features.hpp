@@ -632,9 +632,11 @@ inline void setStage(const char* stage,bool everywhere){
 // - mirrorClipReuse: reuse a list's prior clip decisions when its transforms match.
 // - mirrorGatePack: submit separated visible palette runs as one smaller list.
 // - markRetire: release faded ground marks after GPU completion.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, heapPublish, archiveRetire, mirrorClipReuse, mirrorGatePack, markRetire, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes","heappublish","archiveretire","mirrorclipreuse","mirrorgatepack","markretire"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - mirrorPackets: prepare resident material records for the mirror and the room.
+// - mirrorLod: select the mirror mechanism's lower scene mesh without changing its caster.
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, heapPublish, archiveRetire, mirrorClipReuse, mirrorGatePack, markRetire, mirrorPackets, mirrorLod, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes","heappublish","archiveretire","mirrorclipreuse","mirrorgatepack","markretire","mirrorpackets","mirrorlod"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
@@ -643,6 +645,11 @@ inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-a
 inline bool applies(Id id){return chosen[unsigned(id)]&&!(outOfStage>>unsigned(id)&1u);}
 inline bool on(Id id){return applies(id)&&!reference&&!manualReference&&!(without>>unsigned(id)&1u);}
 inline bool on(More id){return moreChosen[unsigned(id)]&&!reference&&!manualReference&&!(moreWithout>>unsigned(id)&1u);}
+inline constexpr unsigned mirrorRoomOwner=732+1;   // fpcNm_BG_e plus one
+inline constexpr unsigned mirrorChainOwner=0xb1+1; // fpcNm_Obj_MirrorChain_e plus one
+inline bool preparedMirrorPacket(unsigned owner){
+    return mirrorChamber&&(owner==mirrorRoomOwner||owner==mirrorChainOwner)&&on(More::mirrorPackets);
+}
 inline constexpr unsigned shadowBeastOwner=0x1b4+1; // fpcNm_E_S1_e plus one
 inline bool preparedShadowBeast(unsigned owner){
     return owner==shadowBeastOwner&&mirrorChamber&&on(More::beastPrepared);
