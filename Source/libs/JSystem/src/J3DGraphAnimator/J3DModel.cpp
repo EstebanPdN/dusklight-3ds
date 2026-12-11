@@ -356,6 +356,9 @@ void J3DModel::ptrToIndex() {
         J3DMatPacket* matPacket = getMatPacket(i);
 
         GDLObj dlobj;
+#if defined(DUSK_TARGET_3DS)
+        matPacket->getDisplayListObj()->mNativeMaterialRevision = 0;
+#endif
         GDInitGDLObj(&dlobj, matPacket->getDisplayList(0), matPacket->getDisplayListSize());
         GDSetCurrent(&dlobj);
 

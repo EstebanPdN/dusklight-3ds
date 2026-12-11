@@ -334,8 +334,8 @@ void J3DDisplayListObj::setSingleDisplayList(void* pDLData, u32 size) {
 
 void J3DDisplayListObj::swapBuffer() {
 #if defined(DUSK_TARGET_3DS)
-    // All writes to an owned GD list start with beginDL/beginPatch.
-    // A swap also changes which buffer the packet would read.
+    // beginDL/beginPatch go through here. Writers that open the GD buffer
+    // directly must also invalidate the material proof before editing.
     mNativeMaterialRevision = 0;
 #endif
     void* pTmp = mpDisplayList[0];

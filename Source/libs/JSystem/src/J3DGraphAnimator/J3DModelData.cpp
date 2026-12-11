@@ -58,6 +58,9 @@ void J3DModelData::indexToPtr() {
         J3DMaterial* matNode = getMaterialNodePointer(i);
         J3DDisplayListObj* dl_obj = matNode->getSharedDisplayListObj();
 
+#if defined(DUSK_TARGET_3DS)
+        dl_obj->mNativeMaterialRevision = 0;
+#endif
         GDInitGDLObj(&gdl_obj, dl_obj->getDisplayList(0), dl_obj->getDisplayListSize());
         GDSetCurrent(&gdl_obj);
         matNode->getTevBlock()->indexToPtr();

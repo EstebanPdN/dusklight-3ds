@@ -318,6 +318,9 @@ void mDoExt_modelTexturePatch(J3DModelData* i_modelData) {
         J3DDisplayListObj* dlObj = mat->getSharedDisplayListObj();
 
         BOOL ret = OSDisableInterrupts();
+#if defined(DUSK_TARGET_3DS)
+        dlObj->mNativeMaterialRevision = 0;
+#endif
         GDInitGDLObj(&J3DDisplayListObj::sGDLObj, dlObj->getDisplayList(0),
                      dlObj->getDisplayListSize());
         GDSetCurrent(&J3DDisplayListObj::sGDLObj);
@@ -1325,6 +1328,9 @@ void mDoExt_setupShareTexture(J3DModelData* i_modelData, J3DModelData* i_shareMo
             J3DDisplayListObj* dlObj = mat->getSharedDisplayListObj();
 
             BOOL ret = OSDisableInterrupts();
+#if defined(DUSK_TARGET_3DS)
+            dlObj->mNativeMaterialRevision = 0;
+#endif
             GDInitGDLObj(&J3DDisplayListObj::sGDLObj, dlObj->getDisplayList(0),
                          dlObj->getDisplayListSize());
             GDSetCurrent(&J3DDisplayListObj::sGDLObj);
@@ -1379,6 +1385,9 @@ void mDoExt_setupStageTexture(J3DModelData* i_modelData) {
                         if (dlObj_p != NULL) {
                             BOOL state = OSDisableInterrupts();
 
+#if defined(DUSK_TARGET_3DS)
+                            dlObj_p->mNativeMaterialRevision = 0;
+#endif
                             GDInitGDLObj(&J3DDisplayListObj::sGDLObj, dlObj_p->getDisplayList(0),
                                          dlObj_p->getDisplayListSize());
                             GDSetCurrent(&J3DDisplayListObj::sGDLObj);
