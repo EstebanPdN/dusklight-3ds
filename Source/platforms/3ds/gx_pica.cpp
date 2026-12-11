@@ -1712,10 +1712,10 @@ void reportGxCulling(){
     if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
     const auto planeBuilds=take(mirrorPlaneBuilds),planeHits=take(mirrorPlaneHits);
     if(planeBuilds)OSReport("Native Mirror Chamber clip planes: %u built, %u reused\n",planeBuilds,planeHits);
-    const auto clipHits=take(mirrorClipHits),clipMisses=take(mirrorClipMisses);
+    const unsigned clipHits=take(mirrorClipHits),clipMisses=take(mirrorClipMisses);
     if(clipHits||clipMisses)OSReport("Native Mirror Chamber clip results: %u reused, %u rebuilt\n",clipHits,clipMisses);
-    const auto packs=take(mirrorIndexCompactions),cuts=take(mirrorIndexCuts);
-    if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,cuts);
+    const unsigned packs=take(mirrorIndexCompactions),gateCuts=take(mirrorIndexCuts);
+    if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,gateCuts);
 #if defined(__3DS__)
     const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
     if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
