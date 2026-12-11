@@ -2,6 +2,7 @@
 # A variable the front thread (the written calls) and the game thread (any game code, while the front thread
 # owns the front end) can both reach, with why that is safe. Read both call chains before adding one.
 ::logHead$|::logRing$|::flushChunk$|::logLock$	the log ring: every access under logLock (main.cpp logText), from any thread
+^(guard variable for )?\(anonymous namespace\)::HeapTreeLock::mutex\(\)::tree$	The boot heap initializes the OSMutex before starting the painter. Tree reads and link updates share this mutex. Its scope ends before allocation lookup or GX synchronization.
 features::chosen$|features::reference$|features::manualReference$|features::without$|features::outOfStage$|features::manualReferenceTaker$	switches of the improvements (perf_features.hpp): written by the game thread only at boot or between two pictures (after the picture's close took the front end back)
 ::lastNativeUniformSerial$	PICA uniform proof (gx_pica.cpp): used only by submitNativeRigid while its caller owns rendering; front-thread work runs in order and all other callers must reclaim the GPU before submitting
 ::mainSurface \[gx_framebuffer\.cpp\.obj\]$	Deferred VI commit reads the target and synchronizes before a size change. The painter's native fast path only compares its address and never reads the extent.

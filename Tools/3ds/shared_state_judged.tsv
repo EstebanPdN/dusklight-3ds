@@ -20,7 +20,8 @@ gxworker::\(anonymous namespace\)::theQueue$	the queue: its shared members are a
 # --- the OS thread layer (made for several threads: audio, loaders)
 \(anonymous namespace\)::state\(\)::value$|guard variable for \(anonymous namespace\)::state\(\)::value$|\(anonymous namespace\)::stopping$	os_thread.cpp scheduler state behind threadLock, as for every other game thread
 ::watchedLock$|::watchedMainNanoseconds$|::watchedMainWaits$|::watchedWorkerNanoseconds$|::watchedWorkerWaits$	mutex wait statistics of os_thread.cpp
-^JKRHeap::sRootHeap$	liveGameArray walks the heap tree as the game's own free() does from any thread; the block walk is under the heap's mutex. On the game thread a heap joins or leaves the tree (JKRHeap constructor, destructor, destroy) only after gxOverlapSyncHook(1) (gx_worker_ctru.cpp gxOverlapSync), which has every queued shape drawn while the worker draws on after the painter (Alpha 15 overlap); during the painter nothing creates heaps; the loader thread does so as in the original game (the same unlocked walk)
+^JKRHeap::sRootHeap$	Assigned during heap bootstrap before the rendering threads start. Heap links are read under HeapTreeLock in the shared find paths and published or unlinked under the same lock. Allocation bounds are read under the owning heap's mutex. Destructive game-thread operations still take the GX barrier.
+^(guard variable for )?\(anonymous namespace\)::HeapTreeLock::mutex\(\)::tree$	The root JKRDisposer's findFromRoot initializes the OSMutex during bootstrap. The game and GPU reader use it for the short tree traversal or link update. No heap block operation or GPU wait runs inside that tree lock.
 # --- written at start only, or on the way out
 ::transferStops$	GPU guard level: learned at start, raised only when the program ends on a stop
 ::nativeContext$	pointer to the draw context, set at start
