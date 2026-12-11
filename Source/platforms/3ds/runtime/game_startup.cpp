@@ -2324,6 +2324,7 @@ int runOriginalGame(){
                 const bool measured=!options.present("gx-rest-measured-off.txt");
                 setNativeLateRuns(lateRuns);setNativeSections(sections);setGxBloomJobs(bloomJobs);setGxShadowArmJobs(armJobs);
                 setCopyPaletteFastPath(paletteFast);setGxWorkerMeasuredRests(measured);
+                setGxArchiveHeaps(mDoExt_getArchiveHeap(),mDoExt_getJ2dHeap());
                 if(!startGxWorker(mode,choice.verify,nativeWorkerAdapter(),storage,bytes))
                     OSReport("Native GX worker: not started; every draw stays on the game thread\n");
                 else{
@@ -2518,6 +2519,7 @@ int runOriginalGame(){
             const auto timing=dusk::game_clock::advance();
             entry::entryMark(entry::segPace);
             if(!platformBeginGpuFrame(stackedWaits?C3D_FRAME_SYNCDRAW:0))fatal("Original game GPU frame admission failed");
+            collectGxArchiveRetirements();
             entry::entryMark(entry::segGpuBegin);
             if(captureRoomOwners)captureRoomOwners=requestDevRoomGpuLists();
             if(gpuListCaptureBoundary(frame+1))flagNextFrameTelemetry(telemetryDiagnosticFrame|telemetryCaptureOwner);
@@ -2670,6 +2672,7 @@ int runOriginalGame(){
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
             if((frame+1)%300==0)reportPicturePace();
             if((frame+1)%300==0)reportResidentRigidStrips();
+            if((frame+1)%300==0)reportGxHeapLifetimes();
             if((frame+1)%300==0){
                 const auto transfers=aram_scratch::stackTransfers.exchange(0,std::memory_order_relaxed);
                 const auto direct=aram_scratch::directTransfers.exchange(0,std::memory_order_relaxed);
@@ -3193,6 +3196,8 @@ int runOriginalGame(){
     freezeGuardExitStep("GPU completion");
     OSReport("Native shutdown phase=GPU completion\n");
     if(platformCompleteGpu(500000000)!=GpuCompletion::complete)fatal("Original game shutdown GPU timeout");
+    collectGxArchiveRetirements();
+    reportGxHeapLifetimes();
     finishGpuListCaptures();
     finishTourVisualPicture(true);
     finishBenchmarkPicture(true);

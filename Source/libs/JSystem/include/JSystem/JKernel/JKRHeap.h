@@ -130,6 +130,13 @@ public:
     u32 getHeapSize() { return mSize; }
 
 protected:
+#if defined(DUSK_TARGET_3DS)
+    JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag, bool deferPublication);
+#endif
+    void publishChildHeap(JKRHeap* parent);
+    JKRHeap* findInHeapTree(void* ptr) const;
+    JKRHeap* findInAllHeaps(void* ptr) const;
+
     /* 0x00 */  // vtable
     /* 0x04 */  // JKRDisposer
     /* 0x18 */ OSMutex mMutex;

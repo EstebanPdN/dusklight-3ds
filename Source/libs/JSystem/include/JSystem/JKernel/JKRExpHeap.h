@@ -56,6 +56,9 @@ public:
 #endif
 
 protected:
+#if defined(DUSK_TARGET_3DS)
+    JKRExpHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag, bool deferPublication);
+#endif
     JKRExpHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag);
     virtual ~JKRExpHeap();
 

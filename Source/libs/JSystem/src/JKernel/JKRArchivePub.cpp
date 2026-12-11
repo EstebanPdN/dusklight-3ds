@@ -8,6 +8,9 @@
 #include "JSystem/JKernel/JKRHeap.h"
 #include "JSystem/JKernel/JKRMemArchive.h"
 #include "JSystem/JUtility/JUTAssert.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/gx_heap_overlap.hpp"
+#endif
 
 JKRArchive* JKRArchive::check_mount_already(s32 entryNum, JKRHeap* heap) {
     if (heap == NULL) {
@@ -267,6 +270,9 @@ void JKRArchive::removeResourceAll() {
         SDIFileEntry* fileEntry = mFiles;
         for (int i = 0; i < mArcInfoBlock->num_file_entries; i++) {
             if (JKAR_DATA(fileEntry)) {
+#if defined(DUSK_TARGET_3DS)
+                if (!dusk::native::retireArchiveBlock(mHeap, JKAR_DATA(fileEntry)))
+#endif
                 JKRFreeToHeap(mHeap, JKAR_DATA(fileEntry));
                 JKAR_DATA(fileEntry) = NULL;
             }
