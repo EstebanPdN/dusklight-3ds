@@ -9,6 +9,7 @@ features::chosen$|features::reference$|features::manualReference$|features::with
 ::sceneSurface \[gx_framebuffer\.cpp\.obj\]$	Front-thread VI commits read the producer target only under front-end ownership. Selection and frame admission settle both workers. The composite reclaims the front end before setting the native target.
 ::(active|inFrame) \[gx_framebuffer\.cpp\.obj\]$	The scaled-scene producer reclaims the front end before reading the frame flag or changing the binding. The deferred display-copy clear only reads the frame flag and sets pending clear data. VI commits read the binding while the front thread owns the producer.
 ::gxWorkerJobHook$	Installed during game startup before the front worker begins. The compositor and the front-thread bloom pass only read this hook.
+gxworker::\(anonymous namespace\)::theQueue$	The front painter uses the existing Queue producer handoff. The game-thread ground-mark guard reads only the atomic overlapping flag; it does not read the ring or the consumer's state.
 gx::\(anonymous namespace\)::compiledVerify$	the display-list template verify switch: written once at boot (setCompiledLists, before the front thread exists), read afterwards
 gxNamedProfiles$|gxNamedProfileCount$|gxSparseVertexProfiling$	profile accumulators and their switch (set between pictures): no pointers, a lost tick at worst (as for the second-core worker)
 ^dusk_native_tls_cache$	logic.txt, read once by the game thread before starting the draw worker and second painter; immutable afterwards
