@@ -1192,8 +1192,12 @@ static J3DShape::NativeLod nativeLodOf(const J3DShapePacket& packet, unsigned ca
     }
     // A body draw can be submitted to the screen and also remembered for
     // the shadow atlas. The latter keeps the decision of the original path.
-    if (heroLower)
-        lod.shadow = u8(std::max(baselineScene, unsigned(lod.shadow)) | dusk::native::model_lod::separateHeroCaster);
+    if (heroLower) {
+        // Keep the original scene level too, for the interpreter which does
+        // not have a separate screen and caster submission.
+        lod.shadow = u8(std::max(baselineScene, unsigned(lod.shadow)) | (baselineScene << 4) |
+                        dusk::native::model_lod::separateHeroCaster);
+    }
     return lod;
 }
 

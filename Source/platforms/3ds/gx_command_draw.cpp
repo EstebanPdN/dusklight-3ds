@@ -1758,10 +1758,11 @@ thread_local const gxworker::QueuedShape* interpretedShape{};
 std::span<const u16> queuedSceneIndices(unsigned vertices,std::span<const u16> full){
     const auto& hint=gx::staticGeometryHint;
     if(!interpretedShape || !hint.generation || interpretedShape->list!=hint.list)return {};
-    const unsigned level=interpretedShape->lodLevels&15;
-    // An interpreted draw cannot give its caster an independent list. Keep
-    // the original geometry in that fallback.
-    if(interpretedShape->casterSlot&&(interpretedShape->lodLevels&model_lod::queuedHeroBody))return {};
+    const unsigned selection=interpretedShape->lodLevels;
+    // The interpreter cannot separate the two lists. With a caster, draw
+    // the same scene level that this fallback used before the body switch.
+    const unsigned level=interpretedShape->casterSlot&&(selection&model_lod::queuedHeroBody)?
+        (selection>>9)&3:selection&15;
     const auto* group=static_cast<const model_lod::Group*>(interpretedShape->lodGroup);
     if(!level || level>model_lod::levels || !group || group->list!=hint.list ||
        group->listBytes!=interpretedShape->listBytes || !hint.batch || hint.batch>group->batches)return {};
@@ -6843,7 +6844,8 @@ void setNativeLodState(const void* group,unsigned levels){nativeLodGroup=group;n
 extern "C" void duskNativeLodSelect(const void* group,unsigned sceneLevel,unsigned shadowLevel){
     dusk::native::nativeLodGroup=group;
     dusk::native::nativeLodLevels=(sceneLevel&15)|((shadowLevel&15)<<4)|
-        (shadowLevel&dusk::native::model_lod::separateHeroCaster?dusk::native::model_lod::queuedHeroBody:0u);
+        (shadowLevel&dusk::native::model_lod::separateHeroCaster?
+            dusk::native::model_lod::queuedHeroBody|(((shadowLevel>>4)&3u)<<9):0u);
 }
 #if defined(__3DS__)
 // J3DMatPacket::draw around a material packet (runtime/native_packets.hpp).
