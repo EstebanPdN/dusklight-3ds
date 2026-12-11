@@ -1859,10 +1859,30 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const std::uint16_t* casterIndices=indices;unsigned casterIndexCount=indexCount;
     if(levels){
         model_lod::DrawCounters counted;
-        if(chooseLevel&&levels->sceneCount<submittedForLevel){
-            counted.reduced=1;counted.indicesSaved=submittedForLevel-levels->sceneCount;
-            indices=levels->scene;indexCount=levels->sceneCount;bounded=false;
-            if(owner==mirrorChainOwner&&features::on(features::More::mirrorLod)){
+        const bool mirrorMesh=chooseLevel&&!caster&&owner==mirrorChainOwner&&features::on(features::More::mirrorLod);
+        residentCull::Runs levelRuns;
+        bool levelBounded=false;
+        if(mirrorMesh&&cullOn&&rigid.compact&&bounded&&submittedForLevel){
+            // The original mechanism often has only half its triangles
+            // inside the view. Compare its visible cost with the lower mesh's
+            // visible cost, using the same live palette and clip tests.
+            const auto* lower=levels->scene;
+            if(auto* entry=cullEntry(vertices,lower,levels->sceneCount,sizeof(gx::CompactRigidVertex),false)){
+                if(entry->row<0)
+                    levelBounded=cullPaletteRuns(rigid,mt,*entry,levelRuns,nullptr);
+                if(!levelBounded)levelBounded=cullRuns(rigid,mt,*entry,levelRuns);
+            }
+        }
+        const unsigned levelCount=levelBounded?levelRuns.indices:levels->sceneCount;
+        if(chooseLevel&&levelCount<submittedForLevel){
+            counted.reduced=1;counted.indicesSaved=submittedForLevel-levelCount;
+            indices=levels->scene;indexCount=levels->sceneCount;bounded=levelBounded;
+            if(levelBounded){
+                std::copy_n(levelRuns.ranges,levelRuns.size,runs.ranges);
+                runs.size=levelRuns.size;
+                runs.indices=levelRuns.indices;
+            }
+            if(mirrorMesh){
                 mirrorLodDraws.fetch_add(1,std::memory_order_relaxed);
                 mirrorLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
             }
