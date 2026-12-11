@@ -687,9 +687,7 @@ void reportGxWorker(bool always){
 }
 namespace dusk::native {
 void traceGxHeapOverlap(bool enabled){heapOverlapTrace=enabled;}
-bool canRetireGxArchiveBlock(){
-    return onOverlappingGameThread()&&features::on(features::More::archiveRetire);
-}
+bool gxGameThreadOverlap(){return onOverlappingGameThread();}
 unsigned gxFreshHeapPublications(){return freshHeapPublications;}
 // gxOverlapSyncHook (gx_worker_sync.hpp): game code that frees, creates or
 // rewrites what a queued draw may read (1 an allocation ends or the heap tree

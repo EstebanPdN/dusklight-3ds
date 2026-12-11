@@ -11,6 +11,12 @@
 #include "f_pc/f_pc_node.h"
 #include "f_pc/f_pc_debug_sv.h"
 #include "JSystem/JUtility/JUTAssert.h"
+#if defined(DUSK_TARGET_3DS)
+#include "f_pc/f_pc_name.h"
+#include "os_report.h"
+#include "../../platforms/3ds/runtime/gx_heap_overlap.hpp"
+#include "../../platforms/3ds/runtime/perf_features.hpp"
+#endif
 
 BOOL fpcDt_IsComplete() {
     return fpcDtTg_IsEmpty();
@@ -41,6 +47,59 @@ void fpcDt_Handler() {
 #endif
     cLsIt_Method(&g_fpcDtTg_Queue, (cNdIt_MethodFunc)fpcDtTg_Do, (void*)fpcDt_deleteMethod);
 }
+
+#if defined(DUSK_TARGET_3DS)
+namespace {
+// Delete tags normally count down from one to zero. A due mark already left
+// the executable and drawable process lists; the negative timer delays its
+// destructor until GX stops reading its private J3D model and solid heap.
+constexpr s16 gxRetiredMark=-1;
+bool hasRetiredMarks{};
+unsigned collectedMarks{};
+delete_tag_class& deleteTag(node_class* node){
+    return *reinterpret_cast<delete_tag_class*>(node);
+}
+bool isMark(const delete_tag_class& tag){
+    return static_cast<const base_process_class*>(tag.base.mpTagData)->profname==fpcNm_WMARK_e;
+}
+}
+
+void fpcDt_HandleWithNativeGx(){
+    using namespace dusk::native;
+    if(g_fpcDtTg_Queue.mSize&&features::on(features::More::markRetire)&&gxGameThreadOverlap()){
+        auto* node=g_fpcDtTg_Queue.mpHead;
+        while(node&&isMark(deleteTag(node)))node=node->mpNextNode;
+        if(!node){
+            for(auto* mark=g_fpcDtTg_Queue.mpHead;mark;mark=mark->mpNextNode){
+                auto& timer=deleteTag(mark).timer;
+                if(timer>0) --timer;
+                else {timer=gxRetiredMark;hasRetiredMarks=true;}
+            }
+            return;
+        }
+    }
+    if(g_fpcDtTg_Queue.mSize)dusk::native::syncGxOverlap(2);
+    fpcDt_Handler();
+}
+
+void fpcDt_CollectMarksAfterGpu(){
+    if(!hasRetiredMarks)return;
+    hasRetiredMarks=false;
+    auto* savedLayer=fpcLy_CurrentLayer();
+    cLsIt_Method(&g_fpcDtTg_Queue, +[](node_class* node,void*){
+        auto& tag=deleteTag(node);
+        if(tag.timer==gxRetiredMark&&isMark(tag)){
+            tag.timer=0;
+            if(fpcDtTg_Do(&tag,+[](void* process){return fpcDt_deleteMethod(static_cast<base_process_class*>(process));})){
+                if(++collectedMarks==1||(collectedMarks%16)==0)
+                    OSReport("Native GX retired ground marks: %u\n",collectedMarks);
+            }
+        }
+        return 1;
+    },nullptr);
+    fpcLy_SetCurrentLayer(savedLayer);
+}
+#endif
 
 int fpcDt_ToQueue(base_process_class* i_proc) {
     if (i_proc->unk_0xA != 1 && fpcBs_IsDelete(i_proc) == 1) {

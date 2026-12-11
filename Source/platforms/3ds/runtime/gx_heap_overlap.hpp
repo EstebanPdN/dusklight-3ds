@@ -16,7 +16,7 @@ inline void (*gxHeapOverlapHook)(const HeapOverlapSite&)=nullptr;
 inline bool (*gxFreshHeapPublicationHook)()=nullptr;
 inline bool (*gxArchiveRetirementHook)(JKRHeap*,void*)=nullptr;
 void traceGxHeapOverlap(bool enabled);
-bool canRetireGxArchiveBlock();
+bool gxGameThreadOverlap();
 unsigned gxFreshHeapPublications();
 
 inline bool publishFreshHeapWithoutGxDrain(){

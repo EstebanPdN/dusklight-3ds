@@ -203,9 +203,10 @@ void fpcM_Management(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_p
 
             if (!dPa_control_c::isStatus(1)) {
 #if defined(DUSK_TARGET_3DS)
-                if (g_fpcDtTg_Queue.mSize != 0) dusk::native::syncGxOverlap(2);
-#endif
+                fpcDt_HandleWithNativeGx();
+#else
                 fpcDt_Handler();
+#endif
             } else {
                 dPa_control_c::offStatus(1);
             }

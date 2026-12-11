@@ -111,6 +111,7 @@
 #include "f_pc/f_pc_manager.h"
 #include "f_pc/f_pc_create_iter.h"
 #include "f_pc/f_pc_create_req.h"
+#include "f_pc/f_pc_deletor.h"
 #include "f_op/f_op_overlap_mng.h"
 #include "d/d_s_room.h"
 #include "d/d_bg_s_gnd_chk.h"
@@ -164,7 +165,7 @@ unsigned retiredArchiveCount{},retiredArchiveBytes{};
 unsigned collectedArchiveBlocks{},collectedArchiveBytes{};
 
 bool queueArchiveRetirement(JKRHeap* heap,void* block){
-    if(!canRetireGxArchiveBlock()||!heap||!block)return false;
+    if(!gxGameThreadOverlap()||!features::on(features::More::archiveRetire)||!heap||!block)return false;
     // Both boot heaps live through the frame loop. Temporary archive heaps
     // may be destroyed during this tick and keep the synchronous path.
     if(heap!=mDoExt_getArchiveHeap()&&heap!=mDoExt_getJ2dHeap())return false;
@@ -2564,6 +2565,7 @@ int runOriginalGame(){
             entry::entryMark(entry::segPace);
             if(!platformBeginGpuFrame(stackedWaits?C3D_FRAME_SYNCDRAW:0))fatal("Original game GPU frame admission failed");
             collectGxArchiveRetirements();
+            fpcDt_CollectMarksAfterGpu();
             entry::entryMark(entry::segGpuBegin);
             if(captureRoomOwners)captureRoomOwners=requestDevRoomGpuLists();
             if(gpuListCaptureBoundary(frame+1))flagNextFrameTelemetry(telemetryDiagnosticFrame|telemetryCaptureOwner);
@@ -3241,6 +3243,7 @@ int runOriginalGame(){
     OSReport("Native shutdown phase=GPU completion\n");
     if(platformCompleteGpu(500000000)!=GpuCompletion::complete)fatal("Original game shutdown GPU timeout");
     collectGxArchiveRetirements();
+    fpcDt_CollectMarksAfterGpu();
     reportGxHeapLifetimes();
     finishGpuListCaptures();
     finishTourVisualPicture(true);
