@@ -13,7 +13,6 @@
 #include "os_thread.hpp"
 #include "gx_profile.hpp"
 #include "perf_features.hpp"
-#include "JSystem/JKernel/JKRHeap.h"
 #include <3ds.h>
 #include <dolphin/os.h>
 #include <atomic>
@@ -49,15 +48,7 @@ OSThread workerRecord;
 OSThread* gameRecord{};
 bool threadRunning{};
 bool heapOverlapTrace{};
-JKRHeap* permanentArchiveHeap{};
-JKRHeap* permanentJ2dHeap{};
-struct RetiredArchiveBlock {
-    JKRHeap* heap;
-    void* block;
-};
-std::array<RetiredArchiveBlock,128> retiredArchiveBlocks{};
-unsigned retiredArchiveCount{},retiredArchiveBytes{};
-unsigned freshHeapPublications{},collectedArchiveBlocks{},collectedArchiveBytes{};
+unsigned freshHeapPublications{};
 bool onOverlappingGameThread(){
     return threadRunning&&OSGetCurrentThread()==gameRecord&&gxworker::queue().overlapping()&&
         !gxworker::Queue::consuming();
@@ -65,22 +56,6 @@ bool onOverlappingGameThread(){
 bool admitFreshHeapPublication(){
     if(!onOverlappingGameThread()||!features::on(features::More::heapPublish))return false;
     ++freshHeapPublications;
-    return true;
-}
-bool queueArchiveRetirement(JKRHeap* heap,void* block){
-    if(!onOverlappingGameThread()||!features::on(features::More::archiveRetire)||!heap||!block)return false;
-    // Both boot heaps live through the frame loop. Temporary archive heaps
-    // may be destroyed during this tick and keep the synchronous path.
-    if(heap!=permanentArchiveHeap&&heap!=permanentJ2dHeap)return false;
-    const auto begin=retiredArchiveBlocks.begin();
-    const auto end=begin+retiredArchiveCount;
-    if(std::find_if(begin,end,[block](const auto& entry){return entry.block==block;})!=end)return true;
-    if(retiredArchiveCount==retiredArchiveBlocks.size())return false;
-    const s32 bytes=heap->getSize(block);
-    constexpr unsigned budget=256*1024;
-    if(bytes<=0||unsigned(bytes)>budget-retiredArchiveBytes)return false;
-    retiredArchiveBlocks[retiredArchiveCount++]={heap,block};
-    retiredArchiveBytes+=unsigned(bytes);
     return true;
 }
 void reportHeapOverlap(const HeapOverlapSite& site){
@@ -393,7 +368,6 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
     gxWorkerSyncHook=+[]{syncAt(__builtin_return_address(0));};
     gxHeapOverlapHook=reportHeapOverlap;
     gxFreshHeapPublicationHook=admitFreshHeapPublication;
-    gxArchiveRetirementHook=queueArchiveRetirement;
     fatalRelayHook=relayWorkerFatal;gpuHangRelayHook=relayWorkerGpuHang;
     gxWorkerConsumingHook=+[]{return gxworker::Queue::consuming();};
     reportTick=svcGetSystemTick();
@@ -713,27 +687,10 @@ void reportGxWorker(bool always){
 }
 namespace dusk::native {
 void traceGxHeapOverlap(bool enabled){heapOverlapTrace=enabled;}
-void setGxArchiveHeaps(JKRHeap* archive,JKRHeap* j2d){
-    permanentArchiveHeap=archive;
-    permanentJ2dHeap=j2d;
+bool canRetireGxArchiveBlock(){
+    return onOverlappingGameThread()&&features::on(features::More::archiveRetire);
 }
-void collectGxArchiveRetirements(){
-    // Called on the game thread after the previous frame's GPU fence and
-    // before the painter can publish more work. Only the detached blocks
-    // are retained. The JKRArchive may already have been unmounted.
-    for(unsigned n=0;n<retiredArchiveCount;++n){
-        const auto& [heap,block]=retiredArchiveBlocks[n];
-        heap->free(block);
-    }
-    collectedArchiveBlocks+=retiredArchiveCount;
-    collectedArchiveBytes+=retiredArchiveBytes;
-    retiredArchiveCount=retiredArchiveBytes=0;
-}
-void reportGxHeapLifetimes(){
-    if(freshHeapPublications||collectedArchiveBlocks)
-        OSReport("Native GX heap lifetimes: published=%u retired=%u bytes=%u archive=%p j2d=%p\n",
-                 freshHeapPublications,collectedArchiveBlocks,collectedArchiveBytes,permanentArchiveHeap,permanentJ2dHeap);
-}
+unsigned gxFreshHeapPublications(){return freshHeapPublications;}
 // gxOverlapSyncHook (gx_worker_sync.hpp): game code that frees, creates or
 // rewrites what a queued draw may read (1 an allocation ends or the heap tree
 // changes, 2 a process deletion, 3 a creation is pending, 4 a model whose

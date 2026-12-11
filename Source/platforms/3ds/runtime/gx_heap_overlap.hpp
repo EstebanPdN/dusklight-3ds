@@ -16,9 +16,8 @@ inline void (*gxHeapOverlapHook)(const HeapOverlapSite&)=nullptr;
 inline bool (*gxFreshHeapPublicationHook)()=nullptr;
 inline bool (*gxArchiveRetirementHook)(JKRHeap*,void*)=nullptr;
 void traceGxHeapOverlap(bool enabled);
-void setGxArchiveHeaps(JKRHeap* archive,JKRHeap* j2d);
-void collectGxArchiveRetirements();
-void reportGxHeapLifetimes();
+bool canRetireGxArchiveBlock();
+unsigned gxFreshHeapPublications();
 
 inline bool publishFreshHeapWithoutGxDrain(){
     return gxFreshHeapPublicationHook&&gxFreshHeapPublicationHook();

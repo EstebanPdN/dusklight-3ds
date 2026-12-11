@@ -155,6 +155,50 @@ extern "C" void J3DNativeLinkDiffConfigure(int mode) __attribute__((weak));
 extern "C" void J3DNativeLinkDiffReport(int always) __attribute__((weak));
 namespace dusk::native {
 namespace {
+struct RetiredArchiveBlock {
+    JKRHeap* heap;
+    void* block;
+};
+std::array<RetiredArchiveBlock,128> retiredArchiveBlocks{};
+unsigned retiredArchiveCount{},retiredArchiveBytes{};
+unsigned collectedArchiveBlocks{},collectedArchiveBytes{};
+
+bool queueArchiveRetirement(JKRHeap* heap,void* block){
+    if(!canRetireGxArchiveBlock()||!heap||!block)return false;
+    // Both boot heaps live through the frame loop. Temporary archive heaps
+    // may be destroyed during this tick and keep the synchronous path.
+    if(heap!=mDoExt_getArchiveHeap()&&heap!=mDoExt_getJ2dHeap())return false;
+    const auto begin=retiredArchiveBlocks.begin();
+    const auto end=begin+retiredArchiveCount;
+    if(std::find_if(begin,end,[block](const auto& entry){return entry.block==block;})!=end)return true;
+    if(retiredArchiveCount==retiredArchiveBlocks.size())return false;
+    const s32 bytes=heap->getSize(block);
+    constexpr unsigned budget=256*1024;
+    if(bytes<=0||unsigned(bytes)>budget-retiredArchiveBytes)return false;
+    retiredArchiveBlocks[retiredArchiveCount++]={heap,block};
+    retiredArchiveBytes+=unsigned(bytes);
+    return true;
+}
+
+void collectGxArchiveRetirements(){
+    // The previous frame's GPU work is complete and the painter has not
+    // published new work. The archive itself may already be unmounted.
+    for(unsigned n=0;n<retiredArchiveCount;++n){
+        const auto& [heap,block]=retiredArchiveBlocks[n];
+        heap->free(block);
+    }
+    collectedArchiveBlocks+=retiredArchiveCount;
+    collectedArchiveBytes+=retiredArchiveBytes;
+    retiredArchiveCount=retiredArchiveBytes=0;
+}
+
+void reportGxHeapLifetimes(){
+    const auto published=gxFreshHeapPublications();
+    if(published||collectedArchiveBlocks)
+        OSReport("Native GX heap lifetimes: published=%u retired=%u bytes=%u archive=%p j2d=%p\n",
+                 published,collectedArchiveBlocks,collectedArchiveBytes,mDoExt_getArchiveHeap(),mDoExt_getJ2dHeap());
+}
+
 // The native Link's lines that the worker's report does not carry (Build/pica/
 // NATIVE-LINK-M1.md section 10): the direct notes' when that report does not
 // run (worker off, packet-tape.txt 0), and the kept diff's. Every picture's
@@ -2324,7 +2368,7 @@ int runOriginalGame(){
                 const bool measured=!options.present("gx-rest-measured-off.txt");
                 setNativeLateRuns(lateRuns);setNativeSections(sections);setGxBloomJobs(bloomJobs);setGxShadowArmJobs(armJobs);
                 setCopyPaletteFastPath(paletteFast);setGxWorkerMeasuredRests(measured);
-                setGxArchiveHeaps(mDoExt_getArchiveHeap(),mDoExt_getJ2dHeap());
+                gxArchiveRetirementHook=queueArchiveRetirement;
                 if(!startGxWorker(mode,choice.verify,nativeWorkerAdapter(),storage,bytes))
                     OSReport("Native GX worker: not started; every draw stays on the game thread\n");
                 else{
