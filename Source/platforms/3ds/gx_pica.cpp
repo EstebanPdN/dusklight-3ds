@@ -1510,15 +1510,18 @@ bool cullCoarseRuns(const gx::RigidVertexPlan& rigid,bool multiTexture,const Cul
     }
     if(!depthClamped){for(unsigned j=0;j<4;++j)planes[planeCount][j]=clip[2][j];++planeCount;}
     for(unsigned q=0;q<planeCount;++q)for(const float value:planes[q])if(!std::isfinite(value))return false;
+    // Adjacent blocks frequently leave the view through the same plane.
+    // Keep that plane first for the rest of this list, with the same bounds.
+    unsigned firstPlane=0;
     for(unsigned b=0;b<e.blocks;++b){
         const auto& block=cullBlocks[e.first+b];
+        if(residentCull::coarseOutside(planes[firstPlane],block))continue;
         bool outside=false;
-        for(unsigned q=0;q<planeCount&&!outside;++q){
-            const float* r=planes[q];
-            const float centre=r[0]*block.center[0]+r[1]*block.center[1]+r[2]*block.center[2]+r[3];
-            const float reach=std::fabs(r[0])*block.extent[0]+std::fabs(r[1])*block.extent[1]+std::fabs(r[2])*block.extent[2];
-            const float scale=std::fabs(r[0]*block.center[0])+std::fabs(r[1]*block.center[1])+std::fabs(r[2]*block.center[2])+std::fabs(r[3])+reach;
-            outside=centre-reach>scale*(1.0f/1024.0f);
+        for(unsigned q=0;q<planeCount;++q){
+            if(q==firstPlane||!residentCull::coarseOutside(planes[q],block))continue;
+            firstPlane=q;
+            outside=true;
+            break;
         }
         const unsigned first=b*cullIndices;
         if (!outside && !runs.add(first,std::min(e.count,first+cullIndices))) return false;

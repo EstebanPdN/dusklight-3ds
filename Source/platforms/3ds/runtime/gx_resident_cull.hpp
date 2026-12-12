@@ -26,6 +26,21 @@ struct Box {
     float center[3], extent[3];
 };
 
+// A box can only be outside if its centre is outside. Compute the support
+// radius and rounding allowance only for planes that can reject it.
+inline bool coarseOutside(const float (&plane)[4], const Box& box) {
+    const float x = plane[0] * box.center[0];
+    const float y = plane[1] * box.center[1];
+    const float z = plane[2] * box.center[2];
+    const float center = x + y + z + plane[3];
+    if (center <= 0.f) return false;
+    const float reach = std::fabs(plane[0]) * box.extent[0] +
+                        std::fabs(plane[1]) * box.extent[1] +
+                        std::fabs(plane[2]) * box.extent[2];
+    const float scale = std::fabs(x) + std::fabs(y) + std::fabs(z) + std::fabs(plane[3]) + reach;
+    return center - reach > scale * (1.f / 1024.f);
+}
+
 struct MatrixBox {
     Box box;
     unsigned row;
