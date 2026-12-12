@@ -809,11 +809,18 @@ static void worldTextureStorage(){
     const GxWorldMipUse world{true,true,0};
     float u{},v{};
     std::vector<u8> reference;
-    for(unsigned mode=0;mode<4;++mode){
+    const auto transfer=+[](void* dest,void* source,std::size_t bytes){
+        assert(dest==worldStorage&&source!=worldStorage);
+        std::memcpy(dest,source,bytes);
+        return true;
+    };
+    for(unsigned mode=0;mode<5;++mode){
         destroyGxTextures();
         allowWorldVram=mode>=2;
-        if(mode==1||mode==3)setWorldTextureVramQuery(+[]()->std::uint32_t{return 4u<<20;});
-        if(mode==2)setWorldTextureVramQuery(+[]()->std::uint32_t{return 2u<<20;});
+        if(mode==1||mode==3)setWorldTextureVram(+[]()->std::uint32_t{return 4u<<20;},transfer);
+        if(mode==2)setWorldTextureVram(+[]()->std::uint32_t{return 2u<<20;},transfer);
+        if(mode==4)setWorldTextureVram(+[]()->std::uint32_t{return 4u<<20;},
+            +[](void*,void*,std::size_t){return false;});
         assert(bindGxTexture(input,u,v,0,false,world));
         assert(bindings[0]->maxLevel==3);
         assert((bindings[0]->data==worldStorage)==(mode==3));
@@ -825,6 +832,9 @@ static void worldTextureStorage(){
             bool fenced=false;
             assert(!releaseLeastNeededTexture(fenced));
             assert(bindGxTexture(input,u,v,1,false,world)&&bindings[1]->data==worldStorage);
+            assert(invalidateGxTexture(input.handle));
+            assert(bindGxTexture(input,u,v,0,false,world)&&bindings[0]->data==worldStorage);
+            assert(!std::memcmp(bindings[0]->data,reference.data(),bytes));
         }
     }
     destroyGxTextures();

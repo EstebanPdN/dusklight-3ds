@@ -1696,7 +1696,17 @@ int runOriginalGame(){
     reportCpuMode(true);
     const auto cpuReady = svcGetSystemTick();
     const BootOptions options;
-    if(options.present("world-vram.txt"))setWorldTextureVramQuery(vramSpaceFree);
+    if(options.present("world-vram.txt")){
+        setWorldTextureVram(vramSpaceFree, [](void* destination,void* source,std::size_t bytes){
+            // Application code has read-only access to the VRAM mapping.
+            if(bytes%16||R_FAILED(GSPGPU_FlushDataCache(source,bytes)))return false;
+            if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return false;
+            C3D_SyncTextureCopy(static_cast<u32*>(source),0,static_cast<u32*>(destination),0,bytes,8);
+            if(platformCompleteGpu(500000000)!=GpuCompletion::complete)
+                fatal("World texture upload did not complete");
+            return true;
+        });
+    }
     setTextureHoldDuringRetirement(options.present("texture-hold.txt"));
     (void)dNativeLogic::config(); // Freeze the TLS and logic modes before starting producer/consumer threads.
     logText("Original native startup: GX stream\n");

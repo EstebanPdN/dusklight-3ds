@@ -17,8 +17,9 @@ namespace dusk::native {
 // Before configureGxTextureCache: false keeps RGBA8 for every converted
 // format (SD switch texture-compact-off.txt; Alpha 12 default on).
 void setGxTextureCompact(bool on);
-// Installed before the renderer starts. A null query keeps textures in linear RAM.
-void setWorldTextureVramQuery(std::uint32_t (*spaceFree)());
+// The upload callback must finish reading the staging allocation before returning.
+using WorldTextureUpload = bool (*)(void* destination,void* source,std::size_t bytes);
+void setWorldTextureVram(std::uint32_t (*spaceFree)(),WorldTextureUpload upload);
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference=false,
                              std::span<const NativeTextureFingerprint> halfResolutionAllowlist={},
                              bool enableFusedColorCopy=false);

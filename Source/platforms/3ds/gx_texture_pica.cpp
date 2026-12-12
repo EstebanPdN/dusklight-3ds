@@ -84,6 +84,7 @@ bool rgb565Reference{};
 // (texture_gx.hpp compact); SD switch texture-compact-off.txt keeps RGBA8.
 bool compactTextures{true};
 std::uint32_t (*worldVramFree)(){};
+WorldTextureUpload worldUpload{};
 std::array<NativeTextureFingerprint,64> halfAllowlist{};
 std::size_t halfAllowlistSize{};
 auto activeCache(){return std::span(cache.data(),cacheSlots);}
@@ -546,7 +547,10 @@ bool makeRoom(std::size_t bytes){
 }
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
-void setWorldTextureVramQuery(std::uint32_t (*spaceFree)()){worldVramFree=spaceFree;}
+void setWorldTextureVram(std::uint32_t (*spaceFree)(),WorldTextureUpload upload){
+    worldVramFree=spaceFree;
+    worldUpload=upload;
+}
 void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
 float gxWorldMipBias(){return features::on(features::More::mipEven)?std::max(worldMipLodBias,0.0f):worldMipLodBias;}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
@@ -652,15 +656,13 @@ GxMistPaletteBinding::~GxMistPaletteBinding() {
 // bytes, including every mip level, without changing the sampler or format.
 static bool placeWorldTexture(C3D_Tex& texture,std::size_t bytes){
     constexpr std::size_t reserve=2560*1024;
-    if(!worldVramFree||bytes<8192||bytes>512*1024||worldVramFree()<reserve+bytes)return false;
+    if(!worldVramFree||!worldUpload||bytes<8192||bytes>512*1024||worldVramFree()<reserve+bytes)return false;
     C3D_Tex moved{};
     if(!C3D_TexInitWithParams(&moved,nullptr,{texture.width,texture.height,u8(texture.maxLevel),texture.fmt,GPU_TEX_2D,true}))return false;
-    if(C3D_TexCalcTotalSize(moved.size,moved.maxLevel)!=bytes){
+    if(C3D_TexCalcTotalSize(moved.size,moved.maxLevel)!=bytes||!worldUpload(moved.data,texture.data,bytes)){
         C3D_TexDelete(&moved);
         return false;
     }
-    std::memcpy(moved.data,texture.data,bytes);
-    __sync_synchronize();
     C3D_TexDelete(&texture);
     texture=moved;
     return true;
@@ -684,6 +686,12 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     CachedTexture* entry = nullptr;
     if(drawScope&&!protectedImage(input.handle))return reject("GX binding is outside protected draw textures");
     entry=findCached(input.handle);
+    // An explicit invalidation needs a new CPU-writable decode target.
+    // The GPU may still be sampling the old image in a queued command list.
+    if(entry&&entry->worldVram&&entry->dirty){
+        if(!completeGpu()||!retire(*entry))return reject("GX world texture refresh failed");
+        entry=nullptr;
+    }
     auto probeReason=copyprobe::Reason::none;
     if(copyprobe::enabled){
         probeReason=!entry?copyprobe::Reason::miss:entry->dirty?copyprobe::Reason::dirty:copyprobe::Reason::hit;
@@ -794,9 +802,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
             return reject("GX invalidated texture decode failed");
         if(copyprobe::enabled)copyprobe::decode(input.handle,probeReason);
         noteDecode(input,current,true,decodeTicks,path);
-        if(entry->worldVram)__sync_synchronize();
-        else C3D_TexFlush(target);
-        ++contentSerial;
+        C3D_TexFlush(target);++contentSerial;
         if(target!=&entry->texture)swapToSpare(*entry);
         countRedecode(path);noteRedecode(*entry);
         if(copyprobe::enabled)copyprobe::flushUnknown(input.handle);
@@ -1266,7 +1272,7 @@ void destroyGxTextures() {
     if (mistPaletteTexture.data) C3D_TexDelete(&mistPaletteTexture);
     mistPaletteTexture = {};
     protectedHandles={};drawScope=false;clock=0;
-    worldVramFree=nullptr;
+    worldVramFree=nullptr;worldUpload=nullptr;
     allocated = 0;mipStats.images=0;mipStats.bytes=0;redecodes={};alpha6Fence=false;reportedRedecodes={};reportedFrame=gx::textureFrameCounter;dirtyUnchanged=0;
     fusedColorCopyEnabled=false;
     budget=4*1024*1024;cacheSlots=64;rgb565Reference=false;halfAllowlist={};halfAllowlistSize=0;
