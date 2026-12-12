@@ -108,6 +108,7 @@ SPLIT_SITES = [
     ('gx_pica.cpp', 'gpuCaptureCopy', 'C3D_SyncTextureCopy', RESERVE),
     ('gx_pica.cpp', 'compositeSceneScale', 'C3D_SyncTextureCopy', RESERVE),
     ('gx_pica.cpp', 'runBloom', 'C3D_SyncTextureCopy', RESERVE),
+    ('runtime/game_startup.cpp', 'runOriginalGame', 'C3D_SyncTextureCopy', RESERVE),
     ('runtime/gpu_sync_ctru.cpp', 'submitGpu', 'C3D_FrameSplit', OWNER),
     ('runtime/gpu_sync_ctru.cpp', 'endGpuFrame', 'C3D_FrameEnd', OWNER),
     ('runtime/gpu_sync_ctru.cpp', 'completeGpu', 'C3D_FrameSplit', OWNER),

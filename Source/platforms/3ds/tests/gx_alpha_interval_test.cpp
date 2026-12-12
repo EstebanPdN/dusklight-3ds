@@ -247,6 +247,8 @@ void C3D_StencilOp(GPU_STENCILOP a,GPU_STENCILOP b,GPU_STENCILOP c){effect.ops[0
 void C3D_AlphaBlend(GPU_BLENDEQUATION e,GPU_BLENDEQUATION a,GPU_BLENDFACTOR s,GPU_BLENDFACTOR d,GPU_BLENDFACTOR sa,GPU_BLENDFACTOR da){effect.eq=e;effect.eqA=a;effect.src=s;effect.dst=d;effect.srcA=sa;effect.dstA=da;}
 void C3D_BlendingColor(u32){} // rule "fade" (gx_blend_pica.hpp): no faded draw in these tests
 C3D_FVec C3D_FVUnif[2][C3D_FVUNIF_COUNT];C3D_IVec C3D_IVUnif[2][C3D_IVUNIF_COUNT];
+u16 C3D_BoolUnifs[2]{};
+bool C3D_BoolUnifsDirty[2]{};
 bool C3D_FVUnifDirty[2][C3D_FVUNIF_COUNT];bool C3D_IVUnifDirty[2][C3D_IVUNIF_COUNT];
 void C3D_DrawElements(GPU_Primitive_t prim,int count,int type,const void* indices){
  // One triangle per draw, except the whole-mesh alpha-union passes.
@@ -273,6 +275,7 @@ void destroyGxTextures(){}
 // no texture bindings and no static compact cache.
 void dropPendingCapture(){}
 void invalidateGxTextureBindings(){}
+bool pruneUnusedGxTextureUnits(unsigned used){assert(used<=3);return true;}
 namespace gx {
 StaticCompactCache* staticCompactCache(){return nullptr;}
 void setStaticCompactCache(StaticCompactCache*){}
