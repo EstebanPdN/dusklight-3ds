@@ -95,8 +95,9 @@ void cBgW::FreeArea() {
 void cBgW::GlobalVtx() {
     DUSK_BG_NOTE(this, "GlobalVtx");
     if (pm_base != NULL) {
+        const int vertexCount = pm_bgd->m_v_num;
         if (!mNeedsFullTransform) {
-            for (int i = 0; i < pm_bgd->m_v_num; i++) {
+            for (int i = 0; i < vertexCount; i++) {
                 PSVECAdd(&pm_vtx_tbl[i], &mTransVel, &pm_vtx_tbl[i]);
             }
         } else {
@@ -115,8 +116,9 @@ void cBgW::GlobalVtx() {
                 !isnan((*pm_base)[2][2]) &&
                 !isnan((*pm_base)[2][3]));
 
-            for (int i = 0; i < pm_bgd->m_v_num; i++) {
-                PSMTXMultVec(*pm_base, &pm_bgd->m_v_tbl[i], &pm_vtx_tbl[i]);
+            const cBgD_Vtx_t* source = pm_bgd->m_v_tbl;
+            for (int i = 0; i < vertexCount; i++) {
+                PSMTXMultVec(*pm_base, &source[i], &pm_vtx_tbl[i]);
             }
         }
     }
@@ -164,21 +166,15 @@ void cBgW::CalcPlane() {
     cBgD_Tri_t* tri = pm_bgd->m_t_tbl;
 
     if (pm_vtx_tbl != NULL) {
+        const int triangleCount = pm_bgd->m_t_num;
         if (!mNeedsFullTransform) {
-            for (int i = 0; i < pm_bgd->m_t_num; i++) {
+            for (int i = 0; i < triangleCount; i++) {
                 pm_tri[i].m_plane.mD -= PSVECDotProduct(&pm_tri[i].m_plane.mNormal, &mTransVel);
             }
         } else {
-            for (int i = 0; i < pm_bgd->m_t_num; i++) {
-#if TARGET_LITTLE_ENDIAN
-                Vec copy1 = pm_vtx_tbl[tri[i].m_vtx_idx0];
-                Vec copy2 = pm_vtx_tbl[tri[i].m_vtx_idx1];
-                Vec copy3 = pm_vtx_tbl[tri[i].m_vtx_idx2];
-                pm_tri[i].m_plane.SetupFrom3Vtx(
-                    &copy1,
-                    &copy2,
-                    &copy3);
-#else
+            // The indices are big endian, but the transformed vertex table
+            // already contains native Vec values. SetupFrom3Vtx reads them directly.
+            for (int i = 0; i < triangleCount; i++) {
                 pm_tri[i].m_plane.SetupFrom3Vtx(&pm_vtx_tbl[tri[i].m_vtx_idx0],
                                                 &pm_vtx_tbl[tri[i].m_vtx_idx1],
                                                 &pm_vtx_tbl[tri[i].m_vtx_idx2]);
@@ -191,7 +187,6 @@ void cBgW::CalcPlane() {
                 JUT_ASSERT(328, -1.1f <= vec.y && vec.y <= 1.1f);
                 JUT_ASSERT(329, -1.1f <= vec.z && vec.z <= 1.1f);
                 #endif
-#endif
             }
         }
     }
@@ -320,10 +315,12 @@ void cBgW::MakeBlckBnd(int blck_index, cXyz* pmin, cXyz* pmax) {
         pmin->x = pmin->y = pmin->z = G_CM3D_F_INF;
         pmax->x = pmax->y = pmax->z =-G_CM3D_F_INF;
 
+        const cBgD_Tri_t* triangles = pm_bgd->m_t_tbl;
         for (int i = start; i <= max; i++) {
-            MakeBlckMinMax(pm_bgd->m_t_tbl[i].m_vtx_idx0, pmin, pmax);
-            MakeBlckMinMax(pm_bgd->m_t_tbl[i].m_vtx_idx1, pmin, pmax);
-            MakeBlckMinMax(pm_bgd->m_t_tbl[i].m_vtx_idx2, pmin, pmax);
+            const auto& triangle = triangles[i];
+            MakeBlckMinMax(triangle.m_vtx_idx0, pmin, pmax);
+            MakeBlckMinMax(triangle.m_vtx_idx1, pmin, pmax);
+            MakeBlckMinMax(triangle.m_vtx_idx2, pmin, pmax);
         }
 
         pmin->x -= 1.0f;
