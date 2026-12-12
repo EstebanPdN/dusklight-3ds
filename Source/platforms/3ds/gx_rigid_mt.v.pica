@@ -107,7 +107,8 @@
             mul r3.xyz, u[16].w, v3
         .end
         mov r6.x, k.y
-        mov r7.x, k.y
+        ; Preserve a zero in w for constant-angle lights after spotlights.
+        mov r7.xw, k.yxxx
         for lightLoop
             add r4.xyz, u[aL+19], -r0
             dp3 r7.z, r4, r4
@@ -117,8 +118,8 @@
                 mul r4.xyz, r4, r5.y
                 cmp u[aL+20].w, lt, lt, r15.x
                 ifc cmp.x
-                    mov r8.x, k.y
-                    mov r7.y, k.x
+                    dp3 r8.y, u[aL+22], r7.xwz
+                    rcp r8.x, r8.y
                 .else
                     mul r7.y, r7.z, r5.y
                     dp3 r6.y, u[aL+21], r4
@@ -128,10 +129,10 @@
                     mov r11.y, u[aL+21].w
                     mov r11.z, u[aL+22].w
                     dp3 r8.x, r11, r6
+                    dp3 r8.y, u[aL+22], r7
+                    rcp r8.y, r8.y
+                    mul r8.x, r8.x, r8.y
                 .end
-                dp3 r8.y, u[aL+22], r7
-                rcp r8.y, r8.y
-                mul r8.x, r8.x, r8.y
                 max r8.x, k.x, r8.x
                 dp3 r8.y, r4, r1
                 max r8.y, k.x, r8.y
