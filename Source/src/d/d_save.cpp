@@ -1822,6 +1822,13 @@ BOOL dSv_info_c::isActor(int i_id, int i_roomNo) const {
     return mZone[zoneNo].getActor().is(i_id);
 }
 
+// stdout is the bottom framebuffer on 3DS, including during name entry.
+#if defined(DUSK_TARGET_3DS)
+#define D_SV_SIZE_REPORT OSReport
+#else
+#define D_SV_SIZE_REPORT printf
+#endif
+
 int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     BOOL lantern_stolen;
     BOOL lantern_dropped;
@@ -1891,7 +1898,7 @@ int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     OS_REPORT("(dSv_reserve_c) size %d\n", sizeof(dSv_reserve_c));
     OS_REPORT("(dSv_MiniGame_c) size %d\n", sizeof(dSv_MiniGame_c));
     OS_REPORT("セーブ全体情報(dSv_save_c) size %d\n", sizeof(dSv_save_c));
-    printf("Write size:%d\n", (int)(card_ptr - var_r29));
+    D_SV_SIZE_REPORT("Write size:%d\n", (int)(card_ptr - var_r29));
 
     // Now that we've saved, reset events if needed
     if (lantern_not_recovered == true) {
@@ -1910,11 +1917,11 @@ int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     }
     
     if (card_ptr - var_r29 > (QUEST_LOG_SIZE - 8)) {
-        printf("SAVE size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(card_ptr - var_r29));
+        D_SV_SIZE_REPORT("SAVE size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(card_ptr - var_r29));
         return -1;
     }
 
-    printf("SAVE size:%d\n", (int)(card_ptr - var_r29));
+    D_SV_SIZE_REPORT("SAVE size:%d\n", (int)(card_ptr - var_r29));
     return 0;
 }
 
@@ -1960,11 +1967,11 @@ int dSv_info_c::card_to_memory(char* i_cardPtr, int i_dataNum) {
 
     OS_REPORT("########### save stage ====> %s\n", dMeter2Info_getSaveStageName());
     if (i_cardPtr - var_r30 > (QUEST_LOG_SIZE - 8)) {
-        printf("LOAD size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
+        D_SV_SIZE_REPORT("LOAD size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
         return -1;
     }
 
-    printf("LOAD size:%d\n", (int)(i_cardPtr - var_r30));
+    D_SV_SIZE_REPORT("LOAD size:%d\n", (int)(i_cardPtr - var_r30));
     return 0;
 }
 
@@ -1981,13 +1988,15 @@ int dSv_info_c::initdata_to_card(char* i_cardPtr, int i_dataNum) {
     i_cardPtr += sizeof(dSv_save_c);
 
     if (i_cardPtr - var_r30 > (QUEST_LOG_SIZE - 8)) {
-        printf("INIT size over %d/%d\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
+        D_SV_SIZE_REPORT("INIT size over %d/%d\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
         return -1;
     }
 
-    printf("INIT size:%d\n", (int)(i_cardPtr - var_r30));
+    D_SV_SIZE_REPORT("INIT size:%d\n", (int)(i_cardPtr - var_r30));
     return 0;
 }
+
+#undef D_SV_SIZE_REPORT
 
 #if DEBUG
 flagFile_c::flagFile_c() {
