@@ -1696,7 +1696,7 @@ int runOriginalGame(){
     reportCpuMode(true);
     const auto cpuReady = svcGetSystemTick();
     const BootOptions options;
-    if(options.present("world-vram.txt")){
+    if(!options.present("world-vram-off.txt")){
         setWorldTextureVram(vramSpaceFree, [](void* destination,void* source,std::size_t bytes){
             // Application code has read-only access to the VRAM mapping.
             if(bytes%16||R_FAILED(GSPGPU_FlushDataCache(source,bytes)))return false;
