@@ -120,22 +120,31 @@ inline unsigned storeSlot(bool matched, unsigned picked, unsigned newest) {
 // even with most entries still belonging to a previous room.
 template <unsigned N>
 class EntryIndex {
-    static_assert(N > 0 && N <= 255);
+    static_assert(N > 0 && N <= 255 && (N & (N - 1)) == 0);
     // Zero is an empty link. A nonzero link is the entry index plus one.
     std::uint8_t head[N]{}, next[N]{}, bucket[N]{};
     bool recent[N]{};
-    unsigned used{}, hand{};
+    unsigned used{}, hand{}, stride{1};
+
+    unsigned advance() {
+        const unsigned index = hand;
+        hand = (hand + stride) % N;
+        // A fixed sweep can evict the next actor in traversal order on
+        // every lookup when the room has N+1 actors. Each odd stride
+        // visits all N entries once. Change it after every full sweep.
+        if (!hand) stride = (stride + 2) % N;
+        return index;
+    }
 
     unsigned claim() {
         if (used < N) return used++;
-        // Second chance for active actors. At most one complete sweep
-        // clears all marks, even if every entry has just been used.
-        while (recent[hand]) {
-            recent[hand] = false;
-            hand = (hand + 1) % N;
+        // Second chance for active actors. One full sweep clears every
+        // remaining mark even when the first sweep starts partway through.
+        unsigned victim = advance();
+        while (recent[victim]) {
+            recent[victim] = false;
+            victim = advance();
         }
-        const unsigned victim = hand;
-        hand = (hand + 1) % N;
         auto* link = &head[bucket[victim]];
         while (*link != victim + 1) link = &next[*link - 1];
         *link = next[victim];

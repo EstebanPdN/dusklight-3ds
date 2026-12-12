@@ -441,12 +441,37 @@ void crowdedRoom() {
     }
 }
 
+// A frame visits the actors in the same order on every tick. With a
+// fixed eviction stride this misses on every call starting at 65 actors.
+void overCapacity() {
+    for (unsigned extra : {1u, 2u, 4u, 8u, 16u}) {
+        Entry table[kEntries]{};
+        cr::EntryIndex<kEntries> index;
+        const unsigned actors = kEntries + extra;
+        unsigned reused = 0;
+        for (unsigned tick = 0; tick < 200; ++tick) {
+            for (unsigned actor = 0; actor < actors; ++actor) {
+                const auto key = std::uintptr_t(actor + 1);
+                auto* e = index.findEntry(table, key, actor % 7, true);
+                if (e->key != key || (e->slot[0].valid && e->slot[0].in.key != key))
+                    fail("actor lookup", tick, actor, e->key, key);
+                if (tick >= 10 && e->slot[0].valid) ++reused;
+                e->slot[0].in.key = key;
+                e->slot[0].valid = true;
+            }
+        }
+        if (100 * reused < (extra <= 2 ? 80u : 30u) * 190 * actors)
+            fail("cyclic eviction", actors, 0, reused, 190 * actors);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const unsigned seeds = argc > 1 ? unsigned(std::strtoul(argv[1], nullptr, 10)) : 300;
     crowdedRoom();
-    unsigned cases = 1;
+    overCapacity();
+    unsigned cases = 6;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
         randomCase(seed, false);
         ++cases;
