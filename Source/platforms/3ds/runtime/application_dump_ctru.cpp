@@ -312,7 +312,7 @@ bool supplement(void*,const char* dir,Workspace& w,Supplement& out){
 // the text index (what format 1 kept in manifest.txt, map.txt and extras.txt)
 // follows the data. Tools/3ds/verify_application_dump.py reads both formats.
 namespace pack {
-constexpr std::size_t tempBytes=3*1024*1024,stageBytes=512*1024,indexBytes=96*1024;
+constexpr std::size_t fullScratch=3*1024*1024,smallScratch=768*1024,indexBytes=96*1024;
 struct Writer {
     Handle file{};bool open{},failed{};
     u8* out{};std::size_t capacity{},used{},unit{};
@@ -411,22 +411,29 @@ Result runPacked(const Metadata& m,char (&output)[256]){
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/dump-level.txt","rb")){if(std::fscanf(file,"%d",&level)!=1)level=1;std::fclose(file);}
     if(level<-7)level=-7;
     if(level>3)level=3;
-    std::size_t zstdBytes=0;
+    std::size_t zstdBytes=0,tempBytes=fullScratch;
     if(R_FAILED(svcControlMemory(&temp,0,0,tempBytes,MEMOP_ALLOC_LINEAR,MemPerm(MEMPERM_READ|MEMPERM_WRITE)))||!temp){
-        // The application region can be full while its existing linear heap
-        // still has several MiB available. Page alignment keeps the exclusion exact.
+        // Borrow less from the game when the region cannot fit a separate
+        // block. Higher compression levels keep the larger zstd workspace.
+        if(level<=1)tempBytes=smallScratch;
         heapScratch=linearMemAlign(tempBytes,4096);
         temp=reinterpret_cast<std::uintptr_t>(heapScratch);
     }
     const char* scratchSource=heapScratch?"linear-heap":temp?"temporary-linear-block":"fixed-workspace";
     if(temp){
         auto* base=reinterpret_cast<u8*>(temp);
-        p.stage=base;p.stageCapacity=stageBytes;
-        p.index.text=reinterpret_cast<char*>(base+stageBytes);p.index.capacity=indexBytes;
-        std::size_t at=stageBytes+indexBytes;
+        // The fixed staging page is already excluded from the RAM walk.
+        // Keep lcdTop independent for the frame log and GPU job list.
+        const bool small=tempBytes==smallScratch;
+        const std::size_t stageBytes=small?sizeof(workspace.data):512*1024;
+        const std::size_t stageAllocation=small?0:stageBytes;
+        p.stage=small?workspace.data:base;p.stageCapacity=stageBytes;
+        p.index.text=reinterpret_cast<char*>(base+stageAllocation);p.index.capacity=indexBytes;
+        std::size_t at=stageAllocation+indexBytes;
+        p.writer.unit=small?256*1024:1024*1024;
         if(level){
             zstdBytes=(ZSTD_estimateCCtxSize_usingCParams(ZSTD_getCParams(level,stageBytes,0))+63)&~std::size_t(63);
-            const std::size_t needed=1024*1024+ZSTD_compressBound(stageBytes);
+            const std::size_t needed=p.writer.unit+ZSTD_compressBound(stageBytes);
             if(zstdBytes&&at+zstdBytes+needed<=tempBytes){
                 p.zstd=ZSTD_initStaticCCtx(base+at,zstdBytes);
                 if(p.zstd&&(ZSTD_isError(ZSTD_CCtx_setParameter(p.zstd,ZSTD_c_compressionLevel,level))||
@@ -434,7 +441,7 @@ Result runPacked(const Metadata& m,char (&output)[256]){
                 if(p.zstd)at+=zstdBytes;
             }
         }
-        p.writer.out=base+at;p.writer.capacity=tempBytes-at;p.writer.unit=1024*1024;
+        p.writer.out=base+at;p.writer.capacity=tempBytes-at;
     }else{
         // No free region: the fixed workspace. 64 KiB blocks, no compression.
         temp=0;
@@ -506,7 +513,8 @@ Result runPacked(const Metadata& m,char (&output)[256]){
      std::snprintf(folder,sizeof(folder),"/3ds/DuskLight/dumps/%03u-dump-%04d%02d%02d-%02d%02d%02d%s",number,
         parts.tm_year+1900,parts.tm_mon+1,parts.tm_mday,parts.tm_hour,parts.tm_min,parts.tm_sec,zone);}
     {char name[112];std::snprintf(name,sizeof(name),"sdmc:%s",folder);if(!mkdirOrExists(name))return finish(Result::pathError);}
-    {u8* scratch=temp?p.stage:workspace.lcdTop;const std::size_t capacity=temp?p.stageCapacity:sizeof(workspace.lcdTop);
+    // Screenshots precede the index and frame log, so lcdTop is free here.
+    {u8* scratch=workspace.lcdTop;const std::size_t capacity=sizeof(workspace.lcdTop);
      char name[144];
      std::snprintf(name,sizeof(name),"sdmc:%s/top-screen.bmp",folder);
      const bool topSaved=writeScreenBmp(name,reinterpret_cast<const u8*>(lcd.screencapture[0].framebuf0_vaddr),400,3,scratch,capacity);
