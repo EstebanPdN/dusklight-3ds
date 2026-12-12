@@ -1020,7 +1020,7 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     if(!ready||(p.alphaUnion&&!unionMesh)||p.alphaInterval.enabled||!alphaIntervalCopySafe()||!rigid.lights||rigid.lights>8)return reject("PICA rigid state invalid");
     // Profiled frames: the split of a rigid submission (immediate replays and
     // complete draws; native shape replays have submit.*).
-    {static const auto i=registerGxNamedProfile("rigid.prepare");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.prepare"));
     if(!platformPrepareGpuDraw())return reject("PICA command block completion failed");}
     const bool mt=rigid.multiTexture;
     if(mt&&!rigid.compact)return reject("PICA multi-texture requires compact records");
@@ -1033,12 +1033,12 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     const unsigned count=rigid.uniformCount();
     if(!rigid.matrices||rigid.matrices>(rigid.skinEntries?skin::maxMatrices:10)||count>rigid.uniforms.size()||(mt&&count>rigid.paletteLimit()))
         return reject("PICA rigid palette invalid");
-    {static const auto i=registerGxNamedProfile("rigid.uniforms");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.uniforms"));
     uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh);}
     // An alpha union draws with its first test here (the raster's `alpha`).
-    {static const auto i=registerGxNamedProfile("rigid.state");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.state"));
     applyCommandState(p,material);}
-    {static const auto i=registerGxNamedProfile("rigid.draw");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.draw"));
     if(!(rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord,indices):submitGxGeometry(batch,false))){
         if(unionMesh)invalidateAppliedState();
         return reject(gxGeometryFailure());
@@ -1800,7 +1800,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     // Block recording must retain the full list for replay under other cameras.
     // Alpha unions use the full list twice under different tests.
     if(cullOn&&rigid.compact&&!unionMesh&&(!capturing||captureCulls)&&indices&&indexCount>=3&&indexCount%3==0){
-        static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+        GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
         auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
         if(entry) {
             const bool packMirrorPalette=mirrorGeometry&&entry->row<0&&!chooseLevel&&!capturing&&
@@ -1918,12 +1918,12 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         if(capturing)blockCapture.culledWhole=true;
         ++drawCount;return true;
     }
-    {static const auto i=registerGxNamedProfile("submit.prepare");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.prepare"));
     if(!platformPrepareGpuDraw())return reject("PICA command block completion failed");}
     struct CaptureEnd {bool on;bool drawn{};unsigned base;bool mt;~CaptureEnd(){if(on)endBlockCapture(drawn,base,mt);}} captureEnd{capturing,false,unsigned(uniforms),mt};
     if(capturing)beginBlockCapture(bound,material);
     const bool fresh=uniformOwner!=chosen.layout;
-    {static const auto i=registerGxNamedProfile("submit.uniforms");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.uniforms"));
     // A continuation keeps its predecessor's projection and light rows.
     // Require a real uniform upload under its serial: a wholly culled draw
     // can leave a replay plan available without placing its rows on the PICA.
@@ -1944,10 +1944,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     bindProgram(bound);uniformOwner=chosen.layout;
     uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh,stableRows);
     lastNativeUniformSerial=gxPicaStateSerial;}
-    {static const auto i=registerGxNamedProfile("submit.state");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.state"));
     // A continuation runs under the state its predecessor applied (see above).
     if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}
-    static const auto drawIndex=registerGxNamedProfile("submit.draw");GxNamedProfileScope drawScope(drawIndex);
+    GxNamedProfileScope drawScope(DUSK_GX_PROFILE_INDEX("submit.draw"));
     const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!capturing;
     const auto drawIndices=[&](const void* v,const std::uint16_t* ix,unsigned n){
 #if defined(__3DS__)
@@ -2046,7 +2046,7 @@ bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned ind
     // counts what it draws.
     runs.size=runs.indices=0;
     if(!cullOn||!indices||indexCount<3||indexCount%3)return false;
-    static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+    GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
     auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
     if(!entry)return false;
     bool bounded=false;
@@ -2067,7 +2067,7 @@ bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned ind
             out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
             if(out.bounded)submitted=out.runs.indices;
         }else if(cullOn&&indices&&indexCount>=3&&indexCount%3==0){
-            static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+            GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
             if(auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
                 out.bounded=cullRuns(plan,true,*entry,out.runs);
                 submitted=out.bounded?out.runs.indices:indexCount;
@@ -2104,7 +2104,7 @@ bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned ind
 int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
                    const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices){
     GxProfileScope profile(GxProfilePart::submit);
-    static const auto submitIndex=registerGxNamedProfile("linkpica.submit");GxNamedProfileScope submitScope(submitIndex);
+    GxNamedProfileScope submitScope(DUSK_GX_PROFILE_INDEX("linkpica.submit"));
     indices=0;
     if(!ready||!words||!p.stateWords||!list.indices||!list.count||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
     const auto& runs=list.runs;
@@ -2158,7 +2158,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     // command buffer is flushed when the list is submitted, after this.
     const bool follows=linkTail.valid&&linkTail.buffer==buffer&&linkTail.offset==offset&&linkTail.span==platformGpuSpanSerial();
     {
-        static const auto copyIndex=registerGxNamedProfile("linkpica.copy");GxNamedProfileScope copyScope(copyIndex);
+        GxNamedProfileScope copyScope(DUSK_GX_PROFILE_INDEX("linkpica.copy"));
         std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
         linkpica::patchCopy(buffer+offset,p,plan,konst);
     }

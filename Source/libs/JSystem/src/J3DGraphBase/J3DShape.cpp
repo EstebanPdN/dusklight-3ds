@@ -326,8 +326,7 @@ void J3DShape::loadCurrentMtx() const {
 void J3DShape::loadPreDrawSetting() const {
     if (sOldVcdVatCmd != mVcdVatCmd) {
 #if defined(DUSK_TARGET_3DS)
-        static const auto vtxIndex = dusk::native::registerGxNamedProfile("j3d.preDraw.vtx");
-        dusk::native::GxNamedProfileScope vtxScope(vtxIndex);
+        dusk::native::GxNamedProfileScope vtxScope(DUSK_GX_PROFILE_INDEX("j3d.preDraw.vtx"));
 #endif
         J3D_CALL_VERTEX_SETUP(mVcdVatCmd, kVcdVatDLSize);
         sOldVcdVatCmd = mVcdVatCmd;
@@ -347,8 +346,7 @@ void J3DShape::setArrayAndBindPipeline() const {
 
 // The rest of setArrayAndBindPipeline (also the direct record's way back).
 void J3DShape::bindMtxArrays() const {
-    static const auto bindIndex = dusk::native::registerGxNamedProfile("j3d.bindMtx");
-    dusk::native::GxNamedProfileScope bindScope(bindIndex);
+    dusk::native::GxNamedProfileScope bindScope(DUSK_GX_PROFILE_INDEX("j3d.bindMtx"));
     const auto count = j3dSys.getModel()->getModelData()->getDrawMtxNum();
     j3dSys.setModelDrawMtx(mDrawMtx[*mCurrentViewNo], count);
     j3dSys.setModelNrmMtx(mNrmMtx[*mCurrentViewNo], count);
@@ -413,13 +411,11 @@ void J3DShape::drawMtxGroups(u16 first, bool firstLoaded, u32 generation) const 
         return;
     for (u16 n = mMtxGroupNum, i = first; i < n; i++) {
         if (mShapeMtx[i] != NULL && !(firstLoaded && i == first)) {
-            static const auto mtxIndex = dusk::native::registerGxNamedProfile("j3d.shapeMtxLoad");
-            dusk::native::GxNamedProfileScope mtxScope(mtxIndex);
+            dusk::native::GxNamedProfileScope mtxScope(DUSK_GX_PROFILE_INDEX("j3d.shapeMtxLoad"));
             mShapeMtx[i]->load();
         }
         if (mShapeDraw[i] != NULL) {
-            static const auto queueIndex = dusk::native::registerGxNamedProfile("j3d.queueShape");
-            dusk::native::GxNamedProfileScope queueScope(queueIndex);
+            dusk::native::GxNamedProfileScope queueScope(DUSK_GX_PROFILE_INDEX("j3d.queueShape"));
             // Levels of detail replace the index lists of a recorded list's
             // batches (generation 0 lists are never recorded).
             const auto* lod = static_cast<const dusk::native::model_lod::Shape*>(sNativeLod.shape);
@@ -448,8 +444,7 @@ void J3DShape::drawFast() const {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
 #else
-    static const auto setupIndex = dusk::native::registerGxNamedProfile("j3d.vtxSetup");
-    dusk::native::GxNamedProfileSpan setupSpan(setupIndex);
+    dusk::native::GxNamedProfileSpan setupSpan(DUSK_GX_PROFILE_INDEX("j3d.vtxSetup"));
 #endif
     if (sOldVcdVatCmd != mVcdVatCmd) {
         J3D_CALL_VERTEX_SETUP(mVcdVatCmd, kVcdVatDLSize);
@@ -579,8 +574,7 @@ unsigned J3DShape::nativeLinkDrawFast(dusk::native::linknative::Notes* notes) co
     const auto* lod = static_cast<const dusk::native::model_lod::Shape*>(sNativeLod.shape);
     for (u16 n = mMtxGroupNum, i = 0; i < n; i++) {
         if (mShapeMtx[i] != NULL) {
-            static const auto mtxIndex = dusk::native::registerGxNamedProfile("linknative.matrices");
-            dusk::native::GxNamedProfileScope mtxScope(mtxIndex);
+            dusk::native::GxNamedProfileScope mtxScope(DUSK_GX_PROFILE_INDEX("linknative.matrices"));
             if (!J3DNativeLinkMtxLoad(mShapeMtx[i], notes))
                 return unsigned(Fallback::matrixType);
         }
@@ -1093,8 +1087,7 @@ const char* J3DNativeInstancesShapeRefusal(J3DShape* shape) {
 }
 
 void J3DNativeInstancesDraw(J3DShape* shape, const J3DShapePacket& carrier, const J3DNativeInstances& batch) {
-    static const auto profileIndex = dusk::native::registerGxNamedProfile("j3d.instances");
-    dusk::native::GxNamedProfileScope profile(profileIndex);
+    dusk::native::GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("j3d.instances"));
     J3DModel* const* models = batch.models;
     const int count = batch.count;
     J3DModel* carrierModel = carrier.getModel();

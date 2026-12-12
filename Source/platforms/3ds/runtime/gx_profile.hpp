@@ -262,6 +262,14 @@ inline unsigned registerGxNamedProfile(const char* name){
     if(index<gxNamedProfiles.size())gxNamedProfiles[index].name=name;
     return index;
 }
+// A local static's thread-safe guard emits a memory barrier on ARM11 even
+// after registration. Only sampled draws need the index. Keep the guard
+// inside the sampled branch so each site still registers once across cores.
+#define DUSK_GX_PROFILE_INDEX(label)                                      \
+    (::dusk::native::gxSparseVertexProfiling ? []() -> unsigned {         \
+        static const auto index = ::dusk::native::registerGxNamedProfile(label); \
+        return index;                                                    \
+    }() : ~0u)
 inline void resetGxNamedProfiles(){for(auto& e:gxNamedProfiles){e.ticks=0;e.calls=0;}}
 struct GxNamedProfileScope {
 #if defined(__3DS__)

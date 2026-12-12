@@ -1965,8 +1965,7 @@ std::array<NativeShapeRecord*,splitRecordRuns> splitRunRecords{}; // the runs of
 // splitCapture (failed set when one could not be kept).
 [[gnu::noinline]] int drawPaletteSplit(const gx::CommandDraw& draw,const gx::RasterPlan& raster,const gx::PicaMaterialPlan& material,
                                        const gx::RigidVertexPlan& base,gx::GpuGeometryBatch& reservation,const char*& why,bool capture){
-    static const auto profileIndex=registerGxNamedProfile("draw.paletteSplit");
-    GxNamedProfileScope profile(profileIndex);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("draw.paletteSplit"));
     const unsigned count=draw.vertexCount,stride=draw.plan.packedStride();
     PaletteSplit split;
     const auto reduced=queuedSceneIndices(count,reservation.indices);
@@ -2309,7 +2308,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     constexpr bool preparedDrawsEnabled=false;
     bool preparedArmed=false;PreparedKey preparedSlot{};
     if(preparedDrawsEnabled&&context.allowRigidGpu&&gx::staticGeometryHint.generation&&gx::staticGeometryHint.list&&!gxVertexLayoutTracing){
-        static const auto preparedIndex=registerGxNamedProfile("draw.prepared");GxNamedProfileSpan preparedSpan(preparedIndex);
+        GxNamedProfileSpan preparedSpan(DUSK_GX_PROFILE_INDEX("draw.prepared"));
         preparedSlot=preparedKey(draw);
         const auto& rec=preparedDraws[preparedSlot.a%preparedCapacity];
         if(rec.used&&rec.keyA==preparedSlot.a&&rec.keyB==preparedSlot.b){
@@ -2401,7 +2400,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     const bool lines=draw.primitive==GX_LINES||draw.primitive==GX_LINESTRIP;
     const bool expanded=points||lines;
     gx::RasterPlan raster;gx::RasterError rasterError;
-    { static const auto index=registerGxNamedProfile("adapter.raster");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.raster"));
     if(!gx::planRaster(draw.registers,raster,&rasterError,context.allowVertexFog?gx::FogPolicy::vertexApproximation:gx::FogPolicy::requireSupported,
         context.allowRgba6Storage?gx::ColorStoragePolicy::rgba8ForRgba6:gx::ColorStoragePolicy::rgb8Only,gx::ClipPolicy::validateGeometry,context.allowConstantEarlyDepth,context.allowAlphaUnion,context.alphaIntervalPolicy)){
         // A dual alpha comparison without an exact route: degraded draws use one test.
@@ -2420,7 +2419,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     if(paletteTrial&&(!raster.clipDisabled||raster.alphaUnion||raster.alphaInterval.enabled))return refuseMist("raster admission");
 #endif
     gx::MaterialState state;gx::MaterialError materialError;
-    { static const auto index=registerGxNamedProfile("adapter.materialDecode");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.materialDecode"));
     if(!gx::decodeMaterial(draw.registers,state,&materialError))return fail("GX command material state missing");
     }
     const auto originalMaterial=state;
@@ -2440,7 +2439,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     bool carrier=false,lookupCarrier=false,exactI4Pending=false;
     RecordedStandIn standIn; // how the TEV stand-in below was chosen (records keep it)
     const char* exactI4OriginalFailure="GX exact I4 material unsupported";
-    { static const auto index=registerGxNamedProfile("adapter.materialPlan");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.materialPlan"));
     const auto policy=context.allowQuantizedConstants&&!raster.alphaInterval.enabled?gx::MaterialPolicy::quantizedConstants:gx::MaterialPolicy::exactConstants;
     // The opt-in exact I4 bake keeps precedence over the compare lowering,
     // whose quarter konst (64/255) can pick the neighbouring palette shade.
@@ -2548,7 +2547,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     std::optional<gx::RasterColorPlan> secondColorPlan; // Disengaged: no light-array initialization on ordinary draws.
     gx::PicaMaterialPlan colorMaterial=material; // lighting input, before appending the fog stage
     bool fogSubstituted=false;
-    { static const auto index=registerGxNamedProfile("adapter.lightingPlan");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.lightingPlan"));
     if(carrier){
         secondColorPlan.emplace();
         if(!gx::planRasterColorChannel(draw.registers,0,lookupCarrier?material.rasterReadMask[0]:1,colorPlan,&colorError,gx::rasterCarrierStrictFinite(lookupCarrier))||
@@ -2582,7 +2581,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     for(unsigned unit=0;unit<originalTextureCount;++unit)coordinates|=1u<<material.textures[unit].coordinate;
     if(additiveTexture)coordinates|=1u<<additiveTexture->textures[0].coordinate;
     gx::VertexTransformPlan transform;gx::VertexTransformError transformError;
-    { static const auto index=registerGxNamedProfile("adapter.transformPlan");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.transformPlan"));
     if(!gx::planVertexTransform(draw.registers,coordinates,transform,&transformError))return fail(gx::vertexTransformErrorText(transformError));
     }
     if(exactI4Pending&&transform.projectiveMask())return fail(exactI4OriginalFailure);
@@ -2595,7 +2594,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     std::optional<gx::ScreenProjectors> screenProjectors;
     std::array<gx::Texture,2> projectorTextures{};
     std::array<const gx::VertexIndirectEffect*,3> indirectUnits{};
-    { static const auto index=registerGxNamedProfile("adapter.textureResolve");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.textureResolve"));
     for(unsigned unit=0;unit<originalTextureCount;++unit){
         const auto binding=material.textures[unit];
         const char* textureFailure;
@@ -2629,7 +2628,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             return fail(textureFailure,DrawFailureKind::resource);
     }
     }
-    static const auto midIndex=registerGxNamedProfile("draw.mid");GxNamedProfileSpan midSpan(midIndex);
+    GxNamedProfileSpan midSpan(DUSK_GX_PROFILE_INDEX("draw.mid"));
     if(exactI4Pending){
         gx::Texture derived;gx::bake68::Error error;gx::bake67::Error proof;
         // Preserve the original command token/format and every original pixel.
@@ -2668,8 +2667,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     bool triangleFog=additiveTexture.has_value();
     unsigned fogTextureUnit=0;
     if(context.allowVertexFog) {
-        static const auto index=registerGxNamedProfile("draw.mid.fog");
-        GxNamedProfileScope scope(index);
+        GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("draw.mid.fog"));
         if(carrier&&!gx::currentTargetExtent.valid())return fail("GX diagnostic raster carrier target invalid");
         if(!gx::planVertexFog(draw.registers,fog))return fail("GX vertex fog parameters invalid");
         // A fog curve other than the linear one: the GPU vertex route makes
@@ -2683,8 +2681,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         if(fog.enabled&&fog.function!=2&&fogPrimaryAlpha&&!carrier&&context.preferFogRamp&&context.preferFogRampForAlpha&&
            material.textureCount<3&&!indirect.enabled){fogPrimaryAlpha=false;++context.fogAlphaRampDraws;}
         if(!carrier&&fog.enabled&&!fogPrimaryAlpha&&!fogPrimaryRed&&material.textureCount==3&&!(colorPlan.lit&2)){
-            static const auto index=registerGxNamedProfile("draw.mid.fog.alpha");
-            GxNamedProfileScope scope(index);
+            GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("draw.mid.fog.alpha"));
             // Only a constant alpha across the complete original draw can be
             // moved to TEV constants. Varying or lit alpha retains its input.
             float alpha=colorPlan.material[3];
@@ -2700,8 +2697,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             }
         }
         if(!carrier&&fog.enabled&&!fogPrimaryAlpha&&!fogPrimaryRed&&material.textureCount==3){
-            static const auto index=registerGxNamedProfile("draw.mid.fog.rgb");
-            GxNamedProfileScope scope(index);
+            GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("draw.mid.fog.rgb"));
             std::array<std::uint8_t,3> rgb;
             if(gx::proveConstantPrimaryRgb(draw,colorPlan,rgb)){
                 auto candidate=material;gx::RasterColorPlan candidateColor;
@@ -2734,8 +2730,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
     if(!count||(!expanded&&count<3)||!stride||count>draw.vertices.size()/stride)return fail("GX command vertex extent invalid",DrawFailureKind::protocol);
     std::size_t indexCount=draw.indexCount,outputCount=count,quads=0;
     float primitiveWidth=0,textureOffset=0;
-    static const auto topologyIndex=registerGxNamedProfile("draw.mid.topology");
-    GxNamedProfileSpan topologySpan(topologyIndex);
+    GxNamedProfileSpan topologySpan(DUSK_GX_PROFILE_INDEX("draw.mid.topology"));
     if(indexCount){
         if(draw.primitive!=GX_TRIANGLES||indexCount%3||indexCount>196605||draw.indices.size()/2<indexCount)
             return fail("GX command index extent invalid",DrawFailureKind::protocol);
@@ -2773,8 +2768,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         }
     }
     topologySpan.stop();
-    static const auto textureIndex=registerGxNamedProfile("draw.mid.textures");
-    GxNamedProfileSpan textureSpan(textureIndex);
+    GxNamedProfileSpan textureSpan(DUSK_GX_PROFILE_INDEX("draw.mid.textures"));
     std::array<std::array<float,2>,3> scales{};
     const unsigned firstOrdinaryUnit=screenProjectors?1:0;
     if(screenProjectors){
@@ -2875,7 +2869,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         if(drawClass.start)drawClass.start+=gxProfileTick()-nested;
         return restarted;
     };
-    { static const auto index=registerGxNamedProfile("adapter.rigidPlan");GxNamedProfileScope detail(index);
+    { GxNamedProfileScope detail(DUSK_GX_PROFILE_INDEX("adapter.rigidPlan"));
     // Triangle fog on the GPU: the draw is planned without fog; the fog
     // overlay pass reuses its geometry and uniform block (see the submit).
     const bool rigidFogCandidate=triangleFog&&!additiveTexture&&rigidTriangleFogEnabled&&!rigidTriangleFogSuppressed&&picaRigidTriangleFogAvailable()&&
@@ -3017,7 +3011,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
 #if defined(__3DS__)
     if(gxVertexLayoutTracing)OSReport("Native rigid path n=%u eligible=%u matrices=%u lights=%u\n",unsigned(count),unsigned(rigidGpu),rigid.matrices,rigid.lights);
 #endif
-    static const auto reserveIndex=registerGxNamedProfile("draw.reserve");GxNamedProfileSpan reserveSpan(reserveIndex);
+    GxNamedProfileSpan reserveSpan(DUSK_GX_PROFILE_INDEX("draw.reserve"));
     gx::GpuGeometryBatch reservation;
     const auto pairedCount=(outputCount+3)&~std::size_t(3);
     const bool cpuTriangleFog=triangleFog&&!rigidTriangleFog;
@@ -3646,7 +3640,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             }}
     }
     }
-    static const auto postIndex=registerGxNamedProfile("draw.post");GxNamedProfileSpan postSpan(postIndex);
+    GxNamedProfileSpan postSpan(DUSK_GX_PROFILE_INDEX("draw.post"));
     if(cameraCpuClip){
         // Clip the triangles against the near plane (z=-w) here: every vertex
         // that reaches PICA is then in front of the camera with q=w>0, and
@@ -4262,7 +4256,7 @@ void reportBlockMismatch(const std::uint32_t* now,unsigned count){
 bool nativeBlockReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDrawContext& context,unsigned caster){
     const auto mode=blocks::Mode(blockModeValue.load(std::memory_order_acquire));
     if(mode==blocks::Mode::off||!blockStore.attached())return false;
-    static const auto blockIndex=registerGxNamedProfile("native.block");GxNamedProfileScope blockScope(blockIndex);
+    GxNamedProfileScope blockScope(DUSK_GX_PROFILE_INDEX("native.block"));
     const auto started=gxSparseVertexProfiling?gxProfileTick():0;
     auto& store=blockStore;auto& s=store.stats;
     const unsigned slot=unsigned(&rec-nativeShapes.data());
@@ -5025,7 +5019,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     std::uint32_t* word=tape::shapeWord();
     auto* cache=gx::staticCompactCache();
     if(!word||!cache)return false;
-    static const auto drawIndex=registerGxNamedProfile("linkpica.draw");GxNamedProfileScope drawScope(drawIndex);
+    GxNamedProfileScope drawScope(DUSK_GX_PROFILE_INDEX("linkpica.draw"));
     auto& w=*linkWork;auto& store=w.store;auto& s=store.stats;auto& context=*nativeContext;
     const std::uint32_t picture=gx::textureFrameCounter;
     if(picture!=w.picture){w.picture=picture;++w.pictures;w.phase=(w.phase+13)&31u;}
@@ -5075,7 +5069,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         std::uint32_t storageSerial()override{return gxTextureStorageSerial;}
         std::uint64_t registrationSerial()override{return gx::textureRegistrationSerial();}
         bool texturesHold(linkpica::Prepared& p)override{
-            static const auto holdIndex=registerGxNamedProfile("linkpica.textures");GxNamedProfileScope holdScope(holdIndex);
+            GxNamedProfileScope holdScope(DUSK_GX_PROFILE_INDEX("linkpica.textures"));
             return linkTexturesHold(p);
         }
         std::uint32_t switches()override{return linkSwitches(context);}
@@ -5083,7 +5077,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         const gx::TargetExtent& extent()override{return gx::currentTargetExtent;}
         bool recordStore()override{return features::on(features::More::recordStore);}
         linkpica::RecordFacts record(const linkpica::Prepared& p,std::array<std::uint32_t,6>& parts)override{
-            static const auto recordIndex=registerGxNamedProfile("linkpica.record");GxNamedProfileScope recordScope(recordIndex);
+            GxNamedProfileScope recordScope(DUSK_GX_PROFILE_INDEX("linkpica.record"));
             const auto key=nativeStateKey(r,p.generation,p.list,&parts,true);
             if(parts!=p.parts)return {};
             const auto* rec=nativeFind(shape.list,key,1);
@@ -5091,7 +5085,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
             return {rec,rec->batchCount,rec->partial,sameRecordInputs(*rec,parts,shape.generation,cache)};
         }
         const linkpica::ModelRows* modelRows(std::uint8_t required)override{
-            static const auto rowsIndex=registerGxNamedProfile("linkpica.rows");GxNamedProfileScope rowsScope(rowsIndex);
+            GxNamedProfileScope rowsScope(DUSK_GX_PROFILE_INDEX("linkpica.rows"));
             const auto& projection=nativeProjection(r);
             return projection.ok?linkModelRows(r,required,projection.projection):nullptr;
         }
@@ -5113,7 +5107,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
     const std::uint32_t* kept=store.words(*p);
     auto& plan=w.plan;
     {
-        static const auto checkIndex=registerGxNamedProfile("linkpica.check");GxNamedProfileSpan checkSpan(checkIndex);
+        GxNamedProfileSpan checkSpan(DUSK_GX_PROFILE_INDEX("linkpica.check"));
         DrawLive live(r,shape,*cache,context);
         unsigned part=0;
         const auto why=linkpica::check(*p,r,kept,live,plan,&part);
@@ -5132,7 +5126,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         hasLevels=levels.scene||levels.caster||levels.foliage;
     }
     auto& list=w.list;
-    static const auto listIndex=registerGxNamedProfile("linkpica.list");GxNamedProfileSpan listSpan(listIndex);
+    GxNamedProfileSpan listSpan(DUSK_GX_PROFILE_INDEX("linkpica.list"));
     if(!linkPicaList(p->vertices,p->indices,p->indexCount,p->indexAddress,plan,hasLevels?&levels:nullptr,shape.casterSlot,list))
         return miss(linkpica::Miss::levels,false);
     listSpan.stop();
@@ -5589,7 +5583,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
        !std::memcmp(&chain.extent,&gx::currentTargetExtent,sizeof(chain.extent))&&
        sameRaster(rec.raster,chain.raster)&&chain.fade==fade&&
        sameMaterial(rec.material,chain.material)&&sameMaterial(rec.colorMaterial,chain.colorMaterial)){
-        static const auto chainIndex=registerGxNamedProfile("native.chained");GxNamedProfileScope chainScope(chainIndex);
+        GxNamedProfileScope chainScope(DUSK_GX_PROFILE_INDEX("native.chained"));
         if(chain.rowsOnly){
             // The shared plan holds the predecessor's block (see NativeChain).
             std::copy(chain.unitRows.begin(),chain.unitRows.end(),rigid.uniforms.begin()+81);
@@ -5612,7 +5606,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
                     probe->indices=rec.indices;probe->indexCount=rec.indexCount;probe->scales=chain.scales;probe->handles=chain.verifyHandles;
                     probe->drawn=true;retainedVerify.sampleChained=true;++retainedVerify.chains;return true;
                 }
-                static const auto chainSubmit=registerGxNamedProfile("native.chained.submit");GxNamedProfileScope chainSubmitScope(chainSubmit);
+                GxNamedProfileScope chainSubmitScope(DUSK_GX_PROFILE_INDEX("native.chained.submit"));
                 const bool byBlock=blocks&&submitBlockRows(rec,r,chain.scales,rigid,caster);
                 if(!byBlock){
                     // Native Link PICA: this submit's words become the shape's prepared draw.
@@ -5640,7 +5634,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     // Lean: multi-texture records (single-texture records keep the complete
     // replay, whose planner reads the whole transform plan).
     const bool lean=nativeLeanReplay&&rec.multiTexture;
-    static const auto planIndex=registerGxNamedProfile("native.plans");GxNamedProfileSpan planSpan(planIndex);
+    GxNamedProfileSpan planSpan(DUSK_GX_PROFILE_INDEX("native.plans"));
     gx::RasterColorPlan colorPlan;
     const bool keepColorReadMask=features::on(features::Id::replayLighting);
     if(keepColorReadMask&&rec.replayColorRequired!=0xff){
@@ -5667,9 +5661,9 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         projection=&transform->clipProjection();projectiveMask=transform->projectiveMask();
     }
     planSpan.stop();
-    static const auto texIndex=registerGxNamedProfile("native.textures");GxNamedProfileSpan texSpan(texIndex);
+    GxNamedProfileSpan texSpan(DUSK_GX_PROFILE_INDEX("native.textures"));
     std::array<gx::Texture,3> textures{};
-    {static const auto i=registerGxNamedProfile("native.tex.resolve");GxNamedProfileScope sc(i);
+    {GxNamedProfileScope sc(DUSK_GX_PROFILE_INDEX("native.tex.resolve"));
     const char* why;
     for(unsigned u=0;u<rec.originalTextureCount;++u)
         if(!gx::resolveCommandTexture(r,rec.material.textures[u].map,textures[u],why))return false;
@@ -5693,11 +5687,11 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         rec.dynamic=dynamic;if(rec.proof)rememberConstants(rec,r);++nativeConstantRefreshes;
     }
     std::array<std::array<float,2>,3> scales{};
-    static const auto scopeIndex=registerGxNamedProfile("native.tex.scope");GxNamedProfileSpan scopeSpan(scopeIndex);
+    GxNamedProfileSpan scopeSpan(DUSK_GX_PROFILE_INDEX("native.tex.scope"));
     GxTextureDrawScope textureScope({textures.data(),rec.material.textureCount});
     if(!textureScope)return false;
     scopeSpan.stop();
-    {static const auto i=registerGxNamedProfile("native.tex.bind");GxNamedProfileScope sc(i);
+    {GxNamedProfileScope sc(DUSK_GX_PROFILE_INDEX("native.tex.bind"));
     // A record exists only for a batch of a static display list (claimed under
     // the static geometry hint, found again by list and generation). The worker
     // replays records before it sets that hint, so it is not asked here.
@@ -5706,7 +5700,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         if(!bindGxTexture(textures[unit],scales[unit][0],scales[unit][1],unit,unit==0&&rec.material.projectiveTexture0,
             unit<rec.originalTextureCount?gx::worldMipUse(r,worldDraw,rec.material.textures[unit].coordinate):GxWorldMipUse{}))return false;}
     texSpan.stop();
-    static const auto rigidIndex=registerGxNamedProfile("native.rigid");GxNamedProfileSpan rigidSpan(rigidIndex);
+    GxNamedProfileSpan rigidSpan(DUSK_GX_PROFILE_INDEX("native.rigid"));
     const int fogUnit=fog.enabled&&!rec.fogPrimaryAlpha&&!rec.fogPrimaryRed?int(rec.originalTextureCount):-1;
     bool planOkay;
     if(lean){
@@ -5766,7 +5760,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         probe->drawn=true;
         return true;
     }
-    static const auto submitIndex=registerGxNamedProfile("native.submit");GxNamedProfileScope submitScope(submitIndex);
+    GxNamedProfileScope submitScope(DUSK_GX_PROFILE_INDEX("native.submit"));
     const bool byBlock=blocks&&submitBlockRows(rec,r,scales,rigid,caster);
     if(!byBlock){
         // Native Link PICA: this submit's words become the shape's prepared draw.
@@ -6071,7 +6065,7 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
                        const void* lodGroup=nullptr,unsigned lodLevels=0,unsigned* queuedBatches=nullptr,bool* missing=nullptr,const gxworker::QueuedShape* queued=nullptr){
     auto* cache=gx::staticCompactCache();
     if(!nativeContext||!cache){++nativeMisses;return false;}
-    static const auto keyIndex=registerGxNamedProfile("native.key");GxNamedProfileSpan keySpan(keyIndex);
+    GxNamedProfileSpan keySpan(DUSK_GX_PROFILE_INDEX("native.key"));
     std::array<std::uint32_t,6> keyParts;
     const auto key=nativeStateKey(r,generation,list,&keyParts,true);
     keySpan.stop();
@@ -6443,7 +6437,7 @@ void drawQueuedShape(const gxworker::QueuedShape& shape,const gx::CommandRegiste
     // Report lines first: their cost stays out of the measured scope.
     if(gxSparseVertexProfiling){reportNativeReplay();reportDrawGaps(true);}
     reportPicaBlocks();reportRetainedVerify();reportLinkPica();
-    static const auto index=registerGxNamedProfile("native.replay");GxNamedProfileScope profile(index);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("native.replay"));
 #if defined(__3DS__)
     std::optional<GxNamedProfileScope> core2;
     if(gxSparseVertexProfiling&&gxWorkerDrawThread()){
@@ -6528,13 +6522,13 @@ namespace {
 // of the game bank lives in this processor (gx_worker.hpp Adapter::mirror).
 gx::CommandProcessor* nativeMirror{};
 void nativeApply(const std::uint32_t* body,std::size_t words,gx::CommandProcessor& mirror,const gx::TargetExtent& extent){
-    static const auto index=registerGxNamedProfile("native.packetReplay");GxNamedProfileScope profile(index);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("native.packetReplay"));
     packets::replay(body,words,mirror,extent,drawQueuedShape,nullptr);
 }
 // Packet tapes (runtime/packet_tape.hpp): a kept packet's record on the same
 // copy of the bank, its shapes through drawQueuedShape (Adapter::tape).
 bool tapeApply(const std::uint32_t* body,std::size_t words,gx::CommandProcessor& mirror,const gx::TargetExtent& extent){
-    static const auto index=registerGxNamedProfile("native.tapeReplay");GxNamedProfileScope profile(index);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("native.tapeReplay"));
     return tape::consume(body,words,mirror,extent,drawQueuedShape);
 }
 #endif
@@ -6554,7 +6548,7 @@ bool drawShapeNormal(std::uint32_t generation,const void* list,std::uint32_t siz
     if(nativePainterOpen&&queue.accepting()&&size&&nativeContext){
         // The worker decides between the records and the list: it owns the
         // record table while shapes are queued.
-        static const auto queueIndex=registerGxNamedProfile("native.queue");GxNamedProfileScope profile(queueIndex);
+        GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("native.queue"));
         gxworker::QueuedShape shape;
         shape.list=list;shape.listBytes=size;shape.generation=generation;shape.casterSlot=gxShadowCasterSlot();shape.owner=gxPaintOwner;
         shape.lodGroup=nativeLodGroup;shape.lodLevels=nativeLodLevels;shape.fade=gxDrawFade();
@@ -6567,7 +6561,7 @@ bool drawShapeNormal(std::uint32_t generation,const void* list,std::uint32_t siz
     // Report lines first: their cost stays out of the measured scope.
     if(gxSparseVertexProfiling){reportNativeReplay();reportDrawGaps(true);}
     reportPicaBlocks();
-    static const auto index=registerGxNamedProfile("native.shape");GxNamedProfileScope profile(index);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("native.shape"));
     return drawRecordedShape(generation,list,stream->registers(),gxShadowCasterSlot(),nativeLodGroup,nativeLodLevels);
 }
 }

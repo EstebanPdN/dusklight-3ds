@@ -645,8 +645,7 @@ void materialize(){
     stream->setNativePending(false);
     auto& p=stream->nativeProcessor();
     p.onTapeRead(nullptr);
-    static const auto index=registerGxNamedProfile("tape.materialize");
-    GxNamedProfileScope scope(index);
+    GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("tape.materialize"));
     if(gxworker::queue().takeCompletedTape(game.pendingPublication,p)){
         game.stats.acquiredPackets+=game.pendingPackets;
     }else{
@@ -1525,8 +1524,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
         auto& rs=game.resident;
         ++rs.offered;
         if(residentVerify&&!game.residentBody)game.residentBody=new(std::nothrow)std::uint32_t[bodyCapacity];
-        static const auto replayIndex=registerGxNamedProfile("bgresident.replay");
-        GxNamedProfileSpan replaySpan(replayIndex);
+        GxNamedProfileSpan replaySpan(DUSK_GX_PROFILE_INDEX("bgresident.replay"));
         const std::uint64_t began=gxSparseVertexProfiling&&game.hooks.now?game.hooks.now():0;
         if(!residentVerify||game.residentBody)
             residentWhy=residentReplay(*t,n,p,residentVerify?game.residentBody:game.body,residentWords,residentMask);
@@ -1539,8 +1537,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
             // again starts over and the material epoch stays.
             t->changedHash=0;t->changedSame=0;
             game.endsWithFullMask=residentMask;
-            static const auto shipIndex=registerGxNamedProfile("linknative.ship");
-            GxNamedProfileSpan shipSpan(shipIndex);
+            GxNamedProfileSpan shipSpan(DUSK_GX_PROFILE_INDEX("linknative.ship"));
             const Ship shipped=ship(*t,s,residentWords,n.shapes,stateHash,game.directHandoff);
             shipSpan.stop();
             if(shipped==Ship::done||shipped==Ship::verify){
@@ -1613,8 +1610,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
     {GxNamedProfileScope scope(compareIndex);Lap lap(game.stats.ticksCompare);miss=compare(*t,c,p,words);lap.stop();}
     residentChecked(miss,words);
     if(miss!=Miss::none){game.stats=before;unmoved();++ds.missBy[unsigned(miss)];return End::walk;}
-    static const auto shipIndex=registerGxNamedProfile("linknative.ship");
-    GxNamedProfileSpan shipSpan(shipIndex);
+    GxNamedProfileSpan shipSpan(DUSK_GX_PROFILE_INDEX("linknative.ship"));
     const Ship shipped=ship(*t,s,words,n.shapes,stateHash,game.directHandoff);
     shipSpan.stop();
     switch(shipped){
@@ -1624,8 +1620,7 @@ linknative::End directEnd(const void* packet,std::uint32_t& slot,std::uint32_t s
         ++ds.hits;ds.noteWords+=n.used;
         // A room packet keeps this record and its layout for the next picture.
         if(resident){
-            static const auto keepIndex=registerGxNamedProfile("bgresident.keep");
-            GxNamedProfileScope keepScope(keepIndex);
+            GxNamedProfileScope keepScope(DUSK_GX_PROFILE_INDEX("bgresident.keep"));
             residentMake(*t,n,words);
         }
         return End::shipped;

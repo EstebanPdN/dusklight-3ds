@@ -281,7 +281,7 @@ bool CommandProcessor::arraysImmutable(unsigned vat)const{
     return true;
 }
 bool CommandProcessor::draw(std::span<const u8> vertices,std::span<const u8> indices,u8 opcode,u16 count,u32 indexCount,size_t offset,const CommandRegisters& bank) {
-    static const auto prepIndex=dusk::native::registerGxNamedProfile("proc.drawPrep");dusk::native::GxNamedProfileSpan prepSpan(prepIndex);
+    dusk::native::GxNamedProfileSpan prepSpan(DUSK_GX_PROFILE_INDEX("proc.drawPrep"));
     if(!count)return indexCount?reject(CommandError::invalidIndex,offset):true;
     if(!sink)return reject(CommandError::missingSink,offset);
     if(drawBarrier)drawBarrier();
@@ -348,7 +348,7 @@ bool CommandProcessor::drawBatch(std::span<const u8> bytes,u8 vat,size_t offset,
         !overlaps(batchCache->memory(),{reinterpret_cast<const u8*>(batchScratch.hashSlots.data()),batchScratch.hashSlots.size_bytes()})&&
         !overlaps(batchCache->memory(),{reinterpret_cast<const u8*>(batchScratch.remap.data()),batchScratch.remap.size_bytes()});
     if(cacheable){
-        static const auto findIndex=dusk::native::registerGxNamedProfile("proc.topologyFind");dusk::native::GxNamedProfileSpan findSpan(findIndex);
+        dusk::native::GxNamedProfileSpan findSpan(DUSK_GX_PROFILE_INDEX("proc.topologyFind"));
         const auto saved=batchCache->find(bytes.first(cursor),stride,staticGeometryHint.list?staticGeometryHint.generation:0);findSpan.stop();
         if(saved){
             // Resolve all current arrays and consume the current register bank
@@ -2230,7 +2230,7 @@ bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast,bool dire
         return okay;
     }
     dusk::native::GxProfileScope profile(dusk::native::GxProfilePart::stream);
-    static const auto runIndex=dusk::native::registerGxNamedProfile("list.run");dusk::native::GxNamedProfileScope runScope(runIndex);
+    dusk::native::GxNamedProfileScope runScope(DUSK_GX_PROFILE_INDEX("list.run"));
     if(kept){bool result=false;if(runKeptList(bytes,result))return result;}
     return runListDirect(bytes);
 }
@@ -2241,7 +2241,7 @@ bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast) {
     // before (it is rare).
     if(!compiledEnabled||bytes.size()<16||bytes.size()>65536||active||failure!=CommandError::none||regs.bpMask!=0xffffff)
         return execute(bytes);
-    static const auto lookupIndex=dusk::native::registerGxNamedProfile("list.lookup");dusk::native::GxNamedProfileSpan lookupSpan(lookupIndex);
+    dusk::native::GxNamedProfileSpan lookupSpan(DUSK_GX_PROFILE_INDEX("list.lookup"));
     // Lists are 32-byte aligned and sized: take the well-mixed high bits.
     const unsigned home=unsigned((((std::uint32_t(reinterpret_cast<std::uintptr_t>(bytes.data()))>>5)^(std::uint32_t(bytes.size())<<11))*2654435761u)>>22)%compiledCapacity;
     ListTemplate* entry=nullptr;
@@ -2269,7 +2269,7 @@ bool CommandProcessor::executeList(std::span<const u8> bytes,bool fast) {
             return okay;
         }
         dusk::native::GxProfileScope profile(dusk::native::GxProfilePart::stream);
-        static const auto runIndex=dusk::native::registerGxNamedProfile("list.run");dusk::native::GxNamedProfileScope runScope(runIndex);
+        dusk::native::GxNamedProfileScope runScope(DUSK_GX_PROFILE_INDEX("list.run"));
         if(fast){
             ++paintFastRuns;
             if(!runTemplateFast(compiledPool.data()+t.first,t.count,bytes.data()))return false;

@@ -33,8 +33,8 @@ bool skinMatrixRunsEnabled() {
 // Paint attribution (named sections, read only in profiled pictures).
 #include "../../../../platforms/3ds/runtime/gx_profile.hpp"
 #include "../../../../platforms/3ds/runtime/perf_features.hpp"
-#define NATIVE_MTX_PROFILE(name) static const auto nativeMtxIndex=dusk::native::registerGxNamedProfile(name);\
-    dusk::native::GxNamedProfileScope nativeMtxScope(nativeMtxIndex)
+#define NATIVE_MTX_PROFILE(name) \
+    dusk::native::GxNamedProfileScope nativeMtxScope(DUSK_GX_PROFILE_INDEX(name))
 #else
 #define NATIVE_MTX_PROFILE(name)
 #endif

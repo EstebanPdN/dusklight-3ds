@@ -24,8 +24,8 @@
 // painter's front thread (platforms/3ds/runtime/gx_front_wrap.cpp).
 extern "C" void duskNativePaintOwner(unsigned owner);
 #endif
-#define NATIVE_J3D_PROFILE(name) static const auto nativeProfileIndex_##__LINE__=dusk::native::registerGxNamedProfile(name);\
-    dusk::native::GxNamedProfileScope nativeProfileScope(nativeProfileIndex_##__LINE__)
+#define NATIVE_J3D_PROFILE(name) \
+    dusk::native::GxNamedProfileScope nativeProfileScope(DUSK_GX_PROFILE_INDEX(name))
 // Native model shadows: PICA draws of a tagged model are remembered so the
 // caster pass can replay them (platforms/3ds/runtime/shadow_casters.hpp).
 extern "C" void duskNativeShadowCaster(unsigned slot);
@@ -598,8 +598,7 @@ void J3DMatPacket::draw() {
         // (its own reading of the clock); the paint attribution subtracts it.
         NATIVE_J3D_PROFILE("timer.empty");
     }
-    static const auto kindIndex = dusk::native::registerGxNamedProfile("j3d.packetKind");
-    dusk::native::GxNamedProfileSpan kindSpan(kindIndex);
+    dusk::native::GxNamedProfileSpan kindSpan(DUSK_GX_PROFILE_INDEX("j3d.packetKind"));
     // paintCalls: the kind matters only to native packets; while they are
     // off (the default: native-packets.txt) begin and the direct records
     // refuse every packet before they look at it, so it is not worked out.
@@ -1262,8 +1261,7 @@ void J3DShapePacket::drawFast() {
 #endif
     if (!checkFlag(J3DShpFlag_Hidden) && mpShape != NULL) {
 #if defined(DUSK_TARGET_3DS)
-        static const auto prepareIndex = dusk::native::registerGxNamedProfile("j3d.prepareDraw");
-        dusk::native::GxNamedProfileSpan prepareSpan(prepareIndex);
+        dusk::native::GxNamedProfileSpan prepareSpan(DUSK_GX_PROFILE_INDEX("j3d.prepareDraw"));
 #endif
         prepareDraw();
 
