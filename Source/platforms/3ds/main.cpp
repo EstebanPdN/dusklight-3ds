@@ -15,6 +15,7 @@
 #include "runtime/bootstrap.hpp"
 #ifdef DUSK_GAME_STARTUP
 #include "runtime/application_dump_ctru.hpp"
+#include "runtime/audio_control.hpp"
 #include "runtime/frame_telemetry.hpp"
 #include "runtime/benchmark_input.hpp"
 #endif
@@ -206,6 +207,9 @@ void flushNativeLog(){
     // per 4 KiB. Each write is on the card when it returns (FS flush), even if
     // the console has to be switched off next.
     LightLock_Lock(&flushLock);
+#ifdef DUSK_GAME_STARTUP
+    drainAudioReports();
+#endif
     const u64 start=svcGetSystemTick();
     openSdLog();
     char fallback[2048];

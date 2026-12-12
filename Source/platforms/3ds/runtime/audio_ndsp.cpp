@@ -185,6 +185,31 @@ void submit(unsigned index,std::uint64_t block){
 // looked only at the top of the worker loop, so one fill lasting hundreds of
 // milliseconds (Alpha 6: 363 of them, after the SD log flushes) went unseen.
 struct FillTiming {u64 total{},lockWait{},update{},render{},output{};};
+// Formatting a report on the mixer can stall the next NDSP submission.
+// One producer (the mixer) publishes plain values. The log writer consumes
+// them under flushLock, without reading any live DSP or capture state.
+struct AudioReport {
+    WorkerSplit totals{};
+    u64 duration{},verified{},mismatches{},overStep{};
+    float largestStep{};
+    bool verify{},fixed{};
+    dusk::native::LockWaitTotals waits{};
+    u32 skips{};
+    // A nonzero serial identifies a single underrun instead of a window.
+    u32 serial{};
+    u64 block{},silent{};
+    FillTiming fill{};
+};
+std::array<AudioReport,16> audioReports{};
+std::atomic<u32> published{},consumed{};
+static_assert(std::atomic<u32>::is_always_lock_free);
+bool publish(const AudioReport& report){
+    const u32 at=published.load(std::memory_order_relaxed);
+    if(at-consumed.load(std::memory_order_acquire)>=audioReports.size())return false;
+    audioReports[at%audioReports.size()]=report;
+    published.store(at+1,std::memory_order_release);
+    return true;
+}
 void submitChecked(unsigned index,std::uint64_t block,const FillTiming& timing){
     const auto now=svcGetSystemTick();
     unsigned inDevice=0;
@@ -195,44 +220,64 @@ void submitChecked(unsigned index,std::uint64_t block,const FillTiming& timing){
         split.longestSilence=std::max(split.longestSilence,silent);
         const auto count=underruns.load(std::memory_order_relaxed);
         if(count<=8||count%32==0){
-            constexpr double ms=1000.0/SYSCLOCK_ARM11;
-            OSReport("Native audio underrun %lu: NDSP ran dry before block %llu; this fill %.1f ms, silent for at least %.0f ms\n",
-                static_cast<unsigned long>(count),static_cast<unsigned long long>(block),timing.total*ms,silent*ms);
-            OSReport("Native audio underrun fill breakdown: JAS wait %.2f update %.2f render %.2f output %.2f ms\n",
-                timing.lockWait*ms,timing.update*ms,timing.render*ms,timing.output*ms);
+            AudioReport detail;
+            detail.serial=count;detail.block=block;detail.silent=silent;detail.fill=timing;
+            // The exact count and maximum silence survive even a full queue.
+            publish(detail);
         }
     }
     submit(index,block);
     expectedDry=now+u64(inDevice+1)*blockTicks;
 }
-// Two lines per report window from the worker itself, rate-limited (A0).
-// Each stays under OSReport's 255 characters (bootstrap.cpp).
-constexpr u32 reportBlocks=600; // 10 s of audio
+constexpr u32 reportBlocks=600;
 dusk::native::LockWaitTotals reportedWaits{};u32 reportedSkips{};
 void reportWorker(){
-    const auto waits=dusk::native::watchedLockWaits();const auto skips=dusk::native::ignoredCacheInvalidations();
-    const double perBlock=1000.0/(double(SYSCLOCK_ARM11)*split.blocks);
+    AudioReport window;
+    window.totals=split;window.duration=blockTicks;
+    window.waits=dusk::native::watchedLockWaits();window.skips=dusk::native::ignoredCacheInvalidations();
+    window.verify=DspVerifyMix;window.fixed=DspFixedMix;
+    window.verified=DspVerifiedSubframes;window.mismatches=DspVerifyMismatches;
+    window.largestStep=DspVerifyLargestStep;window.overStep=DspVerifySamplesOverStep;
+    // If the writer falls behind, aggregate until a slot becomes available.
+    if(publish(window))split={};
+}
+void logAudioReport(const AudioReport& report){
+    if(report.serial){
+        const auto count=report.serial;
+        const auto block=report.block,silent=report.silent;
+        const auto& timing=report.fill;
+        constexpr double ms=1000.0/SYSCLOCK_ARM11;
+        OSReport("Native audio underrun %lu: NDSP ran dry before block %llu; this fill %.1f ms, silent for at least %.0f ms\n",
+            static_cast<unsigned long>(count),static_cast<unsigned long long>(block),timing.total*ms,silent*ms);
+        OSReport("Native audio underrun fill breakdown: JAS wait %.2f update %.2f render %.2f output %.2f ms\n",
+            timing.lockWait*ms,timing.update*ms,timing.render*ms,timing.output*ms);
+        return;
+    }
+    const auto& totals=report.totals;
+    const auto waits=report.waits;
+    const auto skips=report.skips;
+    const double perBlock=1000.0/(double(SYSCLOCK_ARM11)*totals.blocks);
     // The share of the core: the four parts against the block's playing time
     // (blocks are 17.5 ms at 32 kHz, 16.7 ms at 48 kHz).
-    const double share=100.0*double(split.lockWait+split.update+split.render+split.output)/(double(blockTicks)*split.blocks);
+    const double share=100.0*double(totals.lockWait+totals.update+totals.render+totals.output)/(double(report.duration)*totals.blocks);
     OSReport("Native audio worker %lu blocks: JAS lock wait %.3f update %.3f render %.3f output %.3f ms per block; longest fill %.1f ms; "
         "underruns %lu, longest silence >= %.0f ms; %.1f %% of a %.1f ms block\n",
-        static_cast<unsigned long>(split.blocks),split.lockWait*perBlock,split.update*perBlock,split.render*perBlock,split.output*perBlock,
-        split.longestFill*1000.0/SYSCLOCK_ARM11,static_cast<unsigned long>(split.underruns),split.longestSilence*1000.0/SYSCLOCK_ARM11,
-        share,blockTicks*1000.0/SYSCLOCK_ARM11);
+        static_cast<unsigned long>(totals.blocks),totals.lockWait*perBlock,totals.update*perBlock,totals.render*perBlock,totals.output*perBlock,
+        totals.longestFill*1000.0/SYSCLOCK_ARM11,static_cast<unsigned long>(totals.underruns),totals.longestSilence*1000.0/SYSCLOCK_ARM11,
+        share,report.duration*1000.0/SYSCLOCK_ARM11);
     // SD switch mixer-verify.txt: every subframe mixed through both paths.
-    if(DspVerifyMix&&DspFixedMix)OSReport("Native audio mixer verify: %llu subframes fixed point against float, %llu differ; largest %.3f/32768, %llu samples over 1/32768\n",
-        static_cast<unsigned long long>(DspVerifiedSubframes),static_cast<unsigned long long>(DspVerifyMismatches),
-        double(DspVerifyLargestStep),static_cast<unsigned long long>(DspVerifySamplesOverStep));
-    else if(DspVerifyMix)OSReport("Native audio mixer verify: %llu subframes through both mix paths, %llu with a sample that differs (must stay 0)\n",
-        static_cast<unsigned long long>(DspVerifiedSubframes),static_cast<unsigned long long>(DspVerifyMismatches));
+    if(report.verify&&report.fixed)OSReport("Native audio mixer verify: %llu subframes fixed point against float, %llu differ; largest %.3f/32768, %llu samples over 1/32768\n",
+        static_cast<unsigned long long>(report.verified),static_cast<unsigned long long>(report.mismatches),
+        double(report.largestStep),static_cast<unsigned long long>(report.overStep));
+    else if(report.verify)OSReport("Native audio mixer verify: %llu subframes through both mix paths, %llu with a sample that differs (must stay 0)\n",
+        static_cast<unsigned long long>(report.verified),static_cast<unsigned long long>(report.mismatches));
     // Waits of every thread for the JAS lock in the same window: main is the
     // game thread, workers include this mixer.
     OSReport("Native audio JAS lock waits: main %lu (%.2f ms) workers %lu (%.2f ms); channel-table invalidations skipped %lu\n",
         static_cast<unsigned long>(waits.mainWaits-reportedWaits.mainWaits),(waits.mainNanoseconds-reportedWaits.mainNanoseconds)/1e6,
         static_cast<unsigned long>(waits.workerWaits-reportedWaits.workerWaits),(waits.workerNanoseconds-reportedWaits.workerNanoseconds)/1e6,
         static_cast<unsigned long>(skips-reportedSkips));
-    reportedWaits=waits;reportedSkips=skips;split={};
+    reportedWaits=waits;reportedSkips=skips;
 }
 void watchJasLock(){
 #if defined(__3DS__)
@@ -433,6 +478,14 @@ void* run(void*){
     JKRHeap::setCurrentHeap(nullptr);
     return nullptr;
 }
+}
+void dusk::native::drainAudioReports(){
+    const u32 end=published.load(std::memory_order_acquire);
+    for(u32 at=consumed.load(std::memory_order_relaxed);at!=end;++at){
+        const auto report=audioReports[at%audioReports.size()];
+        consumed.store(at+1,std::memory_order_release);
+        logAudioReport(report);
+    }
 }
 void dusk::audio::Initialize(){
     if(workerStarted)dusk::native::fatal("Native audio initialized twice");
