@@ -5563,26 +5563,6 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         if(probe){probe->drawn=false;return true;}
         ++context.culled;++nativeHits;return true;
     }
-    // Only a single rigid matrix can be checked without preparing a palette.
-    // Shadow views may still need off-screen geometry.
-    if(!caster&&!probe&&!rec.skinEntries&&!rec.splitRuns&&!rec.compactPalette&&
-       rec.multiTexture&&rec.matrixCount==1&&!rec.raster.alphaUnion&&
-       !linkPicaOwnsShape()&&features::on(features::More::earlyClip)){
-        const unsigned position=rec.first.present&1?rec.first.matrix[0]:r.matrixIndex[0]&63;
-        if(position==rec.matrixOrder[0]*3u&&rec.matrixOffsets[rec.matrixOrder[0]]==0&&
-           ((rec.first.present&1)||r.matrixIndexValid[0])){
-            bool valid=true;
-            for(unsigned i=0;i<12;++i)valid&=r.xfValid[position*4+i];
-            const auto& projection=nativeProjection(r);
-            if(valid&&projection.ok&&outsideResidentView(rec.vertices,rec.indices,rec.indexCount,
-                    projection.projection,r.xf.data()+position*4,rec.origin)){
-                nativeChain.valid=false;
-                ++context.culled;
-                ++nativeHits;
-                return true;
-            }
-        }
-    }
     BlockRequestEnd blockRequestEnd;
     // A PICA block replays the state words it was captured with in later
     // pictures. Keep level selection, fixed spring thinning and fades on the normal draw path.

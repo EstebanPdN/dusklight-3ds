@@ -84,9 +84,6 @@ bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const g
 // lists and whole-list tests across several matrices. reportGxCulling:
 // one line per 300 pictures.
 void setGxCulling(bool on,bool refine,bool spring);
-bool outsideResidentView(const void* vertices,const std::uint16_t* indices,unsigned count,
-                         const std::array<float,16>& projection,const std::uint32_t* matrix,
-                         const std::array<float,3>& origin);
 void reportGxCulling();
 // Rule "fade" (runtime/gx_fade.hpp): the opacity of the draws this thread
 // issues or draws now (255: the original draw). The game thread sets it

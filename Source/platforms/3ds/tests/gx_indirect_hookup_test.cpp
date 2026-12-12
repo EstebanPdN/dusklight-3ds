@@ -58,8 +58,6 @@ void runHudTapeJob(const void*,std::size_t){} // hud_tape_ctru.cpp: no HUD tape 
 void runScreenTapeJob(const void*,std::size_t){} // screen_tape_ctru.cpp: no retained screens in this fixture
 void runGxShadowArmJob(){}
 void invalidateGxTextures(){}
-bool outsideResidentView(const void*,const std::uint16_t*,unsigned,const std::array<float,16>&,
-                         const std::uint32_t*,const std::array<float,3>&){return false;}
 const std::uint16_t* allocateResidentIndices(const std::uint16_t*,unsigned){assert(false&&"resident replay is outside this fixture");return nullptr;}
 bool submitNativeRigid(const RasterPlan&,const PicaMaterialPlan&,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned,bool,
                        const NativeRigidLevels*,bool){
