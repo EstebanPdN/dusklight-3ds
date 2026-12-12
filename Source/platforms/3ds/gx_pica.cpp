@@ -1241,6 +1241,7 @@ struct CullEntry {
     std::int16_t row,springBatch;
     std::uint32_t refinementFirst,refinementCount;
     unsigned paletteOffset{},paletteCount{};
+    bool outsideLast{};
 };
 CullEntry* cullEntries{};
 residentCull::Box* cullBlocks{};
@@ -1703,12 +1704,43 @@ bool cullRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEnt
 }
 }
 void setGxCulling(bool on,bool refine,bool spring){cullOn=on;cullRefine=on&&refine;springGeometry=on&&spring;}
+namespace {std::atomic<std::uint32_t> earlyRejected{};}
+bool outsideResidentView(const void* vertices,const std::uint16_t* indices,unsigned count,
+                         const std::array<float,16>& projection,const std::uint32_t* matrix,
+                         const std::array<float,3>& origin){
+    if(!cullOn||!count||!indices||!vertices)return false;
+    auto* entry=cullEntry(vertices,indices,count,sizeof(gx::CompactRigidVertexMT),false);
+    // History only selects which lists to check. Reprove every block against
+    // the live transform, even when the camera and actor appeared stationary.
+    if(!entry||!entry->outsideLast||entry->row!=0)return false;
+    std::array<residentCull::Uniform,10> rows;
+    std::memcpy(rows.data(),matrix,12*sizeof(float));
+    std::memcpy(rows.data()+6,projection.data(),sizeof(projection));
+    if(origin[0]!=0||origin[1]!=0||origin[2]!=0){
+        for(unsigned i=0;i<3;++i){
+            auto& m=rows[i];
+            m[3]=float(double(m[3])+double(m[0])*origin[0]+double(m[1])*origin[1]+double(m[2])*origin[2]);
+        }
+    }
+    residentCull::Planes planes;
+    if(!residentCull::makePlanes(rows,0,residentCull::sidePlanes,planes))return false;
+    for(unsigned b=0;b<entry->blocks;++b){
+        const auto& box=cullBlocks[entry->first+b];
+        for(unsigned i=0;i<3;++i)
+            if(!(std::fabs(box.center[i])+box.extent[i]<=residentCull::inputLimit))return false;
+        if(!residentCull::classify(planes,box,residentCull::sidePlanes).outside)return false;
+    }
+    earlyRejected.fetch_add(1,std::memory_order_relaxed);
+    return true;
+}
 void reportGxCulling(){
     static unsigned pictures;
     if(++pictures<300)return;
     const double n=pictures;pictures=0;
     const auto take=[](std::atomic<std::uint32_t>& value){return value.exchange(0,std::memory_order_relaxed);};
     const auto draws=take(cullDraws),whole=take(cullDrawsWhole),seen=take(cullIndicesSeen),cut=take(cullIndicesCut);
+    const auto early=take(earlyRejected);
+    if(early)OSReport("Native early view rejects: %u resident lists before material setup\n",early);
     const auto runs=take(cullDrawCalls),misses=take(cullMisses),full=take(cullFull);
     const unsigned builds=take(springBuilds),uses=take(springUses),cuts=take(springCuts);
     const unsigned thinDraws=take(springThinDraws),thinFresh=take(springThinFresh),thinIndices=take(springThinIndices);
@@ -1814,6 +1846,7 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
                 if(!wantOrdered){runs.size=runs.indices=0;bounded=false;}
             }
             if(!bounded) bounded=cullRuns(rigid,mt,*entry,runs);
+            entry->outsideLast=bounded&&!runs.size;
             const unsigned originalCount=bounded?runs.indices:indexCount;
             const unsigned originalRuns=bounded?runs.size:1;
             const bool useExact=exact.size>1&&exact.indices<=originalCount&&
