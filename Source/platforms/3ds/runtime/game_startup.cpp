@@ -1746,7 +1746,7 @@ int runOriginalGame(){
     static std::array<u16,8192> batchHash{};
     static std::array<u16,4096> batchRemap{};
     processor.setPrimitiveBatchScratch({batchVertices,batchIndices,4096,batchHash,batchRemap});
-    static std::array<u8,1024*1024> topologyStorage{};
+    static std::array<u8,512*1024> topologyStorage{};
     static gx::PrimitiveBatchCache topology;
     if(!topology.attach(topologyStorage))fatal("Original topology cache setup failed");
     processor.setPrimitiveBatchCache(&topology);

@@ -1301,6 +1301,14 @@ bool immediateEnabled=true;
 // completely instead, and the record's plans are compared with the new ones.
 enum class ImmediateFog : std::uint8_t {off,on,verify};
 std::atomic<std::uint8_t> immediateFogMode{std::uint8_t(ImmediateFog::off)};
+// A nonzero, normal fog A cannot take planVertexFog's zero-curve shortcut.
+// With fog replay disabled, these draws always use the complete planner.
+bool canRecordImmediate(const gx::CommandRegisters& r,bool allowFog){
+    if(!allowFog||!r.bpValid[0xf1]||!r.bpValid[0xee])return true;
+    const unsigned function=(r.bp[0xf1]>>21)&7;
+    const unsigned exponent=(r.bp[0xee]>>11)&0xff;
+    return !function||!exponent||ImmediateFog(immediateFogMode.load(std::memory_order_relaxed))!=ImmediateFog::off;
+}
 std::uint64_t immediateFogStores{},immediateFogHits{},immediateFogVerified{},immediateFogMismatches{};
 ImmediateRecord* immediateFogVerifyRecord{};
 // A/B switch for the two shortcuts below (unchanged-draw repeats and the
@@ -2313,8 +2321,10 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
         preparedArmed=true;
     }
     // Native PICA engine: immediate draw records (see ImmediateRecord).
-    ImmediateRecord* immediateSlot=nullptr;PreparedKey immediateKey{};ImmediateExtra immediateExtraKey{};bool immediateCaptured=false;
+    bool immediateCandidate=false;
+    PreparedKey immediateKey{};ImmediateExtra immediateExtraKey{};bool immediateCaptured=false;
     if(!paletteTrial&&immediateEnabled&&context.allowRigidGpu&&!gx::staticGeometryHint.list&&!draw.indexCount&&!gxVertexLayoutTracing&&
+       canRecordImmediate(draw.registers,context.allowVertexFog)&&
        (draw.primitive==GX_QUADS||draw.primitive==GX_TRIANGLES||draw.primitive==GX_TRIANGLESTRIP||draw.primitive==GX_TRIANGLEFAN)){
         reportImmediateDetail(classFilter.saved);
         ImmediateLaps laps(gxSparseVertexProfiling);
@@ -2334,7 +2344,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             if(result<0)return false;
             rec->used=false;rec->repeat.valid=false;++immediateFallbacks;
         }else immediateMiss(immediateKey,immediateExtraKey);
-        immediateSlot=&immediateClaim(immediateKey,immediateExtraKey);
+        immediateCandidate=true;
     }
     bool carrierAttempt=false;
     std::uint32_t carrierFailureVertex=UINT32_MAX;
@@ -3425,7 +3435,8 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             bool nativeRigid=false;
             // Immediate draw record: the planned uniform block, before the decode
             // folds this draw's fixed-point texture fractions into it.
-            if(immediateSlot&&rigidGpu&&rigid.multiTexture&&!rigid.indexedMatrices&&!rigid.compactPalette&&rigid.matrices==1){
+            if(immediateCandidate&&rigidGpu&&rigid.multiTexture&&!rigid.indexedMatrices&&!rigid.compactPalette&&rigid.matrices==1&&
+               !colorPlan.lit&&!carrier&&!exactI4Pending&&!indirect.enabled&&!originalMaterial.indirectCount){
                 immediateCapturedPlan()=rigid;immediateCaptured=true;
             }
             if(rigidGpu&&rigid.multiTexture){GxProfileScope section(GxProfilePart::vertexRigid);
@@ -3984,7 +3995,7 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
            !carrier&&!exactI4Pending&&!indirect.enabled&&!originalMaterial.indirectCount&&!signedQDiagnostic&&!cameraCpuClip&&
            !cameraAlignedProved&&!depthlessOrthoNormalized&&!positiveQDepthFallback&&!fogSubstituted&&!constantEarlyDepth&&
            material.textureCount==originalTextureCount+(fogRamp?1u:0u)&&!material.projectiveTexture0){
-            auto& rec=*immediateSlot;
+            auto& rec=immediateClaim(immediateKey,immediateExtraKey);
             if(auto* kept=immediateFogVerifyRecord){
                 // The record this draw would have replayed, against the plans just made.
                 immediateFogVerifyRecord=nullptr;++immediateFogVerified;

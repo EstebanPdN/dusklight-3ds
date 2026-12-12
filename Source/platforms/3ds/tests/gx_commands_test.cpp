@@ -1176,6 +1176,17 @@ int main(){
     assert(!topology.store(std::span(cacheStorage).first(12),3,fixture));
     auto invalidFixture=fixture;invalidFixture.vertexCount=65536;
     assert(!topology.store(std::span(mixed).first(12),3,invalidFixture));
+    // A generation-bound entry needs only its 9 vertex and 6 index bytes.
+    const auto packet=std::span(mixed).first(12);
+    assert(topology.attach(std::span(cacheStorage).first(15)));
+    assert(!topology.store(packet,3,fixture));
+    assert(topology.store(packet,3,fixture,42));
+    const auto saved=topology.find(packet,3,42);
+    assert(saved&&std::equal(saved.vertices.begin(),saved.vertices.end(),fixture.vertices.begin()));
+    assert(std::equal(saved.indices.begin(),saved.indices.end(),fixture.indices.begin()));
+    assert(!topology.find(packet,3,43)&&!topology.find(packet,3));
+    assert(topology.store(packet,3,fixture,43));
+    assert(!topology.find(packet,3,42)&&topology.find(packet,3,43));
     puts("PASS packet snapshot cache: exact ordered triangles, same-address mutations, current arrays/VAT/state, stale lifetime rejection, bounded eviction, reset and alias/extent refusal");
     deduplicated.reset();assert(deduplicated.execute(std::span(original).first(geometryOffset)));
     deduplicated.setPrimitiveBatchScratch({batchVertices,batchIndices,128,hashSlots,{hashSlots.data(),128}});

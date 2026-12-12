@@ -1,8 +1,7 @@
 #pragma once
 // Memory cuts chosen at boot: sdmc:/3ds/DuskLight/ram-cuts.txt, read once
-// before the pools they size exist. Each sizes a fixed pool to its measured
-// peak + 30 % instead of the size it had. Absent file or "none": every pool as
-// before (the default, until a console run proves the cut). Words: "all",
+// before the pools they size exist. The smaller pools are the default.
+// "none" restores the larger allocations. Words: "all",
 // "none", or name=0|1 ("indices=1"). [memory peaks] ram_cuts= names the cuts
 // on and each pool's peak line proves it held.
 //
@@ -28,7 +27,7 @@
 namespace dusk::native::ramcuts {
 enum class Cut : unsigned { indices, aramTail, gxRing, count };
 inline constexpr const char* names[unsigned(Cut::count)]{"indices", "aramtail", "gxring"};
-inline std::array<bool, unsigned(Cut::count)> chosen{};
+inline std::array<bool, unsigned(Cut::count)> chosen{true, true, true};
 inline bool on(Cut cut) { return chosen[unsigned(cut)]; }
 // The words of a file: returns how many were not understood (left as they were).
 inline int parse(std::string_view text) {
