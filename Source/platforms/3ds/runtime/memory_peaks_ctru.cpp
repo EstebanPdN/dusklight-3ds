@@ -157,12 +157,14 @@ void write(std::FILE* file) {
     sample();
     using ul = unsigned long;
     const auto region = ul(osGetMemRegionSize(MEMREGION_APPLICATION)), used = ul(osGetMemRegionUsed(MEMREGION_APPLICATION));
+    const auto unreserved = region >= used ? region - used : 0ul;
     // The packager's rule (Tools/3ds/memory_budget.py): 256 KiB of the region stay free.
     constexpr ul reserve = 256 * 1024;
     std::fprintf(file, "[memory peaks]\npeaks_read=%s (%u samples)\n"
         "region_bytes=%lu\nregion_used=%lu\nregion_free=%lu\nimage_bytes=%lu\nimage_room_keeping_256k=%lu\n",
         eachPicture ? "every picture (SD switch memory-peaks.txt)" : "every 30 pictures",
-        samples, region, used, region - used, ul(__end__ - __start__), region - used > reserve ? region - used - reserve : 0ul);
+        samples, region, used, unreserved, ul(__end__ - __start__), unreserved > reserve ? unreserved - reserve : 0ul);
+    if (used > region) std::fputs("region_counter_valid=0\n",file);
     const auto heap = mallinfo();
     if(eachPicture)std::fprintf(file,
         "application_free_samples=%u\napplication_free_lowest=%lu\napplication_below_30_percent=%u\n",
@@ -230,9 +232,11 @@ void skipCensus(bool on) { censusSkipped = on; }
 
 void log() {
     using ul = unsigned long;
+    const auto region = osGetMemRegionSize(MEMREGION_APPLICATION);
+    const auto used = osGetMemRegionUsed(MEMREGION_APPLICATION);
     OSReport("Native memory peaks: samples=%u libc never claimed=%lu linear free=%lu VRAM free=%lu region free=%lu; %s\n",
         samples, ul(libcBytes()) - ul(__malloc_max_sbrked_mem), ul(linearFree.value()), ul(vramFree.value()),
-        ul(osGetMemRegionSize(MEMREGION_APPLICATION) - osGetMemRegionUsed(MEMREGION_APPLICATION)),
+        region >= used ? ul(region - used) : 0ul,
         eachPicture ? "read every picture" : "read every 30 pictures");
     for (const auto& entry : watched)
         if (entry.free.value() != UINT32_MAX)
