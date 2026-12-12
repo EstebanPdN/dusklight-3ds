@@ -23,6 +23,7 @@
 // When the log lost a store the whole bank is sent instead.
 #include "gx_commands.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <type_traits>
@@ -53,6 +54,27 @@ inline constexpr std::size_t tailWords=words-tailAt;
 }
 inline const std::uint32_t* bankWordsOf(const CommandRegisters& bank){return reinterpret_cast<const std::uint32_t*>(&bank);}
 inline std::uint32_t* bankWordsOf(CommandRegisters& bank){return reinterpret_cast<std::uint32_t*>(&bank);}
+
+// A contiguous run of up to 32 valid bits, with the first register in
+// bit zero. Use the same little-endian layout as markXfValid. A projection
+// straddles a word boundary, while the last texgen can end the bank.
+template<std::size_t N>
+inline std::uint32_t registerMask(const std::bitset<N>& valid,unsigned first,unsigned count){
+    static_assert(std::endian::native==std::endian::little);
+    static_assert(sizeof(valid)>=((N+31)/32)*4);
+    if(!count)return 0;
+    const auto* p=reinterpret_cast<const unsigned char*>(&valid)+4*(first/32);
+    const unsigned shift=first%32;
+    std::uint32_t low;
+    std::memcpy(&low,p,4);
+    low>>=shift;
+    if(shift+count>32){
+        std::uint32_t high;
+        std::memcpy(&high,p+4,4);
+        low|=high<<(32-shift);
+    }
+    return low&(~std::uint32_t{}>>(32-count));
+}
 
 // The most words the run of the valid bits and the tail takes.
 inline constexpr std::size_t bankTailRunCapacity=1+bank_layout::words-bank_layout::cpValidAt;

@@ -1,5 +1,6 @@
 #pragma once
 #include "gx_vertex_transform.hpp"
+#include "gx_bank_delta.hpp"
 #include "gx_raster_color.hpp"
 #include "gx_fog.hpp"
 #include "gx_gpu_geometry.hpp"
@@ -413,6 +414,8 @@ inline bool placeRigidMatrix(const CommandRegisters& r,unsigned index,RigidVerte
     if(checkPairedTexgen&&p.pairedUnits&&!pairedTexgenHolds(r,index,p)){++gxPairedTexgenRefusals;return false;}
     // A paired texgen reads the normal rows whatever the lighting does.
     const bool normalsUnused=p.normalsUnused&&!p.pairedUnits;
+    if(registerMask(r.xfValid,4*index,12)!=0xfff)return false;
+    if(!normalsUnused&&registerMask(r.xfValid,0x400+3*index,9)!=0x1ff)return false;
     std::array<std::array<float,4>,6> values{};
     for(unsigned row=0;row<3;++row){
         // GX stores IEEE-754 binary32. In magnitude order the finite limit
@@ -420,7 +423,7 @@ inline bool placeRigidMatrix(const CommandRegisters& r,unsigned index,RigidVerte
         constexpr u32 limit=std::bit_cast<u32>(1e8f);
         for(unsigned c=0;c<4;++c){
             const auto at=4*index+4*row+c;
-            if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;
+            if((r.xf[at]&0x7fffffffu)>limit)return false;
             values[row][c]=std::bit_cast<float>(r.xf[at]);
         }
         // P19 (I-HUD-16): a draw that reads no normal (unlit or lit by its
@@ -434,7 +437,7 @@ inline bool placeRigidMatrix(const CommandRegisters& r,unsigned index,RigidVerte
         // register 0x2c1, uniform row 3).
         if(normalsUnused){values[3+row]={};continue;}
         for(unsigned c=0;c<3;++c){const auto at=0x400+3*index+3*row+c;
-            if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;
+            if((r.xf[at]&0x7fffffffu)>limit)return false;
             values[3+row][c]=std::bit_cast<float>(r.xf[at]);}
     }
     if(p.compactPalette&&p.matrices){

@@ -52,7 +52,7 @@ DEVKITPRO = Path(os.environ.get('DEVKITPRO') or next((p for p in (Path.home() / 
                                                      '/opt/devkitpro'))
 
 P19_LINE = 'if(normalsUnused){values[3+row]={};continue;}'
-NEW_NORMAL = ('0x400+3*index+3*row+c;\n            if(!r.xfValid[at]||(r.xf[at]&0x7fffffffu)>limit)return false;')
+NEW_NORMAL = ('0x400+3*index+3*row+c;\n            if((r.xf[at]&0x7fffffffu)>limit)return false;')
 OLD_NORMAL = ('0x400+3*index+3*row+c;\n            if(!r.xfValid[at]){if(normalsUnused){values[3+row][c]=0;continue;}return false;}\n'
               '            if((r.xf[at]&0x7fffffffu)>limit)return false;')
 

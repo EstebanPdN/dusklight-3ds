@@ -6,6 +6,7 @@
 // and a capture checks them again against the rows it sent (gx_command_draw.cpp
 // keepLinkCapture) before it is kept.
 #include "link_pica.hpp"
+#include "gx_bank_delta.hpp"
 #include "gx_world_mips.hpp"
 #include "pica_indexed_packet.hpp"
 #include <algorithm>
@@ -86,38 +87,29 @@ bool makeModelRows(const gx::RasterColorPlan& color,const std::array<float,16>& 
     return true;
 }
 void takeColorInputs(const gx::CommandRegisters& r,ColorInputs& out){
-    out.controlValid=0;out.mask=0;
-    for(unsigned i=0;i<8;++i){
-        out.controls[i]=r.xf[0x1009+i];
-        out.controlValid|=std::uint32_t(r.xfValid[0x1009+i])<<i;
-    }
+    out.mask=0;
+    std::memcpy(out.controls.data(),r.xf.data()+0x1009,sizeof(out.controls));
+    out.controlValid=gx::registerMask(r.xfValid,0x1009,8);
     for(const unsigned reg:{0x100eu,0x1010u})if(r.xfValid[reg]){
         const std::uint32_t c=r.xf[reg];
         out.mask|=std::uint8_t(((c>>2)&15)|((c>>7)&240));
     }
     for(unsigned i=0;i<8;++i){
         if(!(out.mask&(1u<<i))){out.lights[i]={};out.lightValid[i]=0;continue;}
-        const unsigned at=0x600+16*i+3;std::uint16_t valid=0;
-        for(unsigned k=0;k<13;++k){out.lights[i][k]=r.xf[at+k];valid|=std::uint16_t(unsigned(r.xfValid[at+k])<<k);}
-        out.lightValid[i]=valid;
+        const unsigned at=0x600+16*i+3;
+        std::memcpy(out.lights[i].data(),r.xf.data()+at,sizeof(out.lights[i]));
+        out.lightValid[i]=std::uint16_t(gx::registerMask(r.xfValid,at,13));
     }
 }
 bool sameColorInputs(const gx::CommandRegisters& r,const ColorInputs& kept){
-    std::uint32_t valid=0;
-    for(unsigned i=0;i<8;++i){
-        if(r.xf[0x1009+i]!=kept.controls[i])return false;
-        valid|=std::uint32_t(r.xfValid[0x1009+i])<<i;
-    }
-    if(valid!=kept.controlValid)return false;
+    if(std::memcmp(r.xf.data()+0x1009,kept.controls.data(),sizeof(kept.controls)))return false;
+    if(gx::registerMask(r.xfValid,0x1009,8)!=kept.controlValid)return false;
     // Equal control words (and validity) name the same lights.
     for(unsigned i=0;i<8;++i){
         if(!(kept.mask&(1u<<i)))continue;
-        const unsigned at=0x600+16*i+3;std::uint16_t lightValid=0;
-        for(unsigned k=0;k<13;++k){
-            if(r.xf[at+k]!=kept.lights[i][k])return false;
-            lightValid|=std::uint16_t(unsigned(r.xfValid[at+k])<<k);
-        }
-        if(lightValid!=kept.lightValid[i])return false;
+        const unsigned at=0x600+16*i+3;
+        if(std::memcmp(r.xf.data()+at,kept.lights[i].data(),sizeof(kept.lights[i])))return false;
+        if(gx::registerMask(r.xfValid,at,13)!=kept.lightValid[i])return false;
     }
     return true;
 }
@@ -366,20 +358,19 @@ bool planTexgenInputs(const gx::CommandRegisters& r,std::uint8_t coordinates,Tex
 void takeTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,std::uint32_t* out){
     std::uint32_t at=0;
     for(unsigned n=0;n<plan.count;++n){
-        const auto& range=plan.ranges[n];std::uint32_t valid=0;
-        for(unsigned k=0;k<range.count;++k){out[at++]=r.xf[range.first+k];valid|=std::uint32_t(r.xfValid[range.first+k])<<k;}
-        out[plan.words+n]=valid;
+        const auto& range=plan.ranges[n];
+        std::memcpy(out+at,r.xf.data()+range.first,range.count*4u);
+        at+=range.count;
+        out[plan.words+n]=gx::registerMask(r.xfValid,range.first,range.count);
     }
 }
 bool sameTexgenInputs(const gx::CommandRegisters& r,const TexgenInputs& plan,const std::uint32_t* kept){
     std::uint32_t at=0;
     for(unsigned n=0;n<plan.count;++n){
-        const auto& range=plan.ranges[n];std::uint32_t valid=0;
-        for(unsigned k=0;k<range.count;++k){
-            if(r.xf[range.first+k]!=kept[at++])return false;
-            valid|=std::uint32_t(r.xfValid[range.first+k])<<k;
-        }
-        if(valid!=kept[plan.words+n])return false;
+        const auto& range=plan.ranges[n];
+        if(std::memcmp(r.xf.data()+range.first,kept+at,range.count*4u))return false;
+        if(gx::registerMask(r.xfValid,range.first,range.count)!=kept[plan.words+n])return false;
+        at+=range.count;
     }
     return true;
 }

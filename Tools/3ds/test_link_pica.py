@@ -63,7 +63,7 @@ MUTATIONS = {
     # A regular texgen reads two rows of its texture matrix.
     'texgen-rows': ('if(m!=60&&!add(4*m,8))return false;', 'if(m!=60&&!add(4*m,4))return false;'),
     # The light words are part of the model-row cache key.
-    'light-inputs': ('            if(r.xf[at+k]!=kept.lights[i][k])return false;', '            (void)kept.lights[i][k];'),
+    'light-inputs': ('if(std::memcmp(r.xf.data()+at,kept.lights[i].data(),sizeof(kept.lights[i])))return false;', '(void)kept.lights[i];'),
     # The material row 93 is written into every copy.
     'material-row': ('return {std::min<unsigned>(plan.uniformCount(),94),93u,94u};', 'return {std::min<unsigned>(plan.uniformCount(),94),94u,94u};'),
     # A colour register written through a byte mask cannot be patched.
@@ -152,6 +152,7 @@ def main():
     test = NATIVE/'tests/link_pica_test.cpp'
     inputs = [test, link, *others, NATIVE/'runtime/link_pica.hpp', NATIVE/'runtime/pica_blocks.hpp', NATIVE/'runtime/gx_rigid_vertex.hpp',
               NATIVE/'runtime/pica_indexed_packet.hpp', NATIVE/'runtime/gx_skin_palette.hpp', NATIVE/'runtime/skin_palette.hpp',
+              NATIVE/'runtime/gx_bank_delta.hpp',
               Path(__file__).resolve()]
     common = ['-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I'+str(ROOT/'Source/extern/aurora/include'),
               '-I'+str(NATIVE/'runtime'), '-Wall', '-Wextra', '-Werror', '-Wno-switch']

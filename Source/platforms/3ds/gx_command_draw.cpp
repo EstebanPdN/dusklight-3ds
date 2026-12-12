@@ -1,5 +1,6 @@
 #include "gx_command_draw.hpp"
 #include "runtime/gx_worker.hpp"
+#include "runtime/gx_bank_delta.hpp"
 #if defined(__3DS__)
 #include "runtime/gx_worker_runtime.hpp"
 #endif
@@ -860,14 +861,14 @@ std::uint64_t nativeFogEpochHits{},nativeFogEqualHits{},nativeFogPlanned{};
     constexpr unsigned first=0x101a,count=13;
     if(c.filled&&!std::memcmp(&c.extent,&gx::currentTargetExtent,sizeof(c.extent))){
         if(c.bank==&r&&c.epoch==r.stateEpoch){++nativeProjectionEpochHits;return c;}
-        std::uint32_t valid=0;for(unsigned i=0;i<count;++i)valid|=std::uint32_t(r.xfValid[first+i])<<i;
+        const auto valid=gx::registerMask(r.xfValid,first,count);
         if(valid==c.valid&&!std::memcmp(c.words.data(),r.xf.data()+first,sizeof(c.words))){
             c.bank=&r;c.epoch=r.stateEpoch;++nativeProjectionEqualHits;return c;
         }
     }
     ++nativeProjectionPlanned;
     {gx::VertexTransformPlan plan;c.ok=gx::planVertexTransform(r,0,plan,nullptr);c.projection=plan.clipProjection();}
-    c.valid=0;for(unsigned i=0;i<count;++i)c.valid|=std::uint32_t(r.xfValid[first+i])<<i;
+    c.valid=gx::registerMask(r.xfValid,first,count);
     std::memcpy(c.words.data(),r.xf.data()+first,sizeof(c.words));
     c.extent=gx::currentTargetExtent;c.bank=&r;c.epoch=r.stateEpoch;c.filled=true;
     return c;
@@ -877,16 +878,14 @@ const NativeFogCache& nativeFog(const gx::CommandRegisters& r){
     constexpr unsigned first=0xe8,count=11;
     if(c.filled){
         if(c.bank==&r&&c.epoch==r.stateEpoch){++nativeFogEpochHits;return c;}
-        std::uint32_t valid=std::uint32_t(r.xfValid[0x101a])<<count;
-        for(unsigned i=0;i<count;++i)valid|=std::uint32_t(r.bpValid[first+i])<<i;
+        const auto valid=(std::uint32_t(r.xfValid[0x101a])<<count)|gx::registerMask(r.bpValid,first,count);
         if(valid==c.valid&&r.xf[0x101a]==c.viewport&&!std::memcmp(c.bp.data(),r.bp.data()+first,sizeof(c.bp))){
             c.bank=&r;c.epoch=r.stateEpoch;++nativeFogEqualHits;return c;
         }
     }
     ++nativeFogPlanned;
     c.ok=gx::planVertexFog(r,c.plan);
-    c.valid=std::uint32_t(r.xfValid[0x101a])<<count;
-    for(unsigned i=0;i<count;++i)c.valid|=std::uint32_t(r.bpValid[first+i])<<i;
+    c.valid=(std::uint32_t(r.xfValid[0x101a])<<count)|gx::registerMask(r.bpValid,first,count);
     c.viewport=r.xf[0x101a];std::memcpy(c.bp.data(),r.bp.data()+first,sizeof(c.bp));
     c.bank=&r;c.epoch=r.stateEpoch;c.filled=true;
     return c;
@@ -1466,9 +1465,14 @@ bool directVertexFormat(const gx::CommandRegisters& r){
 // The register words addRigidMatrix reads for one matrix (3 position rows,
 // 3 normal rows) and their validity bits; invalid words read as zero.
 void rigidMatrixWords(const gx::CommandRegisters& r,unsigned index,std::array<std::uint32_t,21>& words,std::uint32_t& valid){
-    valid=0;
-    for(unsigned k=0;k<12;++k){const unsigned at=4*index+k;const bool v=r.xfValid[at];words[k]=v?r.xf[at]:0;valid|=std::uint32_t(v)<<k;}
-    for(unsigned k=0;k<9;++k){const unsigned at=0x400+3*index+k;const bool v=r.xfValid[at];words[12+k]=v?r.xf[at]:0;valid|=std::uint32_t(v)<<(12+k);}
+    const unsigned position=4*index,normal=0x400+3*index;
+    const auto posMask=gx::registerMask(r.xfValid,position,12);
+    const auto normalMask=gx::registerMask(r.xfValid,normal,9);
+    valid=posMask|(normalMask<<12);
+    if(posMask==0xfff)std::memcpy(words.data(),r.xf.data()+position,12*sizeof(words[0]));
+    else for(unsigned k=0;k<12;++k)words[k]=(posMask>>k)&1?r.xf[position+k]:0;
+    if(normalMask==0x1ff)std::memcpy(words.data()+12,r.xf.data()+normal,9*sizeof(words[0]));
+    else for(unsigned k=0;k<9;++k)words[12+k]=(normalMask>>k)&1?r.xf[normal+k]:0;
 }
 // 1: submitted; 0: use the complete path; -1: failed after reservation.
 // A 0 after the plan step leaves the record's block half finished: the

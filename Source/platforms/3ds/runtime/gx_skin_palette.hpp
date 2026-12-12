@@ -39,8 +39,8 @@ inline bool placeSkinPalette(const CommandRegisters& r,std::uint32_t generation,
     if(skin::rowsReached(n,base)>p.paletteLimit()||skin::rowsReached(n,base)>p.uniforms.size())return refuse(SkinRefusal::rows);
     for(unsigned k=0;k<n;++k){
         const unsigned at=skin::xfMatrices+12*k,row=skin::row(k,base);
+        if(registerMask(r.xfValid,at,12)!=0xfff)return refuse(SkinRefusal::matrix);
         for(unsigned i=0;i<12;++i){
-            if(!r.xfValid[at+i])return refuse(SkinRefusal::matrix);
             const float value=std::bit_cast<float>(r.xf[at+i]);
             if(!std::isfinite(value)||std::abs(value)>1e8f)return refuse(SkinRefusal::matrix);
             p.uniforms[row+i/4][i%4]=value;

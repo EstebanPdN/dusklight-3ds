@@ -1,4 +1,5 @@
 #include "pica_blocks.hpp"
+#include "gx_bank_delta.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -10,8 +11,9 @@ namespace {
 constexpr unsigned wordsOf(std::size_t bytes){return unsigned((bytes+3)/4);}
 bool rowBit(const std::array<std::uint32_t,3>& mask,unsigned row){return row<96&&(mask[row/32]>>(row%32))&1;}
 void setRowBit(std::array<std::uint32_t,3>& mask,unsigned row){if(row<96)mask[row/32]|=1u<<(row%32);}
-bool wordValid(const gx::CommandRegisters& r,const Range& range,unsigned i){
-    return range.bank?bool(r.bpValid[range.first+i]):bool(r.xfValid[range.first+i]);
+std::uint32_t inputMask(const gx::CommandRegisters& r,const Range& range){
+    return range.bank?gx::registerMask(r.bpValid,range.first,range.count):
+                      gx::registerMask(r.xfValid,range.first,range.count);
 }
 const std::uint32_t* wordsAt(const gx::CommandRegisters& r,const Range& range){
     return range.bank?r.bp.data()+range.first:r.xf.data()+range.first;
@@ -59,8 +61,7 @@ void takeInputs(const gx::CommandRegisters& r,const InputPlan& plan,std::uint32_
     std::uint32_t* masks=out;
     for(unsigned i=0;i<plan.count;++i){const auto& range=plan.ranges[i];std::memcpy(masks,wordsAt(r,range),range.count*4u);masks+=range.count;}
     for(unsigned i=0;i<plan.count;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         masks[i]=mask;
     }
 }
@@ -73,8 +74,7 @@ int changedInput(const gx::CommandRegisters& r,const InputPlan& plan,const std::
         values+=range.count;
     }
     for(unsigned i=0;i<plan.count&&changed<0;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         if(mask!=values[i])changed=int(i);
     }
     if(changed<0)return -1;
@@ -93,8 +93,7 @@ bool sameInputs(const gx::CommandRegisters& r,const InputPlan& plan,const std::u
         values+=range.count;
     }
     for(unsigned i=0;i<plan.count;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         if(mask!=values[i])return false;
     }
     return true;

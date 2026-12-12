@@ -23,6 +23,7 @@
 // - the store: facts round trip, pool recycling, rests, report line lengths.
 // Host floats; the console compares the same words (pica-blocks.txt v).
 #include "../runtime/pica_blocks.hpp"
+#include "../runtime/gx_bank_delta.hpp"
 #include "../runtime/gx_fog.hpp"
 #include "../runtime/gx_vertex_decode.hpp"
 #include "../runtime/gx_rigid_vertex.hpp"
@@ -268,7 +269,28 @@ struct BenchCase {
 };
 std::vector<BenchCase> benchCases;
 }
+// Compare packed reads with the independent bit-at-a-time definition at
+// both ends of each bank and across every 32-bit boundary.
+template<std::size_t N>
+void checkRegisterMasks(std::bitset<N>& bits){
+    std::mt19937 random(8149);
+    for(unsigned pattern=0;pattern<6;++pattern){
+        for(unsigned i=0;i<N;++i)
+            bits[i]=pattern==0?false:pattern==1?true:pattern==2?bool(i%2):bool(random()&1);
+        for(unsigned start=0;start<=N;++start){
+            std::uint32_t expected=0;
+            assert(!registerMask(bits,start,0));
+            for(unsigned length=1;length<=32&&start+length<=N;++length){
+                expected|=std::uint32_t(bits[start+length-1])<<(length-1);
+                assert(registerMask(bits,start,length)==expected);
+            }
+        }
+    }
+}
 int main(int argc,char** argv){
+    CommandRegisters bank{};
+    checkRegisterMasks(bank.bpValid);
+    checkRegisterMasks(bank.xfValid);
     std::mt19937 rng(20261118);
     auto chance=[&](unsigned percent){return rng()%100<percent;};
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};
