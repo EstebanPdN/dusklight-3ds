@@ -451,6 +451,18 @@ void reportProcessEnd(const char* what,int code,void* caller){
 }
 }
 extern "C" {
+// newlib prints assertion details to stderr before calling abort. On the
+// console the game log otherwise contains only the address inside newlib.
+[[noreturn]] void __real___assert_func(const char*,int,const char*,const char*);
+[[noreturn]] void __wrap___assert_func(const char* file,int line,const char* function,const char* condition){
+    char message[384];
+    const auto* base=file?std::strrchr(file,'/'):nullptr;
+    std::snprintf(message,sizeof(message),"Native assertion: %.80s:%d %.80s caller=%p condition=%.140s\n",
+        base?base+1:file?file:"?",line,function?function:"?",__builtin_return_address(0),condition?condition:"?");
+    logText(message);
+    flushNativeLog();
+    __real___assert_func(file,line,function,condition);
+}
 [[noreturn]] void __real_abort();
 [[noreturn]] void __real_exit(int);
 [[noreturn]] void __real__exit(int);

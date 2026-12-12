@@ -346,6 +346,7 @@ target_link_options(dusklight-native PRIVATE "-specs=${dusk_3dsx_specs}"
     "-Wl,--wrap=C3D_DrawElements"
     "-Wl,--wrap=gfxScreenSwapBuffers"
     # main.cpp: report silent process ends (abort, exit, _exit) in the log.
+    "-Wl,--wrap=__assert_func"
     "-Wl,--wrap=abort"
     "-Wl,--wrap=exit"
     "-Wl,--wrap=_exit"
