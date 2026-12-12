@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include "shadow_gpu_tags.h"
 struct OSThread;
 
@@ -77,9 +78,23 @@ GpuFrameTelemetry platformTakeGpuTelemetry();
 enum GpuPhase : unsigned {gpuPhaseFrame,gpuPhaseSky,gpuPhaseWorld,gpuPhaseShadows,gpuPhaseActors,gpuPhaseTranslucent,
                           gpuPhaseParticles,gpuPhaseEffects,gpuPhase2D,gpuPhaseCount,gpuPhaseNone=~0u};
 inline bool gpuPhasesOn{};
-// The phase of a painter call by its name (once per call site); gpuPhaseNone
-// leaves the current phase.
-unsigned gpuPhaseForPainterCall(const char* name);
+// Classify literal painter names at compile time. Screen effects take
+// precedence over the generic 2D and particle labels.
+constexpr unsigned gpuPhaseForPainterCall(const char* name){
+    if(!name)return gpuPhaseNone;
+    const std::string_view call(name);
+    const auto has=[call](const char* word){return call.find(word)!=std::string_view::npos;};
+    for(const char* word:{"2DScreen","IndScreen","Zxlu","Filter","motionBlure","drawDepth2","Bloom","3Dlast","Invisible"})
+        if(has(word))return gpuPhaseEffects;
+    if(has("2D")||has("Item3D")||has("item3d")||has("Cursor"))return gpuPhase2D;
+    if(has("particle"))return gpuPhaseParticles;
+    if(has("Sky"))return gpuPhaseSky;
+    if(has("Shadow"))return gpuPhaseShadows;
+    if(has("Xlu"))return gpuPhaseTranslucent;
+    if(has("OpaListBG")||has("DarkBG")||has("Middle"))return gpuPhaseWorld;
+    if(has("OpaList"))return gpuPhaseActors;
+    return gpuPhaseNone;
+}
 void markGpuPhaseSlow(unsigned phase);
 inline void markGpuPhase(unsigned phase){if(gpuPhasesOn)[[unlikely]]markGpuPhaseSlow(phase);}
 // Diagnostic and submission switches, set once at start (game_startup.cpp):

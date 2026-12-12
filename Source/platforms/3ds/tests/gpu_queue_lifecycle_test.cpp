@@ -89,6 +89,9 @@ extern "C" void OSReport(const char* format, ...) {
     lastReport += text;
 }
 extern "C" void __real_GX_BindQueue(gxCmdQueue_s*) {}
+extern "C" void __real_gfxScreenSwapBuffers(gfxScreen_t screen, bool) {
+    assert(screen == GFX_TOP || screen == GFX_BOTTOM);
+}
 extern "C" u64 svcGetSystemTick() { tick += 268; return tick; }
 extern "C" void svcSleepThread(s64 ns) {
     // GPU waits poll in 100 us steps for their first 2 ms, then in 1 ms steps.
@@ -162,6 +165,8 @@ extern "C" void C3D_FrameEnd(u8) {
 extern "C" Result __real_GX_ProcessCommandList(u32*, u32, u8) { return 0; }
 namespace dusk::native {
 bool flushGxGeometry() { ++flushes; return flushOkay; }
+bool flushGxGeometryForList() { return flushGxGeometry(); }
+unsigned unflushedGxLists() { return flushOkay ? 0u : 1u; }
 // GPU guard hooks (gpu_canary_ctru.cpp); no case here reaches a hang.
 void gpuCanaryListSubmitted(const u32*, u32) {}
 bool kickNativeSdWriterAsync(){return true;} // This fixture drives the consumer explicitly.

@@ -96,6 +96,7 @@ static void publishNativeSceneCamera(const Mtx44 projection, const view_port_cla
 #include "d/d_meter_HIO.h"
 #include "d/d_msg_object.h"
 #include "../../platforms/3ds/runtime/gpu_sync.hpp"
+#include "../../platforms/3ds/runtime/perf_features.hpp"
 #include "../../platforms/3ds/runtime/scene_transition.hpp"
 #include "../../platforms/3ds/runtime/companion_bridge.hpp"
 #undef GX_DEBUG_GROUP
@@ -104,11 +105,10 @@ static void publishNativeSceneCamera(const Mtx44 projection, const view_port_cla
 // Alpha 27: and the label of what it issues without a model (gx_profile.hpp
 // GxPainterPassScope).
 #define GX_DEBUG_GROUP(name, ...) do { \
-    static const unsigned profileIndex=dusk::native::registerGxNamedProfile(#name); \
-    static const unsigned gpuPhase=dusk::native::gpuPhaseForPainterCall(#name); \
+    constexpr unsigned gpuPhase=dusk::native::gpuPhaseForPainterCall(#name); \
     dusk::native::markGpuPhase(gpuPhase); \
     dusk::native::GxPainterPassScope pass(gpuPhase); \
-    dusk::native::GxNamedProfileScope profile(profileIndex); name(__VA_ARGS__); \
+    dusk::native::GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX(#name)); name(__VA_ARGS__); \
 } while(0)
 #endif
 
@@ -2362,6 +2362,9 @@ void nativeHudReplaySound() {
 u32 nativeHudWords[64];
 dusk::native::HudChangeRegion nativeHudObjects[6];
 bool nativeHudChangeBegin() {
+    // The periodic tape needs its decision reset, but consumes no HUD key.
+    if (!dusk::native::features::on(dusk::native::features::Id::hudChange))
+        return dusk::native::hudchange::begin(nullptr, 0, nullptr, 0);
     dDlst_list_c& list = g_dComIfG_gameInfo.drawlist;
     unsigned n = 0;
     const unsigned entries = unsigned(list.mp2DOpaTopStart - list.mp2DOpaTopDrawLists);

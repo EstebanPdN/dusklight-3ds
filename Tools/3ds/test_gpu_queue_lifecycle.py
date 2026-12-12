@@ -52,6 +52,7 @@ extern "C" {
 #include <3ds/synchronization.h>
 #include <3ds/gpu/gx.h>
 #include <3ds/services/gspgpu.h>
+typedef enum {GFX_TOP, GFX_BOTTOM} gfxScreen_t;
 void GPUCMD_GetBuffer(u32**,u32*,u32*); void GPUCMD_SetBuffer(u32*,u32,u32);
 void GPUCMD_Add(u32,const u32*,u32);
 static inline void GPUCMD_AddWrite(u32 reg,u32 value){GPUCMD_Add(0xf0000|reg,&value,1);}
@@ -99,6 +100,10 @@ extern "C" u32 C3D_FrameCounter(int);
             for command in commands:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=45)
         receipt['cases'] = []
+        # Lost-event scenarios exercise the optional probe on the simulated SD.
+        probe_switch = out / 'sdmc:/3ds/DuskLight/gpu-probe-on.txt'
+        probe_switch.parent.mkdir(parents=True, exist_ok=True)
+        probe_switch.touch()
         for name in ('delayed', 'postcopy', 'timeout', 'flushfailure', 'foreign',
                      'stoppedfull', 'stoppedquery', 'unrelatedirq', 'headroom', 'tail', 'reserve-timeout', 'bad-reserve', 'callback', 'frame-tail', 'begin', 'frame-timeout',
                      'submit', 'submit-backlog', 'present-guard', 'present-paced', 'chunk-draws',

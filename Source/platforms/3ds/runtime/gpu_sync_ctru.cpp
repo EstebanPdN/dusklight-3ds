@@ -658,23 +658,6 @@ GpuFrameTelemetry platformTakeGpuTelemetry(){
     }
     return value;
 }
-// The painter call names of m_Do_graphic.cpp, by the pass they draw. Read
-// once per call site; the order of the tests matters (the 2D screen effects
-// and the 2D particles before the generic words).
-unsigned gpuPhaseForPainterCall(const char* name){
-    if(!name)return gpuPhaseNone;
-    const auto has=[name](const char* word){return std::strstr(name,word)!=nullptr;};
-    for(const char* word:{"2DScreen","IndScreen","Zxlu","Filter","motionBlure","drawDepth2","Bloom","3Dlast","Invisible"})
-        if(has(word))return gpuPhaseEffects;
-    if(has("2D")||has("Item3D")||has("item3d")||has("Cursor"))return gpuPhase2D;
-    if(has("particle"))return gpuPhaseParticles;
-    if(has("Sky"))return gpuPhaseSky;
-    if(has("Shadow"))return gpuPhaseShadows;
-    if(has("Xlu"))return gpuPhaseTranslucent;
-    if(has("OpaListBG")||has("DarkBG")||has("Middle"))return gpuPhaseWorld;
-    if(has("OpaList"))return gpuPhaseActors;
-    return gpuPhaseNone;
-}
 // A painter phase begins: the lists assembled so far belong to the previous
 // one. Game thread only (the painter); the owner check syncs the worker, so
 // everything issued before the mark is in the command buffer now.
