@@ -252,7 +252,7 @@ def static_checks():
     game = 'Source/platforms/3ds/runtime/game_startup.cpp'
 
     # Literals are emptied by code_only: the anchors name their neighbours.
-    final_completion = 'if(platformCompleteGpu(500000000)!=GpuCompletion::complete)fatal("");\n    finishGpuListCaptures();'
+    final_completion = 'if(platformCompleteGpu(500000000)!=GpuCompletion::complete)fatal("");\n    collectGxArchiveRetirements();'
 
     def replaced(label, old, new):
         return {label: files[label].replace(old, new, 1)}
@@ -273,10 +273,10 @@ def static_checks():
         ('release', 'a completion only in a comment',
          planted(copies, code_only('\nnamespace dusk::native{void planted(gx::TextureHandle h){\n// platformCompleteGpu(1);\nreleaseGxTexture(h);}}\n')), True),
         ('shutdown', 'the final completion removed from runOriginalGame',
-         replaced(game, final_completion, '\n    finishGpuListCaptures();'), True),
+         replaced(game, final_completion, '\n    collectGxArchiveRetirements();'), True),
         ('shutdown', 'the worker stopped after the final completion',
          {game: files[game].replace('reportGxWorker(true);stopGxWorker();', 'reportGxWorker(true);', 1).replace(
-             final_completion, final_completion.replace('finishGpuListCaptures();', 'stopGxWorker();finishGpuListCaptures();'), 1)}, True),
+             final_completion, final_completion.replace('collectGxArchiveRetirements();', 'stopGxWorker();collectGxArchiveRetirements();'), 1)}, True),
         ('shutdown', 'destroyGxPica before C3D_Fini',
          replaced(main_cpp, 'C3D_Fini(); releaseFramebufferReadback();', 'releaseFramebufferReadback();'), True),
         ('release', 'the diagnostic shutdown without its completion',
