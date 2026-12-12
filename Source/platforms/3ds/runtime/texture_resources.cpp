@@ -34,6 +34,9 @@ unsigned long conflicts{},rangeReleases{},rangeOwners{};
 // owner; collect, the only place that empties records, rebuilds the chains.
 std::array<std::uint16_t,1024> ownerHeads{};
 std::array<std::uint16_t,2048> ownerNext{};
+// Only collect() vacates records. Between collections, the search for a
+// free record can resume at the last candidate, including after a refusal.
+std::size_t borrowerCursor{};
 static_assert(std::tuple_size<decltype(ownerNext)>::value==std::tuple_size<decltype(borrowers)>::value);
 std::size_t ownerBucket(const void* owner){
     const auto a=reinterpret_cast<std::uintptr_t>(owner);
@@ -45,8 +48,20 @@ void chainBorrower(Borrower& borrower){
     ownerNext[index]=head;head=std::uint16_t(index+1);
 }
 void rebuildOwnerChains(){
+    borrowerCursor=0;
     ownerHeads.fill(0);
     for(auto& borrower:borrowers)if(borrower.owner)chainBorrower(borrower);
+}
+bool holdsImage(const void* owner,const void* identity){
+    for(auto at=ownerHeads[ownerBucket(owner)];at;at=ownerNext[at-1]){
+        const auto& entry=borrowers[at-1];
+        if(entry.owner==owner&&!entry.released&&entry.image->identity==identity)return true;
+    }
+    return false;
+}
+Borrower* freeBorrower(){
+    while(borrowerCursor<borrowers.size()&&borrowers[borrowerCursor].owner)++borrowerCursor;
+    return borrowerCursor<borrowers.size()?&borrowers[borrowerCursor]:nullptr;
 }
 // A J2D pane or a J3D material loads its textures in every picture, and each
 // load asks for the same retention again: a scan of the image table, the
@@ -114,15 +129,12 @@ bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* iden
         if(inspectBti({bti.data(),bti.size()},1024,info)==ResourceStatus::ready&&
            inspectNativeTexture(bti,plan)&&plan.sourceBytes==info.image.size){
             const void* const key=identity?identity:info.image.data;
-            for(auto at=ownerHeads[ownerBucket(owner)];at;at=ownerNext[at-1]){
-                const auto& entry=borrowers[at-1];
-                if(entry.owner==owner&&!entry.released&&entry.image->identity==key){
-                    // This borrower's live reference keeps the image valid.
-                    // A different borrower's release can wait for the next
-                    // real allocation or the normal frame collection.
-                    ++heldDuringRetirement;
-                    return true;
-                }
+            if(holdsImage(owner,key)){
+                // This borrower's live reference keeps the image valid.
+                // A different borrower's release can wait for the next
+                // real allocation or the normal frame collection.
+                ++heldDuringRetirement;
+                return true;
             }
         }
     }
@@ -135,14 +147,12 @@ bool retain(const void* owner,std::span<const std::uint8_t> bti,const void* iden
        !inspectNativeTexture(bti,plan)||plan.sourceBytes!=info.image.size)return reject("texture resource BTI bounds/format");
     if(!identity)identity=info.image.data;
     if(!paletteIdentity)paletteIdentity=info.palette.data;
-    Borrower* borrower=nullptr;Image* slot=nullptr;
-    for(auto& entry:borrowers){
-        if(entry.owner==owner&&entry.image->identity==identity)return true;
-        if(!entry.owner&&!borrower)borrower=&entry;
-    }
+    if(holdsImage(owner,identity))return true;
     const bool shareWithoutOwner=canShareWithoutOwner&&!info.palette.size;
     if(heldWithoutOwner&&!shareWithoutOwner&&!renderOwner())return reject("texture resource render owner");
+    Borrower* borrower=freeBorrower();
     if(!borrower)return reject("texture resource owners exhausted");
+    Image* slot=nullptr;
     for(auto& entry:images){
         if(entry.identity==identity){
             // Original TEX1 headers can share texels with different wrapping,

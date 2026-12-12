@@ -94,6 +94,27 @@ void checkChains(std::uint64_t seed, unsigned step) {
     maxLive = std::max<unsigned long long>(maxLive, live);
 }
 
+void crowdedTable() {
+    static unsigned char owners[borrowers.size() + 1];
+    std::array<std::uint8_t, 128> pixels{};
+    auto hold = [&](unsigned i) { return retainRawTextureResource(&owners[i], pixels, 8, 8, 5); };
+    const unsigned n = borrowers.size();
+    for (unsigned i = 0; i < n; ++i) {
+        if (!hold(i)) fail("early refusal", 0, i, n, 0);
+    }
+    checkChains(0, n);
+    if (hold(n) || !hold(n - 1) || !hold(0)) fail("full table lookup", 0, n, 0, 0);
+    releaseTextureResources(&owners[1]);
+    releaseTextureResources(&owners[n - 2]);
+    if (!collectTextureResources() || !hold(n) || !hold(1) || hold(n - 2))
+        fail("reuse holes after collection", 0, n, 0, 0);
+    if (borrowers[1].owner != &owners[n] || borrowers[n - 2].owner != &owners[1])
+        fail("first free record order", 0, n, 0, 0);
+    checkChains(0, n + 1);
+    for (auto& owner : owners) releaseTextureResources(&owner);
+    if (!collectTextureResources() || textureResourceBytes()) fail("full table cleanup", 0, n, 0, 0);
+}
+
 void sequence(std::uint64_t seed) {
     Random random{seed * 0x9E3779B97F4A7C15ull + 2424};
     // 96 owners packed so that several share a bucket; 40 distinct 8x8 RGB5A3 images.
@@ -142,6 +163,7 @@ void sequence(std::uint64_t seed) {
 int main(int argc, char** argv) {
     using namespace dusk::native;
     renderThread = &thread;
+    crowdedTable();
     const unsigned seeds = argc > 1 ? unsigned(std::strtoul(argv[1], nullptr, 10)) : 60;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) sequence(seed);
     std::printf("I-LOGIC-24 texture owner chains: %llu steps (%llu retains kept, %llu refused, %llu owner releases of %llu records, "
