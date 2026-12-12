@@ -209,6 +209,14 @@ def sweep_plan(rng):
             u[b][3] = 1.0
             u[b + 1][3] = -1.0
             u[b + 2][3] = u[b + 3][3] = u[b + 3][1] = 0.0
+    # The first colour's w chooses the light loop in writeRigidLightRows.
+    for n in range(lights):
+        if u[20 + 4 * n][3] >= 0:
+            u[20 + 4 * n][3] = 0.0
+    if dark and lights == 1:
+        u[20][3] = 2.0
+    elif all(u[20 + 4 * n][3] < 0 for n in range(lights)):
+        u[20][3] = 1.0
     roles = [rng.choice((0, 1, 1, 1, -1, 0.5)) for _ in range(3)]
     if rng.random() < 0.15:
         roles[0] = 2.0
@@ -289,8 +297,9 @@ def compare(shbin, plans, choices, label, totals, seen=None):
         t = totals.setdefault(variant, [0, 0, 0])
         fast_lights = [20 + 4 * n for n in range(plan['lights']) if plan['rows'][20 + 4 * n][3] < 0]
         regular = None
-        if fast_lights:
+        if fast_lights or plan['rows'][20][3] > 0:
             rows = [row.copy() for row in plan['rows']]
+            rows[20][3] = 0.0
             for n in fast_lights:
                 rows[n][3] = 0.0
             regular = dict(plan, rows=rows)

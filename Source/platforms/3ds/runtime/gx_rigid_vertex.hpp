@@ -585,6 +585,7 @@ inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,
     const auto& channel=color.channels[litAlpha?1:0];
     auto& u=p.uniforms;
     p.lights=0;p.farLights=0;
+    bool allQuadratic=true;
     if(noNormals){
         if(unlit)u[10]={1,1,1,1};
         const unsigned n=19+4*p.lights++;
@@ -603,13 +604,20 @@ inline bool writeRigidLightRows(RigidVertexPlan& p,const RasterColorPlan& color,
         // The multi-texture shader reads only RGB from this light colour.
         // Mark lights whose angular term is one and whose distance term
         // depends only on squared distance. Keep the quadratic coefficient.
-        u[n+1][3]=cosine[0]==1&&cosine[1]==0&&cosine[2]==0&&distance[1]==0?-1.f:0.f;
+        const bool quadratic=cosine[0]==1&&cosine[1]==0&&cosine[2]==0&&distance[1]==0;
+        u[n+1][3]=quadratic?-1.f:0.f;
+        allQuadratic&=quadratic;
     }
     if(!noNormals&&features::on(features::More::farLights)){
         p.farLights=placeFarLights(u,p.lights);
         farLightCounters.lights.fetch_add(p.lights,std::memory_order_relaxed);
         if(p.farLights){farLightCounters.far.fetch_add(p.farLights,std::memory_order_relaxed);farLightCounters.plans.fetch_add(1,std::memory_order_relaxed);}
     }
+    // u[20].w never contributes to colour. Tag only after far lights
+    // have moved, so the first row still belongs to the near loop.
+    // A mixed group keeps the individual -1 / 0 flags on every light.
+    if(noNormals)u[20][3]=2.f;
+    else if(allQuadratic&&p.lights)u[20][3]=1.f;
     return true;
 }
 // Body of planRigidMultiVertex (below). The clip projection and the mask of

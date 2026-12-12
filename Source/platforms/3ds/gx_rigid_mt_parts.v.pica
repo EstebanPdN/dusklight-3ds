@@ -31,48 +31,7 @@
         mul r1.xyz, r1, r4.x
     .end
     mov r3, u[10]
-    ; The constant 1 of (1, cos, cos^2) and of (1, d, d^2), set once: the
-    ; loop writes only the other components. d^2 goes straight into r7.z and
-    ; d into r7.y instead of through r5 (the same products, no copies).
-    mov r6.x, k.y
-    ; r7.w stays zero even after a spotlight writes distance to r7.y.
-    mov r7.xw, k.yxxx
-    for lightLoop
-        add r4.xyz, u[aL+19], -r0
-        dp3 r7.z, r4, r4
-        cmp k.x, lt, lt, r7.z
-        ifc cmp.x
-            rsq r5.y, r7.z
-            mul r4.xyz, r4, r5.y
-            cmp u[aL+20].w, lt, lt, r15.x
-            ifc cmp.x
-                ; Unit angular term and no linear distance term. Keep the
-                ; same dot product and reciprocal, omitting the multiply by 1.
-                dp3 r8.y, u[aL+22], r7.xwz
-                rcp r8.x, r8.y
-            .else
-                mul r7.y, r7.z, r5.y
-                dp3 r6.y, u[aL+21], r4
-                max r6.y, k.x, r6.y
-                mul r6.z, r6.y, r6.y
-                mov r11.x, u[aL+19].w
-                mov r11.y, u[aL+21].w
-                mov r11.z, u[aL+22].w
-                dp3 r8.x, r11, r6
-                dp3 r8.y, u[aL+22], r7
-                rcp r8.y, r8.y
-                mul r8.x, r8.x, r8.y
-            .end
-            max r8.x, k.x, r8.x
-            dp3 r8.y, r4, r1
-            max r8.y, k.x, r8.y
-            mul r8.x, r8.x, r8.y
-            mul r8.xyz, u[aL+20], r8.x
-            add r3.xyz, r3, r8
-        .end
-    .end
-    callu b1, farLights
-    max r3.xyz, k.x, r3
+    call lightSum
     min r3.xyz, k.y, r3
     mov r10, u[93]
     cmp u[14].w, gt, gt, r15.x
@@ -111,15 +70,15 @@
         add r10.y, k.w, -r10.y
         max r10.y, k.x, r10.y
         min r10.y, k.w, r10.y
-        flr r10.z, r10.y
-        mul r12.x, k.z, r10.z
-        flr r12.x, r12.x
+        ; For the clamped coordinate t, floor(t / 2) selects the pair.
+        ; floor(t) > 2 * floor(t / 2) selects the odd entry.
+        mul r12.xy, k.zy, r10.yy
+        flr r12.xy, r12.xy
         mova a0.x, r12.x
-        add r12.y, r12.x, r12.x
-        add r12.y, r10.z, -r12.y
-        add r10.w, r10.y, -r10.z
+        add r12.x, r12.x, r12.x
+        add r10.w, r10.y, -r12.y
         mov r11, u[a0.x+14]
-        cmp r12.y, gt, gt, r15.x
+        cmp r12.y, gt, gt, r12.x
         ifc cmp.x
             mov r11.xy, r11.yz
         .end
@@ -148,7 +107,7 @@
 .end
 
 ; Unit 0 projected from the position and divided here (role 2, u[92].z = 0):
-; its coordinate into r5.xy. In: r13 = v5 (the vertex's warp). Uses r4, r10
+; its coordinate into r5.xy. In: v5 (the vertex's warp). Uses r4, r10
 ; and r14.
 .proc projectedHere
     mov r14.xyz, v0
@@ -156,7 +115,7 @@
     dp4 r4.x, u[89], r14
     dp4 r4.y, u[90], r14
     dp4 r4.z, u[91], r14
-    mul r10.xy, u[92].ww, r13.xy
+    mul r10.xy, u[92].ww, v5.xy
     mul r10.xy, r4.zz, r10.xy
     add r4.xy, r4.xy, r10.xy
     max r4.z, epsilon.w, r4.z
@@ -184,4 +143,73 @@
         mul r8.xyz, u[aL+20], r8.y
         add r3.xyz, r3, r8
     .end
+.end
+
+; Shared with the general program. r0.w is 1 and r15 is zero. The first
+; colour's unused w selects the loop. All lights still accumulate in order.
+; Keep r7.w zero when a spotlight writes the linear distance into r7.y.
+.proc lightSum
+    mov r7.xw, k.yxxx
+    cmp u[20].ww, lt, eq, r0.ww
+    ifc cmp.x
+        ; A mix of spot and constant-angle lights.
+        mov r6.x, k.y
+        for lightLoop
+            add r4.xyz, u[aL+19], -r0
+            dp3 r7.z, r4, r4
+            cmp k.x, lt, lt, r7.z
+            ifc cmp.x
+                rsq r5.y, r7.z
+                mul r4.xyz, r4, r5.y
+                cmp u[aL+20].w, lt, lt, r15.x
+                ifc cmp.x
+                    ; Unit angular term and no linear distance term. Keep the
+                    ; same dot product and reciprocal, omitting the multiply by 1.
+                    dp3 r8.y, u[aL+22], r7.xwz
+                    rcp r8.x, r8.y
+                .else
+                    mul r7.y, r7.z, r5.y
+                    dp3 r6.y, u[aL+21], r4
+                    max r6.y, k.x, r6.y
+                    mul r6.z, r6.y, r6.y
+                    mov r11.x, u[aL+19].w
+                    mov r11.y, u[aL+21].w
+                    mov r11.z, u[aL+22].w
+                    dp3 r8.x, r11, r6
+                    dp3 r8.y, u[aL+22], r7
+                    rcp r8.y, r8.y
+                    mul r8.x, r8.x, r8.y
+                .end
+                dp3 r8.y, r4, r1
+                max r8.xy, k.xx, r8.xy
+                mul r8.x, r8.x, r8.y
+                mul r8.xyz, u[aL+20], r8.x
+                add r3.xyz, r3, r8
+            .end
+        .end
+    .else
+        ifc cmp.y
+            ; Every light has a unit angular term and no linear distance
+            ; term. The same quadratic attenuation and zero-distance test.
+            for lightLoop
+                add r4.xyz, u[aL+19], -r0
+                dp3 r7.z, r4, r4
+                cmp k.x, lt, lt, r7.z
+                ifc cmp.x
+                    rsq r5.y, r7.z
+                    mul r4.xyz, r4, r5.y
+                    dp3 r8.y, u[aL+22], r7.xwz
+                    rcp r8.x, r8.y
+                    dp3 r8.y, r4, r1
+                    max r8.xy, k.xx, r8.xy
+                    mul r8.x, r8.x, r8.y
+                    mul r8.xyz, u[aL+20], r8.x
+                    add r3.xyz, r3, r8
+                .end
+            .end
+        .end
+        ; w = 2 is the dummy light for ambient and unlit materials.
+    .end
+    callu b1, farLights
+    max r3.xyz, k.x, r3
 .end
