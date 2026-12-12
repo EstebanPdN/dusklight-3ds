@@ -106,7 +106,7 @@ void J3DMtxCalcCalcTransformMaya::calcTransform(J3DTransformInfo const& transInf
     }
 
     u8 scaleCompensate = joint->getScaleCompensate();
-    if (scaleCompensate == 1) {
+    if (scaleCompensate == 1 && !checkScaleOne(J3DSys::mParentS)) {
         Vec inv;
         inv.x = JMath::fastReciprocal(J3DSys::mParentS.x);
         inv.y = JMath::fastReciprocal(J3DSys::mParentS.y);

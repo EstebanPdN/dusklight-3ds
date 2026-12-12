@@ -2,6 +2,7 @@
 #include "JSystem/JSystem.h" // IWYU pragma: keep
 
 #include "JSystem/JParticle/JPAResource.h"
+#include "JSystem/JMath/JMath.h"
 #include "JSystem/JKernel/JKRHeap.h"
 #include "JSystem/JParticle/JPABaseShape.h"
 #include "JSystem/JParticle/JPAChildShape.h"
@@ -2309,20 +2310,20 @@ void JPAResource::calcWorkData_c(JPAEmitterWorkData* work) {
     work->mVolumeAngleNum = work->mVolumeX = 0;
     work->mVolumeAngleMax = 1;
     work->mDivNumber = pDyn->getDivNumber() * 2 + 1;
-    Mtx local_scl_mtx, local_rot_mtx, global_mtx;
-    MTXScale(local_scl_mtx, work->mpEmtr->mLocalScl.x, work->mpEmtr->mLocalScl.y,
-             work->mpEmtr->mLocalScl.z);
+    Mtx local_rot_mtx, global_mtx;
     JPAGetXYZRotateMtx(work->mpEmtr->mLocalRot.x * 182, work->mpEmtr->mLocalRot.y * 182,
                        work->mpEmtr->mLocalRot.z * 182, local_rot_mtx);
-    MTXScale(global_mtx, work->mpEmtr->mGlobalScl.x, work->mpEmtr->mGlobalScl.y,
-             work->mpEmtr->mGlobalScl.z);
-    MTXConcat(work->mpEmtr->mGlobalRot, global_mtx, global_mtx);
+    // Both scale transforms multiply on the right, so only their diagonal
+    // elements contribute to the three rotation columns.
+    const auto& globalScale = work->mpEmtr->mGlobalScl;
+    JMAMTXApplyScale(work->mpEmtr->mGlobalRot, global_mtx, globalScale.x, globalScale.y, globalScale.z);
     global_mtx[0][3] = work->mpEmtr->mGlobalTrs.x;
     global_mtx[1][3] = work->mpEmtr->mGlobalTrs.y;
     global_mtx[2][3] = work->mpEmtr->mGlobalTrs.z;
     MTXCopy(work->mpEmtr->mGlobalRot, work->mRotationMtx);
     MTXConcat(work->mRotationMtx, local_rot_mtx, work->mGlobalRot);
-    MTXConcat(work->mGlobalRot, local_scl_mtx, work->mGlobalSR);
+    const auto& localScale = work->mpEmtr->mLocalScl;
+    JMAMTXApplyScale(work->mGlobalRot, work->mGlobalSR, localScale.x, localScale.y, localScale.z);
     work->mEmitterPos.set(work->mpEmtr->mLocalTrs);
     work->mGlobalScl.mul(work->mpEmtr->mGlobalScl, work->mpEmtr->mLocalScl);
     JPAGetDirMtx(work->mpEmtr->mLocalDir, work->mDirectionMtx);
