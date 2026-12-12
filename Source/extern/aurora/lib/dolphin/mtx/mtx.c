@@ -2,6 +2,10 @@
 
 #include <assert.h>
 #include <math.h>
+#if defined(DUSK_TARGET_3DS)
+#include <stdint.h>
+#include <string.h>
+#endif
 
 void C_MTXIdentity(Mtx m) {
   assert(m && "MtxIdentity():  NULL Mtx 'm' ");
@@ -23,6 +27,15 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
   assert(src && "MTXCopy():  NULL MtxPtr 'src' ");
   assert(dst && "MTXCopy():  NULL MtxPtr 'dst' ");
   if (src != dst) {
+#if defined(DUSK_TARGET_3DS)
+    // Let ARM11 load and store complete rows. Preserve the original order
+    // for partially overlapping views into a matrix array.
+    if ((uintptr_t)dst - (uintptr_t)src >= sizeof(Mtx) &&
+        (uintptr_t)src - (uintptr_t)dst >= sizeof(Mtx)) {
+      memcpy(dst, src, sizeof(Mtx));
+      return;
+    }
+#endif
     dst[0][0] = src[0][0];
     dst[0][1] = src[0][1];
     dst[0][2] = src[0][2];
