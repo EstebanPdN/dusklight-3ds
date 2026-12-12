@@ -971,10 +971,25 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
     }
     unsigned bakedWarp=0;
     if(storage==CompactMTStorage::residentWarp && staticCache && staticCache->resident() && vertexWarpRepeats &&
-       rigid.indexedMatrices && !wide && !fields[4] && rigid.vertexWarp.enabled &&
-       rigid.vertexWarp.constantMap && !rigid.vertexWarp.projected &&
-       rigid.vertexWarp.sourceAttribute==GX_VA_TEX0 && output.size()<=UINT16_MAX){
-        bakedWarp=residentWarpId(*staticCache,rigid.vertexWarp,true);
+       !wide && !fields[4] && rigid.vertexWarp.enabled && rigid.vertexWarp.constantMap &&
+       !rigid.vertexWarp.projected && output.size()<=UINT16_MAX){
+        const auto& warp=rigid.vertexWarp;
+        if(rigid.indexedMatrices && warp.sourceAttribute==GX_VA_TEX0){
+            bakedWarp=residentWarpId(*staticCache,warp,true);
+        }else if(!rigid.indexedMatrices && rigid.matrices==1 && !rigid.multiProjected &&
+                 !rigid.skinEntries && !rigid.compactPalette && warp.sourceAttribute>=GX_VA_TEX0 &&
+                 warp.sourceAttribute<=GX_VA_TEX7){
+            // A mesh with no matrix selectors always reads rows 0 and 3.
+            // Its transform stays live. Wait for a repeated displacement
+            // before spending a resident slot on a possibly scrolling map.
+            bakedWarp=residentWarpId(*staticCache,warp);
+            if(!bakedWarp && warpStore.epoch==staticCache->epoch){
+                const auto* previous=warpStore.entry(warpMeshKey(staticKey,warp));
+                if(previous && previous->anyPicture && previous->frame!=textureFrameCounter &&
+                   previous->count==output.size() && previous->warp==warpPlanKey(warp))
+                    bakedWarp=residentWarpId(*staticCache,warp,true);
+            }
+        }
         staticKey.count|=bakedWarp<<16;
     }
     // Texture coordinates are stored as 16-bit fixed point. Float ones take

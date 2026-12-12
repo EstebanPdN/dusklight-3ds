@@ -2051,7 +2051,7 @@ int main(){
         }
         // A material using TEX0 to sample a static displacement map. The
         // destination vertices are immutable only under the matched plan.
-        {
+        for(bool indexed:{false,true}){
             const auto old=processor.registers();
             auto archive=textures[2];
             for(unsigned n=32;n<archive.size();++n)archive[n]=u8(120+n%17);
@@ -2060,15 +2060,19 @@ int main(){
             GXTexObj obj;
             GXInitTexObj(&obj,archive.data()+32,8,8,GX_TF_I8,GX_CLAMP,GX_CLAMP,GX_FALSE);
             GXLoadTexObj(&obj,GX_TEXMAP2);
-            GXSetVtxDesc(GX_VA_PNMTXIDX,GX_DIRECT);
+            GXSetVtxDesc(GX_VA_PNMTXIDX,indexed?GX_DIRECT:GX_NONE);
             assert(stream.finish());
             const auto mode=processor.registers().bp[0];
             assert(stream.writeBp(0,(mode&~(7u<<16))|(1u<<16))&&stream.writeBp(0x10,0x270));
             assert(stream.writeBp(6,256u|(1u<<22))&&stream.writeBp(7,(2048u-128u)<<11)&&stream.writeBp(8,1u<<22));
             assert(stream.writeBp(0x25,0)&&stream.writeBp(0x27,2)&&stream.finish());
             std::vector<u8> list{u8(GX_TRIANGLES),0,6};
-            for(unsigned i=0;i<6;++i)list.insert(list.end(),{0,0,u8(i%3),0,u8((i+1)%3),0,u8((i+2)%3)});
-            constexpr u32 id=generation+440;
+            for(unsigned i=0;i<6;++i){
+                if(indexed)list.push_back(0);
+                list.insert(list.end(),{0,u8(i%3),0,u8((i+1)%3),0,u8((i+2)%3)});
+            }
+            const u32 id=generation+440+unsigned(indexed);
+            pool.clear();
             record.allowVertexIndirect=true;
             std::vector<RigidCapture> fresh;
             rigidCaptures=&fresh;
@@ -2079,8 +2083,20 @@ int main(){
                 duskNativeStaticGeometry(0,nullptr);
             };
             const auto before=warpRecords;
-            reference();reference();
-            assert(fresh.size()==2 && fresh.back().resident && warpRecords>before);
+            reference();
+            if(!indexed){
+                // A duplicate call in one picture is not evidence that
+                // the texture stays still across pictures.
+                reference();
+                assert(!fresh.back().resident && warpRecords==before);
+                ++textureFrameCounter;
+                reference();
+                assert(!fresh.back().resident && warpRecords==before);
+            }
+            ++textureFrameCounter;
+            reference();
+            assert(fresh.back().resident && warpRecords>before);
+            assert(!std::memcmp(fresh.front().records.data(),fresh.back().resident,fresh.front().records.size()));
             std::vector<NativeCapture> actual;
             nativeCaptures=&actual;
             for(int frame=0;frame<4;++frame){
@@ -2110,7 +2126,7 @@ int main(){
             // register bank's state epoch monotonic for later draw tests.
             for(unsigned reg:{0u,6u,7u,8u,0x10u,0x25u,0x27u})assert(stream.writeBp(reg,old.bp[reg]));
             assert(stream.finish());
-            std::puts("PASS resident warp: matching materials, poses, colours and uniforms, then rejected changed indirect matrix");
+            std::printf("PASS resident warp (indexed matrices %d): fresh geometry, poses, colours and uniforms, then rejected changed indirect matrix\n",int(indexed));
         }
         std::printf("PASS retained base: live light/texgen/fog/projection/pose and palette rows; storage, generation and arena invalidation\n");
         processor.setSink(nullptr);setStaticCompactCache(nullptr);nativeReplayFixture=false;
