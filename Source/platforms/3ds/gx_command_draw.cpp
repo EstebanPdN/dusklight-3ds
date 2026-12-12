@@ -5137,8 +5137,7 @@ bool linkPicaDraw(const gxworker::QueuedShape& shape,const gx::CommandRegisters&
         auto* v=w.verifyWords.data();
         w.verifyCulled=list.bounded&&!list.runs.size;w.verifyRuns=list.bounded?list.runs.size:1u;
         if(list.reduced)++w.verifyLevels;
-        std::memcpy(v,kept,p->stateWords*sizeof(std::uint32_t));
-        linkpica::patchCopy(v,*p,plan,p->konstNow);
+        linkpica::patchCopy(v,kept,*p,plan,p->konstNow);
         w.verifyCount=w.verifyCulled?0:p->stateWords+linkpica::writeKicks(v+p->stateWords,list.address,list.count,list.bounded?&list.runs:nullptr);
         linkCapture={true,false,true,word,shape.list,shape.listBytes,shape.generation};
         timed(linkTimedMissed);

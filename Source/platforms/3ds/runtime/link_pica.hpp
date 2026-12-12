@@ -487,7 +487,7 @@ private:
 // Writes a draw's rows (drawRows of `plan`) and, for a material whose
 // colours can be patched, its TEV constant colours (`konst`, konstValues)
 // into a copy of its prepared state words.
-void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst);
+void patchCopy(std::uint32_t* copy,const std::uint32_t* kept,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst);
 constexpr unsigned maxStateWords=2048;
 // ---- the checks of a native draw (linkPicaDraw) ----
 // Today's record of the shape as today's lookup finds it (nativeFind with

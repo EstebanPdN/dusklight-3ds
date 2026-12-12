@@ -262,8 +262,8 @@ bool nativeDraw(const CommandRegisters& r,const Shape& s,Kept& k,const std::arra
     const auto miss=linkpica::check(p,r,k.all.data(),live,nativePlan);
     if(why)*why=miss;
     if(miss!=linkpica::Miss::count)return false;
-    out.assign(k.words.begin(),k.words.end());
-    linkpica::patchCopy(out.data(),p,nativePlan,p.konstNow);
+    out.assign(k.words.size(),0xdeadbeefu);
+    linkpica::patchCopy(out.data(),k.words.data(),p,nativePlan,p.konstNow);
     const auto at=out.size();out.resize(at+pica_indexed::count);
     linkpica::writeKick(out.data()+at,k.address,k.count);
     return true;

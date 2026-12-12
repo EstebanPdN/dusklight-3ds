@@ -2153,14 +2153,13 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     // draw is never a projected one (its record kind is refused), and the
     // flag of the draw before it must not be blamed on it.
     multiProjectedDraw=false;
-    // Copied (never a jump into the CPU heap), then the copy gets this
-    // draw's rows and colours: the prepared words stay as captured. The
+    // Write live rows directly into the copy in the command buffer.
+    // Prepared words in the CPU heap stay as captured. The
     // command buffer is flushed when the list is submitted, after this.
     const bool follows=linkTail.valid&&linkTail.buffer==buffer&&linkTail.offset==offset&&linkTail.span==platformGpuSpanSerial();
     {
         GxNamedProfileScope copyScope(DUSK_GX_PROFILE_INDEX("linkpica.copy"));
-        std::memcpy(buffer+offset,words,p.stateWords*sizeof(u32));
-        linkpica::patchCopy(buffer+offset,p,plan,konst);
+        linkpica::patchCopy(buffer+offset,words,p,plan,konst);
     }
     GPUCMD_SetBufferOffset(offset+p.stateWords);
     const bool raw=!parse&&!gpuCanaryWatchesDraws();

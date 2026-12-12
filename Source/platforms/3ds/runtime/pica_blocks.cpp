@@ -221,21 +221,50 @@ bool rowsCovered(const UniformLayout& layout,unsigned base,const PaletteRows& ro
     };
     return rows.firstEnd<=rows.second&&check(0,rows.firstEnd)&&check(rows.second,rows.end);
 }
-void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
-    for(const auto [first,end]:{std::pair<unsigned,unsigned>{0,rows.firstEnd},std::pair<unsigned,unsigned>{rows.second,rows.end}}){
-        if(first>=end)continue;
-        const unsigned low=(base+first)*4,high=(base+end)*4;
-        for(unsigned s=0;s<layout.count;++s){
-            const auto& seg=layout.segments[s];
-            const unsigned from=std::max<unsigned>(low,seg.rowWord),to=std::min<unsigned>(high,seg.rowWord+seg.count);
-            for(unsigned w=from;w<to;++w){
-                // C3D_FVec holds w, z, y, x: word k of a row is component 3-k.
+namespace {
+// findUniformWords emits disjoint segments in command order. Copy only
+// the gaps between live rows, including any headers splitting a vector.
+template<bool copy>
+void writeRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+               unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    unsigned cursor=0;
+    for(unsigned s=0;s<layout.count;++s){
+        const auto& seg=layout.segments[s];
+        for(const auto [first,end]:{std::pair<unsigned,unsigned>{0,rows.firstEnd},std::pair<unsigned,unsigned>{rows.second,rows.end}}){
+            const unsigned from=std::max<unsigned>((base+first)*4,seg.rowWord);
+            const unsigned to=std::min<unsigned>((base+end)*4,seg.rowWord+seg.count);
+            if(from>=to)continue;
+            const unsigned at=seg.at+(from-seg.rowWord);
+            if constexpr(copy){
+                if(at>cursor)std::memcpy(run+cursor,kept+cursor,(at-cursor)*sizeof(*run));
+                cursor=at+(to-from);
+            }
+            auto* out=run+at;
+            auto partial=[&](unsigned w){
                 const unsigned row=w/4-base,k=w%4;
                 std::uint32_t value;std::memcpy(&value,&plan.uniforms[row][3-k],4);
-                run[seg.at+(w-seg.rowWord)]=value;
+                *out++=value;
+            };
+            unsigned w=from;
+            while(w<to&&(w&3))partial(w++);
+            // C3D_FVec is stored in w,z,y,x order. Preserve the float bits.
+            for(;w+4<=to;w+=4,out+=4){
+                const auto& v=plan.uniforms[w/4-base];
+                std::memcpy(out,&v[3],4);std::memcpy(out+1,&v[2],4);
+                std::memcpy(out+2,&v[1],4);std::memcpy(out+3,&v[0],4);
             }
+            while(w<to)partial(w++);
         }
     }
+    if constexpr(copy)if(cursor<count)std::memcpy(run+cursor,kept+cursor,(count-cursor)*sizeof(*run));
+}
+}
+void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    writeRows<false>(run,nullptr,0,layout,base,plan,rows);
+}
+void copyRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+              unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    writeRows<true>(run,kept,count,layout,base,plan,rows);
 }
 
 void Store::attach(std::uint32_t* p,std::uint32_t words,unsigned count,std::uint32_t* table,std::uint8_t* h){

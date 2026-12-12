@@ -395,8 +395,8 @@ TexgenChange texgenChange(const gx::CommandRegisters& r,const TexgenInputs& plan
 }
 
 // ---- the prepared draws ----
-void patchCopy(std::uint32_t* copy,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst){
-    blocks::patchRows(copy,p.layout,p.uniformBase,plan,drawRows(plan));
+void patchCopy(std::uint32_t* copy,const std::uint32_t* kept,const Prepared& p,const gx::RigidVertexPlan& plan,const std::array<std::uint32_t,7>& konst){
+    blocks::copyRows(copy,kept,p.stateWords,p.layout,p.uniformBase,plan,drawRows(plan));
     if(p.konstPatchable)(void)patchKonst(copy,p.konst,konst,p.material.stageCount);
 }
 // ---- the checks of a native draw ----

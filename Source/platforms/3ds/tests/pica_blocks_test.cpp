@@ -166,6 +166,25 @@ void layoutChecks(){
     RigidVertexPlan q=p;for(unsigned n=0;n<81;++n)for(unsigned c=0;c<4;++c)q.uniforms[n][c]=-float(n*7+c);
     auto patched=words;blocks::patchRows(patched.data(),layout,0,q,blocks::PaletteRows{6,6,81});
     assert(patched==emitDraw(q,0,state));
+    // All possible start/end alignments across headers, plus untouched
+    // words and guards at both ends. Use the old scalar order as the oracle.
+    for(unsigned first=0;first<16;++first)for(unsigned end=first+1;end<=32;++end){
+        blocks::UniformLayout split{};
+        split.count=1;
+        split.segments[0]={3,std::uint16_t(end-first),std::uint16_t(first)};
+        std::array<std::uint32_t,40> kept{},output{};
+        kept.fill(0x12345678u);output.fill(0xdeadbeefu);
+        blocks::copyRows(output.data()+1,kept.data(),38,split,1,q,{2,4,7});
+        assert(output.front()==0xdeadbeefu&&output.back()==0xdeadbeefu);
+        for(unsigned i=0;i<38;++i){
+            std::uint32_t expected=kept[i];
+            if(i>=3&&i<3+end-first){
+                const unsigned w=first+i-3;
+                if((w>=4&&w<12)||(w>=20&&w<32))std::memcpy(&expected,&q.uniforms[w/4-1][3-w%4],4);
+            }
+            assert(output[i+1]==expected);
+        }
+    }
     // A float24 constant over a palette row: not coverable.
     auto overridden=emitDraw(p,0,state,true);
     blocks::UniformLayout bad;assert(blocks::findUniformWords(overridden,bad));

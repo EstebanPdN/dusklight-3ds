@@ -121,6 +121,9 @@ PaletteRows uploadRows(const gx::RigidVertexPlan& plan);
 bool rowsCovered(const UniformLayout& layout,unsigned base,const PaletteRows& rows);
 // Writes those rows of `plan` into the run's uniform data words.
 void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows);
+// Copy a validated capture into a separate buffer with live uniforms in place.
+void copyRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+              unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows);
 
 // A kept block (in the pool, followed by its words, input snapshot, input
 // plan, uniform layout and the caller's facts). Alignment 4: no 64-bit members.
