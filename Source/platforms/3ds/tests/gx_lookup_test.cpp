@@ -100,6 +100,42 @@ int main(){
     gx::destroyTextureObject(objects[0].data());assert(gx::unregisterTexture(b));
     assert(!gx::queryTextureObject(nullptr,actual));
     assert(!gx::textureFromCommandToken(0x800000,actual));
+    // Populate objects before their images exist. Move the alias, rebind
+    // some of its old users to a second handle, and reclaim nonadjacent
+    // records. The live image and the currently bound handle can differ.
+    {
+        auto check=[&](unsigned i,gx::TextureHandle handle){
+            gx::TextureObjectFields f;
+            assert(gx::textureObjectFields(objects[i].data(),f));
+            assert(f.texture.handle==handle&&f.supported==bool(handle));
+            assert(f.texture.image.empty()==!handle&&f.texture.bti.empty()==!handle);
+            assert(f.texture.wrapS==1&&f.texture.wrapT==2&&f.texture.lodBias==.5f);
+            ++checks;
+        };
+        auto prepare=[&](unsigned i,unsigned image){
+            auto* object=objects[i].data();
+            gx::initTextureObject(object,images[image].data()+32,8,8,0,1,2,0,false);
+            gx::setTextureObjectLod(object,1,1,0,0,.5f,0,0,0);
+        };
+        for(unsigned i=0;i<objects.size();++i)prepare(i,2);
+        assert(gx::registerTexture(images[0],a)&&gx::aliasTextureImage(a,images[2].data()+32));
+        for(unsigned i=0;i<objects.size();++i)check(i,a);
+        assert(gx::aliasTextureImage(a,images[3].data()+32));
+        for(unsigned i=1;i<objects.size();i+=2)prepare(i,3);
+        for(unsigned i=0;i<objects.size();i+=5)objects[i].fill(0);
+        gx::textureObjectStorageLive=[](const void*){return true;};
+        assert(gx::reclaimTextureObjects()==(objects.size()+4)/5);
+        gx::textureObjectStorageLive=nullptr;
+        for(unsigned i=0;i<objects.size();i+=5)prepare(i,2+(i&1));
+        assert(gx::registerTexture(images[1],b)&&gx::aliasTextureImage(b,images[2].data()+32));
+        for(unsigned i=0;i<objects.size();++i)check(i,(i&1)?a:b);
+        assert(gx::unregisterTexture(a));
+        for(unsigned i=0;i<objects.size();++i)check(i,(i&1)?0:b);
+        assert(gx::aliasTextureImage(b,images[3].data()+32));
+        for(unsigned i=0;i<objects.size();++i)check(i,b);
+        assert(gx::unregisterTexture(b));
+        for(unsigned i=0;i<objects.size();++i){check(i,0);gx::destroyTextureObject(objects[i].data());}
+    }
     // The lookup indexes are kept up to date by every change (they are read
     // by two threads, so no lookup may rebuild them). Random registrations,
     // releases and aliases, with identities that two registrations share:

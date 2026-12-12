@@ -25,15 +25,25 @@ struct TexGen { unsigned function, source, normalize; std::uint32_t matrix, post
 struct Registration { Texture texture{};const void* alias{}; };
 struct PaletteAlias {const void* identity{};TextureHandle handle{};};
 std::array<PaletteAlias,2048> paletteAliases{};
+struct ObjectLinks {std::uint16_t prev{},next{};};
 struct TextureObject {
     void* address = nullptr;
+    // Use the alignment gap before generation on ARM11. Zero ends a chain.
+    ObjectLinks byImage;
     std::uint64_t generation = 0;
     Texture texture{};
     const void* imageIdentity{};
-    bool supported = false, baseSupported = false, metadataValid = false, samplerValid = true;
-    bool indexed{};
+    ObjectLinks byHandle;
+    bool supported:1 = false;
+    bool baseSupported:1 = false;
+    bool metadataValid:1 = false;
+    bool samplerValid:1 = true;
+    bool indexed:1 = false;
     unsigned tlut{};
 };
+#ifdef __3DS__
+static_assert(sizeof(TextureObject)==sizeof(Texture)+32);
+#endif
 struct TlutObject {void* address{};const void* palette{};unsigned format{},entries{};};
 std::array<TlutObject,512> tlutObjects{};
 std::array<TextureHandle,20> loadedTluts{};
@@ -49,6 +59,52 @@ std::array<TextureObject,128> textureObjects{};
 unsigned textureObjectReclaims{};
 unsigned textureObjectSoftLimit{};
 #endif
+// A texture can be initialized before its image is registered. Aliasing
+// updates all objects naming that image. Retirement must also find objects
+// bound through a *previous* alias, so keep a separate chain by live handle.
+// These links belong to the same writer as the texture objects. Queries on
+// the other thread only use the existing address and registration indexes.
+template<ObjectLinks TextureObject::*Links>
+struct ObjectChains {
+    static_assert(textureObjects.size()<0xffff);
+    static constexpr unsigned buckets=textureObjects.size()/4;
+    std::array<std::uint16_t,buckets> heads{};
+    static unsigned bucket(const void* image){
+        const auto key=reinterpret_cast<std::uintptr_t>(image);
+        return unsigned((key>>4)^(key>>14)^(key>>24))%buckets;
+    }
+    static unsigned bucket(TextureHandle handle){return unsigned(handle)%buckets;}
+    static ObjectLinks& links(std::uint16_t id){return textureObjects[id-1].*Links;}
+    template<class Key>
+    void change(TextureObject& object,Key oldKey,Key newKey){
+        if(oldKey==newKey)return;
+        auto& link=object.*Links;
+        const auto id=std::uint16_t(&object-textureObjects.data()+1);
+        // Objects sharing a texture can be destroyed in creation order.
+        // A backward link avoids searching to the tail for every removal.
+        if(oldKey){
+            if(link.prev)links(link.prev).next=link.next;
+            else heads[bucket(oldKey)]=link.next;
+            if(link.next)links(link.next).prev=link.prev;
+        }
+        link={};
+        if(newKey){
+            auto& head=heads[bucket(newKey)];
+            if(head)links(head).prev=id;
+            link.next=head;head=id;
+        }
+    }
+    template<class Key,class Visit>
+    void visit(Key key,Visit visitObject){
+        for(auto at=heads[bucket(key)];at;){
+            auto& object=textureObjects[at-1];
+            at=(object.*Links).next; // retirement unlinks the current object
+            visitObject(object);
+        }
+    }
+};
+ObjectChains<&TextureObject::byImage> objectsByImage;
+ObjectChains<&TextureObject::byHandle> objectsByHandle;
 // Display-list image IDs are monotonic for the process lifetime. Retired IDs
 // must never resolve to another image, even when a registration slot is reused.
 constexpr TextureHandle maxTextureTokenId = 0x7fffff;
@@ -132,6 +188,12 @@ void setObjectAddress(std::size_t slot,void* address){
     if(address)objectIndex.insert(reinterpret_cast<std::uintptr_t>(address),unsigned(slot));
     // Removed places lengthen every search: start over once they add up.
     if(objectIndex.removed>objectAddresses.size()/2)rebuildObjectIndex();
+}
+void clearTextureObject(TextureObject& object){
+    objectsByImage.change(object,object.imageIdentity,static_cast<const void*>(nullptr));
+    objectsByHandle.change(object,object.texture.handle,TextureHandle{});
+    object={};
+    setObjectAddress(&object-textureObjects.data(),nullptr);
 }
 // The first free record, as a walk from the start finds it.
 TextureObject* freeTextureObject();
@@ -421,7 +483,10 @@ bool registerTexture(std::span<const std::uint8_t> bti, TextureHandle& handle,bo
             };
             const auto header=bti.first(32),oldHeader=entry.texture.bti.first(32);
             const std::span<const std::uint8_t> image{info.image.data,info.image.size};
-            BtiInfo old;inspectBti({entry.texture.bti.data(),entry.texture.bti.size()},1024,old);
+            // Only indexed images can own a palette. The validated pixel
+            // and header spans above already cover every other format.
+            BtiInfo old{};
+            if(entry.texture.bti[8])inspectBti({entry.texture.bti.data(),entry.texture.bti.size()},1024,old);
             const std::span<const std::uint8_t> palette{info.palette.data,info.palette.size},oldPalette{old.palette.data,old.palette.size};
             if(overlaps(header,oldHeader)||overlaps(image,entry.texture.image)||
                overlaps(header,entry.texture.image)||overlaps(image,oldHeader)||
@@ -467,12 +532,14 @@ bool unregisterTexture(TextureHandle handle) {
     for(auto& alias:paletteAliases)if(alias.handle==handle)alias={};
     for(auto& palette:loadedTluts)if(palette==handle)palette=0;
     // Clear all borrowed resource spans before the owner can free its archive.
-    for (auto& object:textureObjects) if (object.texture.handle==handle) {
+    objectsByHandle.visit(handle,[&](TextureObject& object){
+        if(object.texture.handle!=handle)return;
         // Keep the GX object's initialized dimensions/sampler. Its immutable
         // source may be rebound to a fresh retained image after retirement.
+        objectsByHandle.change(object,handle,TextureHandle{});
         object.texture.handle=0;object.texture.bti={};object.texture.image={};
         object.supported=false; object.baseSupported=false;
-    }
+    });
     for (auto& bound:state.bindings) if (bound.texture.handle==handle) { bound.texture={}; bound.supported=false; }
     return true;
 }
@@ -502,8 +569,11 @@ bool aliasTextureImage(TextureHandle handle,const void* identity){
     dusk::native::syncGxWorker(); // as unregisterTexture
     if(!identity||!setter("aliasTextureImage"))return false;
     auto* entry=registration(handle);if(!entry)return false;
-    for(const auto& other:registrations)if(other.texture.handle&&other.texture.handle!=handle&&
-        (other.alias==identity||other.texture.image.data()==identity))return false;
+    // A later pixel registration can overlap an earlier alias. On a hit
+    // check every owner, even if the first match was the target itself.
+    if(identitySlot(identity)>=0){
+        for(const auto& other:registrations)if(other.texture.handle!=handle&&hasIdentity(other,identity))return false;
+    }
     const auto slot=unsigned(entry-registrations.data());
     const void* const previous=entry->alias;const void* const pixels=entry->texture.image.data();
     entry->alias=identity;
@@ -512,16 +582,19 @@ bool aliasTextureImage(TextureHandle handle,const void* identity){
         if(identity!=pixels)indexIdentity(identity,slot,aliasIdentity);
     }
     clearImageHints();
-    for(auto& object:textureObjects)if(object.imageIdentity==identity&&object.metadataValid&&
-        object.texture.width==entry->texture.width&&object.texture.height==entry->texture.height&&object.texture.format==entry->texture.format){
+    objectsByImage.visit(identity,[&](TextureObject& object){
+        if(object.imageIdentity!=identity||!object.metadataValid||
+           object.texture.width!=entry->texture.width||object.texture.height!=entry->texture.height||
+           object.texture.format!=entry->texture.format)return;
         const auto old=object.texture;
+        objectsByHandle.change(object,old.handle,handle);
         object.texture=entry->texture;
         object.texture.wrapS=old.wrapS;object.texture.wrapT=old.wrapT;
         object.texture.minFilter=old.minFilter;object.texture.magFilter=old.magFilter;
         object.texture.minLod=old.minLod;object.texture.maxLod=old.maxLod;object.texture.lodBias=old.lodBias;
         object.baseSupported=true;
         object.supported=object.samplerValid&&old.maxLod<entry->texture.mipCount;
-    }
+    });
     return true;
 }
 bool aliasTexturePalette(TextureHandle handle,const void* identity){
@@ -856,7 +929,7 @@ unsigned reclaimTextureObjects() {
     for (auto& entry:textureObjects) if (entry.address && (!textureObjectTagged(entry) || !textureObjectStorageLive(entry.address))) {
         for (auto& bound:state.bindings) if (bound.address==entry.address) bound={};
         if (textureObjectReclaimed) textureObjectReclaimed(entry.address);
-        entry={};setObjectAddress(&entry-textureObjects.data(),nullptr);++textureObjectReclaims;++reclaimed;
+        clearTextureObject(entry);++textureObjectReclaims;++reclaimed;
     }
     return reclaimed;
 }
@@ -889,13 +962,16 @@ void initTextureObject(void* address, const void* image, std::uint16_t width, st
         // Exhaustion must not leave a previous descriptor/binding looking like
         // the successful result of this reinitialization. Never wrap/recycle.
         for(auto& bound:state.bindings)if(bound.address==address)bound={};
-        *object={};setObjectAddress(object-textureObjects.data(),nullptr);invalid("GXInitTexObj/generation-exhausted");return;
+        clearTextureObject(*object);invalid("GXInitTexObj/generation-exhausted");return;
     }
-    *object={}; object->address=address; setObjectAddress(object-textureObjects.data(),address);
-    object->generation=nextObjectGeneration++;object->imageIdentity=image;
+    object->address=address; setObjectAddress(object-textureObjects.data(),address);
+    object->generation=nextObjectGeneration++;
     tagTextureObject(*object);
     TextureObjectFields fields;
     const bool valid=initTextureObjectFields(fields,image,width,height,format,wrapS,wrapT,mipmap,palette,tlut);
+    objectsByImage.change(*object,object->imageIdentity,image);
+    objectsByHandle.change(*object,object->texture.handle,fields.texture.handle);
+    object->imageIdentity=image;
     object->texture=fields.texture;object->supported=fields.supported;object->baseSupported=fields.baseSupported;
     object->metadataValid=fields.metadataValid;object->samplerValid=fields.samplerValid;
     object->indexed=fields.indexed;object->tlut=fields.tlut;
@@ -1076,7 +1152,7 @@ void destroyTextureObject(void* address) {
     for (auto& bound:state.bindings) if (bound.address==address) bound={};
     // The packed address must go with the record: a slot is free only when it
     // is null, and a stale one stays taken until the same address returns.
-    *object={};setObjectAddress(object-textureObjects.data(),nullptr);
+    clearTextureObject(*object);
 }
 void setTextureObjectTlut(void* address,unsigned tlut){
     if(!setter("GXInitTexObjTlut"))return;
