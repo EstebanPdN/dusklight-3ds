@@ -70,8 +70,8 @@ struct SpringFoliageList {
 std::array<SpringFoliageList,spring::foliageBatchCount> springFoliage;
 std::atomic<std::uint32_t> springThinDraws{},springThinFresh{},springThinIndices{};
 #if defined(__3DS__)
-void* casterBatchStorage{};
-std::atomic<std::uint32_t> casterBatches{},casterSaved{};
+void* beastCasterStorage{};
+std::atomic<std::uint32_t> beastCasterBatches{},beastCasterSaved{};
 #endif
 
 int springFoliageSlot(const gx::RasterPlan& raster,const void* vertices,unsigned count){
@@ -388,8 +388,8 @@ void destroyGxPica() {
         kept={};
     }
 #if defined(__3DS__)
-    if(casterBatchStorage)linearFree(casterBatchStorage);
-    casterBatchStorage=nullptr;
+    if(beastCasterStorage)linearFree(beastCasterStorage);
+    beastCasterStorage=nullptr;
 #endif
     // C3D_Fini owns render targets. The texture owns its separate VRAM.
     if(screenProjectorTexture.data)C3D_TexDelete(&screenProjectorTexture);
@@ -1760,8 +1760,8 @@ void reportGxCulling(){
         OSReport("Native Link body reduced mesh: %u native, %u prepared PICA draws, %u visible indices saved\n",
                  linkBodyNative,linkBodyPrepared,linkBodyCut);
 #if defined(__3DS__)
-    const auto batched=take(casterBatches),saved=take(casterSaved);
-    if(batched)OSReport("Native shadow batches: %u draws, %u saved draws\n",batched,saved);
+    const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
+    if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
 #endif
     if(candidates)OSReport("Native distant foliage over %u pictures: candidate batches=%u changed=%u removed indices=%u\n",
         unsigned(n),candidates,changed,removed);
@@ -2968,31 +2968,31 @@ struct CasterProfileTag {
 };
 #if defined(__3DS__)
 constexpr unsigned casterBatchSources=4,casterBatchMatrices=24;
-struct CasterBatchSource {
+struct BeastCasterSource {
     const void* vertices{};
     const std::uint16_t* indices{};
     unsigned count{},matrices{};
     std::array<std::int8_t,skin::maxMatrices> rows{};
-    bool operator==(const CasterBatchSource&)const=default;
+    bool operator==(const BeastCasterSource&)const=default;
 };
-struct CasterBatch {
-    std::array<CasterBatchSource,casterBatchSources> source{};
+struct BeastCasterBatch {
+    std::array<BeastCasterSource,casterBatchSources> source{};
     const gx::CompactRigidVertexMT* vertices{};
     const std::uint16_t* indices{};
     unsigned count{};
 };
-const CasterBatch* prepareCasterBatch(std::span<const CasterDraw* const> draws,const gx::StaticCompactCache& vertices){
+const BeastCasterBatch* prepareBeastCaster(std::span<const CasterDraw* const> draws,const gx::StaticCompactCache& vertices){
     static_assert(offsetof(gx::CompactRigidVertex,matrix)==offsetof(gx::CompactRigidVertexMT,matrix));
-    static std::array<CasterBatch,32> batches{};
+    static std::array<BeastCasterBatch,32> batches{};
     static unsigned count{},cursor{};
     static std::uint32_t vertexEpoch{},indexEpoch{};
     constexpr unsigned capacity=192*1024;
-    if(!casterBatchStorage||vertexEpoch!=vertices.epoch||indexEpoch!=residentIndexEpoch()){
+    if(!beastCasterStorage||vertexEpoch!=vertices.epoch||indexEpoch!=residentIndexEpoch()){
         count=cursor=0;
         vertexEpoch=vertices.epoch;
         indexEpoch=residentIndexEpoch();
     }
-    CasterBatch next;
+    BeastCasterBatch next;
     for(unsigned i=0;i<draws.size();++i){
         const auto& d=*draws[i];
         next.source[i]={d.vertices,d.indices,d.indexCount,d.matrices,d.offsets};
@@ -3011,9 +3011,9 @@ const CasterBatch* prepareCasterBatch(std::span<const CasterDraw* const> draws,c
     const auto vertexBytes=totalVertices*sizeof(gx::CompactRigidVertexMT);
     const auto bytes=(vertexBytes+next.count*sizeof(std::uint16_t)+31u)&~std::size_t(31);
     if(totalVertices>65535||bytes>capacity-cursor)return nullptr;
-    if(!casterBatchStorage)casterBatchStorage=linearMemAlign(capacity,32);
-    if(!casterBatchStorage)return nullptr;
-    auto* at=static_cast<std::byte*>(casterBatchStorage)+cursor;
+    if(!beastCasterStorage)beastCasterStorage=linearMemAlign(capacity,32);
+    if(!beastCasterStorage)return nullptr;
+    auto* at=static_cast<std::byte*>(beastCasterStorage)+cursor;
     auto* outVertices=reinterpret_cast<gx::CompactRigidVertexMT*>(at);
     auto* outIndices=reinterpret_cast<std::uint16_t*>(at+vertexBytes);
     next.vertices=outVertices;next.indices=outIndices;
@@ -3104,7 +3104,6 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
         unsigned scissorSlot=0;
 #if defined(__3DS__)
         std::array<bool,casterDrawCapacity> covered{};
-        const bool mergeAdjacent=!profiling&&features::on(features::More::casterBatch);
         const bool mergeBeasts=!profiling&&features::mirrorChamber&&features::on(features::More::beastCasters);
 #endif
         const float fw=float(width),fh=float(height);
@@ -3139,6 +3138,7 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
             const auto* rows=&casterRows[d.firstRow];
             // Uniform registers are shared by every program: a row that
             // already holds the value is not sent again.
+            for(unsigned m=0;m<d.matrices;++m)for(unsigned r=0;r<3;++r)setUniformRow(uniforms+d.offsets[m]+r,rows[3*m+r],false);
             // Camera space -> clip space of the tile; depth is not used.
             const float sx=2*view.size/fw,sy=-2*float(view.size)/fh;
             const float ox=2*view.x/fw-1,oy=1-2*view.y/fh;
@@ -3147,22 +3147,18 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
             setUniformRow(uniforms+8,{0,0,0,-0.5f},false);
             setUniformRow(uniforms+9,{0,0,0,1},false);
 #if defined(__3DS__)
-            if((mergeAdjacent||(mergeBeasts&&d.owner==features::shadowBeastOwner))&&
-               !d.retained&&d.matrices&&d.matrices<=casterBatchMatrices){
+            if(mergeBeasts&&d.owner==features::shadowBeastOwner&&!d.retained&&d.matrices<=casterBatchMatrices){
                 std::array<const CasterDraw*,casterBatchSources> sources{&d};
                 std::array<unsigned,casterBatchSources> places{n};
                 unsigned take=1,matrices=d.matrices;
                 for(unsigned other=n+1;other<draws&&take<sources.size();++other){
                     const auto& next=casterDraws[other];
                     if(covered[other]||next.owner!=d.owner||next.slot!=d.slot||next.retained||
-                       !next.matrices||next.matrices>casterBatchMatrices-matrices){
-                        if(mergeAdjacent)break;
-                        continue;
-                    }
+                       next.matrices>casterBatchMatrices-matrices)continue;
                     sources[take]=&next;places[take++]=other;matrices+=next.matrices;
                 }
                 const auto* cache=gx::staticCompactCache();
-                const auto* batch=take>1&&cache?prepareCasterBatch({sources.data(),take},*cache):nullptr;
+                const auto* batch=take>1&&cache?prepareBeastCaster({sources.data(),take},*cache):nullptr;
                 if(batch){
                     unsigned row=10;
                     for(unsigned k=0;k<take;++k){
@@ -3171,16 +3167,13 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
                         for(unsigned r=0;r<3u*src.matrices;++r)setUniformRow(uniforms+row++,casterRows[src.firstRow+r],false);
                     }
                     okay=drawResidentRigid(batch->vertices,batch->indices,batch->count,true);
-                    casterBatches.fetch_add(1,std::memory_order_relaxed);
-                    casterSaved.fetch_add(take-1,std::memory_order_relaxed);
+                    beastCasterBatches.fetch_add(1,std::memory_order_relaxed);
+                    beastCasterSaved.fetch_add(take-1,std::memory_order_relaxed);
                     ++drawCount;
                     continue;
                 }
             }
 #endif
-            // A merged draw already uploaded all position matrices with remapped offsets.
-            for(unsigned m=0;m<d.matrices;++m)
-                for(unsigned r=0;r<3;++r)setUniformRow(uniforms+d.offsets[m]+r,rows[3*m+r],false);
             bool drawn=false;
 #if defined(__3DS__)
             if(features::stripShadowBeast(d.owner))drawn=drawResidentRigidStrip(d.vertices,d.indices,d.indexCount,mt);
