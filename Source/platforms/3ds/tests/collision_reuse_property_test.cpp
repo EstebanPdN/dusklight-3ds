@@ -93,6 +93,7 @@ struct Slot {
 };
 struct Entry {
     std::uintptr_t key;
+    std::uint32_t revision;
     std::uint8_t newest;
     Slot slot[2];
 };
@@ -167,6 +168,7 @@ Mark scanMark(const Input& in, const World& w) {
 
 struct Store {
     Entry table[kEntries]{};
+    cr::EntryIndex<kEntries> index{};
     // The world when each slot was stored (index: entry x 2 + slot).
     std::vector<model::Object> snapshot = std::vector<model::Object>(kEntries * 2 * 256);
 };
@@ -197,7 +199,8 @@ struct Run {
 
     Output call(std::uintptr_t key, const Input& now, int depth) {
         ++calls;
-        Entry* entry = cr::findEntry(store.table, key, home(key), true);
+        Entry* entry = store.index.findEntry(store.table, key, home(key), true);
+        const auto revision = ++entry->revision;
         const auto sameInput = [&now](const Slot& s) { return std::memcmp(&s.in, &now, sizeof(Input)) == 0; };
         unsigned comparisons = 0;
         const auto choice = cr::pickSlot(entry->slot, entry->newest, [&](const Slot& s) {
@@ -264,6 +267,7 @@ struct Run {
             call(other, in, depth + 1);
         }
         if (rnd.below(1000) < mutateDuringCall) world.mutate(rnd, extent);
+        if (entry->revision != revision) return out;
         Slot* keep = &entry->slot[cr::storeSlot(matched, picked, entry->newest)];
         keep->valid = world.clock == clockBefore;
         if (keep->valid) {
@@ -415,11 +419,34 @@ void scenario(const char* name, const char* pattern, const char* expected, bool 
     }
 }
 
+// Replace a full old room with actors sharing a single hash bucket.
+// Each actor must keep both of its correction slots across later frames.
+void crowdedRoom() {
+    Entry table[kEntries]{};
+    cr::EntryIndex<kEntries> index;
+    for (unsigned room = 0; room < 8; ++room) {
+        const unsigned home = room % 2;
+        for (unsigned i = 0; i < kEntries; ++i) {
+            const auto key = std::uintptr_t(1 + i + kEntries * room);
+            if (index.findEntry(table, key, home, false)) fail("unexpected hit", room, i, key, 0);
+            auto* e = index.findEntry(table, key, home, true);
+            if (e->slot[0].valid || e->slot[1].valid) fail("stale slot", room, i, key, 0);
+            e->slot[0].valid = e->slot[1].valid = true;
+        }
+        for (unsigned i = 0; i < kEntries; ++i) {
+            const auto key = std::uintptr_t(1 + i + kEntries * room);
+            auto* e = index.findEntry(table, key, home, false);
+            if (!e || !e->slot[0].valid || !e->slot[1].valid) fail("crowded room miss", room, i, key, 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const unsigned seeds = argc > 1 ? unsigned(std::strtoul(argv[1], nullptr, 10)) : 300;
-    unsigned cases = 0;
+    crowdedRoom();
+    unsigned cases = 1;
     for (std::uint64_t seed = 1; seed <= seeds; ++seed) {
         randomCase(seed, false);
         ++cases;

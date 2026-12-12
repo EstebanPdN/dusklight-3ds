@@ -114,34 +114,54 @@ inline unsigned storeSlot(bool matched, unsigned picked, unsigned newest) {
     return matched ? picked : newest ^ 1;
 }
 
-// The table of acchs (Entry: .key, .newest, .slot[2].valid), open addressing
-// from home; when full the home entry is taken over. A created or taken-over
-// entry has no valid slot.
-template <class Entry, unsigned N, class Key>
-inline Entry* findEntry(Entry (&table)[N], Key key, unsigned home, bool create) {
-    for (unsigned k = 0; k < N; k++) {
-        Entry& e = table[(home + k) % N];
-        if (e.key == key) {
-            return &e;
+// Index the large correction snapshots without probing their entire table.
+// A full table used to replace the home entry on every miss. Two actors
+// with the same low address bits could then evict each other indefinitely,
+// even with most entries still belonging to a previous room.
+template <unsigned N>
+class EntryIndex {
+    static_assert(N > 0 && N <= 255);
+    // Zero is an empty link. A nonzero link is the entry index plus one.
+    std::uint8_t head[N]{}, next[N]{}, bucket[N]{};
+    bool recent[N]{};
+    unsigned used{}, hand{};
+
+    unsigned claim() {
+        if (used < N) return used++;
+        // Second chance for active actors. At most one complete sweep
+        // clears all marks, even if every entry has just been used.
+        while (recent[hand]) {
+            recent[hand] = false;
+            hand = (hand + 1) % N;
         }
-        if (e.key == Key{}) {
-            if (!create) {
-                return nullptr;
+        const unsigned victim = hand;
+        hand = (hand + 1) % N;
+        auto* link = &head[bucket[victim]];
+        while (*link != victim + 1) link = &next[*link - 1];
+        *link = next[victim];
+        return victim;
+    }
+
+public:
+    template <class Entry, class Key>
+    Entry* findEntry(Entry (&table)[N], Key key, unsigned home, bool create) {
+        for (unsigned at = head[home]; at; at = next[at - 1]) {
+            if (table[at - 1].key == key) {
+                recent[at - 1] = true;
+                return &table[at - 1];
             }
-            e.key = key;
-            e.newest = 0;
-            e.slot[0].valid = e.slot[1].valid = false;
-            return &e;
         }
+        if (!create) return nullptr;
+        const unsigned index = claim();
+        Entry& e = table[index];
+        e.key = key;
+        e.newest = 0;
+        e.slot[0].valid = e.slot[1].valid = false;
+        bucket[index] = home;
+        next[index] = head[home];
+        head[home] = index + 1;
+        return &e;
     }
-    if (!create) {
-        return nullptr;
-    }
-    Entry& e = table[home];
-    e.key = key;
-    e.newest = 0;
-    e.slot[0].valid = e.slot[1].valid = false;
-    return &e;
-}
+};
 
 }  // namespace dusk::native::collision_reuse

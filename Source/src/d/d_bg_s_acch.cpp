@@ -367,11 +367,13 @@ struct SkipSlot {
 // never the call before. Each slot is served under the same conditions.
 struct SkipEntry {
     const dBgS_Acch* key;
+    u32 revision;
     u8 newest;
     SkipSlot slot[2];
 };
 
 SkipEntry l_skip[kSkipEntries];
+dusk::native::collision_reuse::EntryIndex<kSkipEntries> l_skipIndex;
 unsigned l_skipMismatchLogs;
 
 // Census of one window: why eligible calls were not served from the store,
@@ -480,11 +482,10 @@ OtherProfile* otherProfile(s16 prof) {
     return NULL;  // table full: the original call
 }
 
-// Full: the home entry is taken over (exactness never depends on a hit).
-// (runtime/collision_reuse.hpp, tests/collision_reuse_property_test.cpp)
-SkipEntry* skipFind(const dBgS_Acch* acch, bool create) {
-    const unsigned home = (unsigned)((uintptr_t)acch >> 4) % kSkipEntries;
-    return dusk::native::collision_reuse::findEntry(l_skip, acch, home, create);
+SkipEntry* skipFind(const dBgS_Acch* acch) {
+    const auto address = (uintptr_t)acch >> 4;
+    const unsigned home = (address ^ (address >> 6) ^ (address >> 12)) % kSkipEntries;
+    return l_skipIndex.findEntry(l_skip, acch, home, true);
 }
 
 struct AcchField {
@@ -495,8 +496,10 @@ struct AcchField {
 }  // namespace
 
 static void duskAcchCapture(const dBgS_Acch* acch, SkipImage& img) {
-    std::memset(&img, 0, sizeof(img));
+    // The acch itself is copied in full. Clear only the remaining bytes
+    // so unused circle slots, optional fields and padding are deterministic.
     std::memcpy(img.acch, acch, sizeof(dBgS_Acch));
+    std::memset(reinterpret_cast<u8*>(&img) + sizeof(img.acch), 0, sizeof(img) - sizeof(img.acch));
     for (int k = 0; k < acch->m_tbl_size && k < kSkipCircles; k++) {
         std::memcpy(img.cir[k], &acch->pm_acch_cir[k], sizeof(dBgS_AcchCir));
     }
@@ -801,13 +804,15 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     // The wall scan's mark in the world as it is now (P34): the output's
     // m_bg_index, field_0x7c and field_0x80 depend on it, not on the column.
     const dBgS_NativeScanMark scanNow = dBgS_NativeWallScanMark(bgs, *this, !(m_flags & FLAG_WALL_NONE));
-    SkipEntry* entry = skipFind(this, true);
+    SkipEntry* entry = skipFind(this);
+    const u32 revision = ++entry->revision;
     const auto sameInput = [&now](const SkipSlot& s) { return std::memcmp(&s.in, &now, sizeof(SkipImage)) == 0; };
     const auto choice = dusk::native::collision_reuse::pickSlot(entry->slot, entry->newest, sameInput);
     SkipSlot* e = &entry->slot[choice.index];
     // A slot whose input is this call's: refreshed in place; otherwise the
     // call replaces the older slot.
     const bool matched = choice.matched;
+    const bool movingBefore = duskAcchMovingBg(bgs, this);
     bool hit = false;
     if (!e->valid) {
         skipCount(l_skipReasons, 8, "no stored call");
@@ -815,14 +820,17 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
         unsigned at = 0, offset = 0;
         skipCount(l_skipReasons, 8, "input differs");
         skipCount(l_skipRegions, 16, duskAcchRegion(this, e->in, now, &at, &offset));
-    } else if (duskAcchMovingBg(bgs, this)) {
+    } else if (movingBefore) {
         skipCount(l_skipReasons, 8, "moving BG under it");
     } else if (!duskAcchRideCallbackSilent(bgs, e->out)) {
         skipCount(l_skipReasons, 8, "ride callback");
     } else {
-        const dBgS_NativeColumn column = duskAcchColumn(this, e->in, e->out);
+        // The unchanged-world case needs no column bounds. A changed
+        // clock, including a wrap, still checks both old and live slots.
         int blocker = -1;
-        hit = dBgS_NativeUnchanged(bgs, e->clock, e->mask, e->end, column, &blocker);
+        hit = e->clock == dBgS_NativeClock() ||
+              dBgS_NativeUnchanged(bgs, e->clock, e->mask, e->end,
+                                   duskAcchColumn(this, e->in, e->out), &blocker);
         if (!hit) {
             skipCount(l_skipReasons, 8, "collision object changed");
             if (blocker >= 0 && blocker < 0x100) {
@@ -853,9 +861,10 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     }
 
     const u32 clockBefore = dBgS_NativeClock();
-    // The moving-BG correction at the start reads the input poly infos.
-    const bool movingBefore = duskAcchMovingBg(bgs, this);
     CrrPosOriginal(bgs);
+    // A nested correction in a ride callback may have reused this entry.
+    // The live result is already applied, so leave the nested record intact.
+    if (entry->revision != revision) return;
     SkipImage out;
     duskAcchCapture(this, out);
 
