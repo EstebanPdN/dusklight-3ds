@@ -53,6 +53,7 @@ struct CachedTexture { gx::TextureHandle handle; C3D_Tex texture; NativeTextureP
     // In VRAM and rendered by the PICA itself (see gpuCaptureVramTexture):
     // never decoded from CPU bytes and never evicted for linear memory.
     bool vram{};
+    bool worldVram{}; // Immutable world image, still owned and evicted by the cache.
     KeptSampler sampler{};
     // Alpha 26 image pins (gxTexturePinStorage): bit 0 the storage in
     // service, bit 1 the spare storage (they swap with swapToSpare).
@@ -82,6 +83,7 @@ bool rgb565Reference{};
 // 16-bit storage for immutable images that hold the same picture in it
 // (texture_gx.hpp compact); SD switch texture-compact-off.txt keeps RGBA8.
 bool compactTextures{true};
+std::uint32_t (*worldVramFree)(){};
 std::array<NativeTextureFingerprint,64> halfAllowlist{};
 std::size_t halfAllowlistSize{};
 auto activeCache(){return std::span(cache.data(),cacheSlots);}
@@ -328,12 +330,11 @@ bool protectedImage(gx::TextureHandle handle){
 // ~9 MB a frame); this way only the part that does not fit is decoded again.
 // Alpha 26: an image a 2D recording to be replayed reads (pinned) goes
 // only when nothing else can, oldest first (retire counts it).
-CachedTexture* evictionCandidate(std::span<CachedTexture* const> taken={}){
+CachedTexture* evictionCandidate(std::span<CachedTexture* const> taken={},bool linearOnly=false){
     CachedTexture* stale=nullptr;CachedTexture* recent=nullptr;CachedTexture* pinned=nullptr;CachedTexture* held=nullptr;
     const auto heldHook=gxTexturePinHeldHook;
     for(auto& item:activeCache()){
-        // A VRAM image frees no linear memory and is redrawn every frame.
-        if(!item.handle||item.vram||item.captureAttachment||protectedImage(item.handle))continue;
+        if(!item.handle||item.vram||(linearOnly&&item.worldVram)||item.captureAttachment||protectedImage(item.handle))continue;
         bool skip=false;for(auto* value:taken)skip|=value==&item;
         if(skip)continue;
         // P38: a storage a queued HUD replay reads goes last (gx_texture_pica.hpp).
@@ -545,6 +546,7 @@ bool makeRoom(std::size_t bytes){
 }
 }
 void setGxTextureCompact(bool on){compactTextures=on;}
+void setWorldTextureVramQuery(std::uint32_t (*spaceFree)()){worldVramFree=spaceFree;}
 void setGxWorldMipBias(float levels){worldMipLodBias=clampWorldMipBias(levels);}
 float gxWorldMipBias(){return features::on(features::More::mipEven)?std::max(worldMipLodBias,0.0f):worldMipLodBias;}
 bool configureGxTextureCache(std::size_t bytes,unsigned images,bool rgb565Rgba8Reference,
@@ -646,6 +648,24 @@ bool GxMistPaletteBinding::bind() {
 GxMistPaletteBinding::~GxMistPaletteBinding() {
     if (active) C3D_TexBind(1, &samplers[1]);
 }
+// Only move a newly decoded image before its first bind. Copy the native tiled
+// bytes, including every mip level, without changing the sampler or format.
+static bool placeWorldTexture(C3D_Tex& texture,std::size_t bytes){
+    constexpr std::size_t reserve=2560*1024;
+    if(!worldVramFree||bytes<8192||bytes>512*1024||worldVramFree()<reserve+bytes)return false;
+    C3D_Tex moved{};
+    if(!C3D_TexInitWithParams(&moved,nullptr,{texture.width,texture.height,u8(texture.maxLevel),texture.fmt,GPU_TEX_2D,true}))return false;
+    if(C3D_TexCalcTotalSize(moved.size,moved.maxLevel)!=bytes){
+        C3D_TexDelete(&moved);
+        return false;
+    }
+    std::memcpy(moved.data,texture.data,bytes);
+    __sync_synchronize();
+    C3D_TexDelete(&texture);
+    texture=moved;
+    return true;
+}
+
 bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsigned unit,bool projective,GxWorldMipUse mipUse) {
     GxProfileScope profile(GxProfilePart::texture);
     ++gxPicaStateSerial;
@@ -694,7 +714,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         // spares it idled and the images used longest ago, and try again.
         while(!created&&releaseIdleSpare())created=C3D_TexInitWithParams(&entry->texture,nullptr,params);
         for(bool fenced=false;!created&&drawScope;){
-            CachedTexture* oldest=evictionCandidate();
+            CachedTexture* oldest=evictionCandidate({},true);
             const auto busy=busySpareBytes();
             if(!oldest&&(fenced||!busy))break;
             if(!fenced){
@@ -730,7 +750,9 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
         if (!decoded) { C3D_TexDelete(&gpu); return reject("GX texture decode failed"); }
         if(copyprobe::enabled)copyprobe::decode(input.handle,probeReason);
         noteDecode(input,e,false,decodeTicks);
-        C3D_TexFlush(&gpu);++contentSerial;
+        entry->worldVram=input.immutablePixels&&mipUse.world&&placeWorldTexture(gpu,e.outputBytes);
+        if(!entry->worldVram)C3D_TexFlush(&gpu);
+        ++contentSerial;
         if(copyprobe::enabled)copyprobe::flushUnknown(input.handle);
         C3D_TexSetWrap(&gpu, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
         entry->extent = e;
@@ -772,7 +794,9 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
             return reject("GX invalidated texture decode failed");
         if(copyprobe::enabled)copyprobe::decode(input.handle,probeReason);
         noteDecode(input,current,true,decodeTicks,path);
-        C3D_TexFlush(target);++contentSerial;
+        if(entry->worldVram)__sync_synchronize();
+        else C3D_TexFlush(target);
+        ++contentSerial;
         if(target!=&entry->texture)swapToSpare(*entry);
         countRedecode(path);noteRedecode(*entry);
         if(copyprobe::enabled)copyprobe::flushUnknown(input.handle);
@@ -914,7 +938,7 @@ FusedColorCopyResult refreshResidentColorCopy(gx::TextureHandle handle,const Col
     // Keep exactly the old encode -> per-image invalidate order. The pure
     // kernel completes both stores without callbacks/allocations/late failure.
     if(!invalidateGxTexture(handle)){reject("GX fused copy invalidation failed");return Result::failed;}
-    // All cache allocations use onVram=false, i.e. linearAlloc in Citro3D.
+    // Fused copies are mutable, so their storage is always linear.
     // This is C3D_TexFlush's exact underlying operation/size, checking BOTH
     // libctru's IPC transport and service Result instead of discarding it.
     {GxProfileScope checkedFlush(GxProfilePart::fusedCheckedFlush);
@@ -1102,6 +1126,17 @@ void gxTextureDecodeReport(){
         now.spares,static_cast<unsigned long>(now.spareBytes),ull(now.spareAllocations-was.spareAllocations),
         ull(now.spareReleases-was.spareReleases),ull(now.spareRefusals-was.spareRefusals));
     reportedRedecodes=now;reportedFrame=gx::textureFrameCounter;
+    if(worldVramFree){
+        unsigned images=0;
+        std::size_t bytes=0;
+        for(const auto& item:activeCache()){
+            if(!item.worldVram)continue;
+            ++images;
+            bytes+=item.extent.outputBytes;
+        }
+        OSReport("Native world VRAM: images=%u bytes=%lu free=%lu\n",images,
+            static_cast<unsigned long>(bytes),static_cast<unsigned long>(worldVramFree()));
+    }
     const auto& m=mipStats;
     OSReport("Native world mips images=%u bytes=%lu made=%llu binds=%llu sampled=%llu base=%llu without=%llu kept=%llu limited=%llu refused shape=%llu alpha=%llu cap=%llu linear=%llu alloc=%llu; linear free=%lu evictions=%llu\n",
         m.images,static_cast<unsigned long>(m.bytes),ull(m.made),ull(m.worldBinds),ull(m.sampledBinds),ull(m.levelBaseBinds),ull(m.residentWithout),ull(m.madeFromRead),ull(m.gameLimited),
@@ -1149,7 +1184,7 @@ std::uint64_t gxTextureLinearEvictions() { return linearEvictions; }
 GxWorldMipStatistics gxWorldMipStatistics(){return mipStats;}
 bool releaseLeastNeededTexture(bool& fenced){
     if(releaseIdleSpare())return true; // no image lost, no wait
-    CachedTexture* victim=evictionCandidate();
+    CachedTexture* victim=evictionCandidate({},true);
     const auto busy=busySpareBytes();
     if(!victim&&(fenced||!busy))return false;
     if(!fenced){
@@ -1231,6 +1266,7 @@ void destroyGxTextures() {
     if (mistPaletteTexture.data) C3D_TexDelete(&mistPaletteTexture);
     mistPaletteTexture = {};
     protectedHandles={};drawScope=false;clock=0;
+    worldVramFree=nullptr;
     allocated = 0;mipStats.images=0;mipStats.bytes=0;redecodes={};alpha6Fence=false;reportedRedecodes={};reportedFrame=gx::textureFrameCounter;dirtyUnchanged=0;
     fusedColorCopyEnabled=false;
     budget=4*1024*1024;cacheSlots=64;rgb565Reference=false;halfAllowlist={};halfAllowlistSize=0;

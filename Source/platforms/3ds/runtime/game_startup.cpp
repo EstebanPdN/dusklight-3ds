@@ -1696,6 +1696,7 @@ int runOriginalGame(){
     reportCpuMode(true);
     const auto cpuReady = svcGetSystemTick();
     const BootOptions options;
+    if(options.present("world-vram.txt"))setWorldTextureVramQuery(vramSpaceFree);
     setTextureHoldDuringRetirement(options.present("texture-hold.txt"));
     (void)dNativeLogic::config(); // Freeze the TLS and logic modes before starting producer/consumer threads.
     logText("Original native startup: GX stream\n");
