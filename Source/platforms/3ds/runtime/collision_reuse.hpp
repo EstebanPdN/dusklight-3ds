@@ -99,14 +99,13 @@ inline int lastVisited(const Range (&ranges)[3], Visits visits) {
 
 // An acch keeps its last two calls (Slot: .valid and an input). A call is
 // compared with the newest slot unless only the older one holds its input.
+struct SlotChoice { unsigned index; bool matched; };
 template <class Slot, class SameInput>
-inline unsigned pickSlot(const Slot (&slot)[2], unsigned newest, SameInput sameInput) {
-    const Slot& e = slot[newest];
-    const Slot& older = slot[newest ^ 1];
-    if (!(e.valid && sameInput(e)) && older.valid && sameInput(older)) {
-        return newest ^ 1;
-    }
-    return newest;
+inline SlotChoice pickSlot(const Slot (&slot)[2], unsigned newest, SameInput sameInput) {
+    if (slot[newest].valid && sameInput(slot[newest])) return {newest, true};
+    const unsigned older = newest ^ 1;
+    if (slot[older].valid && sameInput(slot[older])) return {older, true};
+    return {newest, false};
 }
 
 // The slot the call is kept in: the matched slot refreshed in place,

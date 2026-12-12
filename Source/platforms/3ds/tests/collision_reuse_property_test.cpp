@@ -199,14 +199,21 @@ struct Run {
         ++calls;
         Entry* entry = cr::findEntry(store.table, key, home(key), true);
         const auto sameInput = [&now](const Slot& s) { return std::memcmp(&s.in, &now, sizeof(Input)) == 0; };
-        const unsigned picked = cr::pickSlot(entry->slot, entry->newest, sameInput);
+        unsigned comparisons = 0;
+        const auto choice = cr::pickSlot(entry->slot, entry->newest, [&](const Slot& s) {
+            ++comparisons;
+            return sameInput(s);
+        });
+        const unsigned picked = choice.index;
         Slot* e = &entry->slot[picked];
-        const bool matched = e->valid && sameInput(*e);
+        const bool matched = choice.matched;
+        if (matched != (e->valid && sameInput(*e)) || comparisons > 2)
+            fail("slot match disagrees with input", seed, step, picked, comparisons);
         const Mark markNow = scanMark(now, world);
         if (!(now.flags & 1) && markNow.slot != world.lastScanned(actorOf(now), now.flags & 4, now.flags & 2))
             fail("I-CRR-S lastVisited differs from the forward scan", seed, step, markNow.slot, -1);
         bool hit = false;
-        if (e->valid && std::memcmp(&e->in, &now, sizeof(Input)) == 0) {
+        if (matched) {
             const Box column = crrColumn(e->in, &e->out);
             int blocker = -1;
             hit = cr::columnUnchanged(world.clock, e->clock, e->mask, e->end, world.chkEnd, world.versions,

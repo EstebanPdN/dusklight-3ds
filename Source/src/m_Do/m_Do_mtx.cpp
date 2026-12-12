@@ -37,7 +37,6 @@ static void dummy() {
 #endif
 
 void mDoMtx_XYZrotS(Mtx mtx, s16 x, s16 y, s16 z) {
-    Mtx tmp;
     if (z != 0) {
         mDoMtx_ZrotS(mtx, z);
     } else {
@@ -45,36 +44,29 @@ void mDoMtx_XYZrotS(Mtx mtx, s16 x, s16 y, s16 z) {
     }
 
     if (y != 0) {
-        mDoMtx_YrotS(tmp, y);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_YrotM(mtx, y);
     }
 
     if (x != 0) {
-        mDoMtx_XrotS(tmp, x);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_XrotM(mtx, x);
     }
 }
 
 void mDoMtx_XYZrotM(Mtx mtx, s16 x, s16 y, s16 z) {
-    Mtx tmp;
     if (z != 0) {
-        mDoMtx_ZrotS(tmp, z);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_ZrotM(mtx, z);
     }
 
     if (y != 0) {
-        mDoMtx_YrotS(tmp, y);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_YrotM(mtx, y);
     }
 
     if (x != 0) {
-        mDoMtx_XrotS(tmp, x);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_XrotM(mtx, x);
     }
 }
 
 void mDoMtx_ZXYrotS(Mtx mtx, s16 x, s16 y, s16 z) {
-    Mtx tmp;
     if (y != 0) {
         mDoMtx_YrotS(mtx, y);
     } else {
@@ -82,31 +74,25 @@ void mDoMtx_ZXYrotS(Mtx mtx, s16 x, s16 y, s16 z) {
     }
 
     if (x != 0) {
-        mDoMtx_XrotS(tmp, x);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_XrotM(mtx, x);
     }
 
     if (z != 0) {
-        mDoMtx_ZrotS(tmp, z);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_ZrotM(mtx, z);
     }
 }
 
 void mDoMtx_ZXYrotM(Mtx mtx, s16 x, s16 y, s16 z) {
-    Mtx tmp;
     if (y != 0) {
-        mDoMtx_YrotS(tmp, y);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_YrotM(mtx, y);
     }
 
     if (x != 0) {
-        mDoMtx_XrotS(tmp, x);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_XrotM(mtx, x);
     }
 
     if (z != 0) {
-        mDoMtx_ZrotS(tmp, z);
-        mDoMtx_concat(mtx, tmp, mtx);
+        mDoMtx_ZrotM(mtx, z);
     }
 }
 
@@ -130,10 +116,25 @@ void mDoMtx_XrotS(Mtx mtx, s16 x) {
     mtx[2][3] = 0.0f;
 }
 
+// The 3DS stack operations below specialize C_MTXConcat for sparse right
+// operands. Keep its addition order and the zero terms that determine the
+// sign of zero in finite transforms (the renderer compares matrix bytes).
 void mDoMtx_XrotM(Mtx mtx, s16 x) {
+#if defined(DUSK_TARGET_3DS)
+    const f32 cosine = JMASCos(x), sine = JMASSin(x);
+    for (int i = 0; i < 3; ++i) {
+        f32* row = mtx[i];
+        const f32 a = row[0], b = row[1], c = row[2];
+        row[0] = 0.0f + a;
+        row[1] = (0.0f + c * sine) + b * cosine;
+        row[2] = (0.0f + c * cosine) + b * -sine;
+        row[3] += c * 0.0f + (a * 0.0f + b * 0.0f);
+    }
+#else
     Mtx tmp;
     mDoMtx_XrotS(tmp, x);
     mDoMtx_concat(mtx, tmp, mtx);
+#endif
 }
 
 /**
@@ -171,9 +172,21 @@ void mDoMtx_YrotS(Mtx mtx, s16 y) {
 }
 
 void mDoMtx_YrotM(Mtx mtx, s16 y) {
+#if defined(DUSK_TARGET_3DS)
+    const f32 cosine = JMASCos(y), sine = JMASSin(y);
+    for (int i = 0; i < 3; ++i) {
+        f32* row = mtx[i];
+        const f32 a = row[0], b = row[1], c = row[2];
+        row[0] = (0.0f + c * -sine) + a * cosine;
+        row[1] = 0.0f + b;
+        row[2] = (0.0f + c * cosine) + a * sine;
+        row[3] += c * 0.0f + (a * 0.0f + b * 0.0f);
+    }
+#else
     Mtx tmp;
     mDoMtx_YrotS(tmp, y);
     mDoMtx_concat(mtx, tmp, mtx);
+#endif
 }
 
 void mDoMtx_ZrotS(Mtx mtx, s16 z) {
@@ -197,9 +210,21 @@ void mDoMtx_ZrotS(Mtx mtx, s16 z) {
 }
 
 void mDoMtx_ZrotM(Mtx mtx, s16 z) {
+#if defined(DUSK_TARGET_3DS)
+    const f32 cosine = JMASCos(z), sine = JMASSin(z);
+    for (int i = 0; i < 3; ++i) {
+        f32* row = mtx[i];
+        const f32 a = row[0], b = row[1], c = row[2];
+        row[0] = 0.0f + (a * cosine + b * sine);
+        row[1] = 0.0f + (a * -sine + b * cosine);
+        row[2] = 0.0f + c;
+        row[3] += c * 0.0f + (a * 0.0f + b * 0.0f);
+    }
+#else
     Mtx tmp;
     mDoMtx_ZrotS(tmp, z);
     mDoMtx_concat(mtx, tmp, mtx);
+#endif
 }
 
 void mDoMtx_lookAt(Mtx mtx, Vec const* param_1, Vec const* param_2, s16 param_3) {
@@ -363,9 +388,19 @@ void mDoMtx_stack_c::transS(cXyz const& param_0) {
 }
 
 void mDoMtx_stack_c::transM(f32 x, f32 y, f32 z) {
+#if defined(DUSK_TARGET_3DS)
+    for (auto& row : now) {
+        const f32 a = row[0], b = row[1], c = row[2];
+        row[0] = 0.0f + a;
+        row[1] = 0.0f + b;
+        row[2] = 0.0f + c;
+        row[3] += c * z + (a * x + b * y);
+    }
+#else
     Mtx tmp;
     mDoMtx_trans(tmp, x, y, z);
     mDoMtx_concat(now, tmp, now);
+#endif
 }
 
 void mDoMtx_stack_c::transM(cXyz const& param_0) {
@@ -377,9 +412,19 @@ void mDoMtx_stack_c::scaleS(cXyz const& param_0) {
 }
 
 void mDoMtx_stack_c::scaleM(f32 x, f32 y, f32 z) {
+#if defined(DUSK_TARGET_3DS)
+    for (auto& row : now) {
+        const f32 a = row[0], b = row[1], c = row[2];
+        row[0] = 0.0f + a * x;
+        row[1] = 0.0f + b * y;
+        row[2] = 0.0f + c * z;
+        row[3] += c * 0.0f + (a * 0.0f + b * 0.0f);
+    }
+#else
     Mtx tmp;
     mDoMtx_scale(tmp, x, y, z);
     mDoMtx_concat(now, tmp, now);
+#endif
 }
 
 void mDoMtx_stack_c::scaleM(cXyz const& param_0) {

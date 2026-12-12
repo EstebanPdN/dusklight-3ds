@@ -803,14 +803,15 @@ void dBgS_Acch::CrrPos(dBgS& bgs) {
     const dBgS_NativeScanMark scanNow = dBgS_NativeWallScanMark(bgs, *this, !(m_flags & FLAG_WALL_NONE));
     SkipEntry* entry = skipFind(this, true);
     const auto sameInput = [&now](const SkipSlot& s) { return std::memcmp(&s.in, &now, sizeof(SkipImage)) == 0; };
-    SkipSlot* e = &entry->slot[dusk::native::collision_reuse::pickSlot(entry->slot, entry->newest, sameInput)];
+    const auto choice = dusk::native::collision_reuse::pickSlot(entry->slot, entry->newest, sameInput);
+    SkipSlot* e = &entry->slot[choice.index];
     // A slot whose input is this call's: refreshed in place; otherwise the
     // call replaces the older slot.
-    const bool matched = e->valid && sameInput(*e);
+    const bool matched = choice.matched;
     bool hit = false;
     if (!e->valid) {
         skipCount(l_skipReasons, 8, "no stored call");
-    } else if (std::memcmp(&e->in, &now, sizeof(SkipImage)) != 0) {
+    } else if (!matched) {
         unsigned at = 0, offset = 0;
         skipCount(l_skipReasons, 8, "input differs");
         skipCount(l_skipRegions, 16, duskAcchRegion(this, e->in, now, &at, &offset));
