@@ -53,13 +53,17 @@ Watched watched[] = {
     {"root", +[]() -> JKRHeap* { return JKRHeap::getRootHeap(); }, false, {}, {}},
 };
 Lowest linearFree, vramFree, aramAudioFree, aramGraphFree;
+Lowest applicationFree;
+unsigned applicationSamples{},belowThirtyPercent{};
 Highest textures, geometry, copies, offscreen, fontPages, textureResources, textureObjects, staticGeometry;
 bool eachPicture;
 unsigned samples;
 
-void read(Watched& entry, JKRHeap* heap) {
-    entry.free.note(std::uint32_t(heap->getTotalFreeSize()));
+std::uint32_t read(Watched& entry, JKRHeap* heap) {
+    const auto available=std::uint32_t(heap->getTotalFreeSize());
+    entry.free.note(available);
     entry.largest.note(std::uint32_t(heap->getFreeSize()));
+    return available;
 }
 // The arena comes from fresh pages (zeros) and JKernel fills nothing in this
 // build, so a page that is still all zeros was never used by anything, the
@@ -98,17 +102,43 @@ bool everyPicture() { return eachPicture; }
 
 void sample() {
     ++samples;
-    linearFree.note(linearSpaceFree());
+    const auto linear=linearSpaceFree();
+    linearFree.note(linear);
+    std::uint32_t audio=0,graph=0,uncommitted=0;
     // The ARAM stand-in (aram.cpp, 16 MiB of the libc heap): the audio heap
     // (JASKernel, 10 MiB) and the graph heap (JKRAram) inside it.
     if (ARCheckInit()) {
-        aramAudioFree.note(std::uint32_t(JASKernel::getAramHeap()->getTotalFreeSize()));
-        if (JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr)
-            aramGraphFree.note(std::uint32_t(JKRAram::getAramHeap()->getTotalFreeSize()));
+        if (auto* heap=JASKernel::getAramHeap()) {
+            audio=heap->getTotalFreeSize();
+            aramAudioFree.note(audio);
+        }
+        if (JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr) {
+            graph=JKRAram::getAramHeap()->getTotalFreeSize();
+            aramGraphFree.note(graph);
+        }
+        // A zero-length query reads the allocation counters without scanning pages.
+        if(eachPicture)uncommitted=ARGetSize()-aram::pageStats(0,0).committedBytes;
     }
     vramFree.note(vramSpaceFree());
+    std::uint32_t arenaFree=0;
     for (auto& entry : watched)
-        if (auto* heap = entry.heap()) read(entry, heap);
+        if (auto* heap = entry.heap()) arenaFree+=read(entry, heap);
+    if(eachPicture){
+        // JKR free lists exclude child heaps. libc already owns the arena and
+        // committed ARAM, so count their unused storage once. VRAM is separate.
+        const auto region=osGetMemRegionSize(MEMREGION_APPLICATION);
+        const auto used=osGetMemRegionUsed(MEMREGION_APPLICATION);
+        const auto inUse=std::uint32_t(mallinfo().uordblks);
+        if(region&&used<=region&&inUse<=libcBytes()){
+            const std::uint64_t available=std::uint64_t(region-used)+libcBytes()-inUse+
+                linear+arenaFree+audio+(graph>uncommitted?graph-uncommitted:0);
+            if(available<=region){
+                ++applicationSamples;
+                applicationFree.note(std::uint32_t(available));
+                if(available*10<std::uint64_t(region)*3)++belowThirtyPercent;
+            }
+        }
+    }
     textures.note(std::uint32_t(gxTextureBytes()));
     geometry.note(std::uint32_t(gxGeometryBytes()));
     copies.note(std::uint32_t(copyImageBytes()));
@@ -134,6 +164,9 @@ void write(std::FILE* file) {
         eachPicture ? "every picture (SD switch memory-peaks.txt)" : "every 30 pictures",
         samples, region, used, region - used, ul(__end__ - __start__), region - used > reserve ? region - used - reserve : 0ul);
     const auto heap = mallinfo();
+    if(eachPicture)std::fprintf(file,
+        "application_free_samples=%u\napplication_free_lowest=%lu\napplication_below_30_percent=%u\n",
+        applicationSamples,ul(applicationSamples?applicationFree.value():0),belowThirtyPercent);
     const auto claimedPeak = ul(__malloc_max_sbrked_mem);
     std::fprintf(file, "libc_heap_bytes=%lu\nlibc_claimed_peak=%lu\nlibc_never_claimed=%lu\nlibc_claimed_now=%lu\n"
         "libc_in_use_now=%lu\nlibc_free_chunks_now=%lu\nmain_stack_bytes=%lu\nmain_stack_deepest=%lu\n",
