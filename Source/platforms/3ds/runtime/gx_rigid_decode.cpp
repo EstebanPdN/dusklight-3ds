@@ -789,18 +789,19 @@ template<class Attribute>
 // A GX draw contains at most 65535 vertices. The upper 16 bits of the cache
 // count distinguish completed warp records from the unwarped source records.
 // IDs remain bound to the complete plan until the pool invalidates its entries.
-static unsigned residentWarpId(const StaticCompactCache& cache,const VertexWarpPlan& plan){
+unsigned residentWarpId(const StaticCompactCache& cache,const VertexWarpPlan& plan,bool create){
     static const StaticCompactCache* owner{};
     static std::uint32_t epoch{};
     static std::array<VertexWarpPlan,8> plans{};
     static unsigned firstId=1,used{};
     if(owner!=&cache || epoch!=cache.epoch){
+        if(!create)return 0;
         // A previously used pool can be attached again with its records intact.
         firstId+=used;
         owner=&cache;epoch=cache.epoch;used=0;
     }
     for(unsigned i=0;i<used;++i)if(plans[i]==plan)return firstId+i;
-    if(used==plans.size() || firstId+used>UINT16_MAX)return 0;
+    if(!create || used==plans.size() || firstId+used>UINT16_MAX)return 0;
     plans[used]=plan;
     return firstId+used++;
 }
@@ -973,7 +974,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
        rigid.indexedMatrices && !wide && !fields[4] && rigid.vertexWarp.enabled &&
        rigid.vertexWarp.constantMap && !rigid.vertexWarp.projected &&
        rigid.vertexWarp.sourceAttribute==GX_VA_TEX0 && output.size()<=UINT16_MAX){
-        bakedWarp=residentWarpId(*staticCache,rigid.vertexWarp);
+        bakedWarp=residentWarpId(*staticCache,rigid.vertexWarp,true);
         staticKey.count|=bakedWarp<<16;
     }
     // Texture coordinates are stored as 16-bit fixed point. Float ones take

@@ -605,6 +605,12 @@ inline void reportIndirectConstant(void(*sink)(const char*)){
             n(R::texture),n(R::units),n(R::projected),static_cast<unsigned long long>(indirectStatsCache.scans),
             static_cast<unsigned long long>(indirectStatsCache.hits));
         sink(line);
+        if(warpRecords){
+            std::snprintf(line,sizeof(line),"Native resident warp records=%llu replays=%llu refused=%llu probes=%llu\n",
+                static_cast<unsigned long long>(warpRecords),static_cast<unsigned long long>(warpReplays),
+                static_cast<unsigned long long>(warpReplayMisses),static_cast<unsigned long long>(warpProbes));
+            sink(line);
+        }
         {const auto& w=vertexWarpCounters;using W=VertexWarpRefusal;
          auto refused=[&](W why){return static_cast<unsigned long long>(w.refused[unsigned(why)]);};
          std::snprintf(line,sizeof(line),"Native vertex warps (%s): planned=%llu draws=%llu vertices=%llu without floats=%llu copied=%llu units=%llu "

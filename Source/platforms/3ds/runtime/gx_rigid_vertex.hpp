@@ -130,6 +130,11 @@ inline std::uint64_t vertexWarpIntegerVertices{};
 // copies those warps (gx_rigid_decode.cpp, WarpStore). A/B switch (SD file
 // warp-repeat-off.txt) and what it saved.
 inline bool vertexWarpRepeats{true};
+class StaticCompactCache;
+// Read-only lookups cannot acquire an ID for a changed sampler or matrix.
+// IDs are meaningful only with the geometry pool and epoch of the record.
+unsigned residentWarpId(const StaticCompactCache&,const VertexWarpPlan&,bool create=false);
+inline std::uint64_t warpRecords{},warpReplays{},warpReplayMisses{},warpProbes{};
 inline std::uint64_t vertexWarpRepeatDraws{},vertexWarpRepeatVertices{},vertexWarpResidentVertices{};
 // Original rigid GX vertices: position/normal matrices, clamped spot lighting,
 // identity TEX0 and linear perspective range fog executed by PICA. The shared

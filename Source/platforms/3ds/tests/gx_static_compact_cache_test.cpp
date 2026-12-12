@@ -456,13 +456,28 @@ void vertexWarpPass(){
             submit(constant(),warped,false);
             ++textureFrameCounter;
             submit(constant(),warped,true);
+            const unsigned id=residentWarpId(cache,constant().vertexWarp);
+            assert(id);
+            auto changed=constant().vertexWarp;
+            changed.wrapT^=1;
+            assert(!residentWarpId(cache,changed));
+            changed=constant().vertexWarp;
+            changed.functional[0][0]+=1;
+            assert(!residentWarpId(cache,changed));
+            changed=constant().vertexWarp;
+            changed.constantMap=false;
+            assert(!residentWarpId(cache,changed));
             auto moved=warpPlan(.35f);moved.vertexWarp.constantMap=true;
+            assert(!residentWarpId(cache,moved.vertexWarp));
             submit(moved,scrolled,false);
             submit(moved,scrolled,true);
+            assert(residentWarpId(cache,moved.vertexWarp)&&residentWarpId(cache,moved.vertexWarp)!=id);
             submit(warpPlan(.35f),scrolled,false);
             submit(constant(),warped,true);
             cache.clear();
+            assert(!residentWarpId(cache,constant().vertexWarp));
             submit(constant(),warped,false);
+            assert(residentWarpId(cache,constant().vertexWarp)!=id);
             submit(constant(),warped,true);
             // clear() removed the plain entry too.
             auto reset=plain();assert(decode(f,reset,output));

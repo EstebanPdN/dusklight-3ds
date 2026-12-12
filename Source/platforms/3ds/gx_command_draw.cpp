@@ -609,7 +609,9 @@ struct NativeShapeRecord {
     bool keptBase{}; // cleared on every new recording, even in the same slot
     gx::RasterPlan raster;gx::PicaMaterialPlan material,colorMaterial;
     gx::DecodedVertex first;
-    std::array<std::int8_t,10> matrixOffsets{};std::array<std::uint8_t,10> matrixOrder{};unsigned matrixCount{};
+    std::array<std::int8_t,10> matrixOffsets{};std::array<std::uint8_t,10> matrixOrder{};
+    std::uint8_t matrixCount{}; // At most ten entries.
+    std::uint16_t warpId{}; // Nonzero only for immutable, GPU-resident warped geometry.
     // Compact palette (gx_rigid_vertex.hpp restartCompactPalette): its rows
     // follow live matrix values (shared normal rows), so a replay rebuilds the
     // compact layout and compares both row maps. Only a list's first batch
@@ -1647,10 +1649,16 @@ bool refreshNativeConstants(NativeShapeRecord& rec,const gx::CommandRegisters& r
                             const gx::VertexFogPlan& fog,std::uint8_t projectiveMask){
     if(rec.constantEarlyDepth||rec.raster.earlyDepthAlpha)return false;
     gx::MaterialState state;
-    if(!gx::decodeMaterial(r,state)||state.indirectCount)return false;
-    // Recorded shapes never carry indirect stages (the complete path zeroes
-    // them only after planning a vertex-indirect effect).
-    for(unsigned i=0;i<state.stageCount;++i)if(state.stages[i].indirect)return false;
+    if(!gx::decodeMaterial(r,state))return false;
+    if(rec.warpId){
+        // The original planner also handles these separately from the TEV
+        // stages. replayWarp below must still validate the live effect.
+        state.indirectCount=0;
+        for(auto& stage:state.stages)stage.indirect=0;
+    }else{
+        if(state.indirectCount)return false;
+        for(unsigned i=0;i<state.stageCount;++i)if(state.stages[i].indirect)return false;
+    }
     gx::PicaMaterialPlan material;
     const auto policy=context.allowQuantizedConstants&&!rec.raster.alphaInterval.enabled?
         gx::MaterialPolicy::quantizedConstants:gx::MaterialPolicy::exactConstants;
@@ -4036,8 +4044,17 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
             (!simplified[unsigned(DrawVisualFallback::tevMaterial)]||standIn.kind);
         for(unsigned i=0;i<simplified.size();++i)
             if(simplified[i]&&i!=unsigned(DrawVisualFallback::tevMaterial)&&i!=unsigned(DrawVisualFallback::alphaCompare))recordableFallback=false;
+        // decodeCompactRigidBatchMT only exposes warped staticVertices
+        // after the complete warp plan has matched a resident cache entry.
+        // Projectors, fallback materials and mutable maps stay on the full path.
+        unsigned warpId=0;
+        if(staticList&&indirectConstant.enabled&&rigid.staticVertices&&rigid.vertexWarp.enabled&&
+           rigid.vertexWarp.constantMap&&!rigid.vertexWarp.projected&&!rigid.multiProjected&&!rigid.projectedTexture&&
+           !anyFallback&&!rigid.skinEntries&&!rigid.wideRecord&&!additiveTexture&&!screenProjectors&&
+           originalMaterial.indirectCount&&rigid.multiTexture&&!material.projectiveTexture0)
+            if(const auto* cache=gx::staticCompactCache())warpId=gx::residentWarpId(*cache,rigid.vertexWarp);
         const unsigned refusal=!staticList?0:listBatch<1||listBatch>nativeMaxBatches?1:!rigid.compact?2:!rigid.staticVertices?3:
-            (carrier||exactI4Pending||(anyFallback&&!recordableFallback))?5:(indirect.enabled||originalMaterial.indirectCount)?6:
+            (carrier||exactI4Pending||(anyFallback&&!recordableFallback))?5:(indirect.enabled||(originalMaterial.indirectCount&&!warpId))?6:
             (signedQDiagnostic||cameraCpuClip||cameraAlignedProved||depthlessOrthoNormalized||positiveQDepthFallback)?7:
             raster.clipDisabled?8:fogSubstituted?9:(expanded||batch.indices.size()!=indexCount)?10:0;
         if(staticList&&refusal){++nativeRecordOutcome[refusal];if(missDetails)noteMissOutcome(refusal,count,rigid.compactPalette);}
@@ -4062,6 +4079,8 @@ bool drawGxCommand(const gx::CommandDraw& draw,void* ptr){
                     fillRecord(rec,key,keyParts,first,{rigid.staticVertices,indices,unsigned(batch.indices.size()),placedMatrices(rigid),
                         rigid.matrixOffsets,rigid.normalOffsets,rigid.compactPalette,rigid.decodedNormalScale,rigid.decodedTex0Scale,
                         rigid.decodedTex1Scale,rigid.origin},listBatch,*cache);
+                    rec.warpId=std::uint16_t(warpId);
+                    if(warpId)++gx::warpRecords;
                     recorded=true;
                     if(nativePendingList!=gx::staticGeometryHint.list){nativePendingList=gx::staticGeometryHint.list;nativePendingCount=0;}
                     ++nativePendingCount;
@@ -4570,6 +4589,7 @@ const char* retainedDifference(const RetainedProbe& a,const RetainedProbe& b){
        (a.indices!=b.indices&&std::memcmp(a.indices,b.indices,a.indexCount*sizeof(std::uint16_t))))return "geometry";
     if(a.handles!=b.handles||a.scales!=b.scales)return "textures";
     const auto& p=a.plan;const auto& q=b.plan;
+    if(p.vertexWarp.enabled!=q.vertexWarp.enabled||(p.vertexWarp.enabled&&p.vertexWarp!=q.vertexWarp))return "warp";
     if(p.multiTexture!=q.multiTexture||p.compact!=q.compact||p.lights!=q.lights||p.farLights!=q.farLights||p.matrices!=q.matrices||p.skinEntries!=q.skinEntries||
        p.compactPalette!=q.compactPalette||p.paletteEnd!=q.paletteEnd||p.multiRowUnits!=q.multiRowUnits||p.multiProjected!=q.multiProjected||
        p.projectedTexture!=q.projectedTexture||p.wideRecord!=q.wideRecord||p.pairedUnits!=q.pairedUnits||p.litAlpha!=q.litAlpha||
@@ -5545,6 +5565,29 @@ void endLinkCapture(){}
 void reportLinkPica(){}
 void configureLinkPica(){}
 #endif
+// Recreate the constant offsets and the live overlay on the texture
+// matrices exactly as for a decoded draw. Never reuse the sampled vertex
+// data on the state key alone: that key omits the indirect matrix words.
+static bool replayWarp(const NativeShapeRecord& rec,const gx::CommandRegisters& r,const CommandDrawContext& context,
+                       gx::RigidVertexPlan& rigid,const std::array<std::array<float,2>,3>& scales) __attribute__((noinline));
+static bool replayWarp(const NativeShapeRecord& rec,const gx::CommandRegisters& r,const CommandDrawContext& context,
+                       gx::RigidVertexPlan& rigid,const std::array<std::array<float,2>,3>& scales){
+    const auto* cache=gx::staticCompactCache();
+    if(!cache||!gx::vertexWarpRepeats||!context.allowVertexIndirect||!context.allowRigidGpu||
+       vertexIndirectSuppressed||indirectConstantSuppressed||rigid.multiProjected||rigid.projectedTexture)return false;
+    gx::MaterialState state;
+    gx::VertexIndirectPlan indirect;
+    gx::IndirectConstantPlan plan;
+    gx::IndirectWarpSources sources;
+    const char* why;
+    if(!gx::decodeMaterial(r,state)||!state.indirectCount||!gx::planVertexIndirect(r,state,indirect,why)||
+       !gx::planIndirectConstant(r,state,rec.colorMaterial,rec.originalTextureCount,indirect,false,
+           context.allowMultiProjected&&context.allowProjectionMode,plan,&sources)||
+       !gx::applyIndirectConstant(rigid,plan,rec.material,rec.originalTextureCount,scales)||
+       !gx::planVertexWarp(r,rec.first,rigid,plan,sources,rec.material,rec.originalTextureCount,scales))return false;
+    return rigid.vertexWarp.constantMap&&gx::residentWarpId(*cache,rigid.vertexWarp)==rec.warpId;
+}
+
 // Replay one recorded batch from the live registers. False: nothing was
 // submitted for this batch.
 // `caster`: the model shadow slot the shape was issued under.
@@ -5566,13 +5609,13 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     // A PICA block replays the state words it was captured with in later
     // pictures. Keep level selection, fixed spring thinning and fades on the normal draw path.
     const unsigned fade=gxDrawFade();
-    const bool blocks=!levels&&fade==255&&!probe&&constantsOkay&&!rec.splitRuns&&
+    const bool blocks=!rec.warpId&&!levels&&fade==255&&!probe&&constantsOkay&&!rec.splitRuns&&
         !springFoliageCandidate(rec.raster,rec.vertices,rec.indexCount)&&!linkPicaOwnsShape();
     if(blocks&&nativeBlockReplay(rec,r,context,caster))return true;
     auto& chain=nativeChain;
     auto& rigid=nativeReplayPlan;
     // A verification sample takes this branch under the same proof as a production continuation.
-    if(constantsOkay&&chain.valid&&chain.bank==&r&&chain.registrationSerial==gx::textureRegistrationSerial()&&chain.storageSerial==gxTextureStorageSerial&&chain.stateEpoch==r.stateEpoch&&chain.picaSerial==gxPicaStateSerial&&
+    if(!rec.warpId&&constantsOkay&&chain.valid&&chain.bank==&r&&chain.registrationSerial==gx::textureRegistrationSerial()&&chain.storageSerial==gxTextureStorageSerial&&chain.stateEpoch==r.stateEpoch&&chain.picaSerial==gxPicaStateSerial&&
        chain.matrixTextures0==(r.matrixIndex[0]>>6)&&chain.matrixTextures1==r.matrixIndex[1]&&
        rec.dynamic==chain.dynamic&&rec.multiTexture==chain.multiTexture&&rec.fogEnabled==chain.fogEnabled&&
        rec.fogPrimaryAlpha==chain.fogPrimaryAlpha&&rec.fogPrimaryRed==chain.fogPrimaryRed&&
@@ -5694,7 +5737,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     // A record exists only for a batch of a static display list (claimed under
     // the static geometry hint, found again by list and generation). The worker
     // replays records before it sets that hint, so it is not asked here.
-    const bool worldDraw=gx::worldMipDraw(r,true);
+    const bool worldDraw=!rec.warpId&&gx::worldMipDraw(r,true);
     for(unsigned unit=0;unit<rec.material.textureCount;++unit)
         if(!bindGxTexture(textures[unit],scales[unit][0],scales[unit][1],unit,unit==0&&rec.material.projectiveTexture0,
             unit<rec.originalTextureCount?gx::worldMipUse(r,worldDraw,rec.material.textures[unit].coordinate):GxWorldMipUse{}))return false;}
@@ -5703,7 +5746,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     const int fogUnit=fog.enabled&&!rec.fogPrimaryAlpha&&!rec.fogPrimaryRed?int(rec.originalTextureCount):-1;
     bool planOkay;
     if(lean){
-        const bool retain=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!projectiveMask;
+        const bool retain=!rec.warpId&&retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!projectiveMask;
         planOkay=retain&&reuseBase(rec,r,colorPlan,fog,*projection,scales,rigid);
         if(!planOkay){
             gx::prepareRigidMultiReuse(rigid);
@@ -5722,6 +5765,7 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
     if(!planOkay)return false;
     if(rec.rigidProjected&&!rec.multiTexture)gx::setProjectedScales(rigid,scales[0],scales[1]);
     if(fog.enabled&&rec.fogPrimaryRed)rigid.uniforms[12][2]=2;
+    if(rec.warpId&&!replayWarp(rec,r,context,rigid,scales)){++gx::warpReplayMisses;return false;}
     // Before this shape's palette and decoded scales.
     if(nativeChainEnabled&&!probe){
         chain.rowsOnly=lean;
@@ -5770,7 +5814,11 @@ bool nativeReplay(NativeShapeRecord& rec,const gx::CommandRegisters& r,CommandDr
         if(blocks)finishBlockCapture(rec,r,context,scales,rigid);
         if(linkCaptured)keepLinkCapture(rec,r,context,rigid);
     }
-    if(nativeChainEnabled){
+    if(rec.warpId){
+        ++gx::warpReplays;
+        gx::countIndirectConstant(rigid,rec.vertexCount);
+        gx::vertexWarpResidentVertices+=rec.vertexCount;
+    }else if(nativeChainEnabled){
         // The epoch does not cover position-matrix memory: a texgen that reads
         // its matrix from those slots cannot be continued.
         bool continuable=true;
@@ -5878,7 +5926,7 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
     NativeRigidLevels levels;
     auto* group=static_cast<model_lod::Group*>(const_cast<void*>(rawGroup));
     const unsigned scene=selection&15,shadow=caster?(selection>>4)&15:0;
-    if(!group||group->list!=rec.list||group->batches!=rec.batchCount||!(scene||shadow))return levels;
+    if(rec.warpId||!group||group->list!=rec.list||group->batches!=rec.batchCount||!(scene||shadow))return levels;
     auto& batch=group->batch[rec.batch-1];
     levels.linkBody=(selection&model_lod::queuedLinkBody)!=0;
     ++counted.batches;
@@ -5913,7 +5961,7 @@ int translateResidentMiss(const gx::CommandDraw& draw,CommandDrawContext& contex
         if(!rec.valid||rec.pending||rec.list!=hint.list||rec.batch!=1||rec.batchCount!=1||
            rec.generation!=hint.generation||rec.cacheEpoch!=cache->epoch||rec.indexEpoch!=residentIndexEpoch()||
            rec.vertexCount!=draw.vertexCount||!rec.proof||rec.standIn.kind||rec.raster.alphaRelaxed||rec.raster.alphaUnion||
-           rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.constantEarlyDepth||!rec.multiTexture||
+           rec.warpId||rec.skinEntries||rec.splitRuns||rec.rigidProjected||rec.constantEarlyDepth||!rec.multiTexture||
            rec.matrixIndex!=r.matrixIndex||rec.selectorValid!=r.matrixIndexValid||
            std::memcmp(&rec.extent,&gx::currentTargetExtent,sizeof(rec.extent))||
            !std::equal(rec.vertexColors.begin(),rec.vertexColors.end(),r.xf.begin()+0x100a)||
@@ -6162,6 +6210,7 @@ bool drawRecordedShape(std::uint32_t generation,const void* list,const gx::Comma
         // On a refusal production executes this same list. On a successful
         // plan compare exactly what it would send with the reference submit.
         v.submitted=false;v.sampleChained=false;v.pending=nativeReplay(*found,r,context,caster,nullptr,v.kept);
+        if(v.pending&&found->warpId)++gx::warpProbes;
         if(!v.pending)++v.refused;
         nativeChain.valid=false;
         return false;
