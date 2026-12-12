@@ -23,7 +23,10 @@ using namespace dusk::native;
 namespace dusk::native {
 void dropPendingCapture(){}
 void invalidatePicaCommandState(){invalidateGxGeometryBindings();}
-namespace gx {StaticCompactCache* staticCompactCache(){return nullptr;}}
+namespace gx {
+StaticCompactCache* staticCompactCache(){return nullptr;}
+void setStaticCompactCache(StaticCompactCache*){}
+}
 bool platformBeginGpuCommands(){return true;}
 GpuCompletion platformReserveGpuEntries(unsigned,std::uint64_t){return GpuCompletion::complete;}
 GpuCompletion platformCompleteGpu(std::uint64_t){if(!flushGxGeometry())return GpuCompletion::exhausted;model::runQueue();return GpuCompletion::complete;}

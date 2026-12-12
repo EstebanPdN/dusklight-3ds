@@ -129,6 +129,8 @@ void invalidateGxTextures(){}
 [[gnu::weak]] FramebufferHandle activeFramebuffer(){return nullptr;}
 [[gnu::weak]] bool alphaIntervalCopySafe(){return true;}
 [[gnu::weak]] void invalidatePicaCommandState(){}
+[[gnu::weak]] bool outsideResidentView(const void*,const std::uint16_t*,unsigned,const std::array<float,16>&,
+                                        const std::uint32_t*,const std::array<float,3>&){return false;}
 const std::uint16_t* allocateResidentIndices(const std::uint16_t* indices,unsigned count){
     assert(nativeReplayFixture&&"resident replay is outside this adapter fixture");
     residentIndices.emplace_back(indices,indices+count);return residentIndices.back().data();

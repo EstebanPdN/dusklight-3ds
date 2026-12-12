@@ -1806,15 +1806,12 @@ int runOriginalGame(){
     // kept by vertex-data generation, without per-frame byte validation.
     static gx::StaticCompactCache staticCompact;
     // Prefer GPU-readable linear memory so cached vertices are bound directly.
-    // 4 MiB (2 MiB until Alpha 26): the pool emptied itself in mid-scene 12
-    // times in the 110-zone plan (story zones 9, 30, 68, 69, 77, 79, 81; up to
-    // three times in one zone), and each time every native shape record and
-    // everything kept on top of it is made again. The linear heap grew by the
-    // same 2 MiB (memory_budget.hpp), so its free memory is what it was.
+    // Start with up to 2 MiB and acquire the rest only when a scene needs it.
+    // The extra allocation can be released at the next stage boundary.
     for(const std::size_t bytes:{std::size_t(budget::staticGeometryBytes),std::size_t(2)<<20,std::size_t(1)<<20})
         if(attachResidentStaticGeometry(staticCompact,bytes)){
             gx::setStaticCompactCache(&staticCompact);
-            OSReport("Native static geometry cache resident bytes=%u\n",unsigned(bytes));break;
+            OSReport("Native static geometry cache resident limit=%u bytes\n",unsigned(bytes));break;
         }
     if(!gx::staticCompactCache())
         for(const std::size_t bytes:{std::size_t(3)<<20,std::size_t(2)<<20,std::size_t(1)<<20})

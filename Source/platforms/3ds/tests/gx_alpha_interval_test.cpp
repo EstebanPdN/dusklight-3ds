@@ -273,7 +273,10 @@ void destroyGxTextures(){}
 // no texture bindings and no static compact cache.
 void dropPendingCapture(){}
 void invalidateGxTextureBindings(){}
-namespace gx {StaticCompactCache* staticCompactCache(){return nullptr;}}
+namespace gx {
+StaticCompactCache* staticCompactCache(){return nullptr;}
+void setStaticCompactCache(StaticCompactCache*){}
+}
 namespace gx {void setDrawSink(DrawSink,void*){}}
 bool platformBeginGpuCommands(){return true;}
 GpuCompletion platformReserveGpuEntries(unsigned n,std::uint64_t){assert(n==2);return GpuCompletion::complete;}

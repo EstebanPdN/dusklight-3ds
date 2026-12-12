@@ -245,7 +245,10 @@ void submitAny(){if(chance(50))submitOwn();else submitWrapped();}
 namespace dusk::native {
 void dropPendingCapture(){}
 void invalidatePicaCommandState(){invalidateGxGeometryBindings();}
-namespace gx {StaticCompactCache* staticCompactCache(){return nullptr;}}
+namespace gx {
+StaticCompactCache* staticCompactCache(){return nullptr;}
+void setStaticCompactCache(StaticCompactCache*){}
+}
 bool platformBeginGpuCommands(){return true;}
 GpuCompletion platformReserveGpuEntries(unsigned,std::uint64_t){return GpuCompletion::complete;}
 // The arena reclaim waits for the queue: the open list is submitted (submitGpu) and run.

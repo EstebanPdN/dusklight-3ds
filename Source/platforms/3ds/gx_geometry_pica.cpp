@@ -133,6 +133,8 @@ bool setVertexBuffer(const void* vertices,std::size_t stride){
 std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{},indexPoolPeak{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
 struct ResidentIndexList {std::uint32_t hash{},offset{},count{};};
 std::array<ResidentIndexList,1024> residentIndexLists;
+std::uint8_t* residentVertices{};
+std::uint8_t* extraVertices{};
 unsigned residentIndexReuses{},residentIndexBytesSaved{};
 #if defined(__3DS__)
 struct ResidentStrip {const std::uint16_t* source;unsigned count,offset,length;};
@@ -336,6 +338,12 @@ bool initializeGxGeometry(){
 }
 void destroyGxGeometry(){
     fogVisibility={};
+    if(residentVertices){
+        gx::setStaticCompactCache(nullptr);
+        linearFree(residentVertices);
+        residentVertices=nullptr;
+    }
+    if(extraVertices){linearFree(extraVertices);extraVertices=nullptr;}
     while(casterPages){
         auto* page=casterPages;
         casterPages=page->next;
@@ -371,7 +379,10 @@ bool beginGxGeometryFrame(){
     // resets in play; every record using them carries an old epoch.
     bool stageClear=false;
     if(auto* cache=gx::staticCompactCache()){stageClear=cache->frameBegin();fogVisibility.reset(cache->epoch);}
-    if(stageClear)indexPoolResetPending=true;
+    if(stageClear){
+        indexPoolResetPending=true;
+        if(extraVertices){linearFree(extraVertices);extraVertices=nullptr;}
+    }
     invalidatePicaCommandState();
     ++gx::textureFrameCounter;
     if(clipStats.clipped&&gx::textureFrameCounter%30==0){
@@ -1055,9 +1066,19 @@ bool residentIndexRange(const std::uint16_t* indices,unsigned count){
     return at>=start&&at-start<=usedBytes&&count<=(usedBytes-(at-start))/sizeof(*indices);
 }
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
-    auto* pool=static_cast<u8*>(linearMemAlign(bytes,16));
+    // Keep a stable base for common scenes. Larger scenes can grow to the
+    // same limit without invalidating pointers in queued draws or records.
+    const auto base=std::min<std::size_t>(bytes,2*1024*1024);
+    auto* pool=static_cast<u8*>(linearMemAlign(base,16));
     if(!pool)return false;
-    if(cache.attach({pool,bytes},true,[](void* at,std::size_t size){GSPGPU_FlushDataCache(at,size);}))return true;
+    const auto grow=[](std::size_t size){
+        extraVertices=static_cast<u8*>(linearMemAlign(size,16));
+        return extraVertices;
+    };
+    if(cache.attach({pool,base},true,[](void* at,std::size_t size){GSPGPU_FlushDataCache(at,size);},bytes-base,grow)){
+        residentVertices=pool;
+        return true;
+    }
     linearFree(pool);return false;
 }
 const char* gxGeometryFailure(){return failure;}
