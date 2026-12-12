@@ -1,6 +1,7 @@
 #include "gx_front.hpp"
 #include "gx_vertex_decode.hpp"
 #include "gx_raster_color.hpp"
+#include "gx_pica_math.hpp"
 #include "gx_gpu_geometry.hpp"
 #include "gx_profile.hpp"
 #include "gx_rigid_vertex.hpp"
@@ -425,8 +426,8 @@ bool decodeRigidBatch(const VertexDecodePlan& plan,std::span<const u8> packed,co
         v.position[3]=normal[2];v.texcoord[1]={normal[0],normal[1]};
         v.texcoord[0]={v.texcoord[0][0]*scale[0],1-v.texcoord[0][1]*scale[1]};
         const u8* vertexColor=fields[2]?source[2]:missingVertexColorBytes.data();
-        if((color.vertex|color.ambientVertex)&1)for(unsigned c=0;c<3;++c)v.color[c]=vertexColor[c]/255.f;
-        if(color.vertex&2)v.color[3]=vertexColor[3]/255.f*alphaScale;
+        if((color.vertex|color.ambientVertex)&1)for(unsigned c=0;c<3;++c)v.color[c]=normalizedByte[vertexColor[c]];
+        if(color.vertex&2)v.color[3]=normalizedByte[vertexColor[3]]*alphaScale;
         packed=packed.subspan(plan.stride);
     }
     return true;
