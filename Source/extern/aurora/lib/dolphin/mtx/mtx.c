@@ -30,9 +30,20 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
 #if defined(DUSK_TARGET_3DS)
     // Let ARM11 load and store complete rows. Preserve the original order
     // for partially overlapping views into a matrix array.
-    if ((uintptr_t)dst - (uintptr_t)src >= sizeof(Mtx) &&
+    if ((((uintptr_t)src | (uintptr_t)dst) & 3u) == 0 &&
+        (uintptr_t)dst - (uintptr_t)src >= sizeof(Mtx) &&
         (uintptr_t)src - (uintptr_t)dst >= sizeof(Mtx)) {
+#if defined(__arm__) && defined(__VFP_FP__)
+      // GCC 16 emits a scalar loop for memcpy of a 3x4. These VFP transfers
+      // copy all twelve words verbatim, using only caller-saved registers.
+      _Static_assert(sizeof(Mtx) == 48, "VFP matrix copy size");
+      __asm__ volatile("vldmia %0, {s0-s11}\n\t"
+                       "vstmia %1, {s0-s11}"
+                       : : "r"(src), "r"(dst)
+                       : "d0", "d1", "d2", "d3", "d4", "d5", "memory");
+#else
       memcpy(dst, src, sizeof(Mtx));
+#endif
       return;
     }
 #endif
