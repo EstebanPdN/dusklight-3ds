@@ -3,6 +3,8 @@
 #include <3ds.h>
 #include <citro3d.h>
 #include "gpu_sync.hpp"
+#include "tape_context.hpp"
+DuskC3DContextHead __C3D_Context{};
 #include "gpu_canary.hpp"
 #include "gpu_list_capture.hpp"
 #include <filesystem>
@@ -147,7 +149,14 @@ extern "C" void GPUCMD_Add(u32 header,const u32* words,u32 count){
 }
 extern "C" void C3D_FrameSplit(u8 flags) {
     assert(flags == GX_CMDLIST_FLUSH);
-    if (offset) { add(1); offset = 0; }
+    // Model Citro3D 1.7.1 base.c C3Di_SplitFrame. In particular, a
+    // FrameEnd with zero pending words must not submit a second list.
+    if (!offset) return;
+    if (__C3D_Context.flags & BIT(1)) {
+        __C3D_Context.flags &= ~BIT(1);
+        GPUCMD_AddWrite(0x111,1);GPUCMD_AddWrite(0x110,1);GPUCMD_AddWrite(0x63,1);
+    }
+    add(1); offset = 0;
 }
 extern "C" void C3D_FrameSync() {assert(!callbackActive);}
 extern "C" bool C3D_FrameBegin(u8 flags) {
@@ -327,6 +336,30 @@ int main(int argc, char** argv) {
         assert(platformBeginGpuFrame(0));
         framebufferCommands.clear();offset=8;
         assert(platformEndGpuFrame(0)&&framebufferCommands.empty());
+        result=GpuCompletion::complete;
+    } else if (!std::strcmp(name,"raw-short")) {
+        assert(platformBeginGpuFrame(0)&&platformBeginGpuCommands());
+        offset=16384-8;platformMarkGpuRawDraws();
+        assert(!platformEndGpuFrame(0) && !tailAssembled && framebufferCommands.empty());
+        assert(platformGpuFailurePending());
+    } else if (!std::strcmp(name,"raw-split")) {
+        assert(platformBeginGpuFrame(0)&&platformBeginGpuCommands());
+        __C3D_Context.flags=BIT(0)|BIT(5);
+        offset=8;
+        platformMarkGpuRawDraws();
+        platformMarkGpuRawDraws();
+        assert(platformSubmitGpu() && offset==0);
+        assert((framebufferCommands==std::vector<u32>{0x111,0x110,0x63}));
+        assert(__C3D_Context.flags==(BIT(0)|BIT(5)));
+        assert(platformEndGpuFrame(0) && tailAssembled);
+        assert(queue.numEntries==3 && framebufferCommands.size()==3);
+        assert(platformBeginGpuFrame(0)&&platformBeginGpuCommands());
+        offset=8;platformMarkGpuRawDraws();
+        assert(platformCompleteGpu(500000000)==GpuCompletion::complete);
+        assert(framebufferCommands.size()==6);
+        offset=12;platformMarkGpuRawDraws();
+        assert(platformEndGpuFrame(0) && queue.numEntries==4);
+        assert(framebufferCommands.size()==9);
         result=GpuCompletion::complete;
     } else if (!std::strcmp(name,"frame-timeout")) {
         // A transfer still busy must never hand its render target to the

@@ -1,4 +1,5 @@
 #include "gpu_sync.hpp"
+#include "tape_context.hpp"
 #include "logic_pace.hpp"
 #include "gx_front.hpp"
 #include "gpu_list_capture.hpp"
@@ -64,7 +65,7 @@ bool chunkHold{};std::uint32_t spanSerial{};
 // GPU time diagnostics (platformSetGpuDiagnostics): one draw per list, and
 // the painter phase whose draws the lists being assembled hold.
 bool drawTimes{},frameOneDraw{},previousFrameOneDraw{};unsigned currentPhase{};
-bool rawFrameDraws{},flushRawPresent=true;
+bool flushRawPresent=true;
 std::uint32_t phaseSplits{},phaseSplitsHeld{};
 // LCD retrace count observed when the previous frame's queue (including its
 // display transfer and buffer swap request) was seen complete.
@@ -736,11 +737,16 @@ bool platformBeginGpuFrame(std::uint8_t flags){
     // between the old callback and C3D's private inFrame transition.
     const bool begun=C3D_FrameBegin(C3D_FRAME_NONBLOCK);
     LightLock_Unlock(&lifecycleGate);
-    if(begun){previousFrameOneDraw=frameOneDraw;frameOneDraw=drawTimes;rawFrameDraws=false;}
+    if(begun){previousFrameOneDraw=frameOneDraw;frameOneDraw=drawTimes;}
     if(!begun&&!(flags&C3D_FRAME_NONBLOCK))noteFailure(GpuCompletion::exhausted);
     return begun;
 }
-void platformMarkGpuRawDraws(){rawFrameDraws=true;}
+void platformMarkGpuRawDraws(){
+    // Tapes run only with the checked Citro3D context. Mark this list,
+    // like C3D_DrawElements, so C3Di_SplitFrame flushes its framebuffer
+    // before the next transfer. A split consumes this bit exactly once.
+    if(flushRawPresent)__C3D_Context.flags|=tapeContextDrawUsed;
+}
 static bool endGpuFrame(std::uint8_t flags,PicturePace* pace){
     auto* input=queue.load(std::memory_order_acquire);
     if(!input||platformGpuOwner()!=OSGetCurrentThread()){queueFailure.store(true,std::memory_order_release);return false;}
@@ -759,16 +765,12 @@ static bool endGpuFrame(std::uint8_t flags,PicturePace* pace){
     telemetry.endWaitTicks+=std::uint64_t(svcGetSystemTick())-waitStart;
     if(result!=GpuCompletion::complete){noteFailure(result);return false;}
     if(input->maxEntries<4){LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;}
-    // Raw tape replays bypass Citro3D's DrawUsed bit. If the last SDK
-    // draw was split off, FrameEnd would present without flushing them.
-    if(rawFrameDraws&&flushRawPresent){
-        u32 size{},offset{};GPUCMD_GetBuffer(nullptr,&size,&offset);
-        if(offset>size||size-offset<12){
-            LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;
-        }
-        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH,1);
-        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_INVALIDATE,1);
-        GPUCMD_AddWrite(GPUREG_EARLYDEPTH_CLEAR,1);
+    // The final list may already have been submitted. Let FrameEnd
+    // process only pending words, never a separate flush-only list.
+    // Keep space for the SDK's flush, invalidate, depth clear and finalize.
+    u32 size{},offset{};GPUCMD_GetBuffer(nullptr,&size,&offset);
+    if(offset>size||(offset&&size-offset<12)){
+        LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;
     }
     gxCmdQueueStop(input);gxCmdQueueClear(input);
     // Queue all final work while stopped. C3D sets all LCD swap flags, then

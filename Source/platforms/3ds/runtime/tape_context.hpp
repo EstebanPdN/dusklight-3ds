@@ -30,6 +30,7 @@ void suspendNativeRuns(bool on);
 // AttrInfo BufInfo Effect FrameBuf Viewport Scissor Program TexEnvBuf LightEnv
 // VshCode GshCode FogLut TexAll TexEnvAll.
 inline constexpr u32 tapeContextActive=BIT(0);
+inline constexpr u32 tapeContextDrawUsed=BIT(1);
 inline constexpr u32 tapeContextEverything=BIT(2)|BIT(3)|BIT(4)|BIT(5)|BIT(6)|BIT(7)|BIT(8)|BIT(9)|BIT(10)|BIT(11)|BIT(12)|BIT(17)|
     (7u<<23)|(0x3fu<<26);
 // The context symbol really is Citro3D's: its queue is the one bound to GSP,

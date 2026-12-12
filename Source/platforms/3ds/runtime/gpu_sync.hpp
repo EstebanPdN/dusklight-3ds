@@ -19,7 +19,7 @@ bool platformBeginGpuFrame(std::uint8_t flags);
 bool platformEndGpuFrame(std::uint8_t flags);
 struct PicturePace;
 bool platformEndGpuFramePaced(std::uint8_t flags,PicturePace& pace);
-// Raw replay bypasses the SDK's framebuffer dirty bit. Render owner only.
+// Raw replay must mark the current list as drawn before a split. Render owner only.
 void platformMarkGpuRawDraws();
 // Capture the public GPU command span immediately after C3D_FrameBegin.
 bool platformBeginGpuCommands();
