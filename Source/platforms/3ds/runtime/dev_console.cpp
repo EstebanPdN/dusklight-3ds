@@ -1217,7 +1217,8 @@ bool abApply(unsigned sw,bool flipped){
     if(!std::strcmp(name,"cycle")){platformSetGpuAblation(flipped?41u:0u);return true;}
     if(!std::strcmp(name,"notex")){platformSetGpuAblation(flipped?64u:0u);return true;}
     // Distinct vertices under `flat`: the draw's first 16, 64 or 256 vertices
-    // over and over (how many computed vertices the PICA keeps, if any).
+    // over and over (how many computed vertices the PICA keeps, if any). No
+    // probe may change the vertex layout: a zero byte step stopped the GPU.
     if(!std::strcmp(name,"ring256")){platformSetGpuAblation(flipped?1033u:0u);return true;}
     if(!std::strcmp(name,"ring16")){platformSetGpuAblation(flipped?265u:0u);return true;}
     if(!std::strcmp(name,"ring64")){platformSetGpuAblation(flipped?521u:0u);return true;}
