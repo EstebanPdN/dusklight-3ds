@@ -455,7 +455,7 @@ std::atomic<unsigned> gpuAblationSent{0};
 // Index blocks of the probes, as offsets from the buffer base (each set once,
 // before its mode): the indices count up and start again after `period`.
 struct GpuAblationBlock { unsigned bit,period; };
-constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u},{32u,3u},{256u,16u},{512u,64u},{1024u,65536u}};
+constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u},{32u,3u},{256u,16u},{512u,64u},{1024u,256u}};
 u32 gpuAblationBlocks[std::size(gpuAblationPatterns)]{};
 // platformSetGpuAblation: rewrite the values of one finished command list.
 // Words come in pairs (value, header); a header names the register, how many
@@ -491,9 +491,9 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
             }
             // No texture unit is read.
             if((mode&64u)&&target==GPUREG_TEXUNIT_CONFIG)value&=~7u;
-            // A vertex buffer without a step: every index reads the bytes of vertex 0.
-            if((mode&128u)&&target>=GPUREG_ATTRIBBUFFER0_CONFIG2&&target<=GPUREG_ATTRIBBUFFER0_CONFIG2+33u&&
-               (target-GPUREG_ATTRIBBUFFER0_CONFIG2)%3u==0)value&=~0x00ff0000u;
+            // NEVER a vertex buffer without a step (the byte count of a vertex
+            // set to 0 so that every index reads vertex 0): the New 3DS's PICA
+            // stopped on the first list sent that way (run 83e8e9f4, 2026-12-13).
         }
         p=next;
     }
