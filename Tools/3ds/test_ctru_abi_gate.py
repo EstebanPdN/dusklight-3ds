@@ -440,7 +440,9 @@ def shadow_sdk(work, types, headers):
 def tree_commands(database, shadow):
     """clang -fsyntax-only commands for the platform sources of the tree, from a compile database of the
     console build (CMAKE_EXPORT_COMPILE_COMMANDS), its paths moved to this tree and the SDK to the shadow.
-    A source newer than the database borrows the flags most sources of its folder use (listed)."""
+    A source newer than the database borrows the flags most sources of its folder use (listed).
+    Profile flags of a profile-guided build (-fprofile-use ...) are GCC's and say nothing about the
+    structs: clang stops on them before it reads the source, and the mutation below then finds nothing."""
     by_source = {}
     for entry in json.loads(Path(database).read_text()):
         file = entry['file']
@@ -454,7 +456,7 @@ def tree_commands(database, shadow):
                 skip = False
             elif arg in ('-o', '-MF', '-MT', '-MQ'):
                 skip = True
-            elif arg != '-c' and arg != file and not arg.startswith(('-O', '-g', '-m', '-W', '-fstack-usage', '-ffunction', '-fdata')):
+            elif arg != '-c' and arg != file and not arg.startswith(('-O', '-g', '-m', '-W', '-fstack-usage', '-ffunction', '-fdata', '-fprofile')):
                 arg = arg.replace(old + '/Source', str(ROOT / 'Source'))
                 flags.append('-I' + str(shadow) if arg == '-I' + str(SDK_INCLUDE) else arg)
         by_source[Path(file[cut + 1:])] = tuple(flags)
