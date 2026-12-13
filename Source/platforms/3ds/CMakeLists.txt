@@ -852,3 +852,16 @@ if(DUSK_PROFILE)
     endforeach()
     target_sources(dusk_native_kernel PRIVATE runtime/profile_sampler.cpp)
 endif()
+# A trial, off: the original actor files compiled for size. They are 8 MB of
+# the game's 13 MB of code and 3 % of a console profile's samples; ten of
+# them come out 26 % shorter at -Os (alpha33-host/pgo_size_probe.py). The
+# option follows the target's -O2 on the command line, so it is the one used.
+option(DUSK_ACTORS_FOR_SIZE "Compile the original actor files with -Os" OFF)
+if(DUSK_ACTORS_FOR_SIZE AND TARGET dusk_original_gameplay)
+    get_target_property(size_gameplay_sources dusk_original_gameplay SOURCES)
+    foreach(size_source IN LISTS size_gameplay_sources)
+        if(size_source MATCHES "/src/d/actor/")
+            set_property(SOURCE "${size_source}" APPEND PROPERTY COMPILE_OPTIONS "-Os")
+        endif()
+    endforeach()
+endif()
