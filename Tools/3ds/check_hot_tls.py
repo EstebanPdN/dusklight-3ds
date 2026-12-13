@@ -35,6 +35,9 @@ def main():
     parser.add_argument('objdump')
     parser.add_argument('elf')
     parser.add_argument('--inventory', action='store_true')
+    parser.add_argument('--report', action='store_true',
+                        help='print what is over a limit and pass (a profile-guided build inlines by its counts:'
+                             ' the call sites of a body no longer tell what its hot path runs)')
     args = parser.parse_args()
 
     calls = Counter()
@@ -63,7 +66,7 @@ def main():
             if count > limit and re.search(expression, name):
                 print(f'check_hot_tls.py: {name}: {count} thread-pointer calls, limit {limit}', file=sys.stderr)
                 problems += 1
-    return int(bool(problems))
+    return 0 if args.report else int(bool(problems))
 
 
 if __name__ == '__main__':

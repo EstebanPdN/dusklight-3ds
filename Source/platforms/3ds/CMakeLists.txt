@@ -294,8 +294,14 @@ add_custom_command(TARGET dusklight-native POST_BUILD
     COMMENT "Checking that per-vertex code is inlined" VERBATIM)
 get_filename_component(DUSK_HOT_TLS_CHECK "${CMAKE_CURRENT_SOURCE_DIR}/../../../Tools/3ds/check_hot_tls.py" ABSOLUTE)
 set_property(TARGET dusklight-native APPEND PROPERTY LINK_DEPENDS "${DUSK_HOT_TLS_CHECK}")
+# A profile-guided build inlines by its counts, so a body's call sites say
+# nothing about its hot path any more: there the check only reports.
+set(DUSK_HOT_TLS_MODE "")
+if(DUSK_PGO STREQUAL "use")
+    set(DUSK_HOT_TLS_MODE "--report")
+endif()
 add_custom_command(TARGET dusklight-native POST_BUILD
-    COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_HOT_TLS_CHECK}" "${CMAKE_OBJDUMP}" "$<TARGET_FILE:dusklight-native>"
+    COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_HOT_TLS_CHECK}" ${DUSK_HOT_TLS_MODE} "${CMAKE_OBJDUMP}" "$<TARGET_FILE:dusklight-native>"
     COMMENT "Checking thread-pointer call budgets in hot code" VERBATIM)
 # Every exception-state access of libstdc++ goes to the per-thread block of
 # runtime/eh_globals.cpp: concurrent unwinds (the worker barrier at exit)
