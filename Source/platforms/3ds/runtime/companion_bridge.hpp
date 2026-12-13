@@ -27,6 +27,9 @@ std::uint8_t slotHoldBits();
 
 // Once per game frame, first thing in fapGm_Execute's 3DS block.
 void beginFrame();
+// Report the player's ordinary pad path, even with the stick centred.
+void notePlayerControl();
+bool playerHasControl();
 bool consumeTransformRequest();  // then daAlink_c::tryQuickTransform()
 bool consumeWarpRequest();       // then dMeter2Info_setMapStatus(3)
 bool warpTogglePressed();        // OR'd with dMw_Z_TRIGGER() on the open field map

@@ -9481,6 +9481,10 @@ void daAlink_c::setStickData() {
             field_0x2fb9 = 0;
         }
 
+#if defined(DUSK_TARGET_3DS)
+        // This branch takes input from the player, including an idle pad.
+        dusk::companion::notePlayerControl();
+#endif
         BOOL usingFishRod = checkFishingRodAndLureItem()
                             && mItemAcKeep.getActor() != NULL
                             && (checkCanoeRide() || mProcID == PROC_FISHING_CAST);

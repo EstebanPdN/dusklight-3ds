@@ -3193,7 +3193,13 @@ int runOriginalGame(){
                     }
                     setLowerScreenFade(std::max(filter,scene));
                 }
-                dusk::companion::companionFrame();  // lower-screen companion during gameplay
+                const bool sceneChanging = !status.playScene || status.room < 0 ||
+                    status.stageChanging || status.transitionHeld || status.submittedTransition ||
+                    fopOvlpM_IsDoingReq() || fopOvlpM_IsPeek();
+                auto* playCamera = sceneChanging ? nullptr : dComIfGp_getCamera(0);
+                const bool cameraBlocked = !playCamera || cutsceneCameraActive() ||
+                    playerCameraSuspended(playCamera);
+                dusk::companion::companionFrame(sceneChanging, cameraBlocked);
                 if(serviceDevConsole(status)){dusk::game_clock::reset();resetTiming=true;}
                 tagBenchmarkInput(frame);
             }

@@ -3,6 +3,8 @@
 // Midna, tabs), and hands a Snapshot to a low-priority painter thread that
 // draws it (companion_view.cpp) only when something changed.
 #include "companion_game.hpp"
+#include "companion_brightness.hpp"
+#include <atomic>
 #include "companion_bridge.hpp"
 #include "companion_pages.hpp"
 #include "companion_view.hpp"
@@ -60,8 +62,10 @@ LightLock gLock;
 LightLock gPresentLock;  // held while painting the screen and while giving it up
 LightEvent gWake;
 bool gPending = false;
-volatile int gLevel = 256, gShownLevel = -1;
-volatile bool gOwns = false;
+std::atomic<int> gLevel{CompanionBrightness::dim};
+std::atomic<bool> gOwns{false};
+int gShownLevel = -1;  // protected by gPresentLock
+CompanionBrightness brightness;
 Thread gThread = nullptr;
 bool gStarted = false;
 
@@ -102,17 +106,13 @@ void painterMain(void*) {
                 }
             }
         }
-        const int level = gLevel;
+        LightLock_Lock(&gPresentLock);
+        const int level = gLevel.load();
         if (gOwns && (repaint || level != gShownLevel)) {
-            LightLock_Lock(&gPresentLock);
-            if (gOwns) {
-                // Whole screen after a level change or when the screen was
-                // someone else's (gShownLevel -1); otherwise the tiles drawn.
-                lower::present(level, level != gShownLevel);
-            }
-            LightLock_Unlock(&gPresentLock);
+            lower::present(level, level != gShownLevel);
             gShownLevel = level;
         }
+        LightLock_Unlock(&gPresentLock);
         // Do the expensive downsampling before the first Collection tap.
         // Service pending input and presentation between images. Bound the
         // work even if memory pressure evicts one of the prepared samples.
@@ -994,27 +994,6 @@ void animate() {
     if (std::fabs(gState.wolfBlend - (gState.wolf ? 1.0f : 0.0f)) < 0.02f) gState.wolfBlend = gState.wolf ? 1.0f : 0.0f;
 }
 
-// The lower screen dims with the upper one: fades, loads and events (companion.cpp:835-998).
-float gDimLevel = 0, gEventLevel = 0;
-int gClearFrames = 0;
-int dimLevel(bool armed) {
-    const float cover = std::clamp(float(dusk::native::lowerScreenFade()) / 255.0f, 0.0f, 1.0f);
-    if (armed) {
-        gDimLevel = std::max(gDimLevel, std::min(1.0f, gDimLevel + 0.025f));
-        gClearFrames = 0;
-    } else if (gDimLevel > cover) {
-        if (++gClearFrames >= 6) {
-            gDimLevel += (cover - gDimLevel) * 0.4f;
-            if (gDimLevel - cover < 0.004f) gDimLevel = cover;
-        }
-    } else {
-        gDimLevel = cover;
-    }
-    const bool event = dComIfGp_event_runCheck();
-    gEventLevel = std::clamp(gEventLevel + (event ? 0.1f : -0.1f), 0.0f, 1.0f);
-    const float dim = std::max(gDimLevel, gEventLevel) * 216.0f / 255.0f;
-    return int(256.0f * (1.0f - dim));
-}
 }  // namespace
 
 void companionSound(unsigned id) { sound(id); }
@@ -1065,7 +1044,7 @@ void startCompanion() {
 bool gHeldOff = false;
 void setCompanionHeldOff(bool off) { gHeldOff = off; }
 
-bool companionFrame() {
+bool companionFrame(bool sceneChanging, bool cameraBlocked) {
     startCompanion();
     if (!gThread) {
         return false;
@@ -1083,6 +1062,7 @@ bool companionFrame() {
         if (gOwns) {
             LightLock_Lock(&gPresentLock);
             gOwns = false;
+            brightness = {};
             LightLock_Unlock(&gPresentLock);
             collectLeaveGameplay(gState);
             lowerHud = false;
@@ -1096,11 +1076,35 @@ bool companionFrame() {
     }
     lowerHud = true;
     loadAssets();
-    const bool armed = !ready || dComIfGp_isEnableNextStage() || dComIfGp_getStageStagInfo() == nullptr;
-    const int level = dimLevel(armed);
-    if (!gOwns) {
-        gOwns = true;
+    const bool transition = sceneChanging || !ready || !dComIfGp_getStageStagInfo();
+    const bool paused = !transition && anyMenuOpen();
+    const bool cinematic = !transition && (dComIfGp_event_runCheck() || (!paused && cameraBlocked));
+    const int level = brightness.update(transition, cinematic, dusk::native::lowerScreenFade(),
+                                        playerHasControl(), paused);
+#if defined(DUSK_GAME_DIAGNOSTICS)
+    // Log changes only. A room handoff can run without player or HUD objects.
+    static unsigned picture = 0, lastMask = ~0u;
+    static int lastLevel = -1;
+    ++picture;
+    const unsigned mask = unsigned(transition) | unsigned(cinematic) << 1 |
+        unsigned(dusk::native::lowerScreenFade() > 0) << 2 | unsigned(playerHasControl()) << 3 |
+        unsigned(paused) << 4 | unsigned(cameraBlocked) << 5;
+    if (mask != lastMask || level != lastLevel || picture % 120 == 0) {
+        OSReport("Lower light frame=%u stage=%.8s room=%d mask=%u cover=%d level=%d stable=%u\n",
+                 picture, stage ? stage : "-", int(dComIfGp_roomControl_getStayNo()), mask,
+                 dusk::native::lowerScreenFade(), level, brightness.playable);
+        lastMask = mask;
+        lastLevel = level;
+    }
+#endif
+    // Publish brightness before waking the painter with a fresh HUD snapshot.
+    const bool changed = gLevel.exchange(level) != level;
+    const bool acquiring = !gOwns;
+    if (acquiring) {
+        LightLock_Lock(&gPresentLock);
         gShownLevel = -1;
+        gOwns = true;
+        LightLock_Unlock(&gPresentLock);
         gState.ui.rupeeShown = dComIfGs_getRupee();
     }
     if (ready) {
@@ -1118,8 +1122,7 @@ bool companionFrame() {
         gTouch = Touch{};
         endHold();
     }
-    if (level != gLevel) {
-        gLevel = level;
+    if (changed || acquiring) {
         LightEvent_Signal(&gWake);
     }
     return true;

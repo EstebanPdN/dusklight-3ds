@@ -25,7 +25,11 @@ bool consumeZPress() {
 }
 std::uint8_t slotTriggerBits() { return slotTrig; }
 std::uint8_t slotHoldBits() { return slotHold; }
+static bool playerControl = false;
+void notePlayerControl() { playerControl = true; }
+bool playerHasControl() { return playerControl; }
 void beginFrame() {
+    playerControl = false;
     warpToggleLive = warpToggleReq;
     warpToggleReq = false;
     if (frameHook) {
