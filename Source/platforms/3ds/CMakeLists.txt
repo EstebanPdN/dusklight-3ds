@@ -402,12 +402,17 @@ target_link_libraries(dusklight-native PRIVATE citro3d ctru m)
 # Packaging consumes only the owner-supplied icon. No ISO, cache or ROMFS content.
 set(ICON "${WORKSPACE}/assets/3ds/icon-48.png" CACHE FILEPATH "Owner-supplied icon")
 option(DUSK_GAME_DIAGNOSTICS "Boot the game with the test console on the lower screen" OFF)
-if(DUSK_GAME_STARTUP AND DUSK_GAME_DIAGNOSTICS)
-    set(smdh_title "DuskLight Alpha 27")
-    set(smdh_description "START+SELECT: Test everything, A: capture")
-elseif(DUSK_GAME_STARTUP)
-    set(smdh_title "DuskLight Public Beta 01")
-    set(smdh_description "Public Beta 01")
+set(release_header "${CMAKE_CURRENT_SOURCE_DIR}/runtime/release.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${release_header}")
+if(DUSK_GAME_STARTUP)
+    file(STRINGS "${release_header}" release_name REGEX "^#define DUSKLIGHT_RELEASE_UPPER ")
+    string(REPLACE "#define DUSKLIGHT_RELEASE_UPPER " "" release_name "${release_name}")
+    string(REPLACE "\"" "" release_name "${release_name}")
+    set(smdh_title "DuskLight ${release_name}")
+    set(smdh_description "${release_name}")
+    if(DUSK_GAME_DIAGNOSTICS)
+        set(smdh_description "START+SELECT: Test everything, A: capture")
+    endif()
 else()
     set(smdh_title "Dusklight New3DS")
     set(smdh_description "Native diagnostic bootstrap - not gameplay")
@@ -415,7 +420,7 @@ endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dusklight-native.smdh"
     COMMAND "${SMDHTOOL}" --create "${smdh_title}" "${smdh_description}"
         "Twilit Realm / local port" "${ICON}" "${CMAKE_CURRENT_BINARY_DIR}/dusklight-native.smdh"
-    DEPENDS "${ICON}" VERBATIM)
+    DEPENDS "${ICON}" "${release_header}" "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dusklight-native.3dsx"
     COMMAND "${THREEDSXTOOL}" "$<TARGET_FILE:dusklight-native>"
         "${CMAKE_CURRENT_BINARY_DIR}/dusklight-native.3dsx"
