@@ -48,6 +48,32 @@ u16* framebuffer(){return reinterpret_cast<u16*>(gfxGetFramebuffer(GFX_BOTTOM,GF
 // The lower framebuffer is 240x320, rotated: column x holds screen rows bottom to top.
 u16& at(u16* fb,int x,int y){return fb[x*H+(H-1-y)];}
 
+// Compress contrast around the crest's own mean, before applying the normal
+// fade. The small top-to-bottom light gradient has zero mean. Keep this
+// separate from the text, the file screen and the in-game dashboard.
+struct TitleTone {
+    int red, green, blue;
+    void measure(const u16* image) {
+        unsigned r=0,g=0,b=0;
+        for(int i=0;i<W*H;++i){
+            r+=image[i]>>11;
+            g+=(image[i]>>5)&63;
+            b+=image[i]&31;
+        }
+        red=int(r*96/(W*H));
+        green=int(g*96/(W*H));
+        blue=int(b*96/(W*H));
+    }
+    u16 apply(u16 p,int y) const {
+        // 5/8 contrast. One 5-bit step of lift at the top, reversed at the base.
+        const int ramp=(H-1-2*y)*256/(H-1);
+        const int r=((p>>11)*160+red+ramp+128)>>8;
+        const int g=(((p>>5)&63)*160+green+2*ramp+128)>>8;
+        const int b=((p&31)*160+blue+ramp+128)>>8;
+        return u16((std::clamp(r,0,31)<<11)|(std::clamp(g,0,63)<<5)|std::clamp(b,0,31));
+    }
+} titleTone;
+
 // Takes a new prompt from the title actor: centres it and grows a soft shadow under it.
 void takePrompt(){
     const TitlePrompt p=titlePrompt();
@@ -72,7 +98,8 @@ int promptOpacity(){
 void paintRows(u16* fb,int y0,int y1,int level,int prompt){
     const u16 ink=pack(255,252,241);
     for(int x=0;x<W;++x)for(int y=y0;y<y1;++y){
-        u16 p=scale(background[y*W+x],level);
+        const u16 raw=background[y*W+x];
+        u16 p=scale(shown==Mode::title?titleTone.apply(raw,y):raw,level);
         const int px=x-promptX,py=y-promptY;
         if(prompt>0&&promptText&&px>=0&&py>=0&&px<promptW&&py<promptH){
             if(const int a=promptShadow[py*promptW+px])p=mix(p,0,a*prompt/255);
@@ -112,6 +139,7 @@ void startBetaScreen(){
         return;
     }
     background=unpacked;
+    titleTone.measure(background);
     OSReport("Lower screen: crest ready (title %d%%, play %d%%)\n",titleBrightness*100/255,playBrightness*100/255);
 }
 void updateBetaScreen(float,int){
