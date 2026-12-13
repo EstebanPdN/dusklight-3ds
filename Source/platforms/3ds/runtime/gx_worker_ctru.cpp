@@ -414,7 +414,16 @@ void stopGxWorker(){
 // drawing and no trial is started for a while (600 pictures, doubling up to
 // 4800). A rest can therefore cost at most a trial, never a picture rate
 // below the one without the worker. SD switch gx-rest-measured-off.txt:
-// the Alpha 13 rule. The automatic test's onecore phase switches the queue
+// the Alpha 13 rule.
+//
+// Alpha 33: a trial that is plainly lost ends at once. On the console no
+// trial was ever won: twelve in the stored run logs up to 2026-12-13, each
+// lost by 1.7 to 3.4 times (551 against 227 us a draw in Phantom Zant's room),
+// and each of its 30 pictures was painted at about half speed: two seconds of
+// it. After earlyPictures judged pictures, painting more than earlyLoss times
+// slower than with the worker ends the trial; a trial that may still win runs
+// its whole length as before. Test builds, SD switch gx-trial-test.txt: a
+// trial every 240 judged pictures whatever the worker's share. The automatic test's onecore phase switches the queue
 // off (testWants) and its still phase keeps it on without a rest
 // (testMeasuring).
 namespace {
@@ -426,6 +435,8 @@ constexpr unsigned lowShareLimit=24,firstRest=180,longestRest=1440,probeLength=2
 // Measured rests.
 constexpr unsigned trialLength=30,firstQuiet=600,longestQuiet=4800,onWindowPictures=96,leastPictures=12,leastDraws=16;
 constexpr double trialMargin=0.04;
+constexpr unsigned earlyPictures=4;
+constexpr double earlyLoss=1.25;
 struct Window {
     std::uint64_t ticks{},draws{};unsigned pictures{};
     void add(std::uint64_t paint,std::uint32_t drawn){ticks+=paint;draws+=drawn;++pictures;}
@@ -437,6 +448,7 @@ Window withWorker,resting_;
 bool trial{};
 unsigned trialLeft{},quietPictures{},quietLength{};
 std::uint64_t trials{},trialsWon{};
+unsigned trialTestEvery{},trialTestPictures{};
 }
 void wantGxWorker(bool on,bool measuring){
     testWants=on;testMeasuring=measuring;
@@ -445,6 +457,7 @@ void wantGxWorker(bool on,bool measuring){
     if(queue.mode()!=gxworker::Mode::off)queue.accept(testWants&&!resting&&!trial);
 }
 void setGxWorkerMeasuredRests(bool on){measuredRests=on;}
+void setGxWorkerTrialTest(unsigned everyPictures){trialTestEvery=everyPictures;}
 namespace {bool trialsHeld{};}
 bool gxWorkerResting(){return resting||trial;}
 void holdGxWorkerTrials(bool hold){trialsHeld=hold;}
@@ -480,8 +493,11 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
     if(trial){
         ++restedPictures;
         if(draws>=leastDraws)resting_.add(paintTicks,draws);
-        if(--trialLeft)return;
-        trial=false;++trials;
+        const bool lostEarly=resting_.pictures>=earlyPictures&&withWorker.pictures>=leastPictures&&
+            resting_.perDraw()>withWorker.perDraw()*earlyLoss;
+        if(--trialLeft&&!lostEarly)return;
+        const unsigned trialTaken=trialLength-trialLeft;
+        trial=false;trialLeft=0;++trials;
         const double off=resting_.perDraw(),on=withWorker.perDraw();
         const bool restWins=resting_.pictures>=leastPictures&&withWorker.pictures>=leastPictures&&off>0&&on>0&&off<on*(1.0-trialMargin);
         if(restWins){
@@ -497,7 +513,7 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
         quietLength=quietLength?std::min(2*quietLength,longestQuiet):firstQuiet;quietPictures=quietLength;
         lowPictures=0;queue.accept(testWants);
         if(trialsWon<=12||!(trialsWon&(trialsWon-1)))OSReport("Native GX worker: keeps drawing: with it %.1f us a draw, a %u-picture trial without it %.1f "
-            "(%u and %u pictures); next trial in %u pictures at the earliest; trial %llu\n",us(on),trialLength,us(off),withWorker.pictures,resting_.pictures,
+            "(%u and %u pictures); next trial in %u pictures at the earliest; trial %llu\n",us(on),trialTaken,us(off),withWorker.pictures,resting_.pictures,
             quietLength,static_cast<unsigned long long>(trials));
         return;
     }
@@ -505,11 +521,12 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
     if(!testWants||testMeasuring||queued<16)return;
     if(draws>=leastDraws){withWorker.age(onWindowPictures);withWorker.add(paintTicks,draws);}
     if(2*byWorker<queued)++lowPictures;else if(lowPictures)--lowPictures;
-    if(quietPictures){--quietPictures;return;}
+    const bool forced=trialTestEvery&&++trialTestPictures>=trialTestEvery;
+    if(quietPictures&&!forced){--quietPictures;return;}
     // A measurement runs: the trial waits for it (the share goes on counting).
     if(trialsHeld)return;
-    if(lowPictures>=lowShareLimit&&withWorker.pictures>=leastPictures){
-        trial=true;trialLeft=trialLength;resting_={};lowPictures=0;
+    if((forced||lowPictures>=lowShareLimit)&&withWorker.pictures>=leastPictures){
+        trial=true;trialLeft=trialLength;resting_={};lowPictures=0;trialTestPictures=0;
         queue.accept(false);
     }
 }

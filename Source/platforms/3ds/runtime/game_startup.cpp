@@ -2387,6 +2387,12 @@ int runOriginalGame(){
                 const bool measured=!options.present("gx-rest-measured-off.txt");
                 setNativeLateRuns(lateRuns);setNativeSections(sections);setGxBloomJobs(bloomJobs);setGxShadowArmJobs(armJobs);
                 setCopyPaletteFastPath(paletteFast);setGxWorkerMeasuredRests(measured);
+#if defined(DUSK_GAME_DIAGNOSTICS) // test builds only: a played game never forces a trial
+                if(options.present("gx-trial-test.txt")){
+                    setGxWorkerTrialTest(240);
+                    OSReport("Native GX worker: a trial every 240 judged pictures (SD switch gx-trial-test.txt)\n");
+                }
+#endif
                 gxArchiveRetirementHook=queueArchiveRetirement;
                 if(!startGxWorker(mode,choice.verify,nativeWorkerAdapter(),storage,bytes))
                     OSReport("Native GX worker: not started; every draw stays on the game thread\n");

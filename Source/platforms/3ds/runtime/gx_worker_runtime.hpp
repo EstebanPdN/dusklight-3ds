@@ -23,6 +23,10 @@ void gxWorkerPictureEnd(std::uint64_t paintTicks,std::uint32_t draws);
 // SD switch gx-rest-measured-off.txt: false = the Alpha 13 rule (rest while
 // the worker draws under half of the queued shapes).
 void setGxWorkerMeasuredRests(bool on);
+// Test builds, SD switch gx-trial-test.txt: a trial without the worker every
+// `everyPictures` judged pictures (0: only when its share is low), so that one
+// run shows how long a trial takes and what it costs.
+void setGxWorkerTrialTest(unsigned everyPictures);
 // The automatic test's onecore phase: no shape is queued while false.
 // The automatic test (dev_console.hpp, SecondCoreTest): the worker on or off,
 // and whether a rest is suspended for a measurement.
