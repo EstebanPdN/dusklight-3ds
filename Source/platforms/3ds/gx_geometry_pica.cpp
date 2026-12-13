@@ -161,9 +161,15 @@ bool twinUnavailable{};
 unsigned twinUsed{},twinPeak{},twinLists{},twinKept{},twinFull{};
 std::uint32_t twinMissesBefore{},twinMissesAfter{},twinDraws{};
 // A list is ordered at its first draw, on the drawing thread, and a new room
-// brings many first draws at once: the time in all and in the picture that
-// ordered the most (svcGetSystemTick, 268,111,856 a second), for the report.
+// brings many first draws at once (console run f698060c, counting image: 2.6
+// ms a list, 246 ms in one picture). A picture orders lists until it has
+// spent twinPictureTicks (3 ms of svcGetSystemTick's 268,111,856 a second,
+// looked at before each list); the others keep their own order, without a
+// table entry, and are asked again at their next draw. The report gives the
+// time in all, in the picture that ordered the most, and the draws that waited.
+constexpr std::uint64_t twinPictureTicks=3*268112;
 std::uint64_t twinTicksPicture{},twinTicksTotal{},twinTicksLongest{};
+unsigned twinWaited{};
 std::uint64_t twinTicksNow(){
 #if defined(__3DS__)
     return svcGetSystemTick();
@@ -1137,6 +1143,7 @@ const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigne
         if(entry.source==indices&&entry.count==count){twinDraws+=entry.twin!=indices;return entry.twin;}
         if(entry.source)continue;
         // The list's first draw of this fill of the pool.
+        if(twinTicksPicture>=twinPictureTicks){++twinWaited;return indices;}
         const std::uint64_t started=twinTicksNow();
         if(!twinWork&&!(twinWork=new(std::nothrow) TwinWork{})){twinUnavailable=true;return indices;}
         if(!twinIndices&&!(twinIndices=static_cast<std::uint16_t*>(linearMemAlign(twinCapacity*sizeof(std::uint16_t),32)))){
@@ -1165,10 +1172,10 @@ const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigne
 }
 void reportOrderedResidentIndices(){
     if(!twinLists&&!twinKept)return;
-    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u order_us=%u longest_picture_us=%u\n",
+    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u order_us=%u longest_picture_us=%u waited=%u\n",
         twinLists,twinKept,unsigned(twinMissesBefore),unsigned(twinMissesAfter),unsigned(twinDraws),unsigned(twinUsed*sizeof(std::uint16_t)),
         unsigned(twinPeak*sizeof(std::uint16_t)),unsigned(twinCapacity*sizeof(std::uint16_t)),twinFull,
-        unsigned(twinTicksTotal*1000/268112),unsigned(twinTicksLongest*1000/268112));
+        unsigned(twinTicksTotal*1000/268112),unsigned(twinTicksLongest*1000/268112),twinWaited);
 }
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
     // Keep a stable base for common scenes. Larger scenes can grow to the

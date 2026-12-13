@@ -138,7 +138,10 @@ bool residentIndexRange(const std::uint16_t* indices,unsigned count);
 // triangles is free (perf_features.hpp vertexOrder): its twin, the same
 // triangles ordered for the PICA's vertex store, made at the first call and
 // kept until the resident pool is emptied; or `indices` itself (a list outside
-// the pool, under 16 triangles, no fewer misses, no room). The thread that draws.
+// the pool, under 16 triangles, no fewer misses, no room, or first seen in a
+// picture that has spent its 3 ms of ordering: asked again at the next draw,
+// so whoever keys on the list's pointer sees the plain one first and the twin
+// later). The thread that draws.
 const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigned count);
 // One line of what the twins did since the start: lists seen, twins kept, their
 // misses of a store of 24 before and after, draws sent with a twin.
