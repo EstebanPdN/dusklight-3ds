@@ -285,6 +285,7 @@ static inline void GPUCMD_AddSingleParam(u32 header, u32 param) { GPUCMD_Add(hea
     'citro3d.h': '''#pragma once
 #include <3ds.h>
 typedef enum { GPU_TRIANGLES = 0 } GPU_Primitive_t;
+enum { C3D_UNSIGNED_BYTE = 0, C3D_UNSIGNED_SHORT = 1 };
 ''',
 }
 

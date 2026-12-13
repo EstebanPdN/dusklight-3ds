@@ -160,6 +160,17 @@ TwinWork* twinWork{};
 bool twinUnavailable{};
 unsigned twinUsed{},twinPeak{},twinLists{},twinKept{},twinFull{};
 std::uint32_t twinMissesBefore{},twinMissesAfter{},twinDraws{};
+// A list is ordered at its first draw, on the drawing thread, and a new room
+// brings many first draws at once: the time in all and in the picture that
+// ordered the most (svcGetSystemTick, 268,111,856 a second), for the report.
+std::uint64_t twinTicksPicture{},twinTicksTotal{},twinTicksLongest{};
+std::uint64_t twinTicksNow(){
+#if defined(__3DS__)
+    return svcGetSystemTick();
+#else
+    return 0; // host fixtures have no clock
+#endif
+}
 void resetResidentIndices(){
     residentIndexLists.fill({});
     residentIndexReuses=residentIndexBytesSaved=0;
@@ -381,7 +392,7 @@ void destroyGxGeometry(){
     stripIndices=nullptr;residentStripDraws=residentStripSaved=0;
 #endif
     if(twinIndices)linearFree(twinIndices);
-    twinIndices=nullptr;
+    twinIndices=nullptr;twinUnavailable=false; // a failed allocation is tried again
     twinLists=1; // empties the table below: its twins are gone
     resetResidentIndices();
     attributeContext=nullptr;bufferContext=nullptr;resendAttributes=resendBuffers=true;
@@ -405,6 +416,8 @@ bool beginGxGeometryFrame(){
         if(extraVertices){linearFree(extraVertices);extraVertices=nullptr;}
     }
     invalidatePicaCommandState();
+    if(twinTicksPicture>twinTicksLongest)twinTicksLongest=twinTicksPicture;
+    twinTicksPicture=0;
     ++gx::textureFrameCounter;
     if(clipStats.clipped&&gx::textureFrameCounter%30==0){
         static unsigned reports;
@@ -1124,6 +1137,7 @@ const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigne
         if(entry.source==indices&&entry.count==count){twinDraws+=entry.twin!=indices;return entry.twin;}
         if(entry.source)continue;
         // The list's first draw of this fill of the pool.
+        const std::uint64_t started=twinTicksNow();
         if(!twinWork&&!(twinWork=new(std::nothrow) TwinWork{})){twinUnavailable=true;return indices;}
         if(!twinIndices&&!(twinIndices=static_cast<std::uint16_t*>(linearMemAlign(twinCapacity*sizeof(std::uint16_t),32)))){
             twinUnavailable=true;return indices;
@@ -1143,15 +1157,18 @@ const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigne
         }else ++twinFull;
         entry={indices,twin,count};++twinLists;
         twinDraws+=twin!=indices;
+        const std::uint64_t spent=twinTicksNow()-started;
+        twinTicksPicture+=spent;twinTicksTotal+=spent;
         return twin;
     }
     return indices;
 }
 void reportOrderedResidentIndices(){
     if(!twinLists&&!twinKept)return;
-    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u\n",twinLists,twinKept,
-        unsigned(twinMissesBefore),unsigned(twinMissesAfter),unsigned(twinDraws),unsigned(twinUsed*sizeof(std::uint16_t)),
-        unsigned(twinPeak*sizeof(std::uint16_t)),unsigned(twinCapacity*sizeof(std::uint16_t)),twinFull);
+    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u order_us=%u longest_picture_us=%u\n",
+        twinLists,twinKept,unsigned(twinMissesBefore),unsigned(twinMissesAfter),unsigned(twinDraws),unsigned(twinUsed*sizeof(std::uint16_t)),
+        unsigned(twinPeak*sizeof(std::uint16_t)),unsigned(twinCapacity*sizeof(std::uint16_t)),twinFull,
+        unsigned(twinTicksTotal*1000/268112),unsigned(twinTicksLongest*1000/268112));
 }
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
     // Keep a stable base for common scenes. Larger scenes can grow to the

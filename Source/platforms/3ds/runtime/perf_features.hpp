@@ -643,11 +643,13 @@ inline void setStage(const char* stage,bool everywhere){
 //   costs a quarter). The plain list stays what records, hashes, levels and
 //   recipes read; the twin is made at the list's first draw and dies with the
 //   resident pool's epoch. Only draws whose picture cannot depend on the
-//   order of their triangles: depth test and write, no blending, no alpha
-//   union; not the spring room's lists, the Mirror Chamber's, foliage recipes
-//   or a block capture's whole list. Same pixels except where two triangles
-//   of ONE draw lie at the same depth. Count before (run 1f0c0656): 18-26 %
-//   of all misses removed in 7 rooms. Counter: `Native ordered lists:`.
+//   order of their triangles: depth test and write with a comparison that
+//   sorts by distance, no blending and no fade (a fade blends an opaque
+//   plan), no alpha union; not the spring room's lists, the Mirror Chamber's,
+//   foliage recipes or a block capture's whole list. Same pixels except
+//   where two triangles of ONE draw lie at the same depth. Count before (run
+//   1f0c0656): 18-26 % of all misses removed in 7 rooms. Counter: `Native
+//   ordered lists:` (with the time spent ordering).
 //   Console A/B (New 3DS, run 43c49c00, 2026-12-13, six rooms, blocks on,
 //   off, on): GPU busy -3.0 ms in Ordon Village (32.8 -> 29.8), -5.2 in
 //   Morpheel's room (27.9 -> 22.7), -1.2 to -1.5 in the other four; game

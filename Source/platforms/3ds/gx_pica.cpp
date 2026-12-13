@@ -1746,7 +1746,13 @@ void reportGxCulling(){
 // lists (spring::identify, selectSpringFoliage) and the Mirror Chamber's
 // palette runs and strips follow the list's own order.
 bool nativeOrderFree(const gx::RasterPlan& p){
-    return features::on(features::More::vertexOrder)&&p.blend.mode==0&&!p.subtractBlend&&p.depth.enabled&&p.depth.write&&
+    // Where two triangles of one list cover a pixel, the order may show: with
+    // blending, which a fade turns on for an opaque plan (applyCommandState),
+    // and with a depth comparison that does not sort by distance (ALWAYS and
+    // NEQUAL let the later triangle win). LESS 1, LEQUAL 3, GREATER 4, GEQUAL 6.
+    const unsigned compare=p.depth.compare;
+    return features::on(features::More::vertexOrder)&&drawFade==255&&p.blend.mode==0&&!p.subtractBlend&&p.depth.enabled&&p.depth.write&&
+        (compare==1||compare==3||compare==4||compare==6)&&
         !p.alphaUnion&&!p.alphaInterval.enabled&&!springGeometry&&features::ordonStage!=features::OrdonStage::spring&&
         !features::mirrorChamber;
 }

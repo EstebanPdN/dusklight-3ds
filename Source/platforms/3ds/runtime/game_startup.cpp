@@ -1942,11 +1942,13 @@ int runOriginalGame(){
         if(const int refused=ramcuts::parse(words))OSReport("Native ram-cuts.txt: %d words not understood\n",refused);
     }
     OSReport("Native RAM cuts: %s%s\n",ramcuts::text(),hasRamOptions?" (SD switch ram-cuts.txt)":" (none: no ram-cuts.txt)");
+#if defined(DUSK_GAME_DIAGNOSTICS) // test builds only: the played game does not need the answer again
     {
         // Alpha 33: how the kernel maps the heaps and the code (page_probe.hpp), before the game takes the memory.
         static char probe[512];dusk::native::page_probe::run(probe,sizeof(probe));
         OSReport("Native page probe: %s\n",probe);
     }
+#endif
     OSReport("Original native startup: machine\n");
     const auto machineBegin = svcGetSystemTick();
     if(!mDoMch_Create())fatal("Original machine initialization failed");
