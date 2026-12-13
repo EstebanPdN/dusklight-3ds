@@ -1058,7 +1058,8 @@ static s32 fopAcM_lodCullingCheck(fopAc_ac_c const* i_actor) {
 }
 
 bool fopAcM_nativeLodTiny(fopAc_ac_c const* i_actor) {
-    if (dNativeLod::config().actorPixels <= 0.0f || i_actor == dComIfGp_getPlayer(0) ||
+    if (dNativeLod::config().actorPixels <= 0.0f || fopAcM_GetGroup(i_actor) == fopAc_NPC_e ||
+        i_actor == dComIfGp_getPlayer(0) ||
         i_actor == (fopAc_ac_c*)dComIfGp_getHorseActor() || dComIfGp_event_runCheck() ||
         !fopAcM_lodCullingCheck(i_actor))
     {
@@ -1075,9 +1076,10 @@ u8 fopAcM_nativeLodOpacity(fopAc_ac_c const* i_actor) {
     {
         return 255;
     }
-    // During an event and for the locked-on actor the size and distance rules are off, but the
-    // clipper still cuts at its far plane: keep that band, or the actor is cut there in one picture.
-    const bool farOnly = dComIfGp_event_runCheck() ||
+    // People and animals (including the ranch herd) need to be visible across
+    // the field. Keep the clipper fade and the actor's own far plane, just as
+    // for events and lock-on. Props still use the shorter size/distance limits.
+    const bool farOnly = fopAcM_GetGroup(i_actor) == fopAc_NPC_e || dComIfGp_event_runCheck() ||
         (dComIfGp_getAttention() != NULL && dComIfGp_getAttention()->LockonTarget(0) == i_actor);
     // Rule "farfade": where fopAcM_cullingCheck's far plane cuts this actor
     // (the clipper's, times the actor's own cull distance factor).

@@ -560,7 +560,7 @@ int cellAt(float x, float y) {
 }
 int dropTargetAt(float x, float y) {
     for (int xy = 0; xy < 2; ++xy) {
-        if (inRect(x, y, XY_X[xy], XY_Y[xy] - 1, XY_X[xy] + 80, XY_Y[xy] + 77, 8)) {
+        if (inRect(x, y, XY_X[xy], XY_Y[xy], XY_X[xy] + BTN, XY_Y[xy] + BTN, 8)) {
             return xy;
         }
     }
@@ -583,7 +583,9 @@ void setPage(Page p) {
     }
     gState.ui.prevPage = gState.ui.page;
     gState.ui.page = p;
-    gState.ui.pageT = 0;
+    // The overview fills the whole window. Skip repainting both pages
+    // through a cross-fade on the lower-screen painter.
+    gState.ui.pageT = p == Page::collection ? 1.0f : 0.0f;
     gState.ui.selSlot = -1;
     gState.ui.dragging = false;
     gState.ui.dragSlot = -1;
@@ -708,8 +710,6 @@ void touchMove(float x, float y) {
     }
 }
 
-int leftPages() { return gState.dungeonItems || gState.vessel || gState.keyVisible ? 3 : 2; }
-
 void touchUp(float x, float y) {
     if (gTouch.holdButton >= 0) {
         gTouch.releaseReq = true;
@@ -724,12 +724,9 @@ void touchUp(float x, float y) {
         gTouch.leftSwipe = false;
         const float dy = y - gTouch.downY, dx = x - gTouch.downX;
         gState.ui.leftDrag = 0;
-        if (dy * dy > 400 && dy * dy > dx * dx) {
-            const int pages = leftPages(), first = pages == 3 ? 0 : 1;
-            int p = int(gState.ui.leftPage) + (dy < 0 ? 1 : -1);
-            if (p > 2) p = first;
-            if (p < first) p = 2;
-            gState.ui.leftPage = LeftPage(p);
+        const auto next = leftPageAfterTouch(gState.ui.leftPage, hasContextPage(gState), dx, dy);
+        if (next != gState.ui.leftPage) {
+            gState.ui.leftPage = next;
             sound(Z2SE_SY_CURSOR_ITEM);
         }
         return;
@@ -906,6 +903,9 @@ void readState() {
     gState.keyVisible = info && dStage_stagInfo_ChkKeyDisp(info) && (dStage_stagInfo_GetSTType(info) != ST_FIELD || keys != 0);
     gState.inDungeon = info && dStage_stagInfo_GetSTType(info) == ST_DUNGEON;
     gState.dungeonItems = gState.inDungeon;
+    if (!hasContextPage(gState) && gState.ui.leftPage == LeftPage::context) {
+        gState.ui.leftPage = LeftPage::place;
+    }
     gState.hasMap = dComIfGs_isDungeonItemMap();
     gState.hasCompass = dComIfGs_isDungeonItemCompass();
     gState.hasBossKey = dComIfGs_isDungeonItemBossKey();

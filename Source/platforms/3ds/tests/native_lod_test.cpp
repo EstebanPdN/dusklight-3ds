@@ -271,8 +271,13 @@ int main() {
         assert(actorOpacity(50.0f, 1500.0f, c) == 0);
         const unsigned mid = actorOpacity(50.0f, 1275.0f, c);
         assert(mid > 120 && mid < 136);
-        // A villager (cull box 400 units a side: radius 346) is limited by
-        // the hard distance: whole to 2450, half at 2975, gone at 3500.
+        // Ordinary props keep the hard distance. NPCs use the far plane only.
+        const auto npc = farOnlyConfig(c);
+        for (float radius : {284.f, 346.f}) {
+            assert(actorOpacity(radius, 5100.f, npc, 6000.f) == 255);
+            assert(actorOpacity(radius, 5550.f, npc, 6000.f) == 128);
+            assert(actorOpacity(radius, 6000.f, npc, 6000.f) == 0);
+        }
         assert(actorOpacity(346.0f, 2450.0f, c) == 255);
         assert(actorOpacity(346.0f, 2975.0f, c) == 128);
         assert(actorOpacity(346.0f, 3500.0f, c) == 0);

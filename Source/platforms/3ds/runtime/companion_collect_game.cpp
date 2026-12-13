@@ -336,6 +336,26 @@ int scentSlot(u8 smell, u8& nameItem) {
     }
 }
 
+// Prepare the twelve overview icons one per frame while another page is
+// visible. Keep all archive reads on the game thread. Opening early still
+// resolves missing assets synchronously, including gear changed since boot.
+unsigned warmIndex = 0;
+void warmOverview(CollectSnapshot& c) {
+    if (warmIndex >= 12 || !dComIfGp_getItemIconArchive() || !dComIfGp_getCollectResArchive()) return;
+    const int slot = int(warmIndex++);
+    if (slot < 7) {
+        companionWantIcon(gearItemFor(slot));
+    } else if (slot < 10) {
+        needArt(c, ART_FISH + slot - 7);
+    } else if (slot == 10) {
+        u8 item = 0;
+        needArt(c, ART_SCENT + std::max(0, scentSlot(dComIfGs_getCollectSmell(), item)));
+    } else {
+        const int arrows = dComIfGs_getArrowMax();
+        needArt(c, ART_QUIVER + (arrows >= 100 ? 2 : arrows >= 60 ? 1 : 0));
+    }
+}
+
 void readOverview(Snapshot& s) {
     CollectSnapshot& c = s.collect;
     const u8 sword = dComIfGs_getSelectEquipSword(), shield = dComIfGs_getSelectEquipShield();
@@ -650,6 +670,7 @@ void readCollection(Snapshot& s) {
     animate(c);
     const bool shown = s.ui.page == Page::collection || (s.ui.prevPage == Page::collection && s.ui.pageT < 1);
     if (!shown) {
+        warmOverview(c);
         return;
     }
     const char* player = dComIfGs_getPlayerName();
@@ -784,6 +805,7 @@ void collectLeaveGameplay(Snapshot& s) {
     dropTexts();
     gReaderFetch = {-1, -1, {}};
     gPrevLife = -1;
+    warmIndex = 0;
 }
 
 }  // namespace dusk::companion

@@ -114,4 +114,17 @@ struct Snapshot {
     }
 };
 
+inline bool hasContextPage(const Snapshot& s) {
+    return s.dungeonItems || s.vessel || s.keyVisible;
+}
+
+// A tap advances one page. Keep both swipe directions and ignore sideways drags.
+constexpr LeftPage leftPageAfterTouch(LeftPage page, bool context, float dx, float dy) {
+    const bool tap = dx * dx + dy * dy <= 100;
+    if (!tap && (dy * dy <= 400 || dy * dy <= dx * dx)) return page;
+    const int first = context ? 0 : 1;
+    const int next = int(page) + (tap || dy < 0 ? 1 : -1);
+    return LeftPage(next > 2 ? first : next < first ? 2 : next);
+}
+
 }  // namespace dusk::companion

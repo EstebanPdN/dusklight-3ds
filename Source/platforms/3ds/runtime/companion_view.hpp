@@ -32,15 +32,17 @@ constexpr float TEXT_M = 22.4f;    // 12 px
 // Fixed geometry, shared with the touch logic.
 namespace layout {
 constexpr float W = CANVAS_W, H = CANVAS_H;
-constexpr float TOPBAR_H = 28, TABS_H = 44, CORNER = 84, GAP = 6, BTN = 76;
+constexpr float TOPBAR_H = 28, TABS_H = 44, CORNER = 84, GAP = 6;
 constexpr float WX0 = 96, WX1 = W - 96, WY0 = 32, WY1 = H - TABS_H - 4;
 constexpr float TAB_W = (WX1 - WX0 - 6) / 3, TAB_TOP = H - TABS_H;
 // Corners: 0 transform (TL), 1 slot I (TR), 2 Z (BL), 3 slot II (BR)
 constexpr float CORNER_X[4] = {GAP, W - GAP - CORNER, GAP, W - GAP - CORNER};
 constexpr float CORNER_Y[4] = {TOPBAR_H + GAP, TOPBAR_H + GAP, H - GAP - CORNER, H - GAP - CORNER};
-// X and Y circles
-constexpr float XY_X[2] = {W - 82, W - 90};  // Y sits 8 left of X
-constexpr float XY_Y[2] = {146, 254};
+// Both faces occupy the same 41-pixel square on the physical screen.
+constexpr float PIXEL = CANVAS_H / 240;
+constexpr float BTN = 41 * PIXEL;
+constexpr float XY_X[2] = {274 * PIXEL, 274 * PIXEL};
+constexpr float XY_Y[2] = {78 * PIXEL, 136 * PIXEL};
 // Left column
 constexpr float RUPEE_Y0 = 126, RUPEE_Y1 = 170;
 constexpr float CTX_X0 = 6, CTX_Y0 = 186, CTX_X1 = 96, CTX_Y1 = 230;

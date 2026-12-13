@@ -343,7 +343,7 @@ void xyButton(const Snapshot& s, int xy) {
     if (s.wolf && !s.menuOpen && s.actionText[xy][0]) {
         drawTextOutlined(s.actionText[xy], cx, cy + 5, TEXT_S, rgba(255, 255, 255), rgba(0, 0, 0, 192), 1, alignCenter);
     }
-    drawText(xy == 0 ? "X" : "Y", bx + 2, by + 19, TEXT_S, TEXT_MAIN);
+    drawText(xy == 0 ? "X" : "Y", bx + 7, by + 19, TEXT_S, TEXT_MAIN, alignCenter);
     if (equipMode(s)) {
         drawRing(cx, cy, 35, 5, s.ui.hotTarget == xy ? RING_HOT : RING_XY[xy]);
     }
@@ -514,7 +514,7 @@ void infoBox(const Snapshot& s) {
     }
     setClip(clip[0], clip[1], clip[2], clip[3]);
     // Page dots
-    const int pages = s.dungeonItems || s.vessel || s.keyVisible ? 3 : 2;
+    const int pages = hasContextPage(s) ? 3 : 2;
     const int current = pages == 3 ? int(s.ui.leftPage) : int(s.ui.leftPage) - 1;
     const float top = (INFO_Y0 + INFO_Y1) * 0.5f - 11 * (pages - 1) * 0.5f;
     for (int i = 0; i < pages; ++i) {
