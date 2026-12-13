@@ -557,6 +557,7 @@ bool decodeCompactRigidBatch(const VertexDecodePlan& plan,std::span<const u8> pa
      origin=compactOrigin(first);}
     // Static J3D geometry: trusted by generation, no byte comparison.
     StaticCompactCache* staticCache=layoutKeyed&&staticGeometryHint.generation&&staticGeometryHint.list?activeStaticCache:nullptr;
+    residentWhy=!(staticGeometryHint.generation&&staticGeometryHint.list)?1:!layoutKeyed?3:!staticCache?4:5;
     StaticCompactCache::Key staticKey{};
     if(staticCache){
         staticKey.generation=staticGeometryHint.generation;staticKey.batch=staticGeometryHint.batch;
@@ -580,6 +581,7 @@ bool decodeCompactRigidBatch(const VertexDecodePlan& plan,std::span<const u8> pa
         // Resident: the GPU binds the cached vertices; the arena copy is skipped.
         if(staticCache->resident()&&exposesResident(rigid))rigid.staticVertices=saved;
         else std::memcpy(target.data(),saved,target.size());
+        residentWhy=rigid.staticVertices?0:!staticCache->resident()?7:8;
         reused=true;
         if(rigid.compactPalette){++staticCache->paletteHits;if(staticCache->resident()&&!rigid.staticVertices)++staticCache->paletteArena;}
     }
@@ -951,6 +953,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
     std::uint16_t sharedNormals=0;
     const bool layoutKeyed=sharedNormalMask(rigid.matrixOffsets,rigid.normalOffsets,sharedNormals);
     StaticCompactCache* staticCache=!anyDirect&&layoutKeyed&&staticGeometryHint.generation&&staticGeometryHint.list?staticCompactCache():nullptr;
+    residentWhy=!(staticGeometryHint.generation&&staticGeometryHint.list)?1:anyDirect?2:!layoutKeyed?3:!staticCache?4:5;
     StaticCompactCache::Key staticKey{};
     if(staticCache){
         staticKey.generation=staticGeometryHint.generation;staticKey.batch=staticGeometryHint.batch;
@@ -1022,6 +1025,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
                 vertexWarpResidentVertices+=output.size();
             }else if(storage!=CompactMTStorage::arena&&staticCache->resident()&&exposesResident(rigid)&&!wide&&!rigid.vertexWarp.enabled)rigid.staticVertices=saved;
             else std::memcpy(target.data(),saved,target.size());
+            residentWhy=rigid.staticVertices?0:storage==CompactMTStorage::arena?6:!staticCache->resident()?7:!exposesResident(rigid)?8:wide?9:10;
             reused=true;level=tried;
             if(rigid.compactPalette){++staticCache->paletteHits;if(staticCache->resident()&&!rigid.staticVertices)++staticCache->paletteArena;}
             break;

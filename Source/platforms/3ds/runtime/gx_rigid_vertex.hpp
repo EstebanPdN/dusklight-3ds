@@ -137,6 +137,12 @@ class StaticCompactCache;
 unsigned residentWarpId(const StaticCompactCache&,const VertexWarpPlan&,bool create=false);
 inline std::uint64_t warpRecords{},warpReplays{},warpReplayMisses{},warpProbes{};
 inline std::uint64_t vertexWarpRepeatDraws{},vertexWarpRepeatVertices{},vertexWarpResidentVertices{};
+// Why the last compact decode handed out no resident vertices (read by the
+// key-miss detail): 0 it did, 1 not a static list, 2 a direct attribute,
+// 3 a palette layout without a key, 4 no cache, 5 not in the cache yet (this
+// draw stores it), 6 arena storage asked, 7 cache not resident, 8 a compact
+// palette's later batch, 9 wide records, 10 a per-vertex warp.
+inline std::uint8_t residentWhy{};
 // Original rigid GX vertices: position/normal matrices, clamped spot lighting,
 // identity TEX0 and linear perspective range fog executed by PICA. The shared
 // 60-byte stream carries raw position.xyz/normal.z and normal.xy in UV1.

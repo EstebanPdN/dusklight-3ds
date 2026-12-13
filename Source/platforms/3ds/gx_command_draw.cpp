@@ -940,6 +940,7 @@ unsigned keyMissDetail{};
 struct MissDetail {
     const void* list{};std::uint32_t generation{};
     std::uint8_t outcome{0xff},outcomeBatch{};bool words{},reported{},palette{};
+    std::uint8_t resident{}; // gx::residentWhy of the draw that noted the outcome
     std::uint16_t misses{};
     unsigned vertices{};
     gx::TrimmedKey trimmed{};std::uint32_t tluts{},matrix0{},matrix1{},target{};
@@ -956,6 +957,8 @@ MissDetail* missDetails{};
 std::array<unsigned,4> missDetailKinds{};
 // The same misses by the list's last record outcome (14 unknown) and by owner (room, Link, actor).
 std::array<std::array<unsigned,15>,3> missDetailOutcomes{};
+// The not-resident ones (outcome 3) by gx::residentWhy.
+std::array<unsigned,11> missDetailResident{};
 // Records made by the display-list call in progress.
 const void* nativePendingList{};unsigned nativePendingCount{};
 unsigned nativeHome(const void* list,unsigned batch){
@@ -1004,7 +1007,7 @@ MissDetail* missDetailOf(const void* list){
 // The entry of `list`, taken over from another list (a shared slot) when needed.
 MissDetail* missDetailTake(const void* list){
     auto* e=missDetailOf(list);
-    if(e&&e->list!=list){e->list=list;e->outcome=0xff;e->outcomeBatch=0;e->words=e->reported=e->palette=false;e->misses=0;e->vertices=0;}
+    if(e&&e->list!=list){e->list=list;e->outcome=0xff;e->outcomeBatch=0;e->words=e->reported=e->palette=false;e->resident=0;e->misses=0;e->vertices=0;}
     return e;
 }
 std::uint32_t missDetailTluts(const gx::CommandRegisters& r){
@@ -1025,6 +1028,7 @@ std::uint32_t missDetailTarget(const gx::CommandRegisters& r){
     e->generation=hint.generation;
     if(hint.batch<=1||(outcome&&!e->outcome)){
         e->outcome=std::uint8_t(outcome);e->outcomeBatch=std::uint8_t(hint.batch);e->vertices=vertices;e->palette=palette;
+        e->resident=gx::residentWhy;
     }
     if(!recorded||hint.batch>1)return;
     const auto& r=*recorded;
@@ -1077,7 +1081,8 @@ bool missDetailWord(const gx::CommandRegisters& r,const MissDetail* e,unsigned n
     missDetailKinds[3]+=trimSame;
     {constexpr unsigned roomOwner=0x2dc+1; // fpcNm_BG_e (f_pc_name.h) plus one
      const unsigned who=gxReplaying?gxReplayOwner:0;
-     ++missDetailOutcomes[who==roomOwner?0:who==linkShapeOwner?1:2][known&&e->outcome<=13?e->outcome:14];}
+     ++missDetailOutcomes[who==roomOwner?0:who==linkShapeOwner?1:2][known&&e->outcome<=13?e->outcome:14];
+     if(known&&e->outcome==3)++missDetailResident[e->resident<=10?e->resident:0];}
     if(!keyMissDetail||(known&&e->reported)||!(e=missDetailTake(list)))return;
     if(++e->misses<missDetailAfter)return;
     --keyMissDetail;e->reported=true;
@@ -1092,12 +1097,12 @@ bool missDetailWord(const gx::CommandRegisters& r,const MissDetail* e,unsigned n
     for(unsigned c=0,at=0;c<6;++c)if(closest&&closest->parts[c]!=parts[c])differ[at++]="btcxms"[c];
     // clip: XF 0x1005 (GX clipping off); ortho: XF 0x1026; texgens: XF 0x103f; frame: the picture of this miss.
     OSReport("Native key miss: owner=%u %s list=%p gen=%lu kind=%s parts=%s outcome=%s batch=%u vertices=%u palette=%d pool=%lu/%lu KiB trim=%s "
-        "misses=%u clip=%lu ortho=%lu texgens=%lu frame=%lu\n",
+        "misses=%u resident=%u clip=%lu ortho=%lu texgens=%lu frame=%lu\n",
         owner,owner==room?"room":owner==linkShapeOwner?"Link":owner?"actor":"nobody",list,static_cast<unsigned long>(generation),
         kind==0?"unrecorded":kind==1?"batch":"key",differ[0]?differ:"-",
         !known||e->outcome>13?"unknown":outcomes[e->outcome],known?unsigned(e->outcomeBatch):0u,known?e->vertices:0u,known&&e->palette,
         static_cast<unsigned long>(cache?cache->bytesUsed()/1024:0),static_cast<unsigned long>(cache?cache->capacity()/1024:0),
-        !words?"no-recording":trimSame?"would-hit":"differs",unsigned(e->misses),
+        !words?"no-recording":trimSame?"would-hit":"differs",unsigned(e->misses),known?unsigned(e->resident):0u,
         static_cast<unsigned long>(r.xf[0x1005]),static_cast<unsigned long>(r.xf[0x1026]),static_cast<unsigned long>(r.xf[0x103f]),
         static_cast<unsigned long>(gx::textureFrameCounter));
     if(!words)return;
@@ -6369,6 +6374,10 @@ void reportReplayCensus(){
                 at+=unsigned(std::snprintf(text+at,sizeof(text)-at," %s=%u",outcomes[o],missDetailOutcomes[who][o]));
             if(at)OSReport("Native key misses by outcome, %s:%s\n",who==0?"room":who==1?"Link":"actor",text);
         }
+        {const auto& w=missDetailResident;
+         if(w[0]|w[1]|w[2]|w[3]|w[4]|w[5]|w[6]|w[7]|w[8]|w[9]|w[10])
+            OSReport("Native key misses not resident: exposed=%u no-list=%u direct=%u layout=%u no-cache=%u stored-now=%u arena=%u cache-off=%u palette-batch=%u wide=%u warp=%u\n",
+                w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7],w[8],w[9],w[10]);}
     }
     if(features::on(features::More::recordStore)){
         const auto& s=recStore;
@@ -6386,7 +6395,7 @@ void reportReplayCensus(){
     c={};
     linkShapeReplacements={};
     linkShapeMissParts={};
-    missDetailKinds={};missDetailOutcomes={};
+    missDetailKinds={};missDetailOutcomes={};missDetailResident={};
 }
 void forgetQueuedScratchBank(const gx::CommandRegisters* scratch) {
     if (nativeChain.bank == scratch) nativeChain.valid = false;
