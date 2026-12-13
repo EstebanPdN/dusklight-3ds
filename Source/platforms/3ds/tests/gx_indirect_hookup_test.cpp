@@ -59,6 +59,7 @@ void runScreenTapeJob(const void*,std::size_t){} // screen_tape_ctru.cpp: no ret
 void runGxShadowArmJob(){}
 void invalidateGxTextures(){}
 const std::uint16_t* allocateResidentIndices(const std::uint16_t*,unsigned){assert(false&&"resident replay is outside this fixture");return nullptr;}
+const std::uint16_t* nativeOrderedIndices(const RasterPlan&,const std::uint16_t* indices,unsigned){return indices;} // gx_pica.cpp vertexOrder
 bool submitNativeRigid(const RasterPlan&,const PicaMaterialPlan&,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned,bool,
                        const NativeRigidLevels*,bool){
     assert(false&&"resident replay is outside this fixture");return false;}

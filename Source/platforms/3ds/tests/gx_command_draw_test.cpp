@@ -136,6 +136,8 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* indices,unsign
 static unsigned refuseResidentAt{};
 static const uint16_t* expectedRecipe;
 static unsigned receivedRecipes;
+// gx_pica.cpp vertexOrder: this fixture draws every list in its own order.
+const std::uint16_t* nativeOrderedIndices(const RasterPlan&,const std::uint16_t* indices,unsigned){return indices;}
 bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p,const void* vertices,const std::uint16_t* indices,unsigned count,unsigned,bool chained,
                        const NativeRigidLevels* levels,bool){
     assert(nativeReplayFixture&&nativeCaptures&&"resident replay is outside this adapter fixture");

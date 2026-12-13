@@ -3,7 +3,7 @@
  "features_on": ["lod", "shadow", "skin", "vertex", "mips", "logic", "paint", "litalpha", "crrstore", "fade", "memo",
                  "screen", "keep", "crowd", "farfade", "bgdist", "mipsharp", "foliage", "directcopy", "shademips",
                  "calls", "records", "join", "matcolor", "settle", "tape", "blocks", "kept", "ordon", "glowend"],
- "more_on": ["linknative", "linkpica"],
+ "more_on": ["linknative", "linkpica", "vorder"],
  "logic": {"jointMask": "On", "tobyList": "On", "restDeco": "Off", "noDrawTick": "Off"},
  "pace_wait_for_tick": true,
  "game_arena_mib": 38,

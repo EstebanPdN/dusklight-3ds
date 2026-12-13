@@ -647,11 +647,16 @@ inline void setStage(const char* stage,bool everywhere){
 //   union; not the spring room's lists, the Mirror Chamber's, foliage recipes
 //   or a block capture's whole list. Same pixels except where two triangles
 //   of ONE draw lie at the same depth. Count before (run 1f0c0656): 18-26 %
-//   of all misses removed in 7 rooms. Counter: `Native ordered lists:`. Off
-//   until a console A/B (features.txt vorder=1, then ab=vorder).
+//   of all misses removed in 7 rooms. Counter: `Native ordered lists:`.
+//   Console A/B (New 3DS, run 43c49c00, 2026-12-13, six rooms, blocks on,
+//   off, on): GPU busy -3.0 ms in Ordon Village (32.8 -> 29.8), -5.2 in
+//   Morpheel's room (27.9 -> 22.7), -1.2 to -1.5 in the other four; game
+//   thread unchanged; 528 twins, 158 KiB of the 256 KiB pool at most. Against
+//   the same route without it (run aa139510, Ordon, two views): 0.6-0.7 % of
+//   the pixels differ, by 5 of 255 at most. On since Alpha 33.
 enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, heapPublish, archiveRetire, mirrorClipReuse, mirrorGatePack, markRetire, mirrorPackets, mirrorLod, linkBodyLod, vertexOrder, count };
 inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes","heappublish","archiveretire","mirrorclipreuse","mirrorgatepack","markretire","mirrorpackets","mirrorlod","linkbodylod","vorder"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,true}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09); Alpha 33: vorder on (console A/B 43c49c00, 2026-12-13)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
