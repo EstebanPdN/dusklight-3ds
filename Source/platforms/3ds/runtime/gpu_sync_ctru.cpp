@@ -457,12 +457,22 @@ std::atomic<unsigned> gpuAblationSent{0};
 struct GpuAblationBlock { unsigned bit,period; };
 constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u},{32u,3u},{256u,16u},{512u,64u},{1024u,256u}};
 u32 gpuAblationBlocks[std::size(gpuAblationPatterns)]{};
+// Indices of the draws a ring probe met: given the ring, given one triangle
+// instead (too few indices to be sure the mesh has the ring's vertices), and
+// left alone (a draw that did not name its index buffer in the same list).
+std::atomic<u32> gpuAblationRinged{0},gpuAblationSmall{0},gpuAblationAlone{0};
 // platformSetGpuAblation: rewrite the values of one finished command list.
 // Words come in pairs (value, header); a header names the register, how many
 // more values follow and whether they go to consecutive registers.
 void ablateGpuList(u32* list,u32 bytes,unsigned mode){
-    u32 indexBlock=0;
-    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i)if(mode&gpuAblationPatterns[i].bit)indexBlock=gpuAblationBlocks[i];
+    u32 indexBlock=0;unsigned period=0;
+    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i)if(mode&gpuAblationPatterns[i].bit){indexBlock=gpuAblationBlocks[i];period=gpuAblationPatterns[i].period;}
+    // A ring reads the draw's first `period` vertices. Only a draw with at
+    // least six indices a ring vertex gets it (a mesh has about one vertex for
+    // every three to six indices), so that no index reads past the mesh; the
+    // others repeat their first triangle (the period 3 block).
+    const u32 smallBlock=gpuAblationBlocks[1];
+    u32* indexValue=nullptr;u32 indexCount=0,ringed=0,small=0,alone=0;
     u32* p=list;u32* const end=list+bytes/4;
     while(p+1<end){
         const u32 header=p[1];
@@ -480,7 +490,18 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
             // every index reads vertex 0 (the vertex program still runs once an
             // index, and no triangle has an area), with period 3 the draw's
             // first triangle is repeated, and so on.
-            if(indexBlock&&target==GPUREG_INDEXBUFFER_CONFIG)value=(value&0x80000000u)|indexBlock;
+            if(indexBlock){
+                if(target==GPUREG_INDEXBUFFER_CONFIG)indexValue=&value;
+                else if(target==GPUREG_NUMVERTICES)indexCount=value;
+                else if(target==GPUREG_DRAWELEMENTS){
+                    if(indexValue){
+                        const bool whole=indexCount>=6u*period||!smallBlock;
+                        *indexValue=(*indexValue&0x80000000u)|(whole?indexBlock:smallBlock);
+                        (whole?ringed:small)+=indexCount;
+                    }else alone+=indexCount;
+                    indexValue=nullptr;
+                }
+            }
             // A viewport without size: every vertex is fetched, computed and
             // clipped as usual, and every triangle lands on one point.
             if((mode&8u)&&(target==GPUREG_VIEWPORT_WIDTH||target==GPUREG_VIEWPORT_HEIGHT))value=0;
@@ -491,19 +512,31 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
             }
             // No texture unit is read.
             if((mode&64u)&&target==GPUREG_TEXUNIT_CONFIG)value&=~7u;
-            // NEVER a vertex buffer without a step (the byte count of a vertex
-            // set to 0 so that every index reads vertex 0): the New 3DS's PICA
-            // stopped on the first list sent that way (run 83e8e9f4, 2026-12-13).
+            // No probe changes the vertex layout (3dbrew: a vertex's byte count
+            // must equal the sum of its attributes).
         }
         p=next;
     }
+    if(ringed)gpuAblationRinged.fetch_add(ringed,std::memory_order_relaxed);
+    if(small)gpuAblationSmall.fetch_add(small,std::memory_order_relaxed);
+    if(alone)gpuAblationAlone.fetch_add(alone,std::memory_order_relaxed);
 }
 }
 namespace dusk::native {
 void platformSetGpuAblation(unsigned mask){
+    // What the mode that ends here did to the draws' indices.
+    if(const unsigned before=gpuAblation.load(std::memory_order_relaxed);before!=mask){
+        const u32 ringed=gpuAblationRinged.exchange(0,std::memory_order_relaxed),small=gpuAblationSmall.exchange(0,std::memory_order_relaxed),
+            alone=gpuAblationAlone.exchange(0,std::memory_order_relaxed);
+        if(ringed||small||alone)OSReport("Native GPU probe %u: indices given the block %lu, one triangle instead %lu, left alone %lu\n",before,
+            static_cast<unsigned long>(ringed),static_cast<unsigned long>(small),static_cast<unsigned long>(alone));
+    }
+    bool anyBlock=false;
+    for(const auto& pattern:gpuAblationPatterns)anyBlock|=(mask&pattern.bit)!=0;
     for(unsigned i=0;i<std::size(gpuAblationPatterns);++i){
         const auto& pattern=gpuAblationPatterns[i];
-        if(!(mask&pattern.bit)||gpuAblationBlocks[i])continue;
+        // The period 3 block also stands in for a ring on small draws.
+        if(!((mask&pattern.bit)||(anyBlock&&i==1))||gpuAblationBlocks[i])continue;
         // 65,536 16-bit indices cover any draw; published once.
         if(auto* block=static_cast<u16*>(linearAlloc(131072))){
             for(unsigned k=0;k<65536;++k)block[k]=u16(k%pattern.period);
@@ -518,10 +551,13 @@ void platformSetGpuAblation(unsigned mask){
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
     if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{
-        // A change of mode: Citro3D sends its vertex buffers, its viewport, its
-        // scissor rectangle and its texture units again (C3DiF_BufInfo,
-        // C3DiF_Viewport, C3DiF_Scissor, C3DiF_TexStatus).
-        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(3)|BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
+        // A change of mode: Citro3D sends its viewport, its scissor rectangle
+        // and its texture units again (C3DiF_Viewport, C3DiF_Scissor,
+        // C3DiF_TexStatus). NEVER its vertex buffers (C3DiF_BufInfo, BIT(3)):
+        // the native paths write those registers themselves, Citro3D's copy is
+        // stale, and sending it stopped the New 3DS's PICA at the first change
+        // of mode in two runs (83e8e9f4 and a2d06d54, 2026-12-13).
+        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
         if(mode)ablateGpuList(list,bytes,mode);
     }
     if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
