@@ -1,5 +1,8 @@
 #include "pgo.hpp"
+// GCC's gcov.h declares C functions without a C++ linkage guard.
+extern "C" {
 #include <gcov.h>
+}
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
