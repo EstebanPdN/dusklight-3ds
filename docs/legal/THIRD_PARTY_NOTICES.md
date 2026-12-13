@@ -8,6 +8,7 @@ content or to every third-party file in this tree.
 | Component | Notice location / scope |
 | --- | --- |
 | Dusklight and reconstructed engine | The root [LICENSE.md](../../LICENSE.md) carries upstream's CC0 dedication unchanged; original upstream notices remain in source. |
+| Dusklight Dual-Screen (igawa6) | [CC0-1.0](https://github.com/igawa6/dusklight); the lower-screen layout in [companion_view.cpp](../../Source/platforms/3ds/runtime/companion_view.cpp) adapts its Functional layout (v2.0.3-ds-3.0.3). |
 | Aurora | [MIT license](../../Source/extern/aurora/LICENSE). Local native changes do not remove the upstream notice. |
 | OpenDSP | [BSD-2-Clause](../../Source/platforms/3ds/vendor/opendsp/LICENSE), [minimp3 notice](../../Source/platforms/3ds/vendor/opendsp/NOTICE.minimp3), [minimp3 dedication](../../Source/platforms/3ds/vendor/opendsp/LICENSE.minimp3). |
 | libctru queue adapter | zlib notice and original source attribution in [ctru_gxqueue.c](../../Source/platforms/3ds/runtime/ctru_gxqueue.c). |

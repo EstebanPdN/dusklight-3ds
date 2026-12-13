@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02">Download beta-02</a> ·
+  <a href="https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-03">Download beta-03</a> ·
   <a href="#project-status">Status</a> ·
   <a href="#features">Features</a> ·
   <a href="#documentation">Documentation</a> ·
@@ -39,7 +39,7 @@ based on [Dusklight](https://github.com/TwilitRealm/dusklight) and the
 
 This project was developed with the help of [OpenAI Codex](https://openai.com/codex/). Learn more about the development process [here](AI_DEVELOPMENT.md).
 
-[Public Beta 02](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02) is available for New Nintendo 3DS. On a real New 3DS it averages 25.4 FPS per room across 295 measured rooms (cap 30); large overworld areas still drop to 16-20 FPS, and occasional graphical glitches remain. I'm still working on performance, graphics, and reliable save/reload.
+[Public Beta 03](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-03) is available for New Nintendo 3DS. It adds a touch interface on the lower screen, based on [igawa6's Dusklight Dual-Screen](https://github.com/igawa6/dusklight). On a real New 3DS it averages 28.0 FPS across the 80 rooms also measured for Beta 02 (25.3 in Beta 02, cap 30); large overworld areas run at 22-25 FPS and occasional graphical glitches remain. It is still a beta.
 
 ## Requirements
 
@@ -53,15 +53,15 @@ This project was developed with the help of [OpenAI Codex](https://openai.com/co
 2. Copy the generated `zelda.twilight` to `sdmc:/3ds/DuskLight/`, and `zelda.lod` next to it if the converter made one (1.4 or newer). `zelda.lod` is optional: it lets far models and shadow casters use fewer triangles ([measured results](docs/STATUS.md)). Without it the game draws every model at full detail.
 3. For a HOME Menu install, use FBI to install the CIA from the SD card, or go to **Remote Install → Scan QR Code** in FBI and scan the release QR.
 
-[FBI installation QR](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-02/QR-beta-02-github.png)
+[FBI installation QR](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-03/QR-beta-03-github.png)
 
 ## Verify the download
 
-Compare the SHA-256 of your download with [`SHA256SUMS.txt`](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-02/SHA256SUMS.txt).
+Compare the SHA-256 of your download with [`SHA256SUMS.txt`](https://github.com/EstebanPdN/dusklight-3ds/releases/download/beta-03/SHA256SUMS.txt).
 
 ## Beta feedback
 
-If the problem is visible, tap **DUMP** on the lower screen and wait for **DONE**.
+If the problem is visible, put an empty `dev-console.txt` in `sdmc:/3ds/DuskLight/`, restart, reproduce it and press **L+R+A**.
 Keep the completed folder from `sdmc:/3ds/DuskLight/dumps/` for private follow-up. Include your console model, region, beta version and reproduction steps in a GitHub issue. Keep game files, saves and dumps out of public issues.
 
 
@@ -84,7 +84,7 @@ sustained 30 FPS on physical hardware has not been established.
 
 ## Project status
 
-The [public beta](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-02) uses the retained GX compatibility renderer. The native model renderer is still in development. See the [native renderer roadmap](docs/NATIVE_RENDERER.md).
+The [public beta](https://github.com/EstebanPdN/dusklight-3ds/releases/tag/beta-03) uses the retained GX compatibility renderer and draws Link natively. The native model renderer is still in development. See the [native renderer roadmap](docs/NATIVE_RENDERER.md).
 
 [Building](docs/BUILDING.md) covers the development builds. [Verification status](docs/STATUS.md) has dated results, and [Game data](docs/GAME_DATA.md) covers compatible discs, SD paths, saves and controls.
 
@@ -148,6 +148,7 @@ See [Diagnostics](docs/DIAGNOSTICS.md) before sharing captures.
 - [zeldaret/tp](https://github.com/zeldaret/tp) and the GameCube/Wii decompilation community — reconstructed engine and research.
 - [Aurora contributors](https://github.com/encounter/aurora) — GX compatibility and native integration foundations.
 - [devkitPro](https://devkitpro.org/) — devkitARM, libctru and Citro3D.
+- [igawa6 / Dusklight Dual-Screen](https://github.com/igawa6/dusklight) — the lower-screen interface layout (CC0).
 - [Cellenseres / OpenDSP](https://github.com/Cellenseres/OpenDSP) — open-source NDSP component.
 - Esteban PDN — New Nintendo 3DS adaptation, project artwork and maintenance, with help from Codex.
 - Nintendo — the original game and its associated names and content.
