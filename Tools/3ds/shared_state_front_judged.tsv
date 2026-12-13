@@ -18,6 +18,7 @@ gxNamedProfiles$|gxNamedProfileCount$|gxSparseVertexProfiling$	profile accumulat
 ::(useSystemCore|selectedRole) \[loader_core\.cpp\.obj\]$	written at boot before loader creation, then read only while creating workers
 gxProcessTicks$|gxProcessCalls$|gxProcessProfiling$	process timers of the measured dump and their switch: set and cleared at a picture boundary; both threads add time: a lost tick at worst
 gxOwnerCounting$	Atomic measurement flag shared by the front thread's shadow draws and the game thread's painter scope. The measured-dump driver changes stages after the frame-end synchronization.
+gxVertexStoreCounting$	Atomic measurement flag read with gxOwnerCounting in gxCountOwnerDraw; the measured-dump driver changes both after the frame-end synchronization.
 gxProfileTotals$|gxProfileEveryFrame$|gxFifoOpcodeBytes$|gxFifoOpcodeCounts$	profile accumulators (GxProfileScope, the stream's opcode counts) and a switch set at boot: no pointers, a lost count at worst
 ::stateHashStats$|::typedStats$|model_lod::detail::draw[A-Za-z]+$	counters for reports: the readers (stateHashStatistics, typedWriteStatistics, model_lod::report) print them; a torn count at worst
 \(anonymous namespace\)::transferStops$	the GPU guard's transfer level (duskNativeOffscreenRefused, d_map_path.cpp): it changes only when the GPU stopped (gpu_canary_ctru.cpp), never in a picture that draws

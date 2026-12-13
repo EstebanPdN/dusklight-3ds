@@ -700,7 +700,7 @@ namespace dusk::native {
 bool gpuCanaryHasLearnedDrawSkips(){return skipCount||skipFormatCount;}
 void guardedDrawElements(GPU_Primitive_t primitive,int count,int type,const void* indices,
                          void (*emit)(GPU_Primitive_t,int,int,const void*)){
-    dusk::native::gxCountOwnerDraw(count); // measured pictures: draws and indices by owner
+    dusk::native::gxCountOwnerDraw(count,indices,type==C3D_UNSIGNED_BYTE); // measured pictures: draws, indices and vertex store misses by owner
     if(!enabled||platformGpuOwner()!=OSGetCurrentThread()){emit(primitive,count,type,indices);return;}
     u32* buffer{};u32 size{},before{};GPUCMD_GetBuffer(&buffer,&size,&before);
     emit(primitive,count,type,indices);

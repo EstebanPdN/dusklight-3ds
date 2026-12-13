@@ -453,9 +453,14 @@ namespace {
 std::atomic<unsigned> gpuAblation{0};
 std::atomic<unsigned> gpuAblationSent{0};
 // Index blocks of the probes, as offsets from the buffer base (each set once,
-// before its mode): the indices count up and start again after `period`.
-struct GpuAblationBlock { unsigned bit,period; };
-constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u},{32u,3u},{256u,16u},{512u,64u},{1024u,256u}};
+// before its mode). A ring: the indices count up and start again after
+// `period`. A pair (`far` set): vertex 0 and vertex `far` in turn, two
+// vertices that a store addressed by the low bits of the index (16, 32 or 64
+// places) would keep in the same place; `period` is then the vertices the
+// draw must have.
+struct GpuAblationBlock { unsigned bit,period,far; };
+constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u,0u},{32u,3u,0u},{256u,16u,0u},{512u,64u,0u},{1024u,256u,0u},
+                                                 {2048u,24u,0u},{4096u,32u,0u},{8192u,48u,0u},{16384u,65u,64u}};
 u32 gpuAblationBlocks[std::size(gpuAblationPatterns)]{};
 // Indices of the draws a ring probe met: given the ring, given one triangle
 // instead (too few indices to be sure the mesh has the ring's vertices), and
@@ -539,7 +544,7 @@ void platformSetGpuAblation(unsigned mask){
         if(!((mask&pattern.bit)||(anyBlock&&i==1))||gpuAblationBlocks[i])continue;
         // 65,536 16-bit indices cover any draw; published once.
         if(auto* block=static_cast<u16*>(linearAlloc(131072))){
-            for(unsigned k=0;k<65536;++k)block[k]=u16(k%pattern.period);
+            for(unsigned k=0;k<65536;++k)block[k]=u16(pattern.far?(k&1u?pattern.far:0u):k%pattern.period);
             GSPGPU_FlushDataCache(block,131072);
             gpuAblationBlocks[i]=osConvertVirtToPhys(block)-0x18000000u;
         }

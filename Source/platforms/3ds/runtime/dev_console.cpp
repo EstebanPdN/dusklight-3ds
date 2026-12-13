@@ -1216,12 +1216,19 @@ bool abApply(unsigned sw,bool flipped){
     if(!std::strcmp(name,"tiny")){platformSetGpuAblation(flipped?17u:0u);return true;}
     if(!std::strcmp(name,"cycle")){platformSetGpuAblation(flipped?41u:0u);return true;}
     if(!std::strcmp(name,"notex")){platformSetGpuAblation(flipped?64u:0u);return true;}
-    // Distinct vertices under `flat`: the draw's first 16, 64 or 256 vertices
-    // over and over (how many computed vertices the PICA keeps, if any); a
-    // draw too short for its ring repeats its first triangle (gpu_sync_ctru.cpp).
+    // Distinct vertices under `flat`: the draw's first 16, 24, 32, 48, 64 or
+    // 256 vertices over and over (how many computed vertices the PICA keeps:
+    // 16 cost nothing and 64 a vertex program each, console run 1fe033f5);
+    // `pair64`: vertices 0 and 64 in turn (costly only if the PICA keeps a
+    // vertex in the place its index's low bits name). A draw too short for
+    // its pattern repeats its first triangle (gpu_sync_ctru.cpp).
     if(!std::strcmp(name,"ring256")){platformSetGpuAblation(flipped?1033u:0u);return true;}
     if(!std::strcmp(name,"ring16")){platformSetGpuAblation(flipped?265u:0u);return true;}
     if(!std::strcmp(name,"ring64")){platformSetGpuAblation(flipped?521u:0u);return true;}
+    if(!std::strcmp(name,"ring24")){platformSetGpuAblation(flipped?2057u:0u);return true;}
+    if(!std::strcmp(name,"ring32")){platformSetGpuAblation(flipped?4105u:0u);return true;}
+    if(!std::strcmp(name,"ring48")){platformSetGpuAblation(flipped?8201u:0u);return true;}
+    if(!std::strcmp(name,"pair64")){platformSetGpuAblation(flipped?16393u:0u);return true;}
     // The lower-screen companion: flipped, it is held off (lower screen to the
     // console, the whole HUD back on the top screen with its minimap).
     if(!std::strcmp(name,"companion")){dusk::companion::setCompanionHeldOff(flipped);return true;}

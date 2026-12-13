@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include "entry_window.hpp"
+#include "vertex_store.hpp"
 // The label of what the game thread issues next (gx_front_wrap.cpp).
 extern "C" void duskNativePaintOwner(unsigned owner);
 #if defined(__3DS__)
@@ -147,12 +148,27 @@ inline unsigned gxDrawOwnerNow(){return gxReplaying?gxReplayOwner:gxPaintOwner;}
 // are also summed apart (the shadow image's share of the vertex work).
 inline bool gxCasterPassNow{};
 inline std::uint32_t gxCasterIndices{};
-inline void gxCountOwnerDraw(int indices){
+// With gxVertexStoreCounting too (only the gpu stage of a measurement: the
+// count reads every index again, about fifty steps each): of those indices,
+// the ones that miss the PICA's store of computed vertices if it holds 16 and
+// if it holds 32 (vertex_store.hpp), and the distinct vertices of each draw
+// summed: the vertex work of an owner and the least any order of its
+// triangles could leave. gxOwnerCounting alone stays cheap: a test tour keeps
+// it on for every picture.
+inline std::atomic<bool> gxVertexStoreCounting{};
+inline std::array<std::uint32_t,gxProcessProfileCapacity> gxOwnerMisses16{},gxOwnerMisses32{},gxOwnerDistinct{};
+inline std::array<std::uint32_t,2048> gxVertexStoreSeen{}; // count()'s bits, zero between draws
+// `data`: the draw's indices, 16-bit or (`bytes`) 8-bit.
+inline void gxCountOwnerDraw(int indices,const void* data,bool bytes){
     if(!gxOwnerCounting.load(std::memory_order_relaxed))[[likely]]return;
     const unsigned current=gxDrawOwnerNow();
     const unsigned owner=current<gxProcessProfileCapacity?current:0;
     gxOwnerIndices[owner]+=std::uint32_t(indices>0?indices:0);++gxOwnerDraws[owner];
     if(gxCasterPassNow)gxCasterIndices+=std::uint32_t(indices>0?indices:0);
+    if(indices<=0||!data||!gxVertexStoreCounting.load(std::memory_order_relaxed))return;
+    const auto store=bytes?vertex_store::count(static_cast<const std::uint8_t*>(data),unsigned(indices),gxVertexStoreSeen.data())
+                          :vertex_store::count(static_cast<const std::uint16_t*>(data),unsigned(indices),gxVertexStoreSeen.data());
+    gxOwnerMisses16[owner]+=store.misses16;gxOwnerMisses32[owner]+=store.misses32;gxOwnerDistinct[owner]+=store.distinct;
 }
 // Tick sections by process (sections stage): the game-thread sections
 // (collision, model calc and entry, camera...) are also summed by the process

@@ -125,6 +125,8 @@ struct State {
     // The gpu stage: command-list time, lists, draws and indices by owner
     // (index 0: nobody's model; n: profile n-1) and by painter phase.
     std::array<std::uint32_t,gxProcessProfileCapacity> ownerTicks{},ownerIndices{};
+    // Vertex store misses (16 and 32 places) and distinct vertices of those indices.
+    std::array<std::uint32_t,gxProcessProfileCapacity> ownerMisses16{},ownerMisses32{},ownerDistinct{};
     std::uint32_t casterIndices{}; // of the shadow caster pass, inside ownerIndices
     std::array<std::uint16_t,gxProcessProfileCapacity> ownerLists{},ownerDraws{};
     std::array<std::uint32_t,gpuPhases> phaseTicks{};
@@ -210,12 +212,14 @@ inline void enter(Stage stage){
         std::array<std::uint32_t,gpuTextureClasses> textureTicks;std::array<std::uint16_t,gpuTextureClasses> textureLists;
         duskGxTextureTimesTake(textureTicks.data(),textureLists.data());
         gxOwnerIndices={};gxOwnerDraws={};gxCasterIndices=0;
-        duskGxOwnerTiming=1;gxOwnerCounting=true;
+        gxOwnerMisses16={};gxOwnerMisses32={};gxOwnerDistinct={};
+        duskGxOwnerTiming=1;gxOwnerCounting=true;gxVertexStoreCounting=true;
         platformSetGpuDiagnostics(basePhases,true);
     }
     if(stage==Stage::settle){
-        duskGxOwnerTiming=0;gxOwnerCounting=false;
+        duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
         state.ownerIndices=gxOwnerIndices;state.ownerDraws=gxOwnerDraws;state.casterIndices=gxCasterIndices;
+        state.ownerMisses16=gxOwnerMisses16;state.ownerMisses32=gxOwnerMisses32;state.ownerDistinct=gxOwnerDistinct;
         // A dump keeps one draw per list for this last picture too: its
         // command lists are the ones still in RAM when the dump is written,
         // so every job of the ring can be decoded draw by draw
@@ -237,6 +241,7 @@ inline void begin(const Plan& plan,bool forDump,const char* label){
     holdGxWorkerTrials(true);
     state.sums={};state.named={};state.parts={};
     state.ownerTicks={};state.ownerIndices={};state.ownerLists={};state.ownerDraws={};state.phaseTicks={};state.phaseLists={};
+    state.ownerMisses16={};state.ownerMisses32={};state.ownerDistinct={};
     state.textureTicks={};state.textureLists={};
     state.casterIndices=0;
     std::snprintf(state.label,sizeof(state.label),"%s",label?label:"");
@@ -259,7 +264,7 @@ inline void leaveOutOneDraw(){
     if(!listsOn&&state.stage!=Stage::warm&&state.stage!=Stage::processes&&state.stage!=Stage::sections)return;
     state.oneDrawLeftOut=true;state.plan.gpu=0;
     if(!listsOn)return;
-    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     state.oneDrawCut=true;
 }
@@ -350,6 +355,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
         state.oneDrawCut=false;
         state.sums[unsigned(Stage::gpu)-1]={};state.sums[unsigned(Stage::settle)-1]={};
         state.ownerIndices={};state.ownerDraws={};state.casterIndices=0;
+        state.ownerMisses16={};state.ownerMisses32={};state.ownerDistinct={};
         state.stage=Stage::settle;state.left=1;
     }
     if(--state.left){flagPicture();return false;}
@@ -398,7 +404,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
 // After the dump was written (or refused): the ordinary pictures again.
 inline void finish(){
     if(state.stage==Stage::idle)return;
-    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     // A dump refused in the middle of a comparison leaves no improvement off.
     features::setReference(false);features::setWithout(0);
@@ -411,7 +417,7 @@ inline void finish(){
 // measurement is not touched (finish() ends it).
 inline void abandon(){
     if(state.stage==Stage::idle||state.forDump)return;
-    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     if(state.plan.reference)features::setReference(false);
     features::setWithout(0);
@@ -510,16 +516,20 @@ inline void write(std::FILE* file){
     }
     if(const unsigned count=state.sums[unsigned(Stage::gpu)-1].pictures){
         const double per=scale/count;
-        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices (per picture; profile -1: nobody's model)\n");
-        std::uint64_t ticks=0,indices=0;unsigned draws=0;
+        // misses16, misses32: indices that miss a vertex store of 16 and of
+        // 32 places; distinct: the draws' distinct vertices (vertex_store.hpp).
+        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices misses16 misses32 distinct (per picture; profile -1: nobody's model)\n");
+        std::uint64_t ticks=0,indices=0,misses16=0,misses32=0,distinct=0;unsigned draws=0;
         for(unsigned owner=0;owner<gxProcessProfileCapacity;++owner){
             if(!state.ownerLists[owner]&&!state.ownerDraws[owner])continue;
             ticks+=state.ownerTicks[owner];indices+=state.ownerIndices[owner];draws+=state.ownerDraws[owner];
-            std::fprintf(file,"%d %.3f %.1f %.1f %.0f\n",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
-                double(state.ownerDraws[owner])/count,double(state.ownerIndices[owner])/count);
+            misses16+=state.ownerMisses16[owner];misses32+=state.ownerMisses32[owner];distinct+=state.ownerDistinct[owner];
+            std::fprintf(file,"%d %.3f %.1f %.1f %.0f %.0f %.0f %.0f\n",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
+                double(state.ownerDraws[owner])/count,double(state.ownerIndices[owner])/count,double(state.ownerMisses16[owner])/count,
+                double(state.ownerMisses32[owner])/count,double(state.ownerDistinct[owner])/count);
         }
-        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f\n",ticks*per,double(draws)/count,double(indices)/count,
-                     double(state.casterIndices)/count);
+        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f misses16=%.0f misses32=%.0f distinct=%.0f\n",ticks*per,double(draws)/count,
+                     double(indices)/count,double(state.casterIndices)/count,double(misses16)/count,double(misses32)/count,double(distinct)/count);
         std::fprintf(file,"\n[measure gpu phases] phase ms lists (per picture)\n");
         for(unsigned phase=0;phase<gpuPhases;++phase)if(state.phaseLists[phase])
             std::fprintf(file,"%u %.3f %.1f\n",phase,state.phaseTicks[phase]*per,double(state.phaseLists[phase])/count);

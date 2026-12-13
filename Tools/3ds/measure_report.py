@@ -111,6 +111,9 @@ def parse_block(parts):
             continue
         f = line.split()
         owners.append({'profile': int(f[0]), 'ms': float(f[1]), 'lists': float(f[2]), 'draws': float(f[3]), 'indices': float(f[4])})
+        # Since Alpha 33: indices that miss a vertex store of 16 and of 32 places, and distinct vertices (vertex_store.hpp).
+        if len(f) >= 8:
+            owners[-1].update(misses16=float(f[5]), misses32=float(f[6]), distinct=float(f[7]))
     phases = [(int(l.split()[0]), float(l.split()[1]), float(l.split()[2])) for l in rows('[measure gpu phases]')]
     # gpufill on: the same lists by the texture unit 0 state of their draw (class ms lists label...).
     textures = [(float(l.split()[1]), float(l.split()[2]), ' '.join(l.split()[3:])) for l in rows('[measure gpu textures]')]
@@ -223,8 +226,13 @@ def report_cpu(measure, names):
         print('\nGPU command-list time by owner, ms per picture of the gpu stage (one draw per list, measured by the console itself):')
         for row in sorted(measure['gpu_owners'], key=lambda r: -r['ms']):
             print(f"  {owner_name(names, row['profile']):18} {row['ms']:7.2f} ms {100 * row['ms'] / total if total else 0:5.1f} %  "
-                  f"{row['draws']:6.1f} draws {row['indices']:8.0f} indices  {1000 * row['ms'] / row['indices'] if row['indices'] else 0:6.3f} us/index")
-        print(f"  {'sum':18} {total:7.2f} ms          {measure['gpu_sum'].get('draws', 0):6.1f} draws {measure['gpu_sum'].get('indices', 0):8.0f} indices")
+                  f"{row['draws']:6.1f} draws {row['indices']:8.0f} indices  {1000 * row['ms'] / row['indices'] if row['indices'] else 0:6.3f} us/index"
+                  + (f"  vertex store misses {row['misses16']:6.0f} (16) {row['misses32']:6.0f} (32), {row['distinct']:6.0f} distinct"
+                     if 'misses16' in row else ''))
+        gpu_sum = measure['gpu_sum']
+        print(f"  {'sum':18} {total:7.2f} ms          {gpu_sum.get('draws', 0):6.1f} draws {gpu_sum.get('indices', 0):8.0f} indices"
+              + (f"                   vertex store misses {gpu_sum['misses16']:6.0f} (16) {gpu_sum['misses32']:6.0f} (32), "
+                 f"{gpu_sum['distinct']:6.0f} distinct" if 'misses16' in gpu_sum else ''))
         print('  by painter phase: ' + ', '.join(f"{PHASES[p] if p < len(PHASES) else p} {ms:.2f}" for p, ms, _ in sorted(measure['gpu_phases'], key=lambda r: -r[1])))
         if measure.get('gpu_textures'):
             print('  by texture unit 0 (largest side, mips, depth, blend):')

@@ -2167,7 +2167,7 @@ int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const 
     const std::uint32_t lostBefore=linkKicksLost;
     auto kick=[&](unsigned first,unsigned count){
         linkKickAddress=linkpica::runAddress(list.address,first);
-        if(raw){gxCountOwnerDraw(int(count));emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first);}
+        if(raw){gxCountOwnerDraw(int(count),list.indices+first,false);emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first);}
         else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first,emitLinkKick);
         indices+=count;
     };
