@@ -51,7 +51,6 @@ std::uint32_t* callTable{};
 std::uint32_t textFirst{},textWords{};
 std::atomic<bool> samplerStarted{false};
 char* dumpText{};
-std::uint32_t decoded{},skipped{};
 
 [[noreturn]] DUSK_UNPROFILED void underflow(){
     OSReport("Native profile: shadow stack underflow\n");
@@ -93,6 +92,9 @@ DUSK_UNPROFILED void dump(unsigned label,std::uint64_t ticks){
     const auto add=[&](const char* format,auto... values) DUSK_UNPROFILED {
         if(length+96<dumpBytes)length+=std::size_t(std::snprintf(dumpText+length,dumpBytes-length,format,values...));
     };
+    // Functions met so far: prologue decoded, or left alone.
+    std::uint32_t decoded=0,skipped=0;
+    for(std::uint32_t i=0;i<textWords;++i){const auto info=callTable[i*2+1];if(info==infoSkip)++skipped;else if(info)++decoded;}
     add("profile 1 case=%u period_ns=%lu seconds=%.3f text=%lx words=%lu decoded=%lu skipped=%lu\n",label,
         static_cast<unsigned long>(periodNs),double(ticks)/double(SYSCLOCK_ARM11),static_cast<unsigned long>(textFirst),
         static_cast<unsigned long>(textWords),static_cast<unsigned long>(decoded),static_cast<unsigned long>(skipped));
@@ -191,9 +193,7 @@ extern "C" DUSK_UNPROFILED std::uint32_t dusk_profile_decode(std::uint32_t pc){
     using namespace dusk::native::profile;
     // pc: after the call; the `push {lr}` is two instructions back.
     const auto* site=reinterpret_cast<const std::uint32_t*>(pc-8u);
-    const std::uint32_t info=site[0]==0xe52de004u?decodePrologue(site,__start__):infoSkip;
-    if(info==infoSkip)++skipped;else ++decoded;
-    return info;
+    return site[0]==0xe52de004u?decodePrologue(site,__start__):infoSkip;
 }
 
 // The entry and exit hooks.
