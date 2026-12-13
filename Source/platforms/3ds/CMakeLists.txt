@@ -726,6 +726,9 @@ if(DUSK_GAME_STARTUP)
     # until both call chains are read (Tools/3ds/audit_shared_state.py).
     get_filename_component(DUSK_SHARED_STATE_TOOLS "${CMAKE_CURRENT_SOURCE_DIR}/../../../Tools/3ds" ABSOLUTE)
     get_filename_component(DUSK_TOOLCHAIN_BIN "${CMAKE_NM}" DIRECTORY)
+    # Not in a profile-guided build: it inlines functions the audit finds by
+    # name (its roots), and it compiles the sources the normal build audits.
+    if(NOT DUSK_PGO STREQUAL "use")
     add_custom_command(TARGET dusklight-native POST_BUILD
         COMMAND "${DUSK_SHADER_PYTHON}" -I "${DUSK_SHARED_STATE_TOOLS}/audit_shared_state.py" "${CMAKE_CURRENT_BINARY_DIR}"
             --roots "${DUSK_SHARED_STATE_TOOLS}/shared_state_roots.tsv" --judged "${DUSK_SHARED_STATE_TOOLS}/shared_state_judged.tsv"
@@ -741,6 +744,7 @@ if(DUSK_GAME_STARTUP)
             --cxxfilt "${DUSK_TOOLCHAIN_BIN}/arm-none-eabi-c++filt" --quiet
             --wrapped "${CMAKE_CURRENT_SOURCE_DIR}/runtime/gx_front_wrap.cpp"
         COMMENT "Checking the state shared with the second painter's front thread" VERBATIM)
+    endif()
     target_compile_definitions(dusk_native_kernel PRIVATE DUSK_GAME_STARTUP=1)
 endif()
 option(DUSK_SCENE_MATERIAL_INSPECTION "Inspect admitted scene meshes with unsupported materials omitted; not gameplay" OFF)
