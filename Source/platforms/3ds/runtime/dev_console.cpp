@@ -10,6 +10,7 @@
 #include "frame_telemetry.hpp"
 #include "gpu_sync.hpp"
 #include "gpu_list_capture.hpp"
+#include "pgo.hpp"
 #include "gpu_canary.hpp"
 #include "bootstrap.hpp"
 #include "tour_elapsed.hpp"
@@ -808,6 +809,8 @@ void beginZone(){
 bool writeUnfinishedMeasurements();
 void endTour(const char* why){
     abRestore();coreIdleStop();
+    // The counting build (pgo.hpp): its counts, before anything else can fail.
+    pgo::dump(harnessBuilt&&harness.exportDir[0]?harness.exportDir:tour.dir);
     if(!endTourCadence())OSReport("Native test: cadence write failed\n");
     writeUnfinishedMeasurements(); // of a zone the test was stopped in (measured_dump.hpp)
     const auto elapsed=elapsedSeconds();

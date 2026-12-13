@@ -7,6 +7,13 @@ option(DUSK_EXPERIMENT_GC_SECTIONS "Request section garbage collection explicitl
 option(DUSK_EXPERIMENT_HOT_OPT "Build J3D at -O3 and align hot GX stream/processor loops" OFF)
 option(DUSK_EXPERIMENT_MATH_LTO "Use LTO within the native matrix and vector library" OFF)
 option(DUSK_EXPERIMENT_HOT_ORDER "Place selected hot GX and J3D sections together at link" OFF)
+# Profile-guided optimization from a console run (runtime/pgo.hpp; the block
+# after DUSK_PICA_GAME_DRAW below).
+set(DUSK_PGO "" CACHE STRING "Profile-guided optimization: empty, generate or use")
+set_property(CACHE DUSK_PGO PROPERTY STRINGS "" generate use)
+if(DUSK_PGO AND NOT DUSK_PGO STREQUAL "generate" AND NOT DUSK_PGO STREQUAL "use")
+    message(FATAL_ERROR "DUSK_PGO is '${DUSK_PGO}': leave it empty or give generate or use")
+endif()
 # Enums are int-sized, as the game code assumes (its GameCube original and the
 # PC port): it reads enums out of file data and keeps out-of-range values in
 # them. devkitARM defaults to -fshort-enums, which made every such read zero
@@ -315,14 +322,25 @@ foreach(target dusk_native_math dusk_native_display_list dusklight-native)
 endforeach()
 target_link_directories(dusklight-native PRIVATE "${DEVKITPRO}/libctru/lib")
 set(dusk_3dsx_specs 3dsx.specs)
-if(DUSK_EXPERIMENT_HOT_ORDER)
+if(DUSK_EXPERIMENT_HOT_ORDER OR DUSK_PGO STREQUAL "use")
     set(hot_order "${CMAKE_CURRENT_SOURCE_DIR}/compile/hot_functions.ld")
     foreach(sdk_file IN ITEMS ld specs)
         execute_process(COMMAND "${CMAKE_C_COMPILER}" "-print-file-name=3dsx.${sdk_file}"
             OUTPUT_VARIABLE sdk_${sdk_file} OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     endforeach()
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${hot_order}" "${sdk_ld}" "${sdk_specs}")
-    file(READ "${hot_order}" hot_sections)
+    set(hot_sections "")
+    if(DUSK_EXPERIMENT_HOT_ORDER)
+        file(READ "${hot_order}" hot_sections)
+    endif()
+    if(DUSK_PGO STREQUAL "use")
+        # The SDK script takes every .text.* in the objects' order. With a
+        # profile GCC names its sections by how the code ran: what never ran
+        # and the cold halves of hot functions (.text.unlikely), then the hot
+        # code in one piece (.text.hot), as GNU ld's own scripts order them.
+        string(APPEND hot_sections "\n\t\t*(.text.unlikely .text.*_unlikely .text.unlikely.*)"
+            "\n\t\t*(.text.startup .text.startup.*)\n\t\t*(.text.hot .text.hot.*)")
+    endif()
     file(READ "${sdk_ld}" sdk_script)
     file(READ "${sdk_specs}" sdk_driver)
     string(FIND "${sdk_script}" "*(.text.*)" text_sections)
@@ -740,6 +758,34 @@ if(DUSK_GAME_STARTUP AND DUSK_PICA_GAME_DRAW)
         endif()
     endforeach()
     target_link_libraries(dusklight-native PRIVATE dusk_pica_engine citro3d ctru m)
+endif()
+# Profile-guided optimization from a console run (runtime/pgo.hpp).
+# generate: the game's code counts its arcs and the automatic test writes them
+# to pgo.gcfn at its end; never in a build that is played.
+# use: compile from the .gcda files that `arm-none-eabi-gcov-tool merge-stream`
+# wrote beside this build folder's objects (the same folder that counted).
+if(DUSK_PGO)
+    foreach(pgo_target IN ITEMS dusklight-native dusk_native_kernel dusk_native_math
+            dusk_native_display_list dusk_original_gameplay dusk_original_environment)
+        if(TARGET ${pgo_target})
+            if(DUSK_PGO STREQUAL "generate")
+                target_compile_options(${pgo_target} PRIVATE -fprofile-arcs -fprofile-info-section=duskgcov
+                    -fprofile-update=single)
+                target_compile_definitions(${pgo_target} PRIVATE DUSK_PGO_GENERATE=1)
+            else()
+                # -fprofile-partial-training: code the console run never
+                # reached is compiled as without a profile, not for size.
+                # -fprofile-correction: two threads count without atomics.
+                target_compile_options(${pgo_target} PRIVATE -fprofile-use -fprofile-correction
+                    -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+            endif()
+        endif()
+    endforeach()
+    if(DUSK_PGO STREQUAL "generate")
+        target_sources(dusk_native_kernel PRIVATE runtime/pgo_dump.cpp)
+        set_source_files_properties(runtime/pgo_dump.cpp PROPERTIES COMPILE_OPTIONS "-fno-profile-arcs")
+        target_link_libraries(dusklight-native PRIVATE gcov)
+    endif()
 endif()
 # Function profiler for the console (runtime/profile.hpp): every game function
 # calls the profiler at entry. Never in a build that is played.

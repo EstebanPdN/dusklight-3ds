@@ -38,7 +38,15 @@ inline constexpr std::uint32_t gameArenaBytes = 38 * MiB + j2dExtraBytes;
 // instead of in the load image (benchmark_capture.hpp, up to 1.8 MB, test
 // sessions only); cycle 2 console reports had 0.9 MB never claimed at worst
 // (zone 175).
+// DUSK_PGO=generate (runtime/pgo.hpp, test builds only): the counting build's
+// load image is about 8 MiB larger (counters, their tables, longer code); it
+// takes 2 MiB here and 6 from the linear heap below, which the rooms of a
+// counting run leave free (never claimed 4.5 MB, linear free 14 MB there).
+#if defined(DUSK_PGO_GENERATE)
+inline constexpr std::uint32_t libcHeapBytes = 73 * MiB;
+#else
 inline constexpr std::uint32_t libcHeapBytes = 75 * MiB;
+#endif
 
 // GPU-visible memory: textures, vertex pools, command lists, frame copies.
 // The tightest budget: the sweep's info.txt recorded as little as 886,752
@@ -48,7 +56,11 @@ inline constexpr std::uint32_t libcHeapBytes = 75 * MiB;
 // 22 MiB until branch ramcut: console peaks 16,899 KB (cycle 1, zone 321)
 // and 16,303 KB (cycle 2, zone 143) left 25-28 % free; 24 MiB leaves 31-34 %.
 // Paid by the load image's 1.84 MB (bytes freed, not moved).
+#if defined(DUSK_PGO_GENERATE)
+inline constexpr std::uint32_t linearHeapBytes = 18 * MiB;
+#else
 inline constexpr std::uint32_t linearHeapBytes = 24 * MiB;
+#endif
 
 // Decoded vertices of unmodified models, bound by the GPU where they lie
 // (linear memory). Full means: empty it and decode the scene again.
