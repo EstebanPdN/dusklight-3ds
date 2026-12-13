@@ -212,17 +212,17 @@ lower::Image loadItemIcon(int item) {
     out.height = first.height;
     out.pixels = static_cast<std::uint8_t*>(std::calloc(std::size_t(out.width) * out.height, 4));
     if (!out.pixels) {
-        lower::freeImage(first);
+        lower::freeScratchImage(first);
         return {};
     }
     tintOver(out, first, gPics[0]->getBlack(), gPics[0]->getWhite());
-    lower::freeImage(first);
+    lower::freeScratchImage(first);
     for (int l = 1; l < layers && l < 3; ++l) {
         lower::Image layer = lower::decodeTimg(gIconBuf[l]);
         if (layer.valid()) {
             tintOver(out, layer, gPics[l]->getBlack(), gPics[l]->getWhite());
         }
-        lower::freeImage(layer);
+        lower::freeScratchImage(layer);
     }
     return out;
 }
@@ -1021,12 +1021,12 @@ void companionWantIcon(int item) { wantIcon(item); }
 void companionMessage(const char* text, int frames, bool warn) { setMessage(text, frames, warn); }
 void setExtraIcon(int key, lower::Image image) {
     if (key < ICON_EXTRA_BASE || key >= ICON_EXTRA_BASE + ICON_EXTRA_COUNT) {
-        lower::freeImage(image);
+        lower::freeScratchImage(image);
         return;
     }
     lower::Image& slot = gExtraIcons[key - ICON_EXTRA_BASE];
     if (slot.valid()) {
-        lower::freeImage(image);  // the painter may be drawing the first one
+        lower::freeScratchImage(image);  // the painter may be drawing the first one
         return;
     }
     slot = image;

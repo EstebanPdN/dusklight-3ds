@@ -3137,9 +3137,16 @@ int mDoGph_Painter() {
         // when what the pass draws from changed (nativeHudChangeBegin).
         {
             static const unsigned tapeProfile=dusk::native::registerGxNamedProfile("hud.tape");
-            const bool keyed=nativeHudChangeBegin();
-            int hudTape;
-            {dusk::native::GxNamedProfileScope profile(tapeProfile);hudTape=duskHudTapeBegin();}
+            // The dialogue draws in 2DOpa while its Next prompt and hearts
+            // draw in 2DOpaTop. Keep the two passes on the same picture.
+            const bool live = dMsgObject_getMsgObjectClass() && dMsgObject_isTalkNowCheck();
+            const bool keyed = !live && nativeHudChangeBegin();
+            int hudTape = 0;
+            {
+                dusk::native::GxNamedProfileScope profile(tapeProfile);
+                if (live) dusk::native::hudchange::livePicture();
+                else hudTape = duskHudTapeBegin();
+            }
             // P37: what the pass's draw advances (sparkle and blink frames,
             // the minigame string and its end, the button timers: written
             // with game_clock::original_frames) moved one picture's worth in

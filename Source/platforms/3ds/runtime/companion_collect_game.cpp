@@ -179,7 +179,7 @@ void needArt(CollectSnapshot& c, int n) {
     std::free(buffer);
     if (image.valid() && n == ART_SCROLL) {
         lower::Image tilted = collectTiltScroll(image);
-        lower::freeImage(image);
+        lower::freeScratchImage(image);
         image = tilted;
     }
     if (!image.valid()) {

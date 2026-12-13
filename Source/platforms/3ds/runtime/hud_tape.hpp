@@ -146,6 +146,9 @@ extern unsigned source;
 // A draw of the pass whose reads cannot be collected: the pass stays periodic.
 void uncovered(unsigned cause);
 enum : unsigned {causeGxDraw,causeScreen,causeEntry,causeOverflow,causeCount};
+// A text window changes the meter independently of the ordinary HUD cadence.
+// Count its picture without recording or reusing a pass.
+void livePicture();
 // Game thread, around the pass (m_Do_graphic.cpp). `words` say what the pass
 // draws from that is not memory (the entries, play flags); `objects` are
 // hashed in every picture where they are (the graf port). True: keyed.

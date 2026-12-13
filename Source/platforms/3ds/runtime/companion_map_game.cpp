@@ -343,7 +343,7 @@ void loadArt(bool dungeon, bool warp) {
                 mapSetPattern(n, image);
                 gM.artDone |= 1u << n;
             }
-            lower::freeImage(image);
+            lower::freeScratchImage(image);
             return;
         }
         const Art& art = ART[n - MAP_PATTERNS];

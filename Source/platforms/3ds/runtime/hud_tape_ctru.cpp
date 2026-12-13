@@ -934,7 +934,21 @@ void collect(const void* data,std::size_t bytes){
     const bool wasOver=change.core.overflow;
     if(!change.core.collect(data,bytes)&&!wasOver)++changeStats.uncovered[causeOverflow];
 }
+// Only the game side touches this flag. A short message may leave a pre-talk
+// recording young enough to replay, so force a fresh pass on the way out.
+static bool afterLive{};
+void livePicture(){
+    ++picture;
+    afterLive=true;
+    change.core.forget();
+    change.active=false;
+    change.verifying=false;
+    verifyCheckPicture=~0u;
+    plainScreens=false;
+}
 bool begin(const std::uint32_t* words,unsigned count,const HudChangeRegion* objects,unsigned objectCount){
+    const bool refresh=afterLive;
+    afterLive=false;
     change.active=false;change.verifying=false;
     verifyCheckPicture=~0u;verifyTapeHeld=false;plainScreens=false;
     // The second painter makes the pass's GX calls on another thread: what
@@ -944,7 +958,7 @@ bool begin(const std::uint32_t* words,unsigned count,const HudChangeRegion* obje
         // hud-change.txt `drawn`: with the switch off (paint-ab.txt hudchange
         // and the STATS page's button), the pass is drawn in every picture,
         // as the game draws it: the same-frame comparison of the replays.
-        keyedDecision=drawnWhenOff&&!features::on(features::Id::hudChange)?1:0;
+        keyedDecision=refresh||(drawnWhenOff&&!features::on(features::Id::hudChange))?1:0;
         return false;
     }
     static const unsigned keyProfile=registerGxNamedProfile("hud.change");

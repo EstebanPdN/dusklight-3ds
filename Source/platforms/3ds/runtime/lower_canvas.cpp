@@ -372,9 +372,13 @@ Image decodeTimg(const void* timg) {
                     paletteCount);
 }
 
-void freeImage(Image& image) {
+void freeScratchImage(Image& image) {
     std::free(image.pixels);
     image = {};
+}
+void freeImage(Image& image) {
+    if (!image.valid()) return;
+    freeScratchImage(image);
     // A later image may get the same address: the tiles' sums and the sampled
     // draws name images by it.
     invalidateTiles();

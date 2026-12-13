@@ -31,6 +31,8 @@ Image decodeGx(int format, int width, int height, const void* data, const void* 
 // Decodes a ResTIMG header plus the data that follows it.
 Image decodeTimg(const void* timg);
 void freeImage(Image& image);
+// For intermediate decode buffers only. No painter or tile has seen them.
+void freeScratchImage(Image& image);
 
 // Shared state of every draw.
 void setScale(float pixelsPerUnit);
