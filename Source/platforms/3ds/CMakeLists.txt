@@ -782,6 +782,18 @@ if(DUSK_PGO)
         endif()
     endforeach()
     if(DUSK_PGO STREQUAL "generate")
+        # The 758 actor files are 8 MB of the game's 13 MB of code and 3 % of a
+        # console profile's samples (Build notes, alpha33): counted too, the
+        # image grows by 22 MB and no longer fits the application region.
+        # They count nothing and are compiled without a profile afterwards.
+        if(TARGET dusk_original_gameplay)
+            get_target_property(pgo_gameplay_sources dusk_original_gameplay SOURCES)
+            foreach(pgo_source IN LISTS pgo_gameplay_sources)
+                if(pgo_source MATCHES "/src/d/actor/")
+                    set_property(SOURCE "${pgo_source}" APPEND PROPERTY COMPILE_OPTIONS "-fno-profile-arcs")
+                endif()
+            endforeach()
+        endif()
         target_sources(dusk_native_kernel PRIVATE runtime/pgo_dump.cpp)
         set_source_files_properties(runtime/pgo_dump.cpp PROPERTIES COMPILE_OPTIONS "-fno-profile-arcs")
         target_link_libraries(dusklight-native PRIVATE gcov)
