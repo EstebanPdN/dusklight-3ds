@@ -7,6 +7,7 @@
 #include "d/d_native_lod.h"
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_hylia_tunnel.h"
+#include "d/d_native_room_seams.h"
 #include "f_op/f_op_camera_mng.h"
 #endif
 
@@ -230,6 +231,21 @@ int daBg_c::createHeap() {
         }
 
         if (modelData != NULL) {
+#if defined(DUSK_TARGET_3DS)
+            // Fix the main static visual mesh before any display list draws it.
+            // Collision data and animated room models remain independent.
+            auto& vertices = modelData->getVertexData();
+            if (i == 0 && modelData->getJointNum() == 1 &&
+                vertices.getVtxPosType() == GX_F32 && vertices.getVtxArrStride(GX_VA_POS) == 12 &&
+                vertices.getVtxNum() <= vertices.getVtxArrNum(GX_VA_POS)) {
+                const unsigned joined = dNativeRoom::closeSeams(vertices.getVtxPosArray(), vertices.getVtxNum());
+#if defined(DUSK_GAME_DIAGNOSTICS)
+                OSReport("Room seams: %u of %u positions aligned in %s\n", joined, vertices.getVtxNum(), arcName);
+#else
+                (void)joined;
+#endif
+            }
+#endif
             mDoExt_setupStageTexture(modelData);
             u32 modelFlags = 0x11000084;
 
