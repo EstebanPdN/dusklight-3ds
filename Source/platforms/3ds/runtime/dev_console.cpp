@@ -1202,6 +1202,11 @@ bool abApply(unsigned sw,bool flipped){
     }
 #endif
     if(!std::strcmp(name,"effects")){setPlain(flipped);return true;}
+    // GPU cost probes (gpu_sync.hpp platformSetGpuAblation): flipped, the PICA
+    // gets no fill, one triangle a draw, or both. The picture is lost meanwhile.
+    if(!std::strcmp(name,"nofill")){platformSetGpuAblation(flipped?1u:0u);return true;}
+    if(!std::strcmp(name,"novert")){platformSetGpuAblation(flipped?2u:0u);return true;}
+    if(!std::strcmp(name,"bare")){platformSetGpuAblation(flipped?3u:0u);return true;}
     // The lower-screen companion: flipped, it is held off (lower screen to the
     // console, the whole HUD back on the top screen with its minimap).
     if(!std::strcmp(name,"companion")){dusk::companion::setCompanionHeldOff(flipped);return true;}

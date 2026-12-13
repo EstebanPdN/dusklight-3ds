@@ -449,8 +449,39 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
 // first capture of the title scene sent a stale list (no FINALIZE, no P3D IRQ):
 // every later completion timed out. Azahar has no cache and never showed it.
 // The draws in such a list read the geometry arena, so publish it first too.
+namespace {
+std::atomic<unsigned> gpuAblation{0};
+std::atomic<unsigned> gpuAblationSent{0};
+// platformSetGpuAblation: rewrite the values of one finished command list.
+// Words come in pairs (value, header); a header names the register, how many
+// more values follow and whether they go to consecutive registers.
+void ablateGpuList(u32* list,u32 bytes,unsigned mode){
+    u32* p=list;u32* const end=list+bytes/4;
+    while(p+1<end){
+        const u32 header=p[1];
+        const unsigned reg=header&0xffffu,extra=(header>>20)&0xffu;const bool consecutive=(header>>31)!=0;
+        u32* const next=p+2+extra+(extra&1u);
+        if(next>end)break;
+        for(unsigned k=0;k<=extra;++k){
+            const unsigned target=consecutive?reg+k:reg;u32& value=k?p[1+k]:p[0];
+            if(mode&1u){
+                if(target==GPUREG_SCISSORTEST_MODE)value=3;
+                else if(target==GPUREG_SCISSORTEST_POS||target==GPUREG_SCISSORTEST_DIM)value=0;
+            }
+            if((mode&2u)&&target==GPUREG_NUMVERTICES&&value>3)value=3;
+        }
+        p=next;
+    }
+}
+}
+namespace dusk::native {void platformSetGpuAblation(unsigned mask){gpuAblation.store(mask,std::memory_order_relaxed);}}
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
+    if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{
+        // A change of mode: Citro3D sends its scissor rectangle again (C3DiF_Scissor).
+        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(7);gpuAblationSent.store(mode,std::memory_order_relaxed);}
+        if(mode)ablateGpuList(list,bytes,mode);
+    }
     if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
         const unsigned n=dusk::native::unflushedGxLists();
         if(n<=8||n%1000==0)OSReport("Native GPU: list %u sent with geometry the cache flush refused (K-CACHE-1)\n",n);
