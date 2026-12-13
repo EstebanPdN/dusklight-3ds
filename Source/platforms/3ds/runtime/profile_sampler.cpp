@@ -170,7 +170,11 @@ DUSK_UNPROFILED void startThread(const char* name){
     slotCount.store(index+1,std::memory_order_release);
     OSReport("Native profile: thread %s on core %ld\n",s.name,static_cast<long>(svcGetProcessorID()));
     if(!samplerStarted.exchange(true)){
-        if(!threadCreate(samplerMain,nullptr,16*1024,0x10,3,true))OSReport("Native profile: the sampler thread did not start\n");
+        // 0x18: the highest priority the title may give a thread. Core 3, else
+        // the worker's core, else the title's own.
+        Thread sampler{};int core=-3;
+        for(const int wanted:{3,2,-2})if((sampler=threadCreate(samplerMain,nullptr,16*1024,0x18,wanted,true))){core=wanted;break;}
+        OSReport(sampler?"Native profile: sampler on core %d\n":"Native profile: the sampler thread did not start (%d)\n",core);
     }
     dusk_profile_state=&s.state;
 }
