@@ -51,7 +51,8 @@ def main():
     others = [NATIVE/'runtime'/name for name in ('gx_vertex_decode.cpp', 'gx_rigid_decode.cpp', 'gx_vertex_transform.cpp',
                                                   'gx_pica_math.cpp', 'gx_raster_color.cpp')]
     test = NATIVE/'tests/pica_blocks_test.cpp'
-    inputs = [test, blocks, *others, NATIVE/'runtime/pica_blocks.hpp', Path(__file__).resolve()]
+    inputs = [test, blocks, *others, NATIVE/'runtime/pica_blocks.hpp', NATIVE/'runtime/gx_bank_delta.hpp',
+              NATIVE/'runtime/gx_rigid_vertex.hpp', Path(__file__).resolve()]
     common = ['-std=c++20', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1', '-I'+str(ROOT/'Source/extern/aurora/include'),
               '-I'+str(NATIVE/'runtime'), '-Wall', '-Wextra', '-Werror', '-Wno-switch']
     host = ['clang++', *common, '-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer']

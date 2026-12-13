@@ -14,10 +14,10 @@ headers += [n/'runtime/gpu_sync.hpp',n/'runtime/gx_copy_setup.hpp',n/'gx_texture
 inputs=[Path(__file__).resolve(),*sources,*headers,n/'runtime/gpu_sync_ctru.cpp',n/'runtime/clock.hpp'];hashes={str(x.relative_to(ROOT)):hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}
 common=['-std=c++20','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1','-I'+str(aurora/'include'),'-Wall','-Wextra','-Werror','-Wno-switch']
 commands=[['clang++',*common,'-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',*map(str,sources),'-o',str(out/'test')]]
-arm=['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-g','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage']
+arm=[(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-g','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage']
 for s in [n/'runtime/gx_queries.cpp',n/'runtime/gx_state.cpp',aurora/'lib/dolphin/gx/GXDraw.cpp']:commands.append([*arm,'-c',str(s),'-o',str(out/(s.stem+'-arm.o'))])
 for s in [n/'runtime/gx_gpu_sync.cpp',n/'runtime/gpu_sync_ctru.cpp']:
- commands.append([*arm,'-I/opt/devkitpro/libctru/include','-c',str(s),'-o',str(out/(s.stem+'-arm.o'))])
+ commands.append([*arm,'-I'+(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/libctru/include','-c',str(s),'-o',str(out/(s.stem+'-arm.o'))])
 receipt={'status':'running','origin':'host ASan/UBSan actual native command execution and ARM compile; not GPU or hardware acceptance','commands':commands,'input_sha256':hashes,'limitations':['Reads real command registers or real immediate state; no guessed defaults for missing state','No allocation in typed setters or queries; GPU submission/performance is not exercised','GXFlush is command completion, not a GPU wait']}
 report=out/'results.json';report.write_text(json.dumps(receipt,indent=2)+'\n')
 try:

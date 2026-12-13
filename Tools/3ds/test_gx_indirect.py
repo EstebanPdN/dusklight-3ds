@@ -63,7 +63,10 @@ def main():
         ('host', ['clang++', *common, '-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                   *map(str, sources), '-o', str(out/'test')]),
         ('arm', [*arm, '-c', str(native/'tests/gx_indirect_gpu_test.cpp'), '-o', str(out/'gx_indirect_gpu_test-arm.o')]),
-        ('picasso', [str(picasso), '-o', str(out/'gx_rigid_mt.shbin'), str(native/'gx_rigid_mt.v.pica')]),
+        # The same file set as the build: the general program calls a parts proc (farlights).
+        ('picasso', [str(picasso), '-o', str(out/'gx_rigid_mt.shbin'), str(native/'gx_rigid_mt.v.pica'),
+                     *(str(native/f'gx_rigid_mt_{name}.v.pica') for name in
+                       ('tex_fog', 'tex_ramp', 'projected_ramp', 'projected_tex2', 'parts'))]),
         ('shader-gate', ['python3', '-I', str(ROOT/'Tools/3ds/check_pica_shader.py'), str(out/'gx_rigid_mt.shbin')]),
     ]
     receipt = {'status': 'running', 'steps': [s[0] for s in steps], 'input_sha256': hashes,

@@ -14,6 +14,7 @@ import json
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -152,7 +153,12 @@ def main():
         for symbol in unit["defined"]:
             providers[symbol].append(unit["path"])
     all_symbols = sorted({s for unit in units for s in unit["undefined"]})
-    demangled_text = subprocess.run([str(cxxfilt)], input="\n".join(all_symbols)+"\n", capture_output=True, text=True, check=True).stdout.splitlines()
+    # Through a file, not a pipe: with both directions on pipes Python and c++filt can each block
+    # with the other's pipe full (the hang audit_shared_state.py hit on macOS, 2026-12-03).
+    with tempfile.TemporaryFile("w+") as names_in:
+        names_in.write("\n".join(all_symbols)+"\n")
+        names_in.seek(0)
+        demangled_text = subprocess.run([str(cxxfilt)], stdin=names_in, capture_output=True, text=True, check=True).stdout.splitlines()
     names = dict(zip(all_symbols, demangled_text))
     external = {}
     for symbol in all_symbols:

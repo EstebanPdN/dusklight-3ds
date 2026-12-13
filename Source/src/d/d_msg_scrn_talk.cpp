@@ -4,6 +4,9 @@
 
 #include "d/dolzel.h" // IWYU pragma: keep
 #include "helpers/platform_features.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../platforms/3ds/runtime/perf_features.hpp"
+#endif
 
 #include "d/d_msg_scrn_talk.h"
 #include "d/d_msg_scrn_light.h"
@@ -35,6 +38,43 @@
 #define STR_BUF_LEN 528
 #else
 #define STR_BUF_LEN 512
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+#include "dusk/game_clock.h"
+// P56 (d_meter2_draw.cpp sHudReplayStep): the spirit's letters (fuki kind 8)
+// count their halo delay (field_0x35c) down once per drawn pass with the
+// original --. The pass is drawn in the HUD pass while paused, so the periodic
+// HUD tape moved it one step in one picture of four; it is now stepped in
+// every picture the tape is replayed in (hudReplayStep). A halo whose delay
+// ended in a replayed picture is drawn by the next drawn pass with the frames
+// of the pictures it was on (sHudHaloFrames), not with the whole P37 catch-up.
+static dMsgScrnTalk_c* sHudTalkScreen;
+static f32 sHudHaloFrames[150];
+bool dMeter2Draw_hudStepOnly();
+void dMeter2Draw_setHudStepOnly(bool);
+// m_Do_graphic.cpp, for each entry of the replayed pass's list.
+void dMsgScrnTalk_hudReplayStep(const void* i_entry) {
+    if (sHudTalkScreen != NULL && static_cast<const void*>(sHudTalkScreen) == i_entry) {
+        sHudTalkScreen->hudReplayStep();
+    }
+}
+// P60 (d_meter2_draw.cpp dMeter2Draw_hudTickStep): the paint that last drew
+// the window; a tick that skips its paint steps the window that paint drew.
+// A new window is not stepped before its first paint.
+static u32 sHudTalkPaint;
+u32 dMeter2Draw_hudPaint();
+// m_Do_graphic.cpp, for each entry of the HUD pass, drawn or replayed (drawSelf marks a window of the 2D list).
+void dMsgScrnTalk_hudPaintMark(const void* i_entry) {
+    if (sHudTalkScreen != NULL && static_cast<const void*>(sHudTalkScreen) == i_entry) {
+        sHudTalkPaint = dMeter2Draw_hudPaint();
+    }
+}
+void dMsgScrnTalk_hudTickStep() {
+    if (sHudTalkScreen != NULL && sHudTalkPaint == dMeter2Draw_hudPaint()) {
+        sHudTalkScreen->hudReplayStep();
+    }
+}
 #endif
 
 dMsgScrnTalk_c::dMsgScrnTalk_c(u8 param_1, u8 param_2, JKRExpHeap* param_3) {
@@ -95,6 +135,13 @@ dMsgScrnTalk_c::dMsgScrnTalk_c(u8 param_1, u8 param_2, JKRExpHeap* param_3) {
         field_0xf8[i] = 18.0f - g_MsgObject_HIO_c.mPikariScale;
         field_0x35c[i] = g_MsgObject_HIO_c.mPikariHaloDelay_spirit;
     }
+#if defined(DUSK_TARGET_3DS)
+    sHudTalkScreen = this;
+    sHudTalkPaint = 0;
+    for (int i = 0; i < 150; i++) {
+        sHudHaloFrames[i] = 0.0f;
+    }
+#endif
     field_0xe8 = mpScreen->search(MULTI_CHAR('n_all'))->getBounds().i.x;
     field_0xec = mpScreen->search(MULTI_CHAR('n_all'))->getBounds().i.y;
     field_0xf0 = 0.0f;
@@ -320,6 +367,11 @@ dMsgScrnTalk_c::dMsgScrnTalk_c(u8 param_1, u8 param_2, JKRExpHeap* param_3) {
 }
 
 dMsgScrnTalk_c::~dMsgScrnTalk_c() {
+#if defined(DUSK_TARGET_3DS)
+    if (sHudTalkScreen == this) {
+        sHudTalkScreen = NULL;
+    }
+#endif
     JKR_DELETE(mpScreen);
     mpScreen = NULL;
     JKR_DELETE(mpTxScreen);
@@ -392,6 +444,12 @@ void dMsgScrnTalk_c::drawSelf() {
         return;
     }
 #endif
+#if defined(DUSK_TARGET_3DS)
+    // P60: this paint drew the window, so its skipped ticks step it (dMsgScrnTalk_hudTickStep).
+    if (this == sHudTalkScreen) {
+        sHudTalkPaint = dMeter2Draw_hudPaint();
+    }
+#endif
     J2DGrafContext* grafContext[1];
     grafContext[0] = dComIfGp_getCurrentGrafPort();
     grafContext[0]->setup2D();
@@ -404,35 +462,21 @@ void dMsgScrnTalk_c::drawSelf() {
 #endif
         for (int i = 0; i < *pLen; i++) {
             if (dMsgObject_getMsgObjectClass()->getFukiKind() == 8) {
-                if (field_0xf8[i] >= 0.0f) {
-                    f32 fVar1;
-                    if (mCharInfoPtr[i].field_0x19 == 0) {
-                        fVar1 = 0.8f;
-                    } else {
-                        fVar1 = g_MsgObject_HIO_c.mPikariScale;
-                    }
-                    dMeter2Info_getMeterClass()->getMeterDrawPtr()->drawPikari(
-                        mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04, &field_0xf8[i], fVar1,
-                        g_MsgObject_HIO_c.mPikariMoyaR1, g_MsgObject_HIO_c.mPikariMoyaR0,
-                        g_MsgObject_HIO_c.mPikariMoyabsR1, g_MsgObject_HIO_c.mPikariMoyabsR0,
-                        g_MsgObject_HIO_c.mPikariAnmSpeed, 4);
-                    if (field_0xf8[i] == 0.0f) {
-                        field_0xf8[i] = -1.0f;
-                    }
-                }
-                if (field_0x35c[i] > 0) {
-                    DUSK_DESKTOP_ORIGINAL(dusk::vdt::advance_toward_frame(field_0x35c[i], 0.0f, 1.0f), field_0x35c[i]--);
-                } else {
-                    mpLight_c->draw(
-                        &mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04,
-                        mCharInfoPtr[i].field_0x08, mCharInfoPtr[i].field_0x0c,
-                        dVar10 * g_MsgObject_HIO_c.mBoxTalkHaloAlpha, mCharInfoPtr[i].mColorNo);
-                }
+#if defined(DUSK_TARGET_3DS)
+                // P56: stepped in every replayed picture (hudReplayStep): the
+                // sparkle advances by this picture only, not the P37 catch-up.
+                dusk::game_clock::PresentationFramesScope pictureOnly(dusk::game_clock::picture_frames());
+#endif
+                spiritLetter(i, dVar10);
             } else {
 #if defined(DUSK_TARGET_3DS)
                 GlyphPass pass = GlyphPass::standalone;
                 if (groupHalos) {
-                    pass = i + 1 == *pLen ? GlyphPass::finishRun : GlyphPass::continueRun;
+                    // glowLineEnd: the last letter as the original draws it
+                    // (setup2D, then the whole screen), whatever came before.
+                    pass = i + 1 != *pLen ? GlyphPass::continueRun
+                         : dusk::native::features::on(dusk::native::features::Id::glowLineEnd) ? GlyphPass::standalone
+                                                                                               : GlyphPass::finishRun;
                 }
                 mpLight_c->drawGlyph(
                     &mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04,
@@ -448,10 +492,7 @@ void dMsgScrnTalk_c::drawSelf() {
         }
     } else {
         if (dMsgObject_getMsgObjectClass()->getFukiKind() == 8) {
-            for (int i = 0; i < 150; i++) {
-                field_0xf8[i] = 18.0f - g_MsgObject_HIO_c.mPikariScale;
-                field_0x35c[i] = g_MsgObject_HIO_c.mPikariHaloDelay_spirit;
-            }
+            resetSpiritLetters();
         }
     }
     drawOutFont(0.0f, 0.0f, 1.0f);
@@ -461,6 +502,71 @@ void dMsgScrnTalk_c::drawSelf() {
     }
     mpArrow_c->draw();
 }
+
+// The spirit's letter i (fuki kind 8) in one picture: its sparkle, then its
+// halo after its delay. Moved out of drawSelf (P56: hudReplayStep runs it too).
+void dMsgScrnTalk_c::spiritLetter(int i, f32 i_alpha) {
+    if (field_0xf8[i] >= 0.0f) {
+        f32 fVar1;
+        if (mCharInfoPtr[i].field_0x19 == 0) {
+            fVar1 = 0.8f;
+        } else {
+            fVar1 = g_MsgObject_HIO_c.mPikariScale;
+        }
+        dMeter2Info_getMeterClass()->getMeterDrawPtr()->drawPikari(
+            mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04, &field_0xf8[i], fVar1,
+            g_MsgObject_HIO_c.mPikariMoyaR1, g_MsgObject_HIO_c.mPikariMoyaR0,
+            g_MsgObject_HIO_c.mPikariMoyabsR1, g_MsgObject_HIO_c.mPikariMoyabsR0,
+            g_MsgObject_HIO_c.mPikariAnmSpeed, 4);
+        if (field_0xf8[i] == 0.0f) {
+            field_0xf8[i] = -1.0f;
+        }
+    }
+    if (field_0x35c[i] > 0) {
+        DUSK_DESKTOP_ORIGINAL(dusk::vdt::advance_toward_frame(field_0x35c[i], 0.0f, 1.0f), field_0x35c[i]--);
+    } else {
+#if defined(DUSK_TARGET_3DS)
+        if (dMeter2Draw_hudStepOnly()) {
+            sHudHaloFrames[i] += dusk::game_clock::picture_frames();
+            return;
+        }
+        dusk::game_clock::PresentationFramesScope haloFrames(sHudHaloFrames[i] + dusk::game_clock::picture_frames());
+        sHudHaloFrames[i] = 0.0f;
+#endif
+        mpLight_c->draw(
+            &mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00, mCharInfoPtr[i].field_0x04,
+            mCharInfoPtr[i].field_0x08, mCharInfoPtr[i].field_0x0c,
+            i_alpha * g_MsgObject_HIO_c.mBoxTalkHaloAlpha, mCharInfoPtr[i].mColorNo);
+    }
+}
+
+// (The halo frames are not reset: a halo's owed frames stay for its next draw.)
+void dMsgScrnTalk_c::resetSpiritLetters() {
+    for (int i = 0; i < 150; i++) {
+        field_0xf8[i] = 18.0f - g_MsgObject_HIO_c.mPikariScale;
+        field_0x35c[i] = g_MsgObject_HIO_c.mPikariHaloDelay_spirit;
+    }
+}
+
+#if defined(DUSK_TARGET_3DS)
+// P56: one picture of drawSelf's spirit letters for a picture whose pass the
+// HUD tape replays (d_meter2_draw.cpp sHudReplayStep: nothing drawn).
+void dMsgScrnTalk_c::hudReplayStep() {
+    if (dMsgObject_getMsgObjectClass()->getFukiKind() != 8) {
+        return;
+    }
+    s16* pLen = (s16*)(mCharInfoPtr + 150);
+    if (*pLen > 0) {
+        dMeter2Draw_setHudStepOnly(true);
+        for (int i = 0; i < *pLen; i++) {
+            spiritLetter(i, 0.0f);
+        }
+        dMeter2Draw_setHudStepOnly(false);
+    } else {
+        resetSpiritLetters();
+    }
+}
+#endif
 
 void dMsgScrnTalk_c::arwAnimeInit() {
     mpArrow_c->arwAnimeInit();

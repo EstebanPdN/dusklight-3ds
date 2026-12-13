@@ -246,6 +246,17 @@ void skinReplan(J3DShape* shape, u32 generation, u8 capacity, unsigned selectors
         e->runs = 0;
         sSkinCounts.planRefusals++;
         sSkinCounts.lastRefusal = e->refused;
+        // Diagnostic (diagnostics.txt profiling pictures or not: a plan is made
+        // once per shape): who was refused and what its selectors are.
+        static u32 reported;
+        if (reported < 32) {
+            reported++;
+            J3DMaterial* material = shape->getMaterial();
+            OSReport("Native skin palette refusal: owner=%u shape=%u groups=%u selectors=%02x texgens=%u texmtx load=%04x capacity=%u reason=%s\n",
+                     unsigned(j3dSys.getModel()->mNativeOwner), unsigned(shape->getIndex()), unsigned(shape->getMtxGroupNum()), selectors,
+                     material != NULL ? unsigned(material->getTexGenNum()) : 99u, unsigned(J3DShapeMtx::sTexMtxLoadType),
+                     unsigned(capacity), e->refused);
+        }
     }
 }
 
@@ -343,28 +354,37 @@ void skinPicture() {
     c.lastRefusal = last;
 }
 
+// The plan J3DNativeSkinDraw draws the shape from now, or NULL: its groups are
+// drawn one by one. It plans, plans again and counts as that call always did
+// (asked twice in a row it answers the same and plans once).
 // J3D's shape getters are not const; drawMtxGroups is.
-bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
+SkinShape* skinPlanNow(J3DShape* shape, u32 generation, unsigned& textureSelectors) {
+    textureSelectors = 0;
     if (!dusk::native::features::on(dusk::native::features::Id::skinPalette) || shape->getMtxGroupNum() < 2)
-        return false;
+        return NULL;
     if (!skinStateAllows()) {
         sSkinCounts.state++;
-        return false;
+        return NULL;
     }
     SkinShape* e = skinShapeOf(shape);
     if (e == NULL)
-        return false;
+        return NULL;
     J3DShapeDraw* first = shape->getShapeDraw(0);
     if (first == NULL)
-        return false;
-    const bool allowUnusedSelectors = dusk::native::features::diababaStage;
+        return NULL;
+    // selskin (perf_features.hpp More::selectorSkin): the merge of a shape
+    // whose vertices carry texture matrix selectors no texgen reads, in every
+    // stage and not only Diababa's. Link's five skinned shapes and the wolf's
+    // body are such shapes (a TEX1 selector, one texgen).
+    const bool allowUnusedSelectors = dusk::native::features::diababaStage ||
+                                      dusk::native::features::on(dusk::native::features::More::selectorSkin);
     const bool newPlan = e->firstList != first->getDisplayList() || e->vertexGeneration != generation ||
                          e->allowUnusedSelectors != allowUnusedSelectors;
     const unsigned selectors = newPlan ? skinTextureSelectors(shape) : e->textureSelectors;
     J3DMaterial* material = shape->getMaterial();
     if (allowUnusedSelectors && selectors &&
         (material == NULL || !skin::unusedTextureSelectors(selectors, material->getTexGenNum())))
-        return false;
+        return NULL;
     const unsigned paletteBase = selectors ? skin::eightLightRow : skin::paletteRow;
     if (newPlan) {
         *e = SkinShape{};
@@ -373,11 +393,11 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
         skinReplan(shape, generation, skinCapacity(material, paletteBase), selectors, e);
     }
     if (e == NULL)
-        return false;
+        return NULL;
     e->lastUse = sNativePicture;
     if (e->refused != NULL) {
         sSkinCounts.refusedShapes++;
-        return false;
+        return NULL;
     }
     // What the drawing side found: fewer entries fit this material's rows
     // (plan again with them), or it refused for another reason (more lights
@@ -394,20 +414,29 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
             e->allowUnusedSelectors = allowUnusedSelectors;
             skinReplan(shape, generation, u8(fits), selectors, e);
             if (e == NULL)
-                return false;
+                return NULL;
             e->lastUse = used;
             if (e->refused != NULL) {
                 sSkinCounts.refusedShapes++;
-                return false;
+                return NULL;
             }
         } else {
             e->refused = "drawing side";
             e->runs = 0;
             sSkinCounts.refusedShapes++;
-            return false;
+            return NULL;
         }
         break;
     }
+    textureSelectors = selectors;
+    return e;
+}
+
+bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
+    unsigned selectors;
+    SkinShape* e = skinPlanNow(shape, generation, selectors);
+    if (e == NULL)
+        return false;
 
     static const auto profileIndex = dusk::native::registerGxNamedProfile("j3d.skinPalette");
     static const auto matricesIndex = dusk::native::registerGxNamedProfile("j3d.skinMatrices");
@@ -508,5 +537,22 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation) {
     sSkinCounts.mergedShapes += merged;
     sSkinCounts.boundShapes += overLimit;
     return true;
+}
+
+// The native Link (J3DShape::nativeLinkDrawFast): whether J3DNativeSkinDraw
+// takes the shape now. Such a shape is left to the walk.
+bool J3DNativeSkinWouldDraw(J3DShape* shape, u32 generation) {
+    unsigned selectors;
+    return skinPlanNow(shape, generation, selectors) != NULL;
+}
+// The two counts skinPlanNow moves at every question (the others count plans,
+// which are made once): a direct attempt the walk follows puts them back.
+void J3DNativeSkinQuestionCounts(u32& state, u32& refused) {
+    state = sSkinCounts.state;
+    refused = sSkinCounts.refusedShapes;
+}
+void J3DNativeSkinSetQuestionCounts(u32 state, u32 refused) {
+    sSkinCounts.state = state;
+    sSkinCounts.refusedShapes = refused;
 }
 }  // namespace

@@ -4,6 +4,9 @@
 
 #include "d/dolzel.h" // IWYU pragma: keep
 #include "helpers/platform_features.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../platforms/3ds/runtime/perf_features.hpp"
+#endif
 
 #include "d/d_msg_scrn_item.h"
 #include "d/d_msg_scrn_light.h"
@@ -482,7 +485,11 @@ void dMsgScrnItem_c::drawSelf() {
 #if defined(DUSK_TARGET_3DS)
             GlyphPass pass = GlyphPass::standalone;
             if (groupHalos) {
-                pass = i + 1 == *pLen ? GlyphPass::finishRun : GlyphPass::continueRun;
+                // glowLineEnd: the last letter as the original draws it
+                // (setup2D, then the whole screen), whatever came before.
+                pass = i + 1 != *pLen ? GlyphPass::continueRun
+                     : dusk::native::features::on(dusk::native::features::Id::glowLineEnd) ? GlyphPass::standalone
+                                                                                           : GlyphPass::finishRun;
             }
             mpLight_c->drawGlyph(&mCharInfoPtr[i].field_0x14, mCharInfoPtr[i].field_0x00,
                                  mCharInfoPtr[i].field_0x04, mCharInfoPtr[i].field_0x08,

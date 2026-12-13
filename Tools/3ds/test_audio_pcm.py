@@ -53,7 +53,7 @@ def main():
     run(flags + ["-Wno-sign-compare", "-DDUSK_TARGET_3DS=1", f"-I{TESTS / 'audio_pcm_stubs'}",
                  f"-I{RUNTIME}", TESTS / "audio_pcm_lifecycle_test.cpp", RUNTIME / "audio_ndsp.cpp",
                  *shared, component, "-o", out / "lifecycle-test"])
-    for mode in ["ndsp", "ndsp48", "old", "muted", "disabled", "fatal", "stall"]:
+    for mode in ["ndsp", "ndsp48", "old", "muted", "disabled", "fatal", "stall", "logging"]:
         print(run([out / "lifecycle-test", out / mode, mode]).strip())
     # Where the mixer runs (audio-core.txt): core 3, core 1 under the APT
     # limit, and every fallback to core 2.

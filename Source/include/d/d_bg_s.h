@@ -194,6 +194,16 @@ void dBgS_NativeTouchMask(const cBgS& bgs, const dBgS_NativeColumn& c, u32 o_mas
 bool dBgS_NativeUnchanged(const cBgS& bgs, u32 i_clock, const u32 i_mask[8], int i_end,
                           const dBgS_NativeColumn& c, int* o_slot);
 void dBgS_NativeReportChanges(f32 perPicture);
+// The slot, object and actor id the wall scan of a CrrPos leaves in the acch
+// (SetNowActorInfo of the last slot visited; slot -1: none visited, or the
+// scan does not run). Part of a stored call's key (collision_reuse::lastVisited).
+class dBgS_Acch;
+struct dBgS_NativeScanMark {
+    int slot;
+    const void* object;
+    u32 actor;
+};
+dBgS_NativeScanMark dBgS_NativeWallScanMark(const cBgS& bgs, const dBgS_Acch& acch, bool wallScan);
 #endif
 
 class dBgS : public cBgS {

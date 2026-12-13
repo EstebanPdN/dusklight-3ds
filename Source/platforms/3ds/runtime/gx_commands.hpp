@@ -243,6 +243,15 @@ bool materialMemoRecording(); // a recording runs: lets callers skip the stream 
 // off or for a bank no processor keeps.
 bool stateHashComponents(const CommandRegisters& registers,std::uint32_t& bp,std::uint32_t& texture,std::uint32_t& cp,std::uint32_t& xf);
 CommandRegisters::StateHash computeStateHash(const CommandRegisters& registers); // from the words, tracked=0
+// P42 (I-HUD-6, screen_tape.hpp): the key of a bank before a retained screen.
+// Equal keys mean equal banks in every word but the XF matrix memory (whose
+// writes, whole words, a recording tracks: trackXfWrites): the state key
+// words through the running state hash, and the rest directly (CP words
+// outside the key, BP 0xe0-0xf2 with the whole 0xf1, XF 0x100a-0x100d and
+// 0x1018-0x1025, the TEV colour latches, the matrix indices, the BP mask),
+// each with its valid bit. About 380 words mixed: a few microseconds on the
+// console, once per retained-screen begin.
+std::uint64_t screenBankKey(const CommandRegisters& registers);
 void setStateHash(bool enabled,bool verify);
 struct StateHashStatistics {std::uint64_t keys{},checks{},mismatches{};char firstComponent{};};
 void stateHashStatistics(StateHashStatistics& out,bool reset);
@@ -324,7 +333,29 @@ public:
     // run in one pass over its own bytes, without a template lookup or check
     // (runListDirect); `fast` is then not used. Same bank, epochs, hashes,
     // log, bindings, command counts and errors as execute().
-    bool executeList(std::span<const u8> bytes,bool fast,bool direct);
+    bool executeList(std::span<const u8> bytes,bool fast,bool direct){return executeList(bytes,fast,direct,false);}
+    // pktskip (perf_features.hpp More::packetSkip; the caller asks the
+    // switch, and only with `direct`): a list of BP and XF loads only (a J3D
+    // material list, a differential list) is kept by its address with a copy
+    // of its bytes, the bank words it can read or change (TapeTransition),
+    // their values before and after its last run, the epoch and hash moves
+    // and the words that run put into the bank log. A call whose bytes equal
+    // the copy and whose bank words equal the values before gets the values
+    // after, the same moves and the same log words, without walking the
+    // list. Everything else runs the list as before (and is kept from that
+    // run); a list that keeps missing rests. Same bank, epochs, hashes, log,
+    // command counts as runListDirect.
+    bool executeList(std::span<const u8> bytes,bool fast,bool direct,bool kept);
+    // Verify mode (SD file pktskip.txt `v`, read at boot): every call the
+    // kept values would answer is answered, put back and run; the two results
+    // are compared (whole bank, log, counts) and the run's result stays.
+    void setKeptListVerify(bool verify){if(!active)keptVerify=verify;}
+    struct KeptListCounts {
+        std::uint64_t calls{},hits{},recorded{},otherBytes{},otherBank{},rested{},refused{},tooLong{},full{},replaced{},stolen{},
+            outside{},noLog{},verified{},mismatches{};
+        std::uint32_t bodies{},bodyBytes{},tableBytes{},mismatchParts{},mismatchSize{};const void* mismatchList{};
+    };
+    KeptListCounts keptListCounts()const;
     // packetPaint: a list of CP loads, XF loads and array bases only (a J3D
     // vertex setup list) whose every value the bank and the array bindings
     // already hold. Running it would store no word, move no epoch and log
@@ -378,8 +409,22 @@ public:
     // the list does not fit `out` or the screen left something a replay
     // cannot restore (a pending BP mask, a frame-copy setup, a palette table
     // overflow); the count is then not usable.
-    unsigned collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok)const;
+    // P42 (I-HUD-6): `xfWritten`, when given, lists every XF word whose bit is
+    // set even when its value is the one `before` held (a matrix the screen
+    // loaded with the value it already had): a replay then stores it again.
+    unsigned collectChanges(const CommandRegisters& before,std::span<BankWord> out,bool& ok,
+                            const std::bitset<0x1058>* xfWritten=nullptr)const;
     bool applyChanges(std::span<const BankWord> words);
+    // P42 (I-HUD-6): from here every XF word a write reaches (immediate,
+    // display list, template, memo, indexed; also a run whose words the bank
+    // already held) is set in `written`, which this clears (unless `clear`
+    // is false: the set in use before is put back). Null stops. Returns the
+    // set in use before, so that a recording inside another one (a screen
+    // inside the HUD pass) can hand its words on (`|=`) and put it back.
+    // Cost while null: one test per XF run.
+    std::bitset<0x1058>* trackXfWrites(std::bitset<0x1058>* written,bool clear=true){
+        auto* previous=xfWritten;xfWritten=written;if(written&&clear)written->reset();return previous;
+    }
     // The stores into the bank's arrays since the last restart (BankLog).
     // `buffer` stays with the processor; an empty one turns the log off.
     void attachBankLog(std::span<std::uint32_t> buffer){bankLog={buffer.data(),std::uint32_t(buffer.size()),0,true,true};bankLog.restart();}
@@ -527,6 +572,10 @@ private:
     CommandMemory& memory;
     CommandRegisters regs{};
     BankLog bankLog{};
+    std::bitset<0x1058>* xfWritten{}; // trackXfWrites
+    void noteXfWrites(u32 address,u32 count){
+        if(xfWritten)[[unlikely]]for(u32 at=address,end=address+count<0x1058u?address+count:0x1058u;at<end;++at)xfWritten->set(at);
+    }
     std::array<Binding,16> bindings{};
     std::array<Cached,8> cache{};
     CommandDrawSink sink=nullptr;void* sinkContext=nullptr;
@@ -569,6 +618,13 @@ private:
     // indexed load, a copy, anything malformed) and everything after it go
     // to execute(), which takes it as it would have in the whole list.
     bool runListDirect(std::span<const u8> bytes);
+    // pktskip: the kept lists of this processor (heap, on the first call
+    // with the switch on; gx_commands.cpp). True: the call was answered and
+    // `result` is what the list's run returns.
+    struct KeptLists;
+    KeptLists* keptLists{};
+    bool keptVerify{},keptDenied{};
+    bool runKeptList(std::span<const u8> bytes,bool& result);
     bool bindingHeld(unsigned slot,std::uint64_t address,u32 size,bool little)const;
     bool listHeldCheck(std::span<const u8> bytes,unsigned& commands,bool& normals)const;
     friend struct SetupMemoAccess;

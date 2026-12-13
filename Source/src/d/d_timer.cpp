@@ -863,14 +863,18 @@ void dDlst_TimerScrnDraw_c::deleteScreen() {
 namespace {
 // The ten digit images as J2DScreen::getNameResource finds them, kept while
 // the mounted volume list is unchanged (the global name lookup answers from
-// that list). setTimer asks for 12 digits in every logic tick, also while
-// paused: each ask walked every mounted archive by name (80 us in Azahar) and
-// re-stored an unchanged image, which on 3DS also retires the texture's
-// retained records (58 us, and a GPU completion before the next draw).
+// that list): same head, same length and no mount or unmount since
+// (JKRFileLoader::sVolumeListChanges; head and length alone missed an archive
+// unmounted and another mounted at its address, I-LOGIC-24). setTimer asks
+// for 12 digits in every logic tick, also while paused: each ask walked every
+// mounted archive by name (80 us in Azahar) and re-stored an unchanged image,
+// which on 3DS also retires the texture's retained records (58 us, and a GPU
+// completion before the next draw).
 // Alpha 13 profile, F_SP00 goat minigame: 5.4 of the timer's 5.9 ms.
 const ResTIMG* sNumberImages[10];
 JSULink<JKRFileLoader>* sNumberVolumesHead;
 u32 sNumberVolumesCount;
+u32 sNumberVolumesChanges;
 }  // namespace
 #endif
 
@@ -880,11 +884,18 @@ void dDlst_TimerScrnDraw_c::changeNumberTexture(J2DPane* i_pane, int i_num) {
     }
 
 #if defined(DUSK_TARGET_3DS)
-    JSUList<JKRFileLoader>& volumes = JKRFileLoader::getVolumeList();
-    if (volumes.getFirst() != sNumberVolumesHead || volumes.getNumLinks() != sNumberVolumesCount) {
-        memset(sNumberImages, 0, sizeof(sNumberImages));
-        sNumberVolumesHead = volumes.getFirst();
-        sNumberVolumesCount = volumes.getNumLinks();
+    {
+        // I-THR-23: mounts change the list from other threads. The lock covers the
+        // check only; the lookup below runs without it (the list lock is a leaf lock).
+        JSUList<JKRFileLoader>& volumes = JKRFileLoader::getVolumeList();
+        JKR_VOLUME_LIST_GUARD();
+        if (volumes.getFirst() != sNumberVolumesHead || volumes.getNumLinks() != sNumberVolumesCount ||
+            JKRFileLoader::sVolumeListChanges != sNumberVolumesChanges) {
+            memset(sNumberImages, 0, sizeof(sNumberImages));
+            sNumberVolumesHead = volumes.getFirst();
+            sNumberVolumesCount = volumes.getNumLinks();
+            sNumberVolumesChanges = JKRFileLoader::sVolumeListChanges;
+        }
     }
     if (sNumberImages[i_num] == NULL) {
         sNumberImages[i_num] = (const ResTIMG*)J2DScreen::getNameResource(getNumber(i_num));

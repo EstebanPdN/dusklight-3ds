@@ -3,6 +3,7 @@
 #include "story_chapter_proof.hpp"
 #include "story_portal.hpp"
 #include "boot_stage.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 
@@ -62,6 +63,9 @@ struct DevGameStatus {
     bool transitionHeld{};
     bool submittedTransition{}; // state at submission, before the curtain can release
     float loopMs{},execMs{},paintMs{},updateMs{},gpuWaitMs{};
+    // The game thread's draw phase and the GPU's own busy time of the
+    // picture (the in-run A/B blocks, ab.csv).
+    float drawMs{},gpuMs{};
     // Original logic ticks this picture carried (real-speed scheduling).
     unsigned ticks{1};
     std::uint32_t draws{};
@@ -93,23 +97,33 @@ struct DevGameStatus {
 };
 // The default forward run crosses a loading boundary at these two starts.
 // Follow the street's RPPN points with the same camera and normal player movement.
-inline void steerCastleStreetSurvey(const DevGameStatus& status, unsigned phase, unsigned percent,
-                                   std::int16_t& x, std::int16_t& y) {
-    if ((!x && !y) || (phase != 2 && phase != 3) || !status.playScene || status.stageChanging ||
-        !status.stage || std::string_view(status.stage) != "F_SP116") return;
+// From one sample of the game: `playing` (a play scene with no stage change
+// asked for), the stage, room and start point, Link's position and the
+// camera's forward direction on the ground (x, z).
+inline void steerCastleStreet(bool playing, const char* stage, int room, int point, const float (&position)[3],
+                              float forwardX, float forwardZ, unsigned phase, unsigned percent,
+                              std::int16_t& x, std::int16_t& y) {
+    if ((!x && !y) || (phase != 2 && phase != 3) || !playing ||
+        !stage || std::string_view(stage) != "F_SP116") return;
     const bool near = phase == 2 && (percent < 25 || percent >= 75);
     story::RoutePoint target;
-    if (status.room == 2 && status.point == 0) {
+    if (room == 2 && point == 0) {
         target = near ? story::RoutePoint{-6030, 107} : story::RoutePoint{-5657, 60};
-    } else if (status.room == 4 && status.point == 5) {
+    } else if (room == 4 && point == 5) {
         target = near ? story::RoutePoint{7240, -720} : story::RoutePoint{6675, -563};
     } else {
         return;
     }
-    const float dx = target.x - status.position[0], dz = target.z - status.position[2];
+    const float dx = target.x - position[0], dz = target.z - position[2];
     x = y = 0;
     if (dx * dx + dz * dz > 16 * 16)
-        story::steer(dx, dz, status.cameraForwardX, status.cameraForwardZ, x, y);
+        story::steer(dx, dz, forwardX, forwardZ, x, y);
+}
+// From a picture's status (the same for every tick of that picture).
+inline void steerCastleStreetSurvey(const DevGameStatus& status, unsigned phase, unsigned percent,
+                                   std::int16_t& x, std::int16_t& y) {
+    steerCastleStreet(status.playScene && !status.stageChanging, status.stage, status.room, status.point,
+                      status.position, status.cameraForwardX, status.cameraForwardZ, phase, percent, x, y);
 }
 // What the automatic test asks of the second-core worker: off (the onecore
 // phase: every draw on the game thread), as in play (it may rest where it
@@ -148,7 +162,76 @@ struct DevGameHooks {
     void (*secondCore)(SecondCoreTest state){};
     void (*logRoomPose)(const char*,const DevGameStatus&){};
     bool (*doorPrompt)(){};
+    // Reseeds the game's random generators (cM_initRnd, cM_initRnd2) from a
+    // room case's seed when its phases begin (the story steps reseed at their
+    // warp): two runs of a case then draw the same random numbers from the
+    // same game moment.
+    void (*reseed)(std::uint32_t seed){};
+    // Flips one logic.txt rule between its session value and the opposite
+    // for an in-run A/B block (dNativeLogic::applyWords). Returns false for
+    // a name that is no rule.
+    bool (*logicSwitch)(const char* name,bool flipped){};
+    // Beta 03 B3: flips the logic pace for an in-run A/B block: `capN` holds
+    // at most N ticks a picture, `debtN` drops owed ticks after N pictures
+    // (tick-pace.txt words; logic_pace.hpp). false: the session value again.
+    bool (*paceSwitch)(const char* name,bool flipped){};
+    // The test's end (every zone run): the native Link's lines the game has
+    // not said yet, verify totals included, into the log. endTour calls it
+    // before it flushes the log and before the core probe, so the SD log
+    // holds them whatever the finished screen does next.
+    void (*nativeLinkReport)(){};
 };
+// One logic tick of a room case, sampled right after the tick ran
+// (game_startup.cpp). The test's steering reads it for the next tick's
+// input: feedback per tick, never per picture (tour_route.hpp).
+struct TourTick {
+    bool valid{};            // Link exists and is not being created
+    float position[3]{};
+    std::int16_t linkYaw{},cameraYaw{};
+    std::uint16_t proc{0xffff},equip{0xffff};
+    // acting: a sword cut, a roll, a back jump, a side hop or the wolf's
+    // dash or attacks (the action phase's coverage counts their starts).
+    bool attacking{},acting{},locked{},menuOpen{},eventRunning{},dialogue{},wolf{};
+    // The nearest live enemy of the room within 3000 units (only while the
+    // test asks for it: devConsoleWantsEnemy).
+    bool enemy{};
+    float enemyX{},enemyZ{},enemyDistance{};
+    // Where the tick ran: the start stage, room and start point, and whether
+    // a stage change is asked for (the castle-street survey's steering).
+    const char* stage{""};
+    int room{-1},point{-1};
+    bool nextStage{};
+    // The loop's logic tick count (duskNativeLogicTick) and, while the load
+    // and the settle are counted per tick (devConsoleWantsArrival, P64), what
+    // arrival reads, as the picture's status has it.
+    std::uint32_t logicTick{};
+    bool playerReady{},playScene{},transitionHeld{};
+};
+// The castle-street survey from the latest tick sample (the room route of
+// devConsoleVirtualPad, P49): a function of the tick, like every other room
+// input (docs/INVARIANTS.md I-TEST-13). The camera's forward direction comes
+// from its yaw as in route::worldStick and observeTourPad (cM_ssin, cM_scos).
+inline void steerCastleStreetSurvey(const TourTick& tick, unsigned phase, unsigned percent,
+                                   std::int16_t& x, std::int16_t& y) {
+    constexpr float toRadians = 6.28318530718f / 65536.0f;
+    steerCastleStreet(tick.valid && !tick.nextStage, tick.stage, tick.room, tick.point, tick.position,
+                      std::sin(float(tick.cameraYaw) * toRadians), std::cos(float(tick.cameraYaw) * toRadians),
+                      phase, percent, x, y);
+}
+// A room case is loading (route=ticks), settling or running its phases: the
+// game loop samples every tick.
+bool devConsoleWantsTourTicks();
+// The load and the settle of a room case, counted per tick (route=ticks,
+// P64): the tick sample carries what arrival reads.
+bool devConsoleWantsArrival();
+bool devConsoleWantsEnemy();
+unsigned devConsoleProfileCase();
+void devConsoleTourTick(const TourTick&);
+// The test's labels of the picture being submitted (play-frames.csv
+// trailing columns through FrameTelemetryInput::harness): A/B block and
+// state, view, logic ticks into the case, target lock.
+struct HarnessPicture;
+void devConsolePictureTags(HarnessPicture&);
 // The zone the automatic test is entering: its form (0 human, 1 wolf) and,
 // in the random test, the seed of its random state (0: the fixed test
 // equipment). The warp and the direct boot into a resumed zone both use it.
@@ -174,6 +257,10 @@ DevZoneLoadout devConsoleZoneLoadout();
 // few words): the STATS page and the test's tour.txt say it. A start on one
 // core paints about as fast as the build before with two.
 void devConsoleSecondCoreState(bool on,const char* why);
+// Beta 03 guards R1-R3: tour.txt says the run's learned worker strikes, its game
+// speed mode and its build code (build_identity.hpp).
+void devConsoleWorkerStrikes(unsigned strikes);
+void devConsoleRealSpeed(bool on);
 struct DevZoneCaptureContext {
     DevZoneLoadout loadout;
     const char* phase{};
@@ -187,6 +274,7 @@ bool requestDevRoomGpuLists();
 bool devConsoleTourVisualActive();
 // The automatic test is running (any mode, from its first warp to its end).
 bool devConsoleTourRunning();
+bool devConsoleHeroTunicRequested();
 void labelDevConsoleFrameTelemetry();
 // Before the boot stage is read and before the log file is first opened.
 void initializeDevConsole(const DevGameHooks&);

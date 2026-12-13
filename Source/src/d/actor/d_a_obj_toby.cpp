@@ -18,6 +18,9 @@
 #include "d/d_debug_viewer.h"
 #include <cstring>
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_native_logic.h"
+#endif
 
 static DUSK_CONSTEXPR s8 r05yuka_image[192] = {
     0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -164,11 +167,80 @@ static void* s_hz_sub(void* param_1, void* param_2) {
     return NULL;
 }
 
+#if defined(DUSK_TARGET_3DS)
+// logic.txt tobylist (include/d/d_native_logic.h): the judges of the tiles
+// answer only for these four names and read nothing the tiles change, so one
+// walk per yuka_control keeps those processes in the walk's order and each
+// search asks its judge over them: the same first answer as the whole walk.
+namespace {
+struct TobyList {
+    void* procs[32];
+    int count;
+    bool made;
+    bool full;
+};
+TobyList l_tobyList;
+
+void* toby_collect(void* proc, void*) {
+    if (fopAcM_IsActor(proc)) {
+        const s16 name = fopAcM_GetName(proc);
+        if (name == fpcNm_E_HZ_e || name == fpcNm_BOOMERANG_e || name == fpcNm_E_MK_BO_e || name == fpcNm_NBOMB_e) {
+            if (l_tobyList.count < int(sizeof(l_tobyList.procs) / sizeof(l_tobyList.procs[0]))) {
+                l_tobyList.procs[l_tobyList.count++] = proc;
+            } else {
+                l_tobyList.full = true;
+            }
+        }
+    }
+    return NULL;
+}
+
+void* toby_search(fpcLyIt_JudgeFunc judge, void* data) {
+    const unsigned mode = dNativeLogic::config().tobyList;
+    if (mode == dNativeLogic::Off) {
+        return fpcM_Search(judge, data);
+    }
+    dNativeLogic::Census& census = dNativeLogic::census;
+    if (!l_tobyList.made) {
+        l_tobyList.count = 0;
+        l_tobyList.full = false;
+        l_tobyList.made = true;
+        fpcM_Search(toby_collect, NULL);
+        census.tobyLists++;
+    }
+    if (l_tobyList.full) {
+        census.tobyFull++;
+        return fpcM_Search(judge, data);
+    }
+    void* found = NULL;
+    for (int i = 0; i < l_tobyList.count && found == NULL; i++) {
+        found = judge(l_tobyList.procs[i], data);
+    }
+    census.tobyServed++;
+    if (mode == dNativeLogic::Verify) {
+        void* walked = fpcM_Search(judge, data);
+        census.tobyChecks++;
+        if (walked != found) {
+            if (census.tobyMismatches++ < 8) {
+                OSReport("Native logic tobylist mismatch: judge=%p list=%p walk=%p (%d listed)\n", (void*)judge,
+                         found, walked, l_tobyList.count);
+            }
+            return walked;
+        }
+    }
+    return found;
+}
+}  // namespace
+#define TOBY_SEARCH(judge, data) toby_search(judge, data)
+#else
+#define TOBY_SEARCH(judge, data) fpcM_Search(judge, data)
+#endif
+
 static void yuka_ground(obj_toby_class* i_this, yuka_s* pYuka) {
     fopAc_ac_c* a_this = (fopAc_ac_c*)&i_this->mBase;
     daPy_py_c* player = (daPy_py_c*)dComIfGp_getPlayer(0);
     if (i_this->field_0x577 == 1) {
-        fopAc_ac_c* bomb = (fopAc_ac_c*)fpcM_Search(s_bomb_sub, pYuka);
+        fopAc_ac_c* bomb = (fopAc_ac_c*)TOBY_SEARCH(s_bomb_sub, pYuka);
         if (bomb != 0) {
             cXyz local_78 = pYuka->mPos - bomb->current.pos;
             pYuka->mAngle.y = cM_atan2s(local_78.x, local_78.z);
@@ -181,7 +253,7 @@ static void yuka_ground(obj_toby_class* i_this, yuka_s* pYuka) {
     } else {
         hz_check_pos_x = pYuka->mPos.x;
         hz_check_pos_z = pYuka->mPos.z;
-        if (fpcM_Search(s_hz_sub, i_this) != NULL) {
+        if (TOBY_SEARCH(s_hz_sub, i_this) != NULL) {
             pYuka->field_0x34 = 0;
         }
     }
@@ -192,7 +264,7 @@ static void yuka_ground(obj_toby_class* i_this, yuka_s* pYuka) {
         if (i_this->field_0x577 == 1 && daPy_getPlayerActorClass()->checkWolfDig()) {
             pYuka->field_0x3a = 20;
         } else {
-            fopAc_ac_c* boomerang = (fopAc_ac_c*)fpcM_Search(shot_b_sub, i_this);
+            fopAc_ac_c* boomerang = (fopAc_ac_c*)TOBY_SEARCH(shot_b_sub, i_this);
             if (boomerang == NULL) {
                 return;
             }
@@ -293,6 +365,13 @@ static void yuka_mtxset(obj_toby_class* i_this, yuka_s* pYuka) {
 static void yuka_control(obj_toby_class* i_this) {
     fopAc_ac_c* a_this = (fopAc_ac_c*)i_this;
     yuka_s* pYuka = i_this->mYukas;
+#if defined(DUSK_TARGET_3DS)
+    // The list of tobylist lives for this loop only.
+    l_tobyList.made = false;
+    struct ListEnd {
+        ~ListEnd() { l_tobyList.made = false; }
+    } list_end;
+#endif
     for (int i = 0; i < i_this->mYukaNum; i++, pYuka++) {
         if (pYuka->field_0x34 != 0) {
             if (pYuka->field_0x38 != 0) {

@@ -191,6 +191,9 @@ public:
     void onShowFlag() { mShowFlag |= 1; }
     void offShowFlag() { mShowFlag &= ~1; }
     bool isShowFlag() { return (mShowFlag & 1) != 0; }
+    // Read by the lower-screen companion.
+    dMenu_Fmap_c* getMenuFmap() { return mpMenuFmap; }
+    dMenu_Dmap_c* getMenuDmap() { return mpMenuDmap; }
     bool isFadeNowCheck() { return mDoGph_gInf_c::getFader()->getStatus() == 1; }
 
     /* 0x0FC */ int field_0xfc;

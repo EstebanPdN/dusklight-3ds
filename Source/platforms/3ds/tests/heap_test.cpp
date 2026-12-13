@@ -4,7 +4,9 @@
 #include "JSystem/JKernel/JKRSolidHeap.h"
 #include "helpers/gx_helper.h"
 #include "m_Do/m_Do_graphic.h"
+#include "../runtime/gx_heap_overlap.hpp"
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +34,39 @@ int main() {
     assert(root && root->check());
     assert(JKRExpHeap::createRoot(1, false) == root);
     const auto initialFree = root->getTotalFreeSize();
+
+    // Walk live heap ranges while adding freshly allocated children. The
+    // ordinary creation path still reaches the attach fence; a fresh child
+    // is published initialized even while the reader walks its siblings.
+    using namespace dusk::native;
+    static unsigned attaches=0;
+    gxHeapOverlapHook=+[](const HeapOverlapSite& site){attaches+=site.mutation==HeapMutation::attach;};
+    auto* sibling=JKRExpHeap::create(4096,root,false);
+    assert(sibling&&attaches==1);
+    void* const liveSibling=sibling->alloc(64,32);
+    assert(liveSibling);
+    std::atomic_bool done{};
+    std::thread reader([&] {
+        do {
+            assert(JKRHeap::findFromRoot(liveSibling)==sibling);
+        } while(!done.load(std::memory_order_relaxed));
+    });
+    gxFreshHeapPublicationHook=+[]{return true;};
+    for(unsigned i=0;i<100;++i){
+        auto* fresh=JKRExpHeap::create(2048,root,false);
+        assert(fresh&&fresh->check());
+        void* const block=fresh->alloc(64,32);
+        assert(block&&JKRHeap::findFromRoot(block)==fresh);
+        fresh->destroy();
+        assert(JKRHeap::findFromRoot(block)==root);
+    }
+    gxFreshHeapPublicationHook=nullptr;
+    done=true;
+    reader.join();
+    assert(attaches==1);
+    gxHeapOverlapHook=nullptr;
+    sibling->destroy();
+
     auto* small = JKRExpHeap::create(4096, root, false);
     assert(small);
     small->becomeCurrentHeap();

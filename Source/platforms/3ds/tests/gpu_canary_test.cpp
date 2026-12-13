@@ -15,6 +15,12 @@
 //                      list waits for earlier lists;
 //   coarse             SD switch gpu-canary-coarse.txt (fragment-only differences);
 //   hang-attributed / hang-other-list / journal-learn  the hang protocol;
+//   measurement-stop   I-PICA-37: a stop in a one-draw picture is a
+//                      measurement-stop and no later start raises its transfer
+//                      level for it (every stop class, random histories);
+//   hang-evidence-order  I-PICA-35: the skip line, history record, binary
+//                      record and final session record are on the card before
+//                      restartAfterGpuHang, the first call that can reach GSP;
 //   benchmark          host timing of both parses (information only).
 #include <chrono>
 #include <cstdarg>
@@ -29,10 +35,18 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <sys/wait.h>
 // GSP words carry 32-bit addresses; the test maps them back into its arena.
 const void* testPointer(std::uint32_t address);
 #define DUSK_GUARD_POINTER(address) testPointer(address)
+// The runner's negative control builds this test against a planted mutant of
+// the guard (DUSK_GUARD_SOURCE); every other build uses the file the game runs.
+#ifdef DUSK_GUARD_SOURCE
+#include DUSK_GUARD_SOURCE
+#else
 #include "../runtime/gpu_canary_ctru.cpp"
+#endif
 
 namespace {
 int failures=0;
@@ -116,7 +130,11 @@ Result svcQueryMemory(MemInfo*,PageInfo*,u32){return -1;}
 u32 osConvertVirtToPhys(const void*){return 0;}
 }
 namespace dusk::native {
-[[noreturn]] void restartAfterGpuHang(const char*,bool){events.push_back("restart");throw Restart{};}
+// On the console this is the first call of the hang path that talks to GSP
+// (gfxFlushBuffers in main.cpp), and GSP may never answer once the PICA has
+// stopped: the stand-in checks the evidence is already on the card here.
+void (*atRestart)()=nullptr;
+[[noreturn]] void restartAfterGpuHang(const char*,bool){events.push_back("restart");if(atRestart)atRestart();throw Restart{};}
 int gxBoundProgramKind(){return program;}
 std::uint32_t gxProgramCodeHash(int){return 0;}
 bool gxDrawMultiProjected(){return false;}
@@ -629,7 +647,7 @@ int hang(bool ownList){
     CHECK(restarted);
     const auto skip=readFile("sdmc:/3ds/DuskLight/gpu-skip.txt");
     char expected[96];std::snprintf(expected,sizeof(expected),"hang 1 sig=%08lx fmt=003777ff program=2",static_cast<unsigned long>(currentSignature()));
-    CHECK(skip.rfind(std::string("build=")+DUSKLIGHT_RELEASE+"\n",0)==0);
+    CHECK(skip.rfind(std::string("build=")+DUSKLIGHT_RELEASE+" code=",0)==0);
     if(ownList){CHECK(skip.find(expected)!=std::string::npos);CHECK(readFile("sdmc:/3ds/DuskLight/gpu-resume.txt")=="resume\n");}
     else{CHECK(skip.find("hang 1 unattributed-list")!=std::string::npos);CHECK(skip.find("sig=")==std::string::npos);}
     CHECK(readFile("sdmc:/3ds/DuskLight/gpu-journal.txt").rfind("idle\n",0)==0);
@@ -865,11 +883,195 @@ int watchdogOnly(){
         static_cast<unsigned long long>(counters.canaries),completes);
     return failures;
 }
+// ---- Protocol item P23: I-PICA-35 and I-PICA-37 ---------------------------
+// Every stop runs in a process of its own, as a console start does, and the
+// next start is another process that only reads what the stop left on the
+// card. Fixed seeds; a failure prints a COUNTEREXAMPLE line with its case.
+std::string selfPath;
+std::string shellQuoted(const std::string& text){
+    std::string quoted="'";
+    for(const char c:text){if(c=='\'')quoted+="'\\''";else quoted+=c;}
+    return quoted+"'";
+}
+int runChild(const std::string& arguments){
+    std::fflush(stdout);
+    const int status=std::system((shellQuoted(selfPath)+" "+arguments).c_str());
+    return WIFEXITED(status)?WEXITSTATUS(status):-1;
+}
+// The stopped job apart from its type: a plain job, a list of the model-shadow
+// pass, a list of the HUD tape; `still` is a start whose last start stopped the
+// GPU and that stops again before 30 good pictures.
+enum : unsigned {kindPlain,kindShadow,kindTape,kindStill};
+constexpr const char* kindNames[]{"plain","shadow-list","tape-list","still-stopped"};
+std::string skipText(){return readFile("sdmc:/3ds/DuskLight/gpu-skip.txt");}
+std::string lastLine(const std::string& text){
+    const auto end=text.find_last_not_of('\n');if(end==std::string::npos)return {};
+    const auto begin=text.rfind('\n',end);return text.substr(begin==std::string::npos?0:begin+1,end-(begin==std::string::npos?0:begin+1)+1);
+}
+// The skip line each stop must leave (the classes of gpuHang): the one-draw
+// picture first, whatever the job was.
+std::string expectedLine(unsigned number,unsigned type,bool oneDraw,unsigned kind){
+    char line[96];
+    if(oneDraw)std::snprintf(line,sizeof(line),"hang %u measurement-stop type=%u\n",number,type);
+    else if(type==3||type==4)std::snprintf(line,sizeof(line),"hang %u transfer-stop type=%u\n",number,type);
+    else if(type==1&&kind==kindShadow)std::snprintf(line,sizeof(line),"hang %u shadow-stop\n",number);
+    else if(type==1&&kind==kindTape)std::snprintf(line,sizeof(line),"hang %u hud-tape-stop\n",number);
+    else if(type==1)std::snprintf(line,sizeof(line),"hang %u unattributed-list\n",number);
+    else std::snprintf(line,sizeof(line),"hang %u unattributed type=%u\n",number,type);
+    return line;
+}
+struct StopCase {unsigned type,kind,number;bool oneDraw,previousOneDraw;};
+StopCase stopCase{};std::string skipBefore,historyBefore;
+// I-PICA-35: at the first call of the hang path that can reach GSP, the
+// record the next start learns from, the readable record, the binary record
+// and the final session record are already on the card.
+void evidenceAtRestart(){
+    const auto& c=stopCase;
+    const auto skip=skipText(),history=readFile(sdPath(historyPath));
+    if(c.kind==kindStill){
+        // Nothing new to learn: the note only, no new skip line.
+        CHECK(skip==skipBefore);
+        CHECK(history.find("Start after hang",historyBefore.size())!=std::string::npos);
+        return;
+    }
+    const auto line=expectedLine(c.number,c.type,c.oneDraw,c.kind);
+    CHECK(skip.size()>=line.size()&&skip.compare(skip.size()-line.size(),line.size(),line)==0);
+    char heading[32];std::snprintf(heading,sizeof(heading),"Hang %u: job ",c.number);
+    CHECK(history.find(heading,historyBefore.size())!=std::string::npos);
+    char bin[64];std::snprintf(bin,sizeof(bin),"sdmc:/3ds/DuskLight/gpu-hang-%02u.bin",c.number);
+    const auto record=readFile(bin);
+    CHECK(record.compare(0,4,"ENTR")==0&&chunkOf(record,"GCTX").size()==7*4);
+    CHECK(readFile(sdPath(sessionPath)).rfind("ended (GPU hang recorded)",0)==0);
+    CHECK(readFile(sdPath(journalPath)).rfind("idle\n",0)==0);
+}
+// Child: one start that stops the GPU once. Arguments: type one-draw
+// previous-one-draw kind.
+int stopOne(int argc,char** argv){
+    if(argc<6)return 2;
+    stopCase={unsigned(std::atoi(argv[2])),unsigned(std::atoi(argv[5])),0,argv[3][0]=='1',argv[4][0]=='1'};
+    initializeGpuCanary();
+    // Thirty good pictures: no longer a start right after a stop.
+    if(stopCase.kind!=kindStill)gpuCanaryFrameEnd(30,"P23");
+    const u32 address=0x14000040u; // never read: no list words are given
+    if(stopCase.kind==kindShadow)shadowPassLists[0]=reinterpret_cast<const u32*>(std::uintptr_t(address));
+    if(stopCase.kind==kindTape)tapeLists[0]=reinterpret_cast<const u32*>(std::uintptr_t(address));
+    stopCase.number=priorHangs+1;
+    skipBefore=skipText();historyBefore=readFile(sdPath(historyPath));
+    const std::uint32_t entry[8]{0x01000100u|stopCase.type,address,0,0,0,0,0,1};
+    gpuCanaryHangPicture(stopCase.oneDraw,stopCase.previousOneDraw);
+    atRestart=evidenceAtRestart;
+    bool restarted=false;
+    try{gpuHang(entry,0,1,6000);}catch(const Restart&){restarted=true;}
+    CHECK(restarted&&!events.empty()&&events.back()=="restart"&&std::count(events.begin(),events.end(),std::string("restart"))==1);
+    return failures?1:0;
+}
+// Child: the next start reads the card. Exit code 64 + transfer level, + 4
+// when offscreen render targets are refused (duskNativeOffscreenRefused).
+int nextStart(){
+    initializeGpuCanary();
+    return 64+int(gpuCanaryTransferLevel())+4*int(duskNativeOffscreenRefused());
+}
+void clearGuardFiles(){
+    for(const char* name:{"gpu-skip.txt","gpu-skip-old.txt","gpu-hangs.txt","gpu-session.txt","gpu-journal.txt","gpu-resume.txt"})
+        std::remove((std::string("sdmc:/3ds/DuskLight/")+name).c_str());
+    for(unsigned n=1;n<=32;++n){char bin[64];std::snprintf(bin,sizeof(bin),"sdmc:/3ds/DuskLight/gpu-hang-%02u.bin",n);std::remove(bin);}
+}
+int stopChild(unsigned type,bool oneDraw,bool previousOneDraw,unsigned kind){
+    char arguments[64];std::snprintf(arguments,sizeof(arguments),"stop-one %u %d %d %u",type,int(oneDraw),int(previousOneDraw),kind);
+    return runChild(arguments);
+}
+int nextStartLevel(){const int code=runChild("next-start");return code>=64&&code<72?code-64:-1;}
+std::uint32_t p23State=1;
+std::uint32_t p23Random(){p23State^=p23State<<13;p23State^=p23State>>17;p23State^=p23State<<5;return p23State;}
+// I-PICA-37: a stop in a one-draw measurement picture is a measurement-stop and
+// leaves the transfer level of every later start as it was.
+int measurementStop(){
+    unsigned singles=0,histories=0,stops=0,bad=0;
+    // 1. Every stop class alone: 8 job types x one-draw x previous-one-draw x
+    // 3 job kinds, each from an empty card.
+    for(unsigned type=0;type<8;++type)for(unsigned one=0;one<2;++one)for(unsigned previous=0;previous<2;++previous)
+    for(unsigned kind=kindPlain;kind<kindStill;++kind){
+        clearGuardFiles();++singles;++stops;
+        const int child=stopChild(type,one,previous,kind);
+        const auto skip=skipText();const auto line=expectedLine(1,type,one,kind);
+        const int level=nextStartLevel(),want=(!one&&(type==3||type==4))?1:0;
+        if(child||skip.find(line)==std::string::npos||level!=want){
+            if(++bad<=10)std::printf("COUNTEREXAMPLE case=%u type=%u one-draw=%u previous-one-draw=%u job=%s: stop exit=%d skip line \"%s\" next start transfer level=%d (want %d)\n",
+                singles,type,one,previous,kindNames[kind],child,lastLine(skip).c_str(),level,want);
+        }
+    }
+    // 2. Random histories: up to five stops on one card, a start after each;
+    // the level is the number of ordinary-play transfer stops, at most 2, and
+    // offscreen targets are refused only at 2 (checked through the exit code).
+    for(std::uint32_t seed=1;seed<=30;++seed){
+        clearGuardFiles();++histories;p23State=seed*2654435761u;if(!p23State)p23State=1;
+        unsigned transfers=0;const unsigned length=1+p23Random()%5;
+        for(unsigned n=0;n<length;++n){
+            const unsigned type=p23Random()%8,kind=p23Random()%kindStill;const bool one=p23Random()&1,previous=p23Random()&1;
+            const int child=stopChild(type,one,previous,kind);++stops;
+            transfers+=!one&&(type==3||type==4);
+            const int code=runChild("next-start");
+            const int want=int(std::min(transfers,2u)),wantOffscreen=transfers>=2;
+            if(child||code<64||code>=72||(code-64)%4!=want||(code-64)/4!=wantOffscreen){
+                if(++bad<=10)std::printf("COUNTEREXAMPLE seed=%u stop=%u type=%u one-draw=%d previous-one-draw=%d job=%s: stop exit=%d next start code=%d (want level %d offscreen %d)\n",
+                    seed,n+1,type,int(one),int(previous),kindNames[kind],child,code,want,wantOffscreen);
+            }
+        }
+    }
+    std::printf("measurement-stop: %u single stops and %u random histories (%u stops), %u counterexamples; a stop in a one-draw picture %s\n",
+        singles,histories,stops,bad,bad?"MOVED the transfer level":"never moved the transfer level");
+    return bad?1:0;
+}
+// I-PICA-35: every stop class, then a start that stops again before 30 good
+// pictures (the PICA still stopped): the evidence is durable first.
+int hangEvidenceOrder(){
+    unsigned stops=0,still=0,bad=0;
+    for(unsigned type=0;type<8;++type)for(unsigned one=0;one<2;++one)for(unsigned kind=kindPlain;kind<kindStill;++kind){
+        clearGuardFiles();++stops;
+        const int child=stopChild(type,one,false,kind);
+        if(child&&++bad<=10)std::printf("COUNTEREXAMPLE type=%u one-draw=%u job=%s: evidence not durable before the restart (exit %d)\n",type,one,kindNames[kind],child);
+    }
+    for(unsigned type=0;type<8;++type){
+        clearGuardFiles();++stops;++still;
+        const int first=stopChild(1,false,false,kindPlain),second=stopChild(type,false,false,kindStill);
+        if((first||second)&&++bad<=10)std::printf("COUNTEREXAMPLE still-stopped type=%u: exits %d and %d\n",type,first,second);
+    }
+    std::printf("hang-evidence-order: %u stops (%u of them in a start right after a stop), %u counterexamples; skip line, history record, gpu-hang-NN.bin and final session record %s\n",
+        stops,still,bad,bad?"NOT all written before the first GSP-reaching call":"written before the first GSP-reaching call");
+    return bad?1:0;
+}
+int reusedListTag(){
+    initializeGpuCanary();
+    alignas(8) const u32 first[]{0,0};
+    alignas(8) const u32 second[]{0,0};
+    gpuCanaryHudTapeList();
+    gpuCanaryListSubmitted(first,sizeof(first));
+    gpuCanaryShadowPass(true);
+    gpuCanaryListSubmitted(second,sizeof(second));
+    gpuCanaryShadowPass(false);
+    CHECK(tapeList(first)&&!shadowPassList(first));
+    CHECK(shadowPassList(second)&&!tapeList(second));
+    gpuCanaryListSubmitted(first,sizeof(first));
+    CHECK(!tapeList(first)&&shadowPassList(second));
+    gpuCanaryListSubmitted(second,sizeof(second));
+    CHECK(!shadowPassList(second));
+    gpuCanaryHudTapeList();
+    gpuCanaryListSubmitted(first,sizeof(first));
+    CHECK(tapeList(first)&&!shadowPassList(first));
+    return failures?1:0;
+}
+
 int main(int argc,char** argv){
     const std::string name=argc>1?argv[1]:"";
+    selfPath=argc>0?argv[0]:"";
+    if(name=="stop-one")return stopOne(argc,argv);
+    if(name=="next-start")return nextStart();
+    if(name=="measurement-stop")return measurementStop();
+    if(name=="hang-evidence-order")return hangEvidenceOrder();
     if(name=="watchdog-only")return watchdogOnly();
     if(name=="hang-span-record")return hangSpanRecord();
     if(name=="previous-stop")return previousStop();
+    if(name=="reused-list-tag")return reusedListTag();
     // Every other case tests the canaries, opt-in since Alpha 11.
     std::ofstream("sdmc:/3ds/DuskLight/gpu-canary-on.txt")<<"1\n";
     if(name=="parse-equivalence")return parseEquivalence(argc,argv);

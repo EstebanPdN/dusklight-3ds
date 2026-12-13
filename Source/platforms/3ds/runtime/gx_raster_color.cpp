@@ -1,4 +1,5 @@
 #include "gx_raster_color.hpp"
+#include "gx_pica_math.hpp"
 #include "gx_commands.hpp"
 #include <cmath>
 #include <bit>
@@ -54,7 +55,7 @@ bool planRasterColorChannel(const CommandRegisters& r,unsigned rasterChannel,std
                 if(control&64)p.ambientVertex|=1u<<alpha;
                 else {
                     if(!r.xfValid[0x100a+rasterChannel])return fail(RasterColorError::missingState,error);
-                    for(unsigned c=alpha?3:0;c<(alpha?4:3);++c)p.ambient[c]=float((r.xf[0x100a+rasterChannel]>>(24-8*c))&255)/255;
+                    for(unsigned c=alpha?3:0;c<(alpha?4:3);++c)p.ambient[c]=normalizedByte[(r.xf[0x100a+rasterChannel]>>(24-8*c))&255];
                 }
                 auto vector=[&](unsigned at,std::array<float,3>& value){
                     for(unsigned c=0;c<3;++c){
@@ -66,7 +67,7 @@ bool planRasterColorChannel(const CommandRegisters& r,unsigned rasterChannel,std
                 for(unsigned i=0;i<8;++i)if(ch.mask&(1u<<i)){
                     auto& light=p.lights[i];const unsigned at=0x600+16*i;
                     if(!r.xfValid[at+3])return fail(RasterColorError::missingState,error);
-                    for(unsigned c=0;c<4;++c)light.color[c]=float((r.xf[at+3]>>(24-8*c))&255)/255;
+                    for(unsigned c=0;c<4;++c)light.color[c]=normalizedByte[(r.xf[at+3]>>(24-8*c))&255];
                     // A black light contributes nothing to these consumed
                     // components. Its unused position/attenuation may be unset.
                     bool contributes=false;
@@ -80,7 +81,7 @@ bool planRasterColorChannel(const CommandRegisters& r,unsigned rasterChannel,std
             if(control&1)p.vertex|=1u<<alpha;
             else{
                 if(!r.xfValid[0x100c+rasterChannel])return fail(RasterColorError::missingState,error);
-                for(unsigned c=alpha?3:0;c<(alpha?4:3);++c)p.material[c]=float((r.xf[0x100c+rasterChannel]>>(24-8*c))&255)/255;
+                for(unsigned c=alpha?3:0;c<(alpha?4:3);++c)p.material[c]=normalizedByte[(r.xf[0x100c+rasterChannel]>>(24-8*c))&255];
             }
         }
     }

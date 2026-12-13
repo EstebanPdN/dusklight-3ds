@@ -23,6 +23,7 @@
 // - the store: facts round trip, pool recycling, rests, report line lengths.
 // Host floats; the console compares the same words (pica-blocks.txt v).
 #include "../runtime/pica_blocks.hpp"
+#include "../runtime/gx_bank_delta.hpp"
 #include "../runtime/gx_fog.hpp"
 #include "../runtime/gx_vertex_decode.hpp"
 #include "../runtime/gx_rigid_vertex.hpp"
@@ -166,6 +167,25 @@ void layoutChecks(){
     RigidVertexPlan q=p;for(unsigned n=0;n<81;++n)for(unsigned c=0;c<4;++c)q.uniforms[n][c]=-float(n*7+c);
     auto patched=words;blocks::patchRows(patched.data(),layout,0,q,blocks::PaletteRows{6,6,81});
     assert(patched==emitDraw(q,0,state));
+    // All possible start/end alignments across headers, plus untouched
+    // words and guards at both ends. Use the old scalar order as the oracle.
+    for(unsigned first=0;first<16;++first)for(unsigned end=first+1;end<=32;++end){
+        blocks::UniformLayout split{};
+        split.count=1;
+        split.segments[0]={3,std::uint16_t(end-first),std::uint16_t(first)};
+        std::array<std::uint32_t,40> kept{},output{};
+        kept.fill(0x12345678u);output.fill(0xdeadbeefu);
+        blocks::copyRows(output.data()+1,kept.data(),38,split,1,q,{2,4,7});
+        assert(output.front()==0xdeadbeefu&&output.back()==0xdeadbeefu);
+        for(unsigned i=0;i<38;++i){
+            std::uint32_t expected=kept[i];
+            if(i>=3&&i<3+end-first){
+                const unsigned w=first+i-3;
+                if((w>=4&&w<12)||(w>=20&&w<32))std::memcpy(&expected,&q.uniforms[w/4-1][3-w%4],4);
+            }
+            assert(output[i+1]==expected);
+        }
+    }
     // A float24 constant over a palette row: not coverable.
     auto overridden=emitDraw(p,0,state,true);
     blocks::UniformLayout bad;assert(blocks::findUniformWords(overridden,bad));
@@ -249,7 +269,28 @@ struct BenchCase {
 };
 std::vector<BenchCase> benchCases;
 }
+// Compare packed reads with the independent bit-at-a-time definition at
+// both ends of each bank and across every 32-bit boundary.
+template<std::size_t N>
+void checkRegisterMasks(std::bitset<N>& bits){
+    std::mt19937 random(8149);
+    for(unsigned pattern=0;pattern<6;++pattern){
+        for(unsigned i=0;i<N;++i)
+            bits[i]=pattern==0?false:pattern==1?true:pattern==2?bool(i%2):bool(random()&1);
+        for(unsigned start=0;start<=N;++start){
+            std::uint32_t expected=0;
+            assert(!registerMask(bits,start,0));
+            for(unsigned length=1;length<=32&&start+length<=N;++length){
+                expected|=std::uint32_t(bits[start+length-1])<<(length-1);
+                assert(registerMask(bits,start,length)==expected);
+            }
+        }
+    }
+}
 int main(int argc,char** argv){
+    CommandRegisters bank{};
+    checkRegisterMasks(bank.bpValid);
+    checkRegisterMasks(bank.xfValid);
     std::mt19937 rng(20261118);
     auto chance=[&](unsigned percent){return rng()%100<percent;};
     auto uni=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(rng);};

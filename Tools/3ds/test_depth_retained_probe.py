@@ -79,6 +79,8 @@ float indirectConstantLimit=0;void setIndirectConstantLimit(float limit){indirec
 void setTriangleFogMeshPass(bool){}void setRigidTriangleFog(bool){}void setImmediateDrawRecords(bool){}
 void setAlphaUnionPasses(bool,bool){}void setImmediateDrawShortcuts(bool){}void setNativeLeanReplay(bool){}
 void setNativeFallbackRecords(bool){}void setPaletteSplit(bool){}void setCompactSingleAttribute(bool){}
+namespace hudchange {void configure(const char*){}}
+void invalidatePicaTargetState(){}
 unsigned hudTapeFixturePictures=2;
 void setHudTapePictures(unsigned pictures){hudTapeFixturePictures=pictures;}unsigned hudTapePictures(){return hudTapeFixturePictures;}
 }

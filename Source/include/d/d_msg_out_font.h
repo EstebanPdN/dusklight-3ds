@@ -43,7 +43,12 @@ public:
     COutFont_c(u8);
     void initialize();
     void setBlendAnime(J2DPicture*, DUSK_IF_ELSE(f32, s16));
+#if defined(DUSK_TARGET_3DS)
+    // Static (reads no members) so the companion can share the icon table.
+    static const char* getBtiName(int);
+#else
     const char* getBtiName(int);
+#endif
 
     virtual ~COutFont_c();
     virtual void setPane(J2DPicture*);

@@ -34,28 +34,44 @@ private:
 
 // One render producer and one SD writer. The slot stays occupied throughout
 // writing, including any filesystem failure. Neither side waits for the other.
+// The snapshot is allocated at the first capture and kept: a session that
+// never captures (the automatic test's room cases, ordinary play) does not
+// carry its 650 KiB in the load image. No memory: no capture (nullptr).
 template <typename Snapshot>
 class BenchmarkCaptureSlot {
 public:
+    BenchmarkCaptureSlot() = default;
+    BenchmarkCaptureSlot(const BenchmarkCaptureSlot&) = delete;
+    BenchmarkCaptureSlot& operator=(const BenchmarkCaptureSlot&) = delete;
+    ~BenchmarkCaptureSlot() { if (snapshot) { std::destroy_at(snapshot); std::free(snapshot); } }
     Snapshot* reserve() {
         State expected = State::empty;
-        return state.compare_exchange_strong(expected, State::filling, std::memory_order_acquire)
-            ? &snapshot : nullptr;
+        if (!state.compare_exchange_strong(expected, State::filling, std::memory_order_acquire)) return nullptr;
+        // Written here by the producer only; the consumer reads it after
+        // take()'s acquire of the state that publish() released.
+        if (!snapshot) {
+            void* memory = std::malloc(sizeof(Snapshot));
+            if (!memory) { state.store(State::empty, std::memory_order_release); return nullptr; }
+            snapshot = ::new (memory) Snapshot{};
+        }
+        return snapshot;
     }
     void publish() { state.store(State::ready, std::memory_order_release); }
     const Snapshot* take() {
         State expected = State::ready;
         return state.compare_exchange_strong(expected, State::writing, std::memory_order_acquire)
-            ? &snapshot : nullptr;
+            ? snapshot : nullptr;
     }
     // After writing, before publication on capture failure, or after a failed
     // writer startup (when no consumer exists).
     void release() { state.store(State::empty, std::memory_order_release); }
+    // Bytes held now (the memory census and the report).
+    std::size_t storageBytes() const { return snapshot ? sizeof(Snapshot) : 0; }
 
 private:
     enum class State : unsigned { empty, filling, ready, writing };
     std::atomic<State> state{State::empty};
-    Snapshot snapshot{};
+    Snapshot* snapshot{};
 };
 
 // Keep the normal slot resident. A second picture only needs storage while
@@ -97,6 +113,8 @@ public:
             extraOccupied.clear(std::memory_order_release);
         }
     }
+
+    std::size_t storageBytes() const { return primary.storageBytes(); }
 
 private:
     BenchmarkCaptureSlot<Snapshot> primary;

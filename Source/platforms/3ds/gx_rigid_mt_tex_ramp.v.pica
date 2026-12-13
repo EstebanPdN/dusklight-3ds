@@ -30,12 +30,11 @@
     call litColour
     mov r12.xy, v2.xy
     mov r12.zw, k.yy
-    mov r13, v5
     dp4 r4.x, u[89], r12
-    dp4 r4.y, u[90], r13
+    dp4 r4.y, u[90], v5
     add r5.x, r4.x, r4.y
     dp4 r4.x, u[91], r12
-    dp4 r4.y, u[92], r13
+    dp4 r4.y, u[92], v5
     add r5.y, r4.x, r4.y
     mov r5.zw, k.xxyx
     call fogRange

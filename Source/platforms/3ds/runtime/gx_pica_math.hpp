@@ -3,6 +3,13 @@
 #include "gx_target_extent.hpp"
 #include <array>
 namespace dusk::native::gx {
+// Compute the original float division once for every channel value. Multiplying
+// by a rounded reciprocal instead would change some shader inputs by one ULP.
+inline constexpr auto normalizedByte = [] {
+    std::array<float, 256> values{};
+    for (unsigned i = 0; i < values.size(); ++i) values[i] = float(i) / 255.f;
+    return values;
+}();
 // Original GX/Aurora uses clockwise front faces. The native 90-degree clip
 // rotation preserves winding. PICA mode 1 keeps clockwise, mode 2 keeps CCW.
 // Cull-all is handled by the caller before submission, not by this register.

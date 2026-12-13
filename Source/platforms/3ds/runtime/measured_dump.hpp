@@ -71,18 +71,20 @@
 
 extern "C" volatile std::uint32_t duskGxOwnerTiming;
 extern "C" void duskGxOwnerTimesTake(std::uint32_t* ownerTicks,std::uint16_t* ownerLists,std::uint32_t* phaseTicks,std::uint16_t* phaseLists);
+extern "C" void duskGxTextureTimesTake(std::uint32_t* ticks,std::uint16_t* lists);
 
 namespace dusk::native::measured {
 enum class Stage : unsigned {idle,warm,processes,sections,gpu,settle,ready};
 inline constexpr unsigned stageCount=5; // warm..settle
 inline constexpr const char* stageNames[stageCount]{"warm","processes","sections","gpu","settle"};
 inline constexpr unsigned gpuPhases=16;
+inline constexpr unsigned gpuTextureClasses=64; // DUSK_GX_TEXCLASSES (ctru_gxqueue.c)
 struct Plan {
     unsigned processes{12},sections{6},gpu{3};
     // The improvements off for this measurement (perf_features.hpp): all of
     // them, or the ones of a mask.
     bool reference{};
-    unsigned without{};
+    features::Mask without{};
     bool changed()const{return reference||without;}
 };
 inline constexpr Plan dumpPlan{12,6,3,false};
@@ -94,7 +96,8 @@ inline constexpr Plan dumpPlan{12,6,3,false};
 // the second stop. The cause is not decided (Build/alpha25/reports/hang-agent.md),
 // so the room keeps its other measurements and loses only this stage. The
 // automatic test sets it per room; SD switch one-draw-everywhere.txt keeps the
-// stage there too.
+// stage there too. Set it through setOneDrawPictures (below), once a picture:
+// the player may walk into such a room after a measurement began.
 inline bool oneDrawPictures{true};
 struct Sums {
     unsigned pictures{},ticks{},draws{};
@@ -104,7 +107,9 @@ struct State {
     Stage stage=Stage::idle;
     Plan plan{};
     unsigned left{},workerRested{};
-    bool have{},forDump{},oneDrawLeftOut{};
+    // oneDrawCut: the one-draw stage was left out while its lists were on
+    // (leaveOutOneDraw); the next picture boundary ends the measurement.
+    bool have{},forDump{},oneDrawLeftOut{},oneDrawCut{};
     char label[160]{};
     std::uint64_t firstFrame{},lastFrame{};
     std::array<Sums,stageCount> sums{};
@@ -112,7 +117,7 @@ struct State {
     std::array<std::array<std::uint32_t,gxProcessProfileCapacity>,gxProcessKinds> processTicks{};
     std::array<std::array<std::uint16_t,gxProcessProfileCapacity>,gxProcessKinds> processCalls{};
     // Named sections and renderer parts of the `sections` stage.
-    std::array<GxNamedProfileEntry,192> named{};
+    std::array<GxNamedProfileEntry,256> named{};
     // The same tick sections by the process method they ran in (gx_profile.hpp).
     std::array<GxOwnedSection,gxOwnedSectionCapacity> ownedSections{};
     unsigned ownedSectionsRefused{};
@@ -120,10 +125,15 @@ struct State {
     // The gpu stage: command-list time, lists, draws and indices by owner
     // (index 0: nobody's model; n: profile n-1) and by painter phase.
     std::array<std::uint32_t,gxProcessProfileCapacity> ownerTicks{},ownerIndices{};
+    // The vertex store counts of those draws (gx_profile.hpp GxVertexStoreOwner).
+    std::array<GxVertexStoreOwner,gxProcessProfileCapacity> ownerVertexStore{};
     std::uint32_t casterIndices{}; // of the shadow caster pass, inside ownerIndices
     std::array<std::uint16_t,gxProcessProfileCapacity> ownerLists{},ownerDraws{};
     std::array<std::uint32_t,gpuPhases> phaseTicks{};
     std::array<std::uint16_t,gpuPhases> phaseLists{};
+    // The same lists by the texture class of their draw (gpu_sync_ctru.cpp).
+    std::array<std::uint32_t,gpuTextureClasses> textureTicks{};
+    std::array<std::uint16_t,gpuTextureClasses> textureLists{};
 };
 inline State state;
 // A dump on the console is the only place where the PICA's time is seen (the
@@ -132,7 +142,7 @@ inline State state;
 // changes what the PICA is sent, and without all of them: what each one is
 // worth at the very spot the dump is taken, within the same seconds.
 inline constexpr unsigned comparePictures=6;
-struct Compare {unsigned without{};bool reference{};Sums sums{};};
+struct Compare {features::Mask without{};bool reference{};Sums sums{};};
 inline std::array<Compare,8> compares{};
 inline unsigned compareCount{},compareAt{};
 inline constexpr const char* compareNames[]{"ordon","mips","cull","lod","shadow","vertex"};
@@ -199,13 +209,17 @@ inline void enter(Stage stage){
         std::array<std::uint32_t,gxProcessProfileCapacity> ticks;std::array<std::uint16_t,gxProcessProfileCapacity> lists;
         std::array<std::uint32_t,gpuPhases> phaseTicks;std::array<std::uint16_t,gpuPhases> phaseLists;
         duskGxOwnerTimesTake(ticks.data(),lists.data(),phaseTicks.data(),phaseLists.data());
+        std::array<std::uint32_t,gpuTextureClasses> textureTicks;std::array<std::uint16_t,gpuTextureClasses> textureLists;
+        duskGxTextureTimesTake(textureTicks.data(),textureLists.data());
         gxOwnerIndices={};gxOwnerDraws={};gxCasterIndices=0;
-        duskGxOwnerTiming=1;gxOwnerCounting=true;
+        gxOwnerVertexStore={};
+        duskGxOwnerTiming=1;gxOwnerCounting=true;gxVertexStoreCounting=true;
         platformSetGpuDiagnostics(basePhases,true);
     }
     if(stage==Stage::settle){
-        duskGxOwnerTiming=0;gxOwnerCounting=false;
+        duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
         state.ownerIndices=gxOwnerIndices;state.ownerDraws=gxOwnerDraws;state.casterIndices=gxCasterIndices;
+        state.ownerVertexStore=gxOwnerVertexStore;
         // A dump keeps one draw per list for this last picture too: its
         // command lists are the ones still in RAM when the dump is written,
         // so every job of the ring can be decoded draw by draw
@@ -221,27 +235,56 @@ inline void enter(Stage stage){
 // runs. `label`: one line of key=value words that says where and when.
 inline void begin(const Plan& plan,bool forDump,const char* label){
     state.plan=plan;state.forDump=forDump;state.have=false;state.firstFrame=state.lastFrame=0;state.workerRested=0;
+    state.oneDrawCut=false;
     state.oneDrawLeftOut=plan.gpu&&!oneDrawPictures;
     if(state.oneDrawLeftOut)state.plan.gpu=0;
     holdGxWorkerTrials(true);
     state.sums={};state.named={};state.parts={};
     state.ownerTicks={};state.ownerIndices={};state.ownerLists={};state.ownerDraws={};state.phaseTicks={};state.phaseLists={};
+    state.ownerVertexStore={};
+    state.textureTicks={};state.textureLists={};
     state.casterIndices=0;
     std::snprintf(state.label,sizeof(state.label),"%s",label?label:"");
     if(plan.reference)features::setReference(true);
     features::setWithout(plan.without);
     enter(Stage::warm);
 }
+// The player walked into a room without one-draw pictures after begin()
+// (docs/INVARIANTS.md I-TEST-5): the measurement goes on as one begun in that
+// room, without its gpu stage and with `one_draw_lists=left out`. Before the
+// stage, the stage is simply not entered. While its lists are on (the gpu
+// stage, or a dump's settle picture), the ordinary lists come back from the
+// next picture on, the stage's pictures so far are dropped and that next
+// picture ends the measurement (advance). Kept this way, every measurement
+// is either whole or has no gpu stage at all, and a manual dump (L+R+A) is
+// still taken; abandoning the measurement would lose the dump.
+inline void leaveOutOneDraw(){
+    if(!state.plan.gpu||state.oneDrawLeftOut)return;
+    const bool listsOn=state.stage==Stage::gpu||(state.stage==Stage::settle&&state.forDump);
+    if(!listsOn&&state.stage!=Stage::warm&&state.stage!=Stage::processes&&state.stage!=Stage::sections)return;
+    state.oneDrawLeftOut=true;state.plan.gpu=0;
+    if(!listsOn)return;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
+    platformSetGpuDiagnostics(basePhases,baseDrawTimes);
+    state.oneDrawCut=true;
+}
+// The room's one-draw rule, decided once a picture (serviceDevConsole) for
+// the next picture: begin() reads it, and a change to "not here" during a
+// measurement leaves its one-draw stage out.
+inline void setOneDrawPictures(bool allowed){
+    oneDrawPictures=allowed;
+    if(!allowed)leaveOutOneDraw();
+}
 // The comparisons of a dump (above): the chosen improvements only, and none
 // while the bottom-screen button holds every improvement off.
 inline void planCompares(){
     compareCount=compareAt=0;
-    const unsigned chosen=features::appliedMask();
+    const auto chosen=features::appliedMask();
     if(!chosen||features::manualReference)return;
     compares[compareCount++]={};
     for(const char* name:compareNames){
-        const unsigned mask=features::maskOf(name);
-        if(mask==(1u<<unsigned(features::Id::ordon))&&features::ordonStage==features::OrdonStage::none)continue;
+        const auto mask=features::maskOf(name);
+        if(mask==(features::Mask{1}<<unsigned(features::Id::ordon))&&features::ordonStage==features::OrdonStage::none)continue;
         if(mask&chosen)compares[compareCount++]={mask,false,{}};
     }
     compares[compareCount++]={0,true,{}};
@@ -261,12 +304,17 @@ inline void write(std::FILE* file);
 // The finished measurement as text behind the ones already waiting.
 inline void keep(){
     if(sizeof(pending)-pendingBytes<12*1024){++pendingRefused;return;}
-    if(auto* file=fmemopen(pending+pendingBytes,sizeof(pending)-pendingBytes,"w")){
+    const std::size_t space=sizeof(pending)-pendingBytes;
+    if(auto* file=fmemopen(pending+pendingBytes,space,"w")){
         write(file);
         const long written=std::ftell(file);
+        const bool failed=std::ferror(file)!=0;
         std::fclose(file);
+        // A measurement that filled the space was cut by fmemopen: count it as
+        // refused instead of keeping a truncated one (docs/INVARIANTS.md).
+        if(failed||written<0||std::size_t(written)+1>=space){++pendingRefused;return;}
         if(written>0)pendingBytes+=std::size_t(written);
-    }
+    }else ++pendingRefused;
 }
 // End of a picture. `dumpRequested`: a full dump waits for its measurement
 // (started here when none runs). True: that dump can be taken now (its
@@ -300,6 +348,16 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
             state.named[n].ticks+=gxNamedProfiles[n].ticks;state.named[n].calls+=gxNamedProfiles[n].calls;
         }
     }
+    if(state.oneDrawCut){
+        // leaveOutOneDraw while the one-draw lists were on: nothing of the gpu
+        // stage is kept and this (ordinary) picture ends the measurement, through
+        // the settle step below (which only drains the owner times).
+        state.oneDrawCut=false;
+        state.sums[unsigned(Stage::gpu)-1]={};state.sums[unsigned(Stage::settle)-1]={};
+        state.ownerIndices={};state.ownerDraws={};state.casterIndices=0;
+        state.ownerVertexStore={};
+        state.stage=Stage::settle;state.left=1;
+    }
     if(--state.left){flagPicture();return false;}
     state.lastFrame=picture.frame;
     switch(state.stage){
@@ -319,6 +377,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
     default:
         // The settle picture began with the GPU idle: every measured list is in.
         duskGxOwnerTimesTake(state.ownerTicks.data(),state.ownerLists.data(),state.phaseTicks.data(),state.phaseLists.data());
+        duskGxTextureTimesTake(state.textureTicks.data(),state.textureLists.data());
         if(state.forDump&&state.plan.gpu)platformSetGpuDiagnostics(basePhases,baseDrawTimes);
         state.stage=Stage::ready;break;
     }
@@ -345,7 +404,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
 // After the dump was written (or refused): the ordinary pictures again.
 inline void finish(){
     if(state.stage==Stage::idle)return;
-    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     // A dump refused in the middle of a comparison leaves no improvement off.
     features::setReference(false);features::setWithout(0);
@@ -358,7 +417,7 @@ inline void finish(){
 // measurement is not touched (finish() ends it).
 inline void abandon(){
     if(state.stage==Stage::idle||state.forDump)return;
-    duskGxOwnerTiming=0;gxOwnerCounting=false;
+    duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
     platformSetGpuDiagnostics(basePhases,baseDrawTimes);
     if(state.plan.reference)features::setReference(false);
     features::setWithout(0);
@@ -457,19 +516,53 @@ inline void write(std::FILE* file){
     }
     if(const unsigned count=state.sums[unsigned(Stage::gpu)-1].pictures){
         const double per=scale/count;
-        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices (per picture; profile -1: nobody's model)\n");
+        // After `indices` (which a test tour empties at every picture): the
+        // vertex store counts of gx_profile.hpp GxVertexStoreOwner, per picture.
+        // counted: indices seen; misses24, misses31: of them, the ones that
+        // miss a store of 24 and of 31 vertices; distinct: the draws' distinct
+        // vertices. Then the resident rigid draws alone: their indices, their
+        // misses24 and distinct vertices, and what could be had: misses24
+        // with the triangles ordered, distinct vertices with equal records
+        // welded, misses24 with both.
+        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices counted misses24 misses31 distinct resident resident_misses24 "
+                          "resident_distinct ordered24 welded welded_ordered24 (per picture; profile -1: nobody's model)\n");
         std::uint64_t ticks=0,indices=0;unsigned draws=0;
+        GxVertexStoreOwner all{};
+        static constexpr std::uint32_t GxVertexStoreOwner::* fields[]{&GxVertexStoreOwner::counted,&GxVertexStoreOwner::misses24,
+            &GxVertexStoreOwner::misses31,&GxVertexStoreOwner::distinct,&GxVertexStoreOwner::resident,&GxVertexStoreOwner::residentMisses24,
+            &GxVertexStoreOwner::residentDistinct,&GxVertexStoreOwner::ordered24,&GxVertexStoreOwner::welded,&GxVertexStoreOwner::weldedOrdered24};
+        static constexpr const char* fieldNames[]{"counted","misses24","misses31","distinct","resident","resident_misses24","resident_distinct",
+                                                  "ordered24","welded","welded_ordered24"};
         for(unsigned owner=0;owner<gxProcessProfileCapacity;++owner){
-            if(!state.ownerLists[owner]&&!state.ownerDraws[owner])continue;
+            if(!state.ownerLists[owner]&&!state.ownerDraws[owner]&&!state.ownerVertexStore[owner].counted)continue;
             ticks+=state.ownerTicks[owner];indices+=state.ownerIndices[owner];draws+=state.ownerDraws[owner];
-            std::fprintf(file,"%d %.3f %.1f %.1f %.0f\n",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
+            std::fprintf(file,"%d %.3f %.1f %.1f %.0f",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
                 double(state.ownerDraws[owner])/count,double(state.ownerIndices[owner])/count);
+            for(const auto field:fields){
+                all.*field+=state.ownerVertexStore[owner].*field;
+                std::fprintf(file," %.0f",double(state.ownerVertexStore[owner].*field)/count);
+            }
+            std::fprintf(file,"\n");
         }
-        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f\n",ticks*per,double(draws)/count,double(indices)/count,
+        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f",ticks*per,double(draws)/count,double(indices)/count,
                      double(state.casterIndices)/count);
+        for(unsigned n=0;n<std::size(fields);++n)std::fprintf(file," %s=%.0f",fieldNames[n],double(all.*fields[n])/count);
+        std::fprintf(file,"\n");
         std::fprintf(file,"\n[measure gpu phases] phase ms lists (per picture)\n");
         for(unsigned phase=0;phase<gpuPhases;++phase)if(state.phaseLists[phase])
             std::fprintf(file,"%u %.3f %.1f\n",phase,state.phaseTicks[phase]*per,double(state.phaseLists[phase])/count);
+        // Texture unit 0 when the list's draw ran (gpu_sync_ctru.cpp readOpenList).
+        std::fprintf(file,"\n[measure gpu textures] class ms lists texture (per picture)\n");
+        static constexpr const char* sides[]{"<=32","64","128","256",">256"};
+        static constexpr const char* depths[]{"32bpp","16bpp","<=8bpp"};
+        for(unsigned c=0;c<gpuTextureClasses;++c){
+            if(!state.textureLists[c])continue;
+            const double ms=state.textureTicks[c]*per,lists=double(state.textureLists[c])/count;
+            if(!c){std::fprintf(file,"0 %.3f %.1f untextured\n",ms,lists);continue;}
+            const unsigned k=(c-1)/2,blend=(c-1)&1,size=k/6,mips=k%6/3,depth=k%3;
+            if(size>4){std::fprintf(file,"%u %.3f %.1f unknown\n",c,ms,lists);continue;}
+            std::fprintf(file,"%u %.3f %.1f side%s %s %s %s\n",c,ms,lists,sides[size],mips?"mips":"nomips",depths[depth],blend?"blend":"opaque");
+        }
     }
 }
 }

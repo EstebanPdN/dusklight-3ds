@@ -1,0 +1,20 @@
+{
+ "note": "Beta 03 guard B1 (check_kept_switches.py). The defaults the build must carry. To keep a change: set its default in the source, add it here, and add its name to the Kept line of protocol.md.",
+ "features_on": ["lod", "shadow", "skin", "vertex", "mips", "logic", "paint", "litalpha", "crrstore", "fade", "memo",
+                 "screen", "keep", "crowd", "farfade", "bgdist", "mipsharp", "foliage", "directcopy", "shademips",
+                 "calls", "records", "join", "matcolor", "settle", "tape", "blocks", "kept", "ordon", "glowend"],
+ "more_on": ["linknative", "linkpica", "vorder"],
+ "logic": {"jointMask": "On", "tobyList": "On", "restDeco": "Off", "noDrawTick": "Off"},
+ "pace_wait_for_tick": true,
+ "game_arena_mib": 38,
+ "protocol_kept": {
+  "glowend": "features_on glowend",
+  "jointmask": "logic jointMask On",
+  "tobylist": "logic tobyList On",
+  "tick wait": "pace_wait_for_tick",
+  "2 MiB arena": "game_arena_mib 38",
+  "fade": "features_on fade",
+  "linknative": "more_on linknative",
+  "linkpica": "more_on linkpica"
+ }
+}

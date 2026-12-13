@@ -115,6 +115,11 @@ AccessControlInfo:
     - ptm:u
     # osSetSpeedupEnable (804 MHz + L2 again after HOME or sleep) goes through ptm:sysm.
     - ptm:sysm
+    # forge.test builds: the game heartbeat to the Mac (forge.test port.c, UDP).
+    - soc:U
+    # forge.test builds: the freeze guard's hard reset (MCU register 0x20, freeze_guard_ctru.cpp).
+    - mcu::HWC
+    - pm:app
 
 SystemControlInfo:
   SaveDataSize: 0KB

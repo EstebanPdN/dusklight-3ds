@@ -27,7 +27,7 @@ def main():
     receipt_path = OUT / "results.json"
     receipt_path.write_text(json.dumps({"status": "running; prior result superseded"}) + "\n")
     compiler = shutil.which("clang++")
-    arm_compiler = Path("/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++")
+    arm_compiler = Path((os.environ.get('DEVKITPRO') or '/opt/devkitpro')+"/devkitARM/bin/arm-none-eabi-g++")
     if not compiler or not arm_compiler.is_file():
         receipt_path.write_text(json.dumps({"status": "fail", "error": "Host clang++ and devkitARM required"}) + "\n")
         return 1

@@ -10,6 +10,9 @@
 #include "JSystem/JUtility/JUTConsole.h"
 #include "JSystem/JUtility/JUTException.h"
 #include <cstdlib>
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/gx_heap_overlap.hpp"
+#endif
 
 namespace {
 #if defined(DUSK_TARGET_3DS)
@@ -105,7 +108,14 @@ JKRExpHeap* JKRExpHeap::create(u32 size, JKRHeap* parent, bool errorFlag) {
     }
     u8* dataPtr = (memory + expHeapSize);
 
+#if defined(DUSK_TARGET_3DS)
+    // This allocation is new. Nothing already queued can reference a live
+    // block of the child heap. Publish only after its allocator is initialized.
+    const bool deferPublication = dusk::native::publishFreshHeapWithoutGxDrain();
+    newHeap = JKR_NEW_ARGS (memory) JKRExpHeap(dataPtr, alignedSize - expHeapSize, parent, errorFlag, deferPublication);
+#else
     newHeap = JKR_NEW_ARGS (memory) JKRExpHeap(dataPtr, alignedSize - expHeapSize, parent, errorFlag);
+#endif
 
     if (newHeap == NULL) {
         JKRFree(memory);
@@ -121,6 +131,9 @@ JKRExpHeap* JKRExpHeap::create(u32 size, JKRHeap* parent, bool errorFlag) {
     }
 #endif
     newHeap->field_0x6e = false;
+#if defined(DUSK_TARGET_3DS)
+    if (deferPublication) newHeap->publishChildHeap(parent);
+#endif
     return newHeap;
 }
 
@@ -180,7 +193,14 @@ void JKRExpHeap::do_destroy() {
 }
 
 JKRExpHeap::JKRExpHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag)
+#if defined(DUSK_TARGET_3DS)
+    : JKRExpHeap(data, size, parent, errorFlag, false) {}
+
+JKRExpHeap::JKRExpHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag, bool deferPublication)
+    : JKRHeap(data, size, parent, errorFlag, deferPublication) {
+#else
     : JKRHeap(data, size, parent, errorFlag) {
+#endif
     mAllocMode = 0;
     mCurrentGroupId = 0xff;
     mHeadFreeList = (CMemBlock*)data;

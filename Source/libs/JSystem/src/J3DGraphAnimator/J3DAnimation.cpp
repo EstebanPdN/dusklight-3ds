@@ -607,6 +607,36 @@ inline f32 J3DHermiteInterpolation(f32 pp1, BE(s16) const* pp2,
     return JMAHermiteInterpolation(pp1, *pp2, *pp3, *pp4, *pp5, *pp6, *pp7);
 }
 
+#if defined(DUSK_TARGET_3DS)
+// Rotation keys have integral times and values. Convert the search frame
+// once, keeping the original float for Hermite. The endpoints bracket
+// the search, so the final two keys need no further comparison.
+template<unsigned stride>
+static inline f32 sampleRotation(f32 frame, u32 count, const s16* keys) {
+    if (frame < keys[0]) return keys[1];
+    u32 high = count - 1;
+    if (!(frame < keys[high * stride])) return keys[high * stride + 1];
+    // The comparisons above bound finite frames to the signed key range.
+    // Use floor for negative fractional frames, not truncation toward zero.
+    int tick = static_cast<int>(frame);
+    if (tick > frame) --tick;
+    while (high > 1) {
+        const u32 mid = high >> 1;
+        if (tick >= keys[mid * stride]) {
+            keys += mid * stride;
+            high -= mid;
+        } else {
+            high = mid;
+        }
+    }
+    // The original polynomial has t = 0 here. All operands are s16, so
+    // the intermediate products are finite and the value is exact.
+    if (frame == keys[0]) return keys[1];
+    return J3DHermiteInterpolation(frame, keys, keys + 1, keys + stride - 1,
+                                    keys + stride, keys + stride + 1, keys + stride + 2);
+}
+#endif
+
 template<typename T>
 static f32 interpolateKeys(f32 frame, u32 count, bool splitTangents, T* pData) {
     J3D_ASSERT_NULLPTR(740, pData != NULL);
@@ -730,8 +760,10 @@ void J3DAnmTransformKey::calcTransform(f32 frame, u16 jointNo, J3DTransformInfo*
     };
     auto rotation = [&](unsigned channel, s16& out) {
         if (animated & (1u << channel)) {
-            const int angle = (int)interpolateKeys(frame, tracks.count[channel],
-                tracks.splitTangents & (1u << channel), mRotData + tracks.pose[poseWord[channel]]);
+            const s16* keys = mRotData + tracks.pose[poseWord[channel]];
+            const unsigned count = tracks.count[channel];
+            const int angle = (int)((tracks.splitTangents & (1u << channel))
+                ? sampleRotation<4>(frame, count, keys) : sampleRotation<3>(frame, count, keys));
             out = static_cast<u32>(angle) << mDecShift;
         }
     };

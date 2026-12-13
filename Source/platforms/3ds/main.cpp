@@ -15,6 +15,7 @@
 #include "runtime/bootstrap.hpp"
 #ifdef DUSK_GAME_STARTUP
 #include "runtime/application_dump_ctru.hpp"
+#include "runtime/audio_control.hpp"
 #include "runtime/frame_telemetry.hpp"
 #include "runtime/benchmark_input.hpp"
 #endif
@@ -43,6 +44,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <malloc.h>
+
+// forge.test's exit (device/port.c), linked only into forge.test builds.
+extern "C" void ft_abort(const char* detail) __attribute__((weak));
 
 // Both heaps are counted within application memory; no 178 MiB mode is
 // requested. The sizes and their evidence: runtime/memory_budget.hpp.
@@ -203,6 +207,9 @@ void flushNativeLog(){
     // per 4 KiB. Each write is on the card when it returns (FS flush), even if
     // the console has to be switched off next.
     LightLock_Lock(&flushLock);
+#ifdef DUSK_GAME_STARTUP
+    drainAudioReports();
+#endif
     const u64 start=svcGetSystemTick();
     openSdLog();
     char fallback[2048];
@@ -297,6 +304,10 @@ void containShutdownFailure(const char* format,...){
     svcOutputDebugString(line,std::strlen(line));
     durableAppendText("/3ds/DuskLight/shutdown-errors.txt",line);
     gpuCanarySessionFatal(reason);
+    // forge.test runs: back to the receiver with kernel calls only (P65); a
+    // worker that never joined may hold any C library lock.
+    std::snprintf(line,sizeof(line),"Shutdown failure (guard last resort): %s",reason);
+    freezeGuardLeaveNow(line);
     svcExitProcess();
 }
 bool kickNativeSdWriterAsync(){
@@ -444,6 +455,18 @@ void reportProcessEnd(const char* what,int code,void* caller){
 }
 }
 extern "C" {
+// newlib prints assertion details to stderr before calling abort. On the
+// console the game log otherwise contains only the address inside newlib.
+[[noreturn]] void __real___assert_func(const char*,int,const char*,const char*);
+[[noreturn]] void __wrap___assert_func(const char* file,int line,const char* function,const char* condition){
+    char message[384];
+    const auto* base=file?std::strrchr(file,'/'):nullptr;
+    std::snprintf(message,sizeof(message),"Native assertion: %.80s:%d %.80s caller=%p condition=%.140s\n",
+        base?base+1:file?file:"?",line,function?function:"?",__builtin_return_address(0),condition?condition:"?");
+    logText(message);
+    flushNativeLog();
+    __real___assert_func(file,line,function,condition);
+}
 [[noreturn]] void __real_abort();
 [[noreturn]] void __real_exit(int);
 [[noreturn]] void __real__exit(int);
@@ -574,14 +597,17 @@ int main() {
     copyprobe::initialize(); // One fixed private SD opt-in; no render-loop I/O.
 #ifdef DUSK_GAME_STARTUP
     const int gameResult=runOriginalGame();
+    dusk::native::freezeGuardExitStep("freeze guard stop");
     dusk::native::freezeGuardStop();
     // runOriginalGame has joined audio and every managed game worker. Targets
     // and GPU/service workers must also be stopped before libc unmaps heaps.
+    dusk::native::freezeGuardExitStep("SD writer stop");
     stopNativeSdWriter();
     const auto remaining=threadStats();
     if(remaining.workers||remaining.stackBytes||remaining.waitingQueues||sdWriter||!alphaIntervalCopySafe()){
         containShutdownFailure("retained workers or unsafe framebuffer");
     }
+    dusk::native::freezeGuardExitStep("graphics stop (C3D_Fini)");
     logText("Native shutdown phase=graphics stop\n");
     releaseCopyImages();
     C3D_Fini();
@@ -591,10 +617,18 @@ int main() {
     releaseFramebufferReadback(); releaseFramebufferRecords();
     destroyPreview(); destroyGxPica(); destroyJ2dPictureProbe(); destroyCommandProbe();
     copyprobe::writeReport(true); // After all copy/cache destruction; outside game timing.
+    dusk::native::freezeGuardExitStep("gfxExit");
     gfxExit(); graphicsReady=false;
     // No heartbeat writer, GPU work or graphics owner can still race the final record.
     gpuCanarySessionEnd();
+    dusk::native::freezeGuardExitStep("shutdown complete, back to the port");
     logText("Native shutdown complete: workers=0 stackBytes=0 waitingQueues=0 graphics=stopped\n");
+    // A forge.test close order: the hardware is stopped now, so the port's exit with its reason
+    // (record, then the receiver) is safe (freeze_guard.hpp freezeGuardCloseOrder).
+    if(const char* closed=dusk::native::freezeGuardClosedReason()){
+        dusk::native::freezeGuardExitStep("close order: back to the receiver");
+        if(ft_abort)ft_abort(closed);
+    }
     return gameResult;
 #endif
     // Retained until process exit: JKR root itself resides inside this allocation.

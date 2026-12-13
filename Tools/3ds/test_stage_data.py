@@ -9,7 +9,7 @@ sources=[n/x for x in ['runtime/stage_data.cpp','runtime/disc.cpp','runtime/reso
 headers=[n/x for x in ['runtime/stage_data.hpp','runtime/disc.hpp','runtime/resource_archive.hpp']]
 inputs=[Path(__file__).resolve(),*sources,*headers];hashes={str(x.relative_to(ROOT)):hashlib.sha256(x.read_bytes()).hexdigest()for x in inputs}
 common=['-std=c++20','-Wall','-Wextra','-Werror']
-commands=[['clang++',*common,'-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',*map(str,sources),'-o',str(out/'test')],['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(sources[0]),'-o',str(out/'stage-data-arm.o')]]
+commands=[['clang++',*common,'-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',*map(str,sources),'-o',str(out/'test')],[(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage','-c',str(sources[0]),'-o',str(out/'stage-data-arm.o')]]
 r={'status':'running','origin':'Host ASan/UBSan immutable parser + ARM compile; optional private metadata only; no gameplay','commands':commands,'input_sha256':hashes}
 report=out/'results.json';report.write_text(json.dumps(r,indent=2)+'\n')
 try:

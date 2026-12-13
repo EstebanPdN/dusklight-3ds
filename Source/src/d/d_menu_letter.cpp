@@ -26,6 +26,7 @@
 #include "dusk/ui/touch_controls.hpp"
 #endif
 #include "dusk/version.hpp"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 #if !defined(DUSK_TARGET_3DS)
 static void enable_turn_page_controls(bool enabled) {
@@ -292,7 +293,7 @@ void dMenu_Letter_c::_draw() {
             mpArrow->draw();
         }
     }
-    mpIconScreen->draw(0.0f, 0.0f, grafContext);
+    DUSK_PAUSE_GUIDE(mpIconScreen->draw(0.0f, 0.0f, grafContext));
 }
 
 bool dMenu_Letter_c::isSync() {

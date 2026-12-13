@@ -36,6 +36,7 @@
 #endif
 #include "dusk/version.hpp"
 #endif
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 typedef void (dMenu_Option_c::*initFunc)();
 static initFunc init[] = {
@@ -634,7 +635,7 @@ void dMenu_Option_c::_draw() {
         mpWarning->drawSelf();
         mpSelectScreen->draw(0.0f, 0.0f, ctx);
         if (field_0x3f3 != 1 && field_0x3f3 != 2 && field_0x3f3 != 3) {
-            mpScreenIcon->draw(0.0f, 0.0f, ctx);
+            DUSK_PAUSE_GUIDE(mpScreenIcon->draw(0.0f, 0.0f, ctx));
         }
     }
 }

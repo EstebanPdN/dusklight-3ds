@@ -52,4 +52,41 @@ private:
 
 static_assert(sizeof(NativeWeatherQuad) == 4 * 20);
 
+// features.txt `weatherbatch` (perf_features.hpp More::weatherBatch): consecutive
+// quads of one weather loop collected and sent as one GX_QUADS list of up to
+// Capacity quads (one GXBegin, one payload write, one GXEnd) instead of one
+// list per quad. The caller adds the quads in drawing order and writes no GX
+// state between them; flush() before any other GX call. A merge scope
+// (native_immediate_merge.h) joins consecutive quad lists into draws of at
+// most 1,024 vertices: with 4 * Capacity dividing 1,024 the draws are the
+// ones the per-quad lists made (Source/platforms/3ds/tests/gx_stream_test.cpp
+// testWeatherQuadBatch).
+template <unsigned Capacity>
+struct NativeWeatherQuadBatch {
+    static_assert(Capacity > 0 && 4 * Capacity <= 0xffff, "a GX_QUADS list holds at most 65,535 vertices");
+
+    // The quad drawNativeSnowQuad (d_kankyo_rain.cpp) sends: corners moved by
+    // `offset`. True when the batch is full (flush it).
+    template <class Point>
+    bool add(const Point (&corners)[4], GXColor color, const Vec& offset) {
+        quads[count++].setTranslated(corners, color, offset);
+        return count == Capacity;
+    }
+
+    // emit(const NativeWeatherQuad* quads, unsigned count) with count > 0.
+    template <class Emit>
+    void flush(Emit&& emit) {
+        if (count != 0) {
+            emit(static_cast<const NativeWeatherQuad*>(quads), count);
+            count = 0;
+        }
+    }
+
+    unsigned pending() const { return count; }
+
+private:
+    NativeWeatherQuad quads[Capacity];
+    unsigned count = 0;
+};
+
 #endif

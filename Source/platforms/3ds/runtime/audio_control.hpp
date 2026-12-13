@@ -12,6 +12,8 @@ struct AudioRuntimeStatus {
     std::uint32_t submitted{},completed{}; // queue calls / observed NDSP DONE transitions
 };
 AudioRuntimeStatus nativeAudioStatus();
+// Single consumer, serialized by the log writer.
+void drainAudioReports();
 // The core the audio mixer was made on (audio-core.txt): 1, 2 or 3; -2 the
 // title's core; -3 before Initialize or after Shutdown.
 int nativeAudioWorkerCore();

@@ -2,6 +2,39 @@
 
 This file records public source milestones. Public Beta entries name the matching GitHub pre-release.
 
+## Public Beta 03 — 2026-12-13
+
+Pre-release `beta-03` (`DuskLight-Public-Beta-03.cia`, title version 1000).
+Still a beta: slow areas and graphical glitches remain.
+Same `zelda.twilight`, `zelda.lod` and saves as Beta 02.
+
+New
+- Lower-screen interface: hearts, A/B, Midna, Tears of Light,
+  and touch pages for items, map and collection.
+- Based on [igawa6's Dusklight Dual-Screen](https://github.com/igawa6/dusklight)
+  (3.0.3, CC0), redrawn for the 3DS lower screen.
+- Dual-screen title: crest below, logo above.
+- Top bar: release name and current room.
+
+Faster (real New 3DS, the 80 rooms also measured for Beta 02)
+- Average 25.3 → 28.0 FPS; median 25.8 → 28.8.
+- Rooms at 30 FPS: 13 → 31. Under 20 FPS: 11 → 1.
+- GPU time per picture: 27.5 → 21.8 ms.
+- Native Link drawing, ordered index lists, world textures in VRAM,
+  earlier culling, profile-guided build.
+- CIA: 17.6 → 16.0 MB.
+
+Fixed
+- Item wheel freeze.
+- Distant NPCs stay visible up to the far plane.
+- Small gaps in room meshes.
+- Lower screen stays steady through scene changes and pause.
+
+Known
+- Large overworld areas: 22-25 FPS. Palace of Twilight: about 18.
+- Dumps: the DUMP bar is gone. Put an empty `dev-console.txt` in
+  `sdmc:/3ds/DuskLight/` and press L+R+A.
+
 ## Unreleased — repository cleanup (2026-12-03)
 
 The repository now holds only what the New 3DS build, its host tests and its

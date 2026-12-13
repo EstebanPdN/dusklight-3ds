@@ -120,7 +120,7 @@ bool CommandStream::executeScratch() {
         return reject(StreamError::capacity);
     }
     if(gxSparseVertexProfiling){++gxFifoOpcodeCounts[scratch[0]];gxFifoOpcodeBytes[scratch[0]]+=used;}
-    static const auto executeIndex=registerGxNamedProfile("stream.execute");GxNamedProfileScope executeProfile(executeIndex);
+    GxNamedProfileScope executeProfile(DUSK_GX_PROFILE_INDEX("stream.execute"));
     if(!processor.execute(scratch.first(used)))return reject(StreamError::processor);
     if(failure!=StreamError::none)return false;
     used=0;needed=1;
@@ -258,7 +258,7 @@ bool CommandStream::continueSplit(std::span<const u8>& bytes) {
     std::memcpy(scratch.data()+used,bytes.data(),count);
     used+=count;splitLeft-=count;bytes=bytes.subspan(count);peak=std::max(peak,used);
     if(splitLeft&&used<scratch.size())return true;
-    static const auto splitIndex=registerGxNamedProfile("stream.split");GxNamedProfileScope splitProfile(splitIndex);
+    GxNamedProfileScope splitProfile(DUSK_GX_PROFILE_INDEX("stream.split"));
     ++splitChunk;
     if(!flushGroups(splitStride,!splitLeft))return false;
     if(!splitLeft){used=0;needed=1;splitStride=0;}
@@ -293,7 +293,7 @@ bool CommandStream::endAuto() {
     autoDraw=false;autoStride=0;used=0;needed=1;return true;
 }
 bool CommandStream::call(std::span<const u8> list) {
-    static const auto index=registerGxNamedProfile("stream.call");GxNamedProfileScope profile(index);
+    GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("stream.call"));
     if(hooked)[[unlikely]]{
         if(nativeCapture){
             // By reference: display lists stay as they are while the picture
@@ -309,7 +309,8 @@ bool CommandStream::call(std::span<const u8> list) {
     }
     if(!finish())return false;
     active=true;struct Guard{bool& flag;~Guard(){flag=false;}}guard{active};
-    if(!processor.executeList(list,features::on(features::Id::packetPaint),features::on(features::Id::paintCalls)))return reject(StreamError::processor);
+    if(!processor.executeList(list,features::on(features::Id::packetPaint),features::on(features::Id::paintCalls),
+                              features::on(features::More::packetSkip)))return reject(StreamError::processor);
     return failure==StreamError::none;
 }
 bool CommandStream::callHeld(std::span<const u8> list) {

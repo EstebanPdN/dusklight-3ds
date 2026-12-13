@@ -1,0 +1,254 @@
+{
+ "version": 1,
+ "note": "Fixed panel of protocol.md version 2 (The panel). forge.test runs one job per case with the case number as --frames. Do not change it between jobs: a new panel needs a new noise baseline.",
+ "sets": {
+  "quick": [
+   90,
+   82,
+   93,
+   160,
+   143,
+   211,
+   251,
+   353
+  ],
+  "full": [
+   90,
+   89,
+   151,
+   167,
+   82,
+   85,
+   93,
+   112,
+   125,
+   164,
+   160,
+   143,
+   168,
+   140,
+   171,
+   178,
+   195,
+   211,
+   227,
+   251,
+   259,
+   275,
+   192,
+   353,
+   396,
+   397
+  ]
+ },
+ "rows": [
+  {
+   "row": "007",
+   "room": "R_SP01/5",
+   "area": "Ordon houses",
+   "case": 90,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "006",
+   "room": "R_SP01/4",
+   "area": "Ordon houses",
+   "case": 89,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "066",
+   "room": "R_SP160/4",
+   "area": "Castle Town shops",
+   "case": 151,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "080",
+   "room": "R_SP127/0",
+   "area": "Fishing hut",
+   "case": 167,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "001",
+   "room": "F_SP103/0",
+   "area": "Ordon Village",
+   "case": 82,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "292",
+   "room": "F_SP104/1",
+   "area": "Ordon Spring",
+   "case": 85,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "010",
+   "room": "F_SP108/1",
+   "area": "Faron Woods",
+   "case": 93,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "029",
+   "room": "F_SP121/5",
+   "area": "Hyrule Field",
+   "case": 112,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "042",
+   "room": "F_SP109/0",
+   "area": "Kakariko",
+   "case": 125,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "296",
+   "room": "F_SP113/0",
+   "area": "Zora's Domain",
+   "case": 164,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "295",
+   "room": "F_SP115/0",
+   "area": "Lake Hylia",
+   "case": 160,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "294",
+   "room": "F_SP116/1",
+   "area": "Castle Town",
+   "case": 143,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "297",
+   "room": "F_SP114/0",
+   "area": "Snowpeak",
+   "case": 168,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "293",
+   "room": "F_SP128/0",
+   "area": "Hidden Village",
+   "case": 140,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "299",
+   "room": "F_SP124/0",
+   "area": "Gerudo Desert",
+   "case": 171,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "087",
+   "room": "D_MN05/0",
+   "area": "Forest Temple",
+   "case": 178,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "104",
+   "room": "D_MN04/4",
+   "area": "Goron Mines",
+   "case": 195,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "120",
+   "room": "D_MN01/3",
+   "area": "Lakebed Temple",
+   "case": 211,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "136",
+   "room": "D_MN10/4",
+   "area": "Arbiter's Grounds",
+   "case": 227,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "302",
+   "room": "D_MN11/9",
+   "area": "Snowpeak Ruins",
+   "case": 251,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "166",
+   "room": "D_MN06/2",
+   "area": "Temple of Time",
+   "case": 259,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "182",
+   "room": "D_MN07/7",
+   "area": "City in the Sky",
+   "case": 275,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "101",
+   "room": "D_MN05A/50",
+   "area": "Forest Temple \u00b7 Diababa",
+   "case": 192,
+   "quick": false,
+   "form": "human"
+  },
+  {
+   "row": "258",
+   "room": "D_SB01/30",
+   "area": "Cave of Ordeals",
+   "case": 353,
+   "quick": true,
+   "form": "human"
+  },
+  {
+   "row": "295",
+   "room": "F_SP115/0",
+   "area": "Lake Hylia",
+   "case": 396,
+   "quick": false,
+   "form": "wolf"
+  },
+  {
+   "row": "296",
+   "room": "F_SP113/0",
+   "area": "Zora's Domain",
+   "case": 397,
+   "quick": false,
+   "form": "wolf"
+  }
+ ]
+}

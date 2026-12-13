@@ -1,4 +1,6 @@
 #pragma once
+#include "runtime/gx_resident_cull.hpp"
+#include "runtime/gx_vertex_variant.hpp"
 #include <cstdint>
 #include <array>
 namespace dusk::native::gx { struct RasterPlan; struct PicaMaterialPlan; struct GpuGeometryBatch; struct RigidVertexPlan; struct Texture; struct ScreenProjectors; }
@@ -12,6 +14,14 @@ const char* gxPicaFailure();
 bool alphaIntervalCopySafe();
 // Forget the last applied raster/TEV state (render target or external change).
 void invalidatePicaCommandState();
+void invalidatePicaTargetState();
+#if defined(__3DS__)
+bool prepareSceneScaleCopy();
+bool compositeSceneScale(void* source,void* destination);
+#endif
+// P19: at the start of a command tape recording (screen_tape_ctru.cpp), the
+// blend constant only faded draws read gets a fixed value (gx_pica.cpp).
+void resetPicaBlendConstant();
 // A/B switch: triangle fog as two whole-mesh passes (default) or one pair of
 // draws per triangle.
 void setTriangleFogMeshPass(bool enabled);
@@ -59,9 +69,16 @@ struct NativeRigidLevels {
     const std::uint16_t* scene{};unsigned sceneCount{};
     const std::uint16_t* caster{};unsigned casterCount{};
     const std::uint16_t* foliage{};unsigned foliageWords{}, vertexCount{};
+    bool linkBody{};
 };
 bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RigidVertexPlan&,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained=false,
-                       const NativeRigidLevels* levels=nullptr);
+                       const NativeRigidLevels* levels=nullptr,bool verifyStableUniformRows=false);
+// vertexOrder (perf_features.hpp): the list submitNativeRigid sends for a
+// resident list under this raster plan: its ordered twin
+// (gx_geometry_pica.hpp orderedResidentIndices) where the picture is free of
+// the order of the triangles, else `indices`. Whoever prepares a draw apart
+// (Native Link PICA, the levels of detail) asks this for the same answer.
+const std::uint16_t* nativeOrderedIndices(const gx::RasterPlan&,const std::uint16_t* indices,unsigned indexCount);
 // Off-screen culling of resident rigid draws (Alpha 16): submitNativeRigid
 // leaves out the blocks of 64 triangles of a resident index list whose
 // bounding box lies wholly outside one plane of the clip volume, under the
@@ -94,14 +111,84 @@ void setVertexVariantsAllowed(bool allowed);
 // in the command buffer: takePicaBlockCapture gives them (valid until the
 // next PICA command) when they are one unbroken run. An alpha-union draw is
 // never captured. cancel: no capture pending any more.
-struct PicaBlockCapture {const std::uint32_t* words{};unsigned count{};unsigned uniformBase{};bool multiTexture{};};
-void requestPicaBlockCapture();
+// `variant`: the vertex variant program the captured draw ran (0: the
+// general program; only a capture that keeps the cull runs a variant).
+struct PicaBlockCapture {const std::uint32_t* words{};unsigned count{};unsigned uniformBase{};bool multiTexture{};unsigned variant{};};
+// `keepCull`: the captured draw keeps the resident cull (its runs end the
+// words); otherwise the whole list is drawn.
+void requestPicaBlockCapture(bool keepCull=false);
 void cancelPicaBlockCapture();
 bool takePicaBlockCapture(PicaBlockCapture& out);
+// The last requested capture did not start: a texture unit the material does
+// not sample held another renderer's image (never emptied by a null bind).
+bool picaBlockCaptureForeignUnits();
+// The last requested capture that keeps the cull drew nothing: the cull left
+// the whole list out.
+bool picaBlockCaptureCulledWhole();
 // Copies a kept block into the command buffer (never a jump into it) and
 // marks Citro3D's record of the state changed. False: nothing was sent.
 bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture,const gx::RigidVertexPlan& palette,
                      const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster);
+// Native Link PICA (runtime/link_pica.hpp): a prepared draw of one of the
+// player's shapes. The multi-texture program is bound in Citro3D (a pending
+// code upload or framebuffer change is sent first through it), the prepared
+// state words are copied into the command buffer and the draw's rows and
+// colours written into the copy (linkpica::patchCopy), then one indexed draw
+// per run of the resident cull is appended (through the GPU guard unless it
+// watches nothing per draw and `parse` is off). Citro3D's record and this
+// file's filters are invalidated after the words. `plan` holds the rows the
+// copy gets (the cull and the shadow caster pass read them). Result: 0 drawn,
+// 1 left out whole by the cull, -1 nothing sent (no room, or the context
+// cannot take words it did not send), 2 the words went out but an indexed
+// draw found no room after them (never expected: the room for the words and
+// every draw is checked first; the shape is missing from this picture);
+// `indices`: indices drawn.
+namespace linkpica {struct Prepared;}
+// The runs of the resident cull a prepared draw of `indices` sends under the
+// rows of `plan` (the ones submitNativeRigid computes for the same shape);
+// false: the whole list (no cull). Shared by submitLinkPica, its capture
+// check and verify mode. Thread that draws.
+bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
+                  gx::resident_cull::Runs& runs);
+// The vertex variant program today's draw of a multi-texture plan with these
+// rows and light loop count runs (0: the general program; a variant while
+// vertexVariants is on and the plan's key is accepted). A prepared draw is
+// captured under the program today's draw runs and is drawn only under that
+// one. Thread that draws.
+unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights);
+// Native Link draws after which Citro3D's state was marked changed, and those
+// that followed another native draw directly (its marks still set).
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept,std::uint64_t& guarded);
+// The indices a prepared draw sends in this picture: submitNativeRigid's
+// choice for the player's shapes, levels of detail included. The full list
+// after the resident cull (linkPicaRuns); with a scene level, the plain cull
+// decides as today: the level's list when it has fewer indices than the
+// culled full list (drawn whole, at its own index buffer word), else the
+// full list's runs (the ordered ones where they are no longer). The shadow
+// caster's list as today's draw remembers it, and the level counts it adds.
+struct LinkPicaList {
+    const std::uint16_t* indices{};unsigned count{};std::uint32_t address{};
+    bool bounded{};gx::resident_cull::Runs runs{};
+    const std::uint16_t* caster{};unsigned casterCount{};
+    bool levels{},linkBody{};unsigned reduced{},saved{},shadowReduced{},shadowSaved{};
+};
+// False: a level's list has no index buffer word (the draw is left to today's path).
+bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,
+                  const gx::RigidVertexPlan& plan,const NativeRigidLevels* levels,unsigned caster,LinkPicaList& out);
+int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices);
+// Step 0.5 of PICA_PROTOCOL.md, "one native draw, measured" (SD switch
+// pica-probe.txt = draws a picture, default 32; "N mt" uses the multi-texture
+// program). Once a picture, on the game thread with the GPU owned, a prepared
+// skinned mesh (300 vertices, 1002 indices, 20 bones, 4 lights) is drawn N
+// times straight to the PICA through the replay's own steps: program bind,
+// uploadRigidUniforms, applyCommandState, drawResidentRigid. Alpha test and
+// depth test NEVER with every write mask off: the PICA runs the vertices and
+// rasterizes, no pixel is written. Logs "Native PICA probe" once a second.
+// Zero: off (nothing allocated, the call site tests the count).
+inline unsigned picaProbeDraws{};
+void setPicaProbe(unsigned draws,bool multiTexture);
+void runPicaProbe();
 // Original J2D code, compiled in a separate TU without libctru typedefs.
 void drawJ2dPrimitiveProbe();
 struct ColorCopyPlan;

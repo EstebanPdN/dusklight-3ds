@@ -4,8 +4,10 @@
 #include "gx_profile.hpp"
 #include "bootstrap.hpp"
 #include "durable_file.hpp"
+#include "session_record.hpp"
 #include "../gx_geometry_pica.hpp"
 #include "release.hpp"
+#include "perf_features.hpp"
 #include <3ds.h>
 #include <citro3d.h>
 #include "guarded_draw_ctru.hpp"
@@ -153,6 +155,16 @@ bool tapeList(const void* list){
     for(const auto* known:tapeLists)if(known&&known==list)return true;
     return false;
 }
+// The command arena reuses an address after the previous submission there
+// completes. A tag belongs to the current submission, including when the
+// new list at that address carries neither of these passes.
+void noteListTag(std::array<const u32*,16>& lists,unsigned& next,const u32* list,bool marked){
+    for(auto& previous:lists)if(previous==list){
+        if(!marked)previous=nullptr;
+        return;
+    }
+    if(marked)lists[next++%lists.size()]=list;
+}
 // True when the command list writes `location` into COLORBUFFER_LOC (0x11d):
 // it rendered into that target. Words: parameter, header, extra parameters.
 bool listRendersInto(const u32* words,u32 count,u32 location){
@@ -209,21 +221,23 @@ std::array<u32,4096> scratch;
 DurableSlot journalSlot{},sessionSlot{};
 bool journalRunning{};
 void journalWrite(const char* text){++guard.journalWrites;durableSlotWrite(journalSlot,text);}
-// Set once the session record is final (a GPU hang, a fatal error or an
-// exception): nothing may overwrite it before the process ends.
-std::atomic<bool> sessionFinal{};
 // The "running" record waiting for the SD writer thread; sessionLock orders
-// it with the final records (a final record is never overwritten).
+// it with the final records (a GPU hang, a fatal error or an exception, the
+// clean end). The protocol is runtime/session_record.hpp (I-THR-20): the
+// first final record claims the session and is the last record to land
+// (a running write that outlasts the final record's bounded wait is followed
+// by the final record again); a later final record is dropped.
 LightLock sessionLock=1;char sessionPending[200]{};
-// Final records: wait (bounded) for a session write in flight on the writer
-// thread, so "running" cannot land after them. Never blocks for long: the
-// writer may be the faulting thread.
-void finalSessionWrite(const char* record){
-    bool locked=false;
-    for(unsigned n=0;n<300&&!(locked=LightLock_TryLock(&sessionLock)==0);++n)svcSleepThread(1000000);
-    durableSlotWrite(sessionSlot,record);
-    if(locked)LightLock_Unlock(&sessionLock);
-}
+struct SessionIo{
+    bool tryLock()const{return LightLock_TryLock(&sessionLock)==0;}
+    void lock()const{LightLock_Lock(&sessionLock);}
+    void unlock()const{LightLock_Unlock(&sessionLock);}
+    void sleepMs()const{svcSleepThread(1000000);}
+    void write(const char* text)const{durableSlotWrite(sessionSlot,text);}
+};
+dusk::native::session_record::Records<SessionIo> sessionRecords;
+// False when another final record claimed the session first (nothing written).
+bool finalSessionWrite(const char* record){return sessionRecords.finish(record);}
 // gpuCanaryTraceNextPicture: armed until the frame ends, then on for one picture.
 bool traceArmed{},tracing{};unsigned traceIndex{};
 // The previous start's session record and what it means; this start's word.
@@ -686,7 +700,7 @@ namespace dusk::native {
 bool gpuCanaryHasLearnedDrawSkips(){return skipCount||skipFormatCount;}
 void guardedDrawElements(GPU_Primitive_t primitive,int count,int type,const void* indices,
                          void (*emit)(GPU_Primitive_t,int,int,const void*)){
-    dusk::native::gxCountOwnerDraw(count); // measured pictures: draws and indices by owner
+    dusk::native::gxCountOwnerDraw(count,indices,type==C3D_UNSIGNED_BYTE); // measured pictures: draws, indices and vertex store misses by owner
     if(!enabled||platformGpuOwner()!=OSGetCurrentThread()){emit(primitive,count,type,indices);return;}
     u32* buffer{};u32 size{},before{};GPUCMD_GetBuffer(&buffer,&size,&before);
     emit(primitive,count,type,indices);
@@ -752,6 +766,10 @@ extern "C" void __wrap_C3D_DrawElements(GPU_Primitive_t primitive,int count,int 
     dusk::native::guardedDrawElements(primitive,count,type,indices,__real_C3D_DrawElements);
 }
 namespace dusk::native {
+bool gpuCanaryWatchesDraws(){return enabled&&(tracing||canaries||skipCount||skipFormatCount);}
+void gpuCanaryCountRawDraws(unsigned draws){
+    if(enabled&&platformGpuOwner()==OSGetCurrentThread())counters.draws+=draws;
+}
 // gpu_sync_ctru.cpp: every command list about to be queued.
 void gpuCanaryListSubmitted(const u32* list,u32 bytes){
     if(!enabled||platformGpuOwner()!=OSGetCurrentThread())return;
@@ -764,8 +782,9 @@ void gpuCanaryListSubmitted(const u32* list,u32 bytes){
     if(journalRunning&&!(canary.active&&canary.journaled&&u32(reinterpret_cast<std::uintptr_t>(list))==canary.list)){
         journalWrite("idle\n");journalRunning=false;++guard.journalIdleBeforeList;
     }
-    if(shadowPassActive)shadowPassLists[shadowPassListCount++%shadowPassLists.size()]=list;
-    if(tapePending){tapeLists[tapeListCount++%tapeLists.size()]=list;tapePending=false;}
+    noteListTag(shadowPassLists,shadowPassListCount,list,shadowPassActive);
+    noteListTag(tapeLists,tapeListCount,list,tapePending);
+    tapePending=false;
     const u32 words=bytes/4;
     if(parsedBuffer!=list){beginParse(list);parsedBuffer=list;parsedOffset=0;}
     if(parsedOffset<words)parse(list,parsedOffset,words);
@@ -776,13 +795,26 @@ void gpuCanaryListSubmitted(const u32* list,u32 bytes){
 // stopped transfer as two innocent draws (left out from then on: missing
 // pictures) and as "isolate-all" (every later start ran each draw alone, 3-5
 // pictures per second). A start of another build moves the old file aside.
+// 2026-12-10: the release name alone stays "Alpha 32" in every test CIA,
+// so a stop learned with an experiment on (farlights, cyc8) kept the 2D pass
+// drawn in every picture for all later builds (+5..+11 ms paint on the
+// console). The key also holds the shader code and the chosen improvements.
+void learnedStateKey(char* out,std::size_t size){
+    std::uint32_t code=2166136261u;
+    for(int kind=0;kind<3;++kind)code=(code^gxProgramCodeHash(kind))*16777619u;
+    std::uint32_t more=0,ids=0;
+    for(unsigned n=0;n<unsigned(features::More::count);++n)more|=std::uint32_t(features::moreChosen[n])<<n;
+    for(unsigned n=0;n<features::chosen.size()&&n<32;++n)ids|=std::uint32_t(features::chosen[n])<<n;
+    std::snprintf(out,size,"build=%s code=%08lx more=%03lx ids=%08lx\n",DUSKLIGHT_RELEASE,
+                  static_cast<unsigned long>(code),static_cast<unsigned long>(more),static_cast<unsigned long>(ids));
+}
 void startLearnedStateForThisBuild(){
     char first[96]{};
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-skip.txt","rb")){
         if(!std::fgets(first,sizeof(first),file))first[0]=0;
         std::fclose(file);
     }else return; // nothing learned yet: the file starts with the first hang
-    char expected[64];std::snprintf(expected,sizeof(expected),"build=%s\n",DUSKLIGHT_RELEASE);
+    char expected[96];learnedStateKey(expected,sizeof(expected));
     if(!std::strcmp(first,expected))return;
     std::remove("sdmc:/3ds/DuskLight/gpu-skip-old.txt");
     std::rename("sdmc:/3ds/DuskLight/gpu-skip.txt","sdmc:/3ds/DuskLight/gpu-skip-old.txt");
@@ -795,7 +827,7 @@ void startLearnedStateForThisBuild(){
 }
 void appendSkipLine(const char* line){
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-skip.txt","rb"))std::fclose(file);
-    else{char header[64];std::snprintf(header,sizeof(header),"build=%s\n",DUSKLIGHT_RELEASE);durableAppendText(skipPath,header);}
+    else{char header[96];learnedStateKey(header,sizeof(header));durableAppendText(skipPath,header);}
     durableAppendText(skipPath,line);
 }
 static bool previousFontPaneOom(const char* session,const char* journal){
@@ -1163,8 +1195,8 @@ bool gpuCanaryPreviousStartStoppedGpu(){
             if(stride&&vertexBytes<=1024*1024)if(const auto* vertexData=physicalToVirtual(base+shadow[0x203],vertexBytes))chunk("VERT",vertexData,vertexBytes);
         }
     }
-    // Final: an exception after this point must not relabel the hang as a fatal.
-    sessionFinal.store(true,std::memory_order_release);
+    // Final: an exception after this point must not relabel the hang as a
+    // fatal (a fatal error before it keeps its own record: the first wins).
     {char record[64];std::snprintf(record,sizeof(record),"ended (GPU hang recorded)%s\n",sessionWord);finalSessionWrite(record);}
     // 4. RAM against the CPU's view of the context list and of what its draws
     // read (MEMV; the list as RAM holds it, CMDR). Last, with the session
@@ -1256,7 +1288,7 @@ void gpuCanaryFrameEnd(unsigned long long frame,const char* stage){
     }
     if(tracing){tracing=false;OSReport("Native GPU trace: end, %u draws\n",traceIndex);}
     if(traceArmed){traceArmed=false;tracing=true;traceIndex=0;OSReport("Native GPU trace: the picture after frame %llu\n",frame);}
-    if(frame%60||sessionFinal.load(std::memory_order_acquire))return;
+    if(frame%60||sessionRecords.isFinal())return;
     // Written by the SD writer thread: an SD write with flush on the game
     // thread every 60 pictures was a periodic stall.
     LightLock_Lock(&sessionLock);
@@ -1268,17 +1300,14 @@ void gpuCanaryFrameEnd(unsigned long long frame,const char* stage){
 }
 void gpuCanaryWriteSessionRecord(){
     if(!enabled)return;
-    LightLock_Lock(&sessionLock);
-    if(sessionPending[0]&&!sessionFinal.load(std::memory_order_acquire))durableSlotWrite(sessionSlot,sessionPending);
-    sessionPending[0]=0;
-    LightLock_Unlock(&sessionLock);
+    sessionRecords.writeRunning(sessionPending);
 }
 void gpuCanaryShadowState(const std::uint32_t*& registers,std::size_t& registerWords,const std::uint32_t*& uniformRows,std::size_t& uniformWords){
     registers=shadow.data();registerWords=shadow.size();
     uniformRows=uniforms[0].data();uniformWords=uniforms.size()*4;
 }
 void gpuCanaryTraceNextPicture(){traceArmed=true;}
-void gpuCanarySessionEnd(){if(enabled){flushVerified(verifiedFlushFrame);sessionFinal.store(true,std::memory_order_release);finalSessionWrite("ended\n");}}
+void gpuCanarySessionEnd(){if(enabled){flushVerified(verifiedFlushFrame);finalSessionWrite("ended\n");}}
 GpuPreviousEnd gpuCanaryPreviousEnd(){return previousEnd;}
 void gpuCanarySessionWord(const char* word){std::snprintf(sessionWord,sizeof(sessionWord)," %.15s",word?word:"");if(!sessionWord[1])sessionWord[0]=0;}
 bool gpuCanaryPreviousSessionWord(const char* word){
@@ -1293,13 +1322,13 @@ bool gpuCanaryPreviousSessionWord(const char* word){
     return false;
 }
 void gpuCanarySessionFatal(const char* text){
-    if(!enabled||!sessionSlot.open||sessionFinal.exchange(true,std::memory_order_acq_rel))return;
+    if(!enabled||!sessionSlot.open||sessionRecords.isFinal())return;
     char record[256];
     // The word first: the reason is cut to what the record holds.
     std::snprintf(record,sizeof(record),"ended fatal%s: %.180s%s\n",sessionWord,text?text:"",
         platformGpuFailurePending()?" [GPU work unresolved]":"");
     for(char* at=record+13;*at;++at)if(*at=='\n'&&at[1])*at=' ';
-    finalSessionWrite(record);
+    if(!finalSessionWrite(record))return;
     // A draw that ran alone this frame and completed is not to blame: without
     // this the next start would learn it as a hang. A draw still in flight,
     // or a failed GPU queue, keeps the journal as evidence.

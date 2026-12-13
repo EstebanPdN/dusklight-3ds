@@ -58,23 +58,29 @@ extern "C" void OSReport(const char* format,...){
 // that matters: decode timing, the scenery alias registry (empty policy) and
 // the diagnostic capture readback's cache invalidation (host memory is coherent).
 namespace dusk::native {
-void testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags);
+bool testPruneUnusedGxTextureUnits(unsigned used,std::array<C3D_Tex*,3>& units,u32& flags);
 std::uint64_t gxProfileTick(){return 0;}
 namespace gx {const void* textureAliasImage(TextureHandle){return nullptr;}}
 }
 extern "C" Result GSPGPU_InvalidateDataCache(const void*,u32){return 0;}
 static u32 linearFree=64u<<20;
+static bool allowWorldVram{};
+static void* worldStorage{};
 extern "C" u32 linearSpaceFree(void){return linearFree;}
 bool C3D_TexInitWithParams(C3D_Tex* tex,C3D_TexCube* cube,C3D_TexInitParams p){
     if(refuseAllocation)return false;
     if(refuseCount){--refuseCount;return false;}
-    assert(!cube&&p.type==GPU_TEX_2D&&!p.onVram);
+    assert(!cube&&p.type==GPU_TEX_2D);
+    if(p.onVram&&!allowWorldVram)return false;
     unsigned bpp=0;switch(p.format){case GPU_RGBA8:bpp=4;break;case GPU_RGB565:case GPU_LA8:bpp=2;break;case GPU_LA4:bpp=1;break;default:assert(false);}
     *tex={};tex->width=p.width;tex->height=p.height;tex->fmt=p.format;tex->size=p.width*p.height*bpp;
     tex->maxLevel=p.maxLevel;const auto bytes=C3D_TexCalcTotalSize(tex->size,p.maxLevel);
-    tex->data=std::calloc(bytes,1);assert(tex->data);allocations[tex->data]=bytes;++creates;return true;
+    tex->data=std::calloc(bytes,1);assert(tex->data);allocations[tex->data]=bytes;++creates;
+    if(p.onVram)worldStorage=tex->data;
+    return true;
 }
 void C3D_TexDelete(C3D_Tex* tex){
+    if(tex->data==worldStorage)worldStorage=nullptr;
     assert(storageModel?!queuedReaders.contains(tex->data):!inFlight);for(const auto* binding:bindings)if(binding)assert(binding->data!=tex->data);
     assert(allocations.erase(tex->data)==1);std::free(tex->data);*tex={};++deletes;
 }
@@ -757,8 +763,89 @@ static void unusedTextureUnitRebind(){
     assert(allocations.empty());
     std::puts("PASS texture unit pruning: preserved live and external bindings, rebound a detached sampler without decoding");
 }
+// A block capture (gx_pica.cpp beginBlockCapture) of a material with 0, 1, 2
+// or 3 textures: the unused units are emptied without C3D_TexBind(unit,
+// nullptr) (Citro3D 1.7.1 reads through the null pointer for units 1 and 2),
+// and a unit holding another renderer's image is reported, never detached.
+static void captureUnitDetach(){
+    auto image=bti(0);
+    const auto t=texture(702,image);
+    float u=0,v=0;
+    for(unsigned used=0;used<=3;++used){
+        for(unsigned i=0;i<3;++i)assert(bindGxTexture(t,u,v,i));
+        const auto original=bindings;
+        u32 flags=0;
+        assert(testPruneUnusedGxTextureUnits(used,bindings,flags));
+        for(unsigned unit=0;unit<3;++unit){
+            if(unit<used)assert(bindings[unit]==original[unit]&&!(flags&(1u<<(23+unit))));
+            else assert(!bindings[unit]&&(flags&(1u<<(23+unit))));
+        }
+        // Empty already: still idle, nothing marked.
+        flags=0;
+        assert(testPruneUnusedGxTextureUnits(used,bindings,flags)&&!flags);
+    }
+    // Another renderer's image in an unused unit: left bound, reported.
+    for(unsigned i=0;i<3;++i)assert(bindGxTexture(t,u,v,i));
+    C3D_Tex foreign{};
+    bindings[2]=&foreign;
+    u32 flags=0;
+    assert(!testPruneUnusedGxTextureUnits(1,bindings,flags));
+    assert(!bindings[1]&&bindings[2]==&foreign&&flags==(1u<<24));
+    flags=0;
+    assert(testPruneUnusedGxTextureUnits(3,bindings,flags)&&!flags);
+    bindings[2]=nullptr;
+    destroyGxTextures();
+    assert(allocations.empty());
+    std::puts("PASS capture unit detach: 0-3 textures leave the other units empty, a foreign image is reported");
+}
+static void worldTextureStorage(){
+    using namespace dusk::native::features;
+    const auto previous=chosen;
+    chosen[unsigned(Id::worldMips)]=true;
+    auto rgb=bti(4,64,64);
+    auto input=texture(63000,rgb,64,64);
+    input.immutablePixels=true;
+    input.minFilter=input.magFilter=1;
+    const GxWorldMipUse world{true,true,0};
+    float u{},v{};
+    std::vector<u8> reference;
+    const auto transfer=+[](void* dest,void* source,std::size_t bytes){
+        assert(dest==worldStorage&&source!=worldStorage);
+        std::memcpy(dest,source,bytes);
+        return true;
+    };
+    for(unsigned mode=0;mode<5;++mode){
+        destroyGxTextures();
+        allowWorldVram=mode>=2;
+        if(mode==1||mode==3)setWorldTextureVram(+[]()->std::uint32_t{return 4u<<20;},transfer);
+        if(mode==2)setWorldTextureVram(+[]()->std::uint32_t{return 2u<<20;},transfer);
+        if(mode==4)setWorldTextureVram(+[]()->std::uint32_t{return 4u<<20;},
+            +[](void*,void*,std::size_t){return false;});
+        assert(bindGxTexture(input,u,v,0,false,world));
+        assert(bindings[0]->maxLevel==3);
+        assert((bindings[0]->data==worldStorage)==(mode==3));
+        const auto* pixels=static_cast<const u8*>(bindings[0]->data);
+        const auto bytes=allocations.at(bindings[0]->data);
+        if(!mode)reference.assign(pixels,pixels+bytes);
+        assert(reference.size()==bytes&&!std::memcmp(pixels,reference.data(),bytes));
+        if(mode==3){
+            bool fenced=false;
+            assert(!releaseLeastNeededTexture(fenced));
+            assert(bindGxTexture(input,u,v,1,false,world)&&bindings[1]->data==worldStorage);
+            assert(invalidateGxTexture(input.handle));
+            assert(bindGxTexture(input,u,v,0,false,world)&&bindings[0]->data==worldStorage);
+            assert(!std::memcmp(bindings[0]->data,reference.data(),bytes));
+        }
+    }
+    destroyGxTextures();
+    assert(!worldStorage&&allocations.empty());
+    allowWorldVram=false;
+    chosen=previous;
+}
 int main(){
+    worldTextureStorage();
     unusedTextureUnitRebind();
+    captureUnitDetach();
     mistPaletteBinding();
     imagePins();
     captureAttachmentLifecycle();

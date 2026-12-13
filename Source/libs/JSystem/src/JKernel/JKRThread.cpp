@@ -30,23 +30,39 @@ DUSK_GAME_DATA JKRThreadSwitch_PreCallback JKRThreadSwitch::mUserPreCallback;
 
 DUSK_GAME_DATA JKRThreadSwitch_PostCallback JKRThreadSwitch::mUserPostCallback;
 
-JKRThread::JKRThread(u32 stack_size, int message_count, int param_3) : mThreadListLink(this) {
+JKRThread::JKRThread(u32 stack_size, int message_count, int param_3
+#if defined(DUSK_TARGET_3DS)
+                     , const char* loaderRole
+#endif
+) : mThreadListLink(this) {
     JKRHeap* heap = JKRHeap::findFromRoot(this);
     if (heap == NULL) {
         heap = JKRGetSystemHeap();
     }
 
-    setCommon_heapSpecified(heap, stack_size, param_3);
+    setCommon_heapSpecified(heap, stack_size, param_3
+#if defined(DUSK_TARGET_3DS)
+                            , loaderRole
+#endif
+    );
     setCommon_mesgQueue(mHeap, message_count);
 }
 
-JKRThread::JKRThread(JKRHeap* heap, u32 stack_size, int message_count, int param_4)
+JKRThread::JKRThread(JKRHeap* heap, u32 stack_size, int message_count, int param_4
+#if defined(DUSK_TARGET_3DS)
+                     , const char* loaderRole
+#endif
+)
     : mThreadListLink(this) {
     if (heap == NULL) {
         heap = JKRGetCurrentHeap();
     }
 
-    setCommon_heapSpecified(heap, stack_size, param_4);
+    setCommon_heapSpecified(heap, stack_size, param_4
+#if defined(DUSK_TARGET_3DS)
+                            , loaderRole
+#endif
+    );
     setCommon_mesgQueue(mHeap, message_count);
 }
 
@@ -91,7 +107,11 @@ void JKRThread::setCommon_mesgQueue(JKRHeap* heap, int message_count) {
 #endif
 }
 
-void JKRThread::setCommon_heapSpecified(JKRHeap* heap, u32 stack_size, int param_3) {
+void JKRThread::setCommon_heapSpecified(JKRHeap* heap, u32 stack_size, int param_3
+#if defined(DUSK_TARGET_3DS)
+                                       , const char* loaderRole
+#endif
+) {
     mHeap = heap;
     mStackSize = stack_size & 0xffffffe0;
 #if defined(DUSK_TARGET_3DS)
@@ -106,7 +126,10 @@ void JKRThread::setCommon_heapSpecified(JKRHeap* heap, u32 stack_size, int param
     JUT_ASSERT(168, mThreadRecord);
 
 #if defined(DUSK_TARGET_3DS)
-    if (!OSCreateThread(mThreadRecord, start, this, nullptr, mStackSize, param_3, 0))
+    const bool created = loaderRole
+        ? dusk::native::createLoaderThread(loaderRole, mThreadRecord, start, this, nullptr, mStackSize, param_3, 0, -2)
+        : OSCreateThread(mThreadRecord, start, this, nullptr, mStackSize, param_3, 0);
+    if (!created)
         OSPanic(__FILE__, __LINE__, "Native JKR worker allocation failed");
 #elif TARGET_PC
     OSCreateThread(mThreadRecord, start, this, (u8*)mStackMemory + mStackSize, mStackSize, param_3, 0);

@@ -4,8 +4,12 @@
 #include <atomic>
 #include <cstdint>
 #include "entry_window.hpp"
+#include "vertex_store.hpp"
 // The label of what the game thread issues next (gx_front_wrap.cpp).
 extern "C" void duskNativePaintOwner(unsigned owner);
+#if defined(__3DS__)
+extern "C" unsigned char dusk_native_tls_cache;
+#endif
 namespace dusk::native {
 enum class GxProfilePart:unsigned { command,texture,decode,vertices,submit,wait,stream,copy,encode,vertexDecode,vertexTransform,vertexLighting,vertexFog,gamePaint,gameUpdate,gameDraw,arrayValidate,vertexRigid,vertexCpu,vertexPosition,fusedConvert,fusedCheckedFlush,count };
 struct GxProfileTotals {
@@ -15,6 +19,11 @@ struct GxProfileTotals {
 };
 inline GxProfileTotals gxProfileTotals;
 inline bool gxSparseVertexProfiling{};
+// Diagnostic (SD file profile-owner.txt, a profile name + 1; 0: everyone): on
+// a profiled picture the named timers of a J3D material packet run only for
+// the packets of this owner's models, so "Native painter j3d.*" lines say
+// where one actor's paint goes (254: Link). Read once at start; game thread.
+inline std::uint16_t gxNamedProfileOwner{};
 inline bool gxProfileEveryFrame{};
 inline bool gxVertexLayoutTracing{};
 // Diagnostic: restrict named/part timers to one draw class (-1 all, 2 ortho, 3 persp).
@@ -27,17 +36,23 @@ std::uint64_t gxProfileTick();
 static_assert(unsigned(GxProfilePart::count)<=entry::partSyncWait,"entry window part table");
 struct GxProfileScope {
 #if defined(__3DS__)
-    unsigned part;std::uint64_t start;bool active,windowed;
+    unsigned part;std::uint64_t start;bool active,windowed{};
+    entry::Stack* local{};
     explicit GxProfileScope(GxProfilePart p):GxProfileScope(p,gxSparseVertexProfiling||gxProfileEveryFrame,true){}
     GxProfileScope(GxProfilePart p,bool enabled):GxProfileScope(p,enabled,enabled){}
-    GxProfileScope(GxProfilePart p,bool enabled,bool observe):part(unsigned(p)),start(0),active(enabled),windowed(observe&&entry::active()&&entry::stack.push()){
+    GxProfileScope(GxProfilePart p,bool enabled,bool observe):part(unsigned(p)),start(0),active(enabled){
+        if(observe&&entry::active()){
+            auto& stack=entry::stack;
+            windowed=stack.push();
+            if(windowed&&dusk_native_tls_cache)local=&stack;
+        }
         if(active||windowed)start=gxProfileTick();
     }
     ~GxProfileScope(){
         if(active||windowed){
             const auto elapsed=gxProfileTick()-start;
             if(active){gxProfileTotals.ticks[part]+=elapsed;++gxProfileTotals.calls[part];}
-            if(windowed)entry::scopeEnd(part,elapsed);
+            if(windowed)entry::scopeEnd(local?*local:entry::stack,part,elapsed);
         }
     }
 #else
@@ -47,7 +62,7 @@ struct GxProfileScope {
 // Sparse native painter attribution. Entries are static call sites, not assets.
 struct GxNamedProfileEntry {const char* name{};std::uint64_t ticks{},calls{};};
 // 192: 125 names were in use (Alpha 14 m3 logs) and logic.txt split adds 12.
-inline std::array<GxNamedProfileEntry,192> gxNamedProfiles{};
+inline std::array<GxNamedProfileEntry,256> gxNamedProfiles{};
 // Draw classification on sparse frames: 0 static rigid GPU, 1 dynamic rigid
 // GPU, 2 orthographic CPU (2D), 3 perspective CPU, 4 culled/rejected/other.
 inline std::array<std::uint64_t,5> gxDrawClassTicks{},gxDrawClassCount{};
@@ -133,12 +148,42 @@ inline unsigned gxDrawOwnerNow(){return gxReplaying?gxReplayOwner:gxPaintOwner;}
 // are also summed apart (the shadow image's share of the vertex work).
 inline bool gxCasterPassNow{};
 inline std::uint32_t gxCasterIndices{};
-inline void gxCountOwnerDraw(int indices){
+// With gxVertexStoreCounting too (only the gpu stage of a measurement: the
+// count reads every index again, about sixty steps each): of the indices it
+// saw (`counted`: the owner counters above are emptied by a test tour at
+// every picture, these are not), the ones that miss the PICA's store of
+// computed vertices if it holds 24 and if it holds 31 (vertex_store.hpp), and
+// the distinct vertices of each draw summed: the vertex work of an owner and
+// the least any order of its triangles could leave. gxOwnerCounting alone
+// stays cheap.
+// For the draws of resident rigid records (gxCountResidentDraw, with the
+// vertex records at hand) also what could be had: the misses (24 places)
+// after ordering the draw's triangles (vertex_order.hpp), its distinct
+// vertices after welding equal records (vertex_weld.hpp), and the misses
+// after both. A measurement: no draw is changed.
+struct GxVertexStoreOwner {
+    std::uint32_t counted,misses24,misses31,distinct;
+    std::uint32_t resident,residentMisses24,residentDistinct,ordered24,welded,weldedOrdered24;
+};
+inline std::atomic<bool> gxVertexStoreCounting{};
+inline std::array<GxVertexStoreOwner,gxProcessProfileCapacity> gxOwnerVertexStore{};
+inline std::array<std::uint32_t,2048> gxVertexStoreSeen{}; // count()'s bits, zero between draws
+// `data`: the draw's indices, 16-bit or (`bytes`) 8-bit.
+inline void gxCountOwnerDraw(int indices,const void* data,bool bytes){
     if(!gxOwnerCounting.load(std::memory_order_relaxed))[[likely]]return;
-    const unsigned owner=gxDrawOwnerNow()<gxProcessProfileCapacity?gxDrawOwnerNow():0;
+    const unsigned current=gxDrawOwnerNow();
+    const unsigned owner=current<gxProcessProfileCapacity?current:0;
     gxOwnerIndices[owner]+=std::uint32_t(indices>0?indices:0);++gxOwnerDraws[owner];
     if(gxCasterPassNow)gxCasterIndices+=std::uint32_t(indices>0?indices:0);
+    if(indices<=0||!data||!gxVertexStoreCounting.load(std::memory_order_relaxed))return;
+    const auto store=bytes?vertex_store::count(static_cast<const std::uint8_t*>(data),unsigned(indices),gxVertexStoreSeen.data())
+                          :vertex_store::count(static_cast<const std::uint16_t*>(data),unsigned(indices),gxVertexStoreSeen.data());
+    auto& sum=gxOwnerVertexStore[owner];
+    sum.counted+=std::uint32_t(indices);sum.misses24+=store.misses24;sum.misses31+=store.misses31;sum.distinct+=store.distinct;
 }
+// A resident rigid draw about to be issued (the thread that owns the GPU):
+// `stride` bytes a vertex record. gx_geometry_pica.cpp.
+void gxCountResidentDraw(const void* vertices,unsigned stride,const std::uint16_t* indices,unsigned count);
 // Tick sections by process (sections stage): the game-thread sections
 // (collision, model calc and entry, camera...) are also summed by the process
 // whose execute or draw method they run in, to see where a heavy method's
@@ -247,6 +292,14 @@ inline unsigned registerGxNamedProfile(const char* name){
     if(index<gxNamedProfiles.size())gxNamedProfiles[index].name=name;
     return index;
 }
+// A local static's thread-safe guard emits a memory barrier on ARM11 even
+// after registration. Only sampled draws need the index. Keep the guard
+// inside the sampled branch so each site still registers once across cores.
+#define DUSK_GX_PROFILE_INDEX(label)                                      \
+    (::dusk::native::gxSparseVertexProfiling ? []() -> unsigned {         \
+        static const auto index = ::dusk::native::registerGxNamedProfile(label); \
+        return index;                                                    \
+    }() : ~0u)
 inline void resetGxNamedProfiles(){for(auto& e:gxNamedProfiles){e.ticks=0;e.calls=0;}}
 struct GxNamedProfileScope {
 #if defined(__3DS__)

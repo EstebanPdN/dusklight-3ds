@@ -1244,6 +1244,40 @@ static int daE_SG_Create(fopAc_ac_c* i_this) {
     return step;
 }
 
+#if defined(DUSK_TARGET_3DS)
+// logic.txt farrest (include/d/d_native_logic.h; not exact, off by default),
+// asked by fopAc_farLogicRests while the fish was not drawn: may it skip its
+// execute? Only an idle wanderer that nothing can start on another action:
+// ACT_SEARCH needs the player within mSearchBound of home and in the water
+// (and the follow/target modes come from it), ACT_B_SEARCH a wooden box,
+// ACT_ESA_SEARCH a fishing hook in the water (search_esa); damage needs its
+// collider, which a resting fish does not set. The player is kept over 3000
+// units away in XZ so that neither its swim sound nor its place could be
+// told apart.
+bool daE_SG_FarRest(fopAc_ac_c* i_actor) {
+    e_sg_class* i_this = (e_sg_class*)i_actor;
+    if (i_this->mInactive || i_this->mInitTimer != 0 || i_this->mAction != ACT_MOVE ||
+        (i_this->mMode != MODE_IDLE && i_this->mMode != MODE_ACTIVE) || i_this->mInvincibilityTimer != 0 ||
+        i_this->mStickIdx != 0 || i_this->health <= 0 || dComIfGp_event_runCheck())
+    {
+        return false;
+    }
+    const fopAc_ac_c* player = dComIfGp_getPlayer(0);
+    if (player == NULL) {
+        return false;
+    }
+    const f32 dx = player->current.pos.x - i_actor->current.pos.x;
+    const f32 dz = player->current.pos.z - i_actor->current.pos.z;
+    if (dx * dx + dz * dz <= 3000.0f * 3000.0f) {
+        return false;
+    }
+    if (fopAcM_SearchByName(fpcNm_OBJ_KBOX_e) != NULL || search_esa(i_this) != NULL) {
+        return false;
+    }
+    return true;
+}
+#endif
+
 AUDIO_INSTANCES;
 
 static DUSK_CONST actor_method_class l_daE_SG_Method = {

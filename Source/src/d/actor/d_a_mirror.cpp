@@ -12,6 +12,9 @@
 #include "d/d_com_inf_game.h"
 #include <gf/GFGeometry.h>
 #include <gf/GFLight.h>
+#if defined(DUSK_TARGET_3DS)
+#include "../../../platforms/3ds/runtime/mirror_room.hpp"
+#endif
 #include "m_Do/m_Do_lib.h"
 
 static BOOL daMirror_c_createHeap(fopAc_ac_c* i_this) {
@@ -470,7 +473,7 @@ void dMirror_packet_c::draw() {
     // room than the one Link stands in is behind that room's walls.
     const int mirrorRoom = daMirror_c::m_myObj != NULL ? fopAcM_GetRoomNo(daMirror_c::m_myObj) : -1;
     const int stayRoom = dComIfGp_roomControl_getStayNo();
-    const bool otherRoom = mirrorRoom >= 0 && stayRoom >= 0 && mirrorRoom != stayRoom;
+    const bool otherRoom = dusk::native::mirrorInOtherRoom(mirrorRoom, stayRoom);
 #else
     const bool otherRoom = false;
 #endif

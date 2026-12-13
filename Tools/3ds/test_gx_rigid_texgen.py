@@ -51,6 +51,10 @@ def parse(source):
     for name, semantic in re.findall(r'^\.out (\w+) (\w+)', source, re.M):
         outputs[name] = semantic
     body = source.split('.proc main', 1)[1]
+    if 'call lightSum' in body:
+        parts = (NATIVE / 'gx_rigid_mt_parts.v.pica').read_text()
+        lights = parts.split('.proc lightSum\n', 1)[1].split('\n.end', 1)[0]
+        body = body.replace('call lightSum', lights)
     lines = [x.split(';', 1)[0].strip() for x in body.splitlines()]
     lines = [x for x in lines if x]
     pos = 0
@@ -148,6 +152,11 @@ class Machine:
                 return True
             op, rest = line.split(' ', 1)
             args = [x.strip() for x in rest.split(',')]
+            if op == 'callu':
+                # farlights (b1): the proc lives in gx_rigid_mt_parts.v.pica;
+                # the CPU route plans these cases with the switch off.
+                assert not self.condition(args[0]), ('call not modelled', line)
+                continue
             if op == 'cmp':
                 a, b = self.read(args[0]), self.read(args[3])
                 tests = {'eq': lambda x, y: x == y, 'ne': lambda x, y: x != y, 'lt': lambda x, y: x < y,
@@ -258,8 +267,8 @@ def main():
                                ('normal-role-compare', 'cmp u[13].w, eq, lt, r8', 'cmp u[13].w, eq, gt, r8'),
                                ('normal-t-row', 'dp4 r5.y, u[91], r14', 'dp4 r5.y, u[92], r14'),
                                ('view-position-input', 'dp4 r5.x, u[89], r0', 'dp4 r5.x, u[89], v0'),
-                               ('normal-unit2-input', 'dp4 r7.y, u[83], r14', 'dp4 r7.y, u[83], r13'),
-                               ('role1-row', 'dp4 r4.y, u[86], r13', 'dp4 r4.y, u[86], r12'),
+                               ('normal-unit2-input', 'dp4 r7.y, u[83], r14', 'dp4 r7.y, u[83], v5'),
+                               ('role1-row', 'dp4 r4.y, u[86], v5', 'dp4 r4.y, u[86], r12'),
                                ('lit-alpha-flag', 'cmp u[17].w, lt, lt, r15.x', 'cmp u[17].w, gt, gt, r15.x'),
                                ('lit-alpha-lane', 'mul r10.w, r10.w, r3.x', 'mul r10.w, r10.w, r10.x')]:
             assert source.count(old) == 1, name
@@ -273,7 +282,12 @@ def main():
         picasso = devkitpro/'tools/bin/picasso'
         if picasso.exists():
             shbin = out/'gx_rigid_mt.shbin'
-            subprocess.run([str(picasso), '-o', str(shbin), str(SHADER)], check=True, capture_output=True, timeout=60)
+            # The general program calls a proc of the parts file (farlights):
+            # assemble the same file set as the build.
+            parts = [NATIVE/f'gx_rigid_mt_{name}.v.pica' for name in
+                     ('tex_fog', 'tex_ramp', 'projected_ramp', 'projected_tex2', 'parts')]
+            subprocess.run([str(picasso), '-o', str(shbin), str(SHADER), *map(str, parts)],
+                           check=True, capture_output=True, timeout=60)
             check = subprocess.run(['python3', '-I', str(ROOT/'Tools/3ds/check_pica_shader.py'), str(shbin)],
                                    capture_output=True, text=True, timeout=60)
             if check.returncode: raise AssertionError('check_pica_shader: '+check.stderr)

@@ -14,6 +14,9 @@
 #include <dolphin/os.h>
 #endif
 #include <cstring>
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/aram_scratch.hpp"
+#endif
 
 #if PLATFORM_GCN
 const u32 stack_size = 0xc00;
@@ -110,11 +113,23 @@ void* JKRAram::run(void) {
         JKRAramCommand* message = (JKRAramCommand*)msg;
         int result = message->field_0x00;
         JKRAMCommand* command = (JKRAMCommand*)message->command;
+#if defined(DUSK_TARGET_3DS)
+        if (result == JKRAramCommand::borrowedTransfer) {
+            // The callback may wake the owner and end both stack lifetimes.
+            // All message fields were read before starting the transfer.
+            JKRAramPiece::startDMA(command);
+            dusk::native::aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
+            continue;
+        }
+#endif
         JKR_DELETE(message);
 
         switch (result) {
-        case 1:
+        case JKRAramCommand::ownedTransfer:
             JKRAramPiece::startDMA(command);
+#if defined(DUSK_TARGET_3DS)
+            dusk::native::aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
+#endif
             break;
         }
     } while (true);
@@ -333,12 +348,26 @@ static int JKRDecompressFromAramToMainRam(u32 src, void* dst, u32 srcLength, u32
     OSLockMutex(&decompMutex);
 
     u32 szsBufferSize = JKRAram::getSZSBufferSize();
+#if defined(DUSK_TARGET_3DS)
+    // The decoder already serializes these buffers with decompMutex. The
+    // native game's usual 8 KiB input size fits without touching any heap.
+    alignas(32) static u8 inputScratch[0x2000];
+    alignas(32) static u8 referenceScratch[0x1120];
+    const bool reuseScratch = dusk::native::aram_scratch::enabled.load(std::memory_order_relaxed) &&
+                              szsBufferSize <= sizeof(inputScratch);
+    szpBuf = reuseScratch ? inputScratch : (u8*)JKRAllocFromSysHeap(szsBufferSize, 32);
+#else
     szpBuf = (u8*)JKRAllocFromSysHeap(szsBufferSize, 32);
+#endif
     JUT_ASSERT(1114, szpBuf != NULL);
 
     szpEnd = szpBuf + szsBufferSize;
     if (offset != 0) {
+#if defined(DUSK_TARGET_3DS)
+        refBuf = reuseScratch ? referenceScratch : (u8*)JKRAllocFromSysHeap(0x1120, 0);
+#else
         refBuf = (u8*)JKRAllocFromSysHeap(0x1120, 0);
+#endif
         JUT_ASSERT(1123, refBuf != NULL)
         refEnd = refBuf + 0x1120;
         refCurrent = refBuf;
@@ -356,9 +385,22 @@ static int JKRDecompressFromAramToMainRam(u32 src, void* dst, u32 srcLength, u32
 
     u8* first = firstSrcData();
     int r25 = decompSZS_subroutine(first, (u8*)dst);
-    JKRFree(szpBuf);
-    if (refBuf) {
-        JKRFree(refBuf);
+#if defined(DUSK_TARGET_3DS)
+    if (reuseScratch) {
+        dusk::native::aram_scratch::reusedDecodes.fetch_add(1, std::memory_order_relaxed);
+    } else
+#endif
+    {
+#if defined(DUSK_TARGET_3DS)
+        dusk::native::aram_scratch::release = dusk::native::aram_scratch::Release::decoder;
+#endif
+        JKRFree(szpBuf);
+        if (refBuf) {
+            JKRFree(refBuf);
+        }
+#if defined(DUSK_TARGET_3DS)
+        dusk::native::aram_scratch::release = dusk::native::aram_scratch::Release::other;
+#endif
     }
 
     DCStoreRangeNoSync(dst, *tsPtr);

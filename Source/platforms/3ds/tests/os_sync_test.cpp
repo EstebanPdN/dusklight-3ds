@@ -7,6 +7,10 @@
 #include <latch>
 #include <thread>
 
+// jas_critical_section.cpp times audio-lock waits with the profile clock
+// (logic package census); the host test only needs it to link.
+namespace dusk::native {std::uint64_t gxProfileTick(){return 0;}}
+
 static OSMessage number(uintptr_t value) { return reinterpret_cast<OSMessage>(value); }
 
 int main() {

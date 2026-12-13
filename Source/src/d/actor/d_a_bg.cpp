@@ -7,6 +7,7 @@
 #include "d/d_native_lod.h"
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_hylia_tunnel.h"
+#include "d/d_native_room_seams.h"
 #include "f_op/f_op_camera_mng.h"
 #endif
 
@@ -230,6 +231,21 @@ int daBg_c::createHeap() {
         }
 
         if (modelData != NULL) {
+#if defined(DUSK_TARGET_3DS)
+            // Fix the main static visual mesh before any display list draws it.
+            // Collision data and animated room models remain independent.
+            auto& vertices = modelData->getVertexData();
+            if (i == 0 && modelData->getJointNum() == 1 &&
+                vertices.getVtxPosType() == GX_F32 && vertices.getVtxArrStride(GX_VA_POS) == 12 &&
+                vertices.getVtxNum() <= vertices.getVtxArrNum(GX_VA_POS)) {
+                const unsigned joined = dNativeRoom::closeSeams(vertices.getVtxPosArray(), vertices.getVtxNum());
+#if defined(DUSK_GAME_DIAGNOSTICS)
+                OSReport("Room seams: %u of %u positions aligned in %s\n", joined, vertices.getVtxNum(), arcName);
+#else
+                (void)joined;
+#endif
+            }
+#endif
             mDoExt_setupStageTexture(modelData);
             u32 modelFlags = 0x11000084;
 
@@ -636,6 +652,26 @@ int daBg_c::draw() {
 
     return 1;
 }
+
+#if defined(DUSK_TARGET_3DS)
+// P63 (logic.txt nodrawtick): what daBg_c::draw leaves in the clipper for
+// the actors drawn after a room (fopAc_LogicOnlyNotDrawn, f_op_actor.cpp):
+// its far plane moved to 1000000 and not put back, unless the room's
+// background parts draw (dBgp_c::draw: changeFar(100000), then resetFar).
+// Only the clipper copy of the not-drawn pass is written; nothing is drawn.
+void daBg_LogicOnlyClipper(fopAc_ac_c* i_this, mDoLib_logicClipper& i_clipper) {
+    int roomNo = fopAcM_GetParam(i_this);
+    i_clipper.changeFar(1000000.0f);
+    dBgp_c* bgp = dStage_roomControl_c::getBgp(roomNo);
+    if (bgp != NULL) {
+        if (bgp->mPointer == NULL || bgp->field_0x130 != ((dBgp_c::stage_map_unit_class*)bgp->mPointer)->num) {
+            return;
+        }
+        i_clipper.changeFar(100000.0f);
+        i_clipper.resetFar();
+    }
+}
+#endif
 
 int daBg_c::execute() {
     daBg_Part* bgPart = mBgParts;

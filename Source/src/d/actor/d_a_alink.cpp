@@ -11,6 +11,9 @@
 #include "d/actor/d_a_alink_platform.h"
 #if defined(DUSK_TARGET_3DS)
 #include "d/d_native_logic.h"
+#include "d/d_meter2.h"
+#include "../../../platforms/3ds/runtime/companion_bridge.hpp"
+#include "../../../platforms/3ds/runtime/companion_game_hooks.hpp"
 #endif
 #include "JSystem/J2DGraph/J2DAnmLoader.h"
 #include "JSystem/J3DGraphBase/J3DMaterial.h"
@@ -9371,12 +9374,12 @@ BOOL daAlink_c::checkDebugMoveInput() {
 }
 #endif
 
-BOOL daAlink_c::itemTriggerCheck(u8 i_btnFlag) {
+BOOL daAlink_c::itemTriggerCheck(ItemBtnMask i_btnFlag) {
     mUseButtonFlags |= i_btnFlag;
     return mItemTrigger & i_btnFlag;
 }
 
-BOOL daAlink_c::itemButtonCheck(u8 i_btnFlag) {
+BOOL daAlink_c::itemButtonCheck(ItemBtnMask i_btnFlag) {
     mUseButtonFlags |= i_btnFlag;
     return mItemButton & i_btnFlag;
 }
@@ -9478,6 +9481,10 @@ void daAlink_c::setStickData() {
             field_0x2fb9 = 0;
         }
 
+#if defined(DUSK_TARGET_3DS)
+        // This branch takes input from the player, including an idle pad.
+        dusk::companion::notePlayerControl();
+#endif
         BOOL usingFishRod = checkFishingRodAndLureItem()
                             && mItemAcKeep.getActor() != NULL
                             && (checkCanoeRide() || mProcID == PROC_FISHING_CAST);
@@ -9557,6 +9564,14 @@ void daAlink_c::setStickData() {
         if (mDoCPd_c::getHoldLockR(PAD_1)) {
             mItemButton |= (daAlink_ITEM_BTN)BTN_R;
         }
+
+#if defined(DUSK_TARGET_3DS)
+        // Slot buttons I/II from the lower-screen companion: item buttons 2/3.
+        // Their bits sit right above X/Y, so itemTrigger()/itemButton()
+        // (1 << mSelectItemId) cover select-item indices 2/3 unchanged.
+        mItemTrigger |= (ItemBtnMask)(dusk::companion::slotTriggerBits() << 2);
+        mItemButton |= (ItemBtnMask)(dusk::companion::slotHoldBits() << 2);
+#endif
 
         if (checkHeavyStateOn(TRUE, TRUE) &&
             (!checkBootsOrArmorHeavy() || !checkNoResetFlg0(FLG0_WATER_IN_MOVE)))
@@ -11328,6 +11343,24 @@ BOOL daAlink_c::checkUpperItemActionFly() {
 
 void daAlink_c::checkItemButtonChange() {
     if (mProcID != PROC_CANOE_PADDLE_PUT && mEquipItem != dItemNo_NONE_e && !checkEquipAnime()) {
+#if defined(DUSK_TARGET_3DS)
+        // Retarget mSelectItemId at whichever button now carries the item in
+        // hand, unless another button carries it too and already owns the id
+        // (the retail (i + 1) % 2 pair form generalised to ITEM_BTN_COUNT).
+        for (u8 i = 0; i < ITEM_BTN_COUNT; i++) {
+            if (mEquipItem == dComIfGp_getSelectItem(i)) {
+                bool otherOwns = false;
+                for (u8 j = 0; j < ITEM_BTN_COUNT; j++) {
+                    if (j != i && mEquipItem == dComIfGp_getSelectItem(j) && mSelectItemId == j) {
+                        otherOwns = true;
+                    }
+                }
+                if (!otherOwns) {
+                    mSelectItemId = i;
+                }
+            }
+        }
+#else
         u8 temp_r0;
         for (u8 i = 0; i < 2; i++) {
             temp_r0 = (i + 1) % 2;
@@ -11337,6 +11370,7 @@ void daAlink_c::checkItemButtonChange() {
                 mSelectItemId = i;
             }
         }
+#endif
     }
 }
 
@@ -12139,7 +12173,7 @@ void daAlink_c::allUnequip(BOOL param_0) {
     if (checkNoResetFlg2(FLG2_UNK_1) && param_0 && !checkCanoeRide() &&
         mEquipItem != dItemNo_KANTERA_e)
     {
-        for (u8 i = 0; i < 2; i++) {
+        for (u8 i = 0; i < ITEM_BTN_COUNT; i++) {
             if (dComIfGp_getSelectItem(i) == dItemNo_KANTERA_e) {
                 mSelectItemId = i;
             }
@@ -12191,7 +12225,7 @@ BOOL daAlink_c::checkItemChangeFromButton() {
             itemEquip(0x105);
         } else {
             u8 i;
-            for (i = 0; i < 2; i++) {
+            for (i = 0; i < ITEM_BTN_COUNT; i++) {
                 int proc_type = checkNewItemChange(i);
                 if (proc_type != 0 && itemTriggerCheck(1 << i)) {
                     BOOL var_r27 = changeItemTriggerKeepProc(i, proc_type);
@@ -12212,7 +12246,7 @@ BOOL daAlink_c::checkItemChangeFromButton() {
             } else if (mEquipItem == dItemNo_NONE_e && mThrowBoomerangAcKeep.getActor() == NULL &&
                        !checkCanoeRide() && checkNoUpperAnime() && checkNoResetFlg2(FLG2_UNK_1))
             {
-                for (i = 0; i < 2; i++) {
+                for (i = 0; i < ITEM_BTN_COUNT; i++) {
                     if (dComIfGp_getSelectItem(i) == dItemNo_KANTERA_e) {
                         mSelectItemId = i;
                     }
@@ -12224,7 +12258,7 @@ BOOL daAlink_c::checkItemChangeFromButton() {
                        mEquipItem != 0x102 && (!checkCanoeRide() || !checkFisingRodLure()))
             {
                 if (!checkEventRun() || strcmp(dComIfGp_getEventManager().getRunEventName(), "ANGER") != 0) {
-                    if (strcmp(dComIfGp_getEventManager().getRunEventName(), "ANGER2") != 0 && checkItemSetButton(mEquipItem) == 2) {
+                    if (strcmp(dComIfGp_getEventManager().getRunEventName(), "ANGER2") != 0 && checkItemSetButton(mEquipItem) == ITEM_BTN_COUNT) {
                         allUnequip(1);
                     }
                 }
@@ -14430,7 +14464,7 @@ BOOL daAlink_c::checkGroupItem(int i_itemNo, int i_selItem) const {
 }
 
 int daAlink_c::checkSetItemTrigger(int i_itemNo) {
-    for (u8 i = 0; i < 2; i++) {
+    for (u8 i = 0; i < ITEM_BTN_COUNT; i++) {
         if (checkGroupItem(i_itemNo, dComIfGp_getSelectItem(i)) && itemTriggerCheck(1 << i)) {
             if (i_itemNo != dItemNo_HVY_BOOTS_e) {
                 mSelectItemId = i;
@@ -14442,14 +14476,15 @@ int daAlink_c::checkSetItemTrigger(int i_itemNo) {
     return 0;
 }
 
+// Returns ITEM_BTN_COUNT when the item is bound to no button.
 int daAlink_c::checkItemSetButton(int i_itemNo) {
-    for (u8 i = 0; i < 2; i++) {
+    for (u8 i = 0; i < ITEM_BTN_COUNT; i++) {
         if (checkGroupItem(i_itemNo, dComIfGp_getSelectItem(i))) {
             return i;
         }
     }
 
-    return 2;
+    return ITEM_BTN_COUNT;
 }
 
 bool daAlink_c::checkField() {
@@ -14649,7 +14684,7 @@ int daAlink_c::checkNewItemChange(u8 i_selItemIdx) {
                 return ITEM_PROC_BOTTLE_DRINK;
             }
 
-            if (checkOilBottleItem(sel_item) && checkItemSetButton(dItemNo_KANTERA_e) != 2) {
+            if (checkOilBottleItem(sel_item) && checkItemSetButton(dItemNo_KANTERA_e) != ITEM_BTN_COUNT) {
                 return ITEM_PROC_KANDELAAR_POUR;
             }
         } else if (sel_item == dItemNo_HVY_BOOTS_e) {
@@ -14694,7 +14729,7 @@ int daAlink_c::checkNewItemChange(u8 i_selItemIdx) {
                     return ITEM_PROC_SPINNER_READY;
                 } else if (checkDungeonWarpItem(sel_item)) {
                     return ITEM_PROC_DUNGEON_WARP_READY;
-                } else if (checkItemSetButton(0x108) != 2 &&
+                } else if (checkItemSetButton(0x108) != ITEM_BTN_COUNT &&
                            (sel_item == dItemNo_WORM_e || sel_item == dItemNo_BEE_CHILD_e))
                 {
                     int itemNo = dComIfGp_getSelectItem(checkItemSetButton(0x108));
@@ -14718,7 +14753,7 @@ int daAlink_c::checkNewItemChange(u8 i_selItemIdx) {
                     return ITEM_PROC_NOT_USE_ITEM;
                 } else if (sel_item == dItemNo_HORSE_FLUTE_e) {
                     return ITEM_PROC_GRASS_WHISTLE;
-                } else if (checkOilBottleItem(sel_item) && checkItemSetButton(0x48) != 2) {
+                } else if (checkOilBottleItem(sel_item) && checkItemSetButton(0x48) != ITEM_BTN_COUNT) {
                     return ITEM_PROC_KANDELAAR_POUR;
                 } else if (sel_item == dItemNo_HAWK_EYE_e) {
                     if (acceptSubjectModeChange()) {
@@ -17441,6 +17476,80 @@ int daAlink_c::procCrouch() {
     return 1;
 }
 
+#if defined(DUSK_TARGET_3DS)
+// Quick transform for the lower-screen companion (the desktop R+Y hotkey in
+// d_a_alink_dusk.cpp is not built on 3DS). The check is silent and has no side
+// effects because the companion polls it every frame to light its corner;
+// only tryQuickTransform() beeps, on a real press.
+bool daAlink_c::checkQuickTransformOK() {
+    // Link has the ability to transform.
+    if (!dComIfGs_isEventBit(dSv_event_flag_c::M_077)) {
+        return false;
+    }
+
+    dMeter2_c* meterClass = g_meter2_info.getMeterClass();
+    if (meterClass == NULL || meterClass->getMeterDrawPtr() == NULL) {
+        return false;
+    }
+
+    if (checkEventRun()) {
+        return false;
+    }
+
+    // Not inside the STAR tent.
+    if (checkStageName("R_SP161")) {
+        return false;
+    }
+
+    // Midna's Z button not dimmed. Skipped while the companion owns the lower
+    // screen: the top screen hides that button and its dim stops tracking
+    // availability (events and Midna are checked explicitly here).
+    if (!dusk::companion::hudOnLowerScreen() &&
+        meterClass->getMeterDrawPtr()->getButtonZAlpha() != 1.f)
+    {
+        return false;
+    }
+
+    // Transforming while holding the Ball and Chain crashes the game.
+    if (mEquipItem == dItemNo_IRONBALL_e) {
+        return false;
+    }
+
+    // Not underwater.
+    if (!checkNoResetFlg0(FLG0_SWIM_UP)) {
+        return false;
+    }
+
+    if (m_midnaActor == NULL || !m_midnaActor->checkMetamorphoseEnableBase()) {
+        return false;
+    }
+
+    if (mLinkAcch.ChkGroundHit() && !checkModeFlg(MODE_PLAYER_FLY) && !checkMagneBootsOn()) {
+        if (checkMidnaRide()) {
+            if ((checkWolf() &&
+                 (checkModeFlg(MODE_UNK_1000) || dComIfGp_checkPlayerStatus0(0, 0x10))) ||
+                (!checkWolf() &&
+                 (checkEventRun() || getMidnaActor()->checkMetamorphoseEnable()) &&
+                 (checkModeFlg(4) || dComIfGp_checkPlayerStatus0(0, 0x10))))
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+void daAlink_c::tryQuickTransform() {
+    if (!checkQuickTransformOK()) {
+        Z2GetAudioMgr()->seStart(Z2SE_SYS_ERROR, NULL, 0, 0, 1.0f, 1.0f, -1.0f, -1.0f, 0);
+        return;
+    }
+
+    procCoMetamorphoseInit();
+}
+#endif
+
 int daAlink_c::procCoMetamorphoseInit() {
     int var_r29 = 0;
 
@@ -17835,7 +17944,50 @@ int daAlink_c::procGoronRideWait() {
 }
 
 int daAlink_c::execute() {
+#if defined(DUSK_TARGET_3DS)
+    // The companion can start a clothes or shield swap during live play;
+    // retail only swaps inside the frozen pause window. loadModelDVD frees the
+    // whole archive the frame its timer reaches 2 but rebuilds the models a
+    // later frame, so a live proc (setFaceBtp) would walk freed model data.
+    // Only while such a swap is pending outside the pause screen, drive the
+    // reload to completion in this frame: one hitch (a synchronous SD archive
+    // load) beats a use-after-free. Metamorphose drives its own multi-frame
+    // load and is left alone. If the loader stalls, Link skips this frame and
+    // retries next frame.
+    if (!dComIfGp_isPauseFlag() && mClothesChangeWaitTimer != 0 &&
+        mProcID != PROC_METAMORPHOSE && mProcID != PROC_METAMORPHOSE_ONLY)
+    {
+        bool reloaded = false;
+        for (int guard = 0; guard < 2000; guard++) {
+            if (loadModelDVD() != 0) {
+                reloaded = true;
+                break;
+            }
+            dusk::companion::gearReloadWait();
+        }
+        if (!reloaded) {
+            return 1;
+        }
+    } else {
+        loadModelDVD();
+    }
+
+    if (!dComIfGp_isPauseFlag() && mShieldChangeWaitTimer != 0) {
+        bool reloaded = false;
+        for (int guard = 0; guard < 2000; guard++) {
+            if (loadShieldModelDVD() != 0) {
+                reloaded = true;
+                break;
+            }
+            dusk::companion::gearReloadWait();
+        }
+        if (!reloaded) {
+            return 1;
+        }
+    }
+#else
     loadModelDVD();
+#endif
 
     if (checkEndResetFlg0(ERFLG0_BOSS_ROOM_WAIT) && getMidnaActor() != NULL) {
         getMidnaActor()->onNoServiceWait();
@@ -17875,7 +18027,7 @@ int daAlink_c::execute() {
 
     if (checkNoResetFlg2(FLG2_UNK_1) != FALSE &&
         mEquipItem != dItemNo_KANTERA_e &&
-        checkItemSetButton(dItemNo_KANTERA_e) == 2) {
+        checkItemSetButton(dItemNo_KANTERA_e) == ITEM_BTN_COUNT) {
         offKandelaarModel();
     }
 
@@ -18267,7 +18419,7 @@ int daAlink_c::execute() {
 
         if (checkEquipHeavyBoots()) {
             int itemButton = checkItemSetButton(dItemNo_HVY_BOOTS_e);
-            if (itemButton == 2 || checkNotHeavyBootsStage()) {
+            if (itemButton == ITEM_BTN_COUNT || checkNotHeavyBootsStage()) {
                 if (!dComIfGp_checkPlayerStatus1(0, 0x10000) || !checkHookshotRoofLv7Boss()) {
                     setHeavyBoots(0);
                 }
@@ -18806,6 +18958,22 @@ int daAlink_c::execute() {
             }
 
             if (!checkWolf()) {
+#if defined(DUSK_TARGET_3DS)
+                // An empty bottle polled on one button marks every other
+                // button that also carries an empty bottle (the retail pair
+                // form generalised to ITEM_BTN_COUNT).
+                for (u8 i = 0; i < ITEM_BTN_COUNT; i++) {
+                    if (dComIfGp_getSelectItem(i) == dItemNo_EMPTY_BOTTLE_e &&
+                        (mUseButtonFlags & (1 << i)))
+                    {
+                        for (u8 j = 0; j < ITEM_BTN_COUNT; j++) {
+                            if (j != i && dComIfGp_getSelectItem(j) == dItemNo_EMPTY_BOTTLE_e) {
+                                mUseButtonFlags |= (ItemBtnMask)(1 << j);
+                            }
+                        }
+                    }
+                }
+#else
                 u8 tmp;
                 for (u8 i = 0; i < 2; i++) {
                     tmp = (i + 1) % 2;
@@ -18815,13 +18983,24 @@ int daAlink_c::execute() {
                         mUseButtonFlags |= (u8)(1 << tmp);
                     }
                 }
+#endif
             }
 
+#if defined(DUSK_TARGET_3DS)
+            // X << 2 would collide with METER2_USEBUTTON_C; map each item
+            // button to its own use bit.
+            for (int i = 0; i < ITEM_BTN_COUNT; i++) {
+                if (!(mUseButtonFlags & (1 << i)) && !(field_0x2faf & (1 << i))) {
+                    dMeter2Info_offUseButton(dMeter2Info_useButtonBitForItemBtn(i));
+                }
+            }
+#else
             for (int i = 0; i < 2; i++) {
                 if (!(mUseButtonFlags & (1 << i)) && !(field_0x2faf & (1 << i))) {
                     dMeter2Info_offUseButton(METER2_USEBUTTON_X << i);
                 }
             }
+#endif
 
             if (!(mUseButtonFlags & BTN_R) && !(field_0x2faf & BTN_R)) {
                 dMeter2Info_offUseButton(METER2_USEBUTTON_R);

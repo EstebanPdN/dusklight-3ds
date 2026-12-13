@@ -1,12 +1,14 @@
 #include "gx_front.hpp"
 #include "gx_vertex_decode.hpp"
 #include "gx_raster_color.hpp"
+#include "gx_pica_math.hpp"
 #include "gx_gpu_geometry.hpp"
 #include "gx_profile.hpp"
 #include "gx_rigid_vertex.hpp"
 #include "gx_skin_palette.hpp"
 #include "gx_vertex_warp.hpp"
 #include "gx_compact_cache.hpp"
+#include "gx_compact_origin.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -179,16 +181,7 @@ bool readTexcoord(const Attribute& a,const u8* s,std::int16_t* o,unsigned bits=f
 }
 template<class Attribute>
 unsigned elementBytes(unsigned slot,const Attribute& a){return slot==2?colorBytes(a.type):a.scalarSize*a.components;}
-// Origin of the positions of one compact record set (RigidVertexPlan::origin):
-// the first vertex on a 256-unit grid, zero near the world origin so models,
-// 2D and effects keep their coordinates. The same source data always gives
-// the same origin, so cached and GPU-resident records stay valid. The
-// subtraction is exact or rounds far below the PICA's own 24-bit precision.
-inline std::array<float,3> compactOrigin(const float* first){
-    std::array<float,3> origin{};
-    for(unsigned c=0;c<3;++c)if(std::abs(first[c])>=512.f)origin[c]=256.f*std::round(first[c]/256.f);
-    return origin;
-}
+// compactOrigin (RigidVertexPlan::origin): runtime/gx_compact_origin.hpp.
 // Direct (immediate) attributes are big-endian packed bytes; convert one
 // element to the little-endian layout the readers above expect.
 template<class Attribute>
@@ -433,8 +426,8 @@ bool decodeRigidBatch(const VertexDecodePlan& plan,std::span<const u8> packed,co
         v.position[3]=normal[2];v.texcoord[1]={normal[0],normal[1]};
         v.texcoord[0]={v.texcoord[0][0]*scale[0],1-v.texcoord[0][1]*scale[1]};
         const u8* vertexColor=fields[2]?source[2]:missingVertexColorBytes.data();
-        if((color.vertex|color.ambientVertex)&1)for(unsigned c=0;c<3;++c)v.color[c]=vertexColor[c]/255.f;
-        if(color.vertex&2)v.color[3]=vertexColor[3]/255.f*alphaScale;
+        if((color.vertex|color.ambientVertex)&1)for(unsigned c=0;c<3;++c)v.color[c]=normalizedByte[vertexColor[c]];
+        if(color.vertex&2)v.color[3]=normalizedByte[vertexColor[3]]*alphaScale;
         packed=packed.subspan(plan.stride);
     }
     return true;
@@ -564,6 +557,7 @@ bool decodeCompactRigidBatch(const VertexDecodePlan& plan,std::span<const u8> pa
      origin=compactOrigin(first);}
     // Static J3D geometry: trusted by generation, no byte comparison.
     StaticCompactCache* staticCache=layoutKeyed&&staticGeometryHint.generation&&staticGeometryHint.list?activeStaticCache:nullptr;
+    residentWhy=!(staticGeometryHint.generation&&staticGeometryHint.list)?1:!layoutKeyed?3:!staticCache?4:5;
     StaticCompactCache::Key staticKey{};
     if(staticCache){
         staticKey.generation=staticGeometryHint.generation;staticKey.batch=staticGeometryHint.batch;
@@ -587,6 +581,7 @@ bool decodeCompactRigidBatch(const VertexDecodePlan& plan,std::span<const u8> pa
         // Resident: the GPU binds the cached vertices; the arena copy is skipped.
         if(staticCache->resident()&&exposesResident(rigid))rigid.staticVertices=saved;
         else std::memcpy(target.data(),saved,target.size());
+        residentWhy=rigid.staticVertices?0:!staticCache->resident()?7:8;
         reused=true;
         if(rigid.compactPalette){++staticCache->paletteHits;if(staticCache->resident()&&!rigid.staticVertices)++staticCache->paletteArena;}
     }
@@ -796,18 +791,19 @@ template<class Attribute>
 // A GX draw contains at most 65535 vertices. The upper 16 bits of the cache
 // count distinguish completed warp records from the unwarped source records.
 // IDs remain bound to the complete plan until the pool invalidates its entries.
-static unsigned residentWarpId(const StaticCompactCache& cache,const VertexWarpPlan& plan){
+unsigned residentWarpId(const StaticCompactCache& cache,const VertexWarpPlan& plan,bool create){
     static const StaticCompactCache* owner{};
     static std::uint32_t epoch{};
     static std::array<VertexWarpPlan,8> plans{};
     static unsigned firstId=1,used{};
     if(owner!=&cache || epoch!=cache.epoch){
+        if(!create)return 0;
         // A previously used pool can be attached again with its records intact.
         firstId+=used;
         owner=&cache;epoch=cache.epoch;used=0;
     }
     for(unsigned i=0;i<used;++i)if(plans[i]==plan)return firstId+i;
-    if(used==plans.size() || firstId+used>UINT16_MAX)return 0;
+    if(!create || used==plans.size() || firstId+used>UINT16_MAX)return 0;
     plans[used]=plan;
     return firstId+used++;
 }
@@ -872,6 +868,13 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
             continue;
         }
         if(a.attribute==GX_VA_POS)slot=0;else if(a.attribute==GX_VA_NRM)slot=1;else if(a.attribute==GX_VA_CLR0)slot=2;
+        // Channel 0 reads CLR1 when the format has no CLR0 (rasterVertexColor,
+        // the colour the CPU route and the single-texture records draw): the
+        // records carry it when the plan reads the vertex colour. The plan
+        // lists attributes in GX order, so CLR0 came first if present.
+        // Until 2026-12-04 CLR1 was left unread here and the records white
+        // (I-PICA-15, Tools/3ds/test_missing_vertex_color.py).
+        else if(a.attribute==GX_VA_CLR1&&!fields[2]&&rigid.color.rasterChannel==0&&(rigid.color.vertex|rigid.color.ambientVertex))slot=2;
         else if(a.attribute==rigid.texcoordAttribute[0])slot=3;else if(a.attribute==rigid.texcoordAttribute[1])slot=4;
         else if(rigid.wideRecord&&a.attribute==rigid.texcoordAttribute[2])slot=5;
         else if(rigid.vertexWarp.enabled&&a.attribute==rigid.vertexWarp.sourceAttribute)slot=6;
@@ -950,6 +953,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
     std::uint16_t sharedNormals=0;
     const bool layoutKeyed=sharedNormalMask(rigid.matrixOffsets,rigid.normalOffsets,sharedNormals);
     StaticCompactCache* staticCache=!anyDirect&&layoutKeyed&&staticGeometryHint.generation&&staticGeometryHint.list?staticCompactCache():nullptr;
+    residentWhy=!(staticGeometryHint.generation&&staticGeometryHint.list)?1:anyDirect?2:!layoutKeyed?3:!staticCache?4:5;
     StaticCompactCache::Key staticKey{};
     if(staticCache){
         staticKey.generation=staticGeometryHint.generation;staticKey.batch=staticGeometryHint.batch;
@@ -970,10 +974,25 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
     }
     unsigned bakedWarp=0;
     if(storage==CompactMTStorage::residentWarp && staticCache && staticCache->resident() && vertexWarpRepeats &&
-       rigid.indexedMatrices && !wide && !fields[4] && rigid.vertexWarp.enabled &&
-       rigid.vertexWarp.constantMap && !rigid.vertexWarp.projected &&
-       rigid.vertexWarp.sourceAttribute==GX_VA_TEX0 && output.size()<=UINT16_MAX){
-        bakedWarp=residentWarpId(*staticCache,rigid.vertexWarp);
+       !wide && !fields[4] && rigid.vertexWarp.enabled && rigid.vertexWarp.constantMap &&
+       !rigid.vertexWarp.projected && output.size()<=UINT16_MAX){
+        const auto& warp=rigid.vertexWarp;
+        if(rigid.indexedMatrices && warp.sourceAttribute==GX_VA_TEX0){
+            bakedWarp=residentWarpId(*staticCache,warp,true);
+        }else if(!rigid.indexedMatrices && rigid.matrices==1 && !rigid.multiProjected &&
+                 !rigid.skinEntries && !rigid.compactPalette && warp.sourceAttribute>=GX_VA_TEX0 &&
+                 warp.sourceAttribute<=GX_VA_TEX7){
+            // A mesh with no matrix selectors always reads rows 0 and 3.
+            // Its transform stays live. Wait for a repeated displacement
+            // before spending a resident slot on a possibly scrolling map.
+            bakedWarp=residentWarpId(*staticCache,warp);
+            if(!bakedWarp && warpStore.epoch==staticCache->epoch){
+                const auto* previous=warpStore.entry(warpMeshKey(staticKey,warp));
+                if(previous && previous->anyPicture && previous->frame!=textureFrameCounter &&
+                   previous->count==output.size() && previous->warp==warpPlanKey(warp))
+                    bakedWarp=residentWarpId(*staticCache,warp,true);
+            }
+        }
         staticKey.count|=bakedWarp<<16;
     }
     // Texture coordinates are stored as 16-bit fixed point. Float ones take
@@ -1006,6 +1025,7 @@ bool decodeCompactRigidBatchMT(const VertexDecodePlan& plan,std::span<const u8> 
                 vertexWarpResidentVertices+=output.size();
             }else if(storage!=CompactMTStorage::arena&&staticCache->resident()&&exposesResident(rigid)&&!wide&&!rigid.vertexWarp.enabled)rigid.staticVertices=saved;
             else std::memcpy(target.data(),saved,target.size());
+            residentWhy=rigid.staticVertices?0:storage==CompactMTStorage::arena?6:!staticCache->resident()?7:!exposesResident(rigid)?8:wide?9:10;
             reused=true;level=tried;
             if(rigid.compactPalette){++staticCache->paletteHits;if(staticCache->resident()&&!rigid.staticVertices)++staticCache->paletteArena;}
             break;

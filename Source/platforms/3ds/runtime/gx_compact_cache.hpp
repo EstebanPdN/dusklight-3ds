@@ -181,11 +181,25 @@ public:
     enum class Clear:std::uint8_t {start,full,stage};
     // gpuResident: the pool is GPU-readable linear memory. Entries are flushed
     // once on store and stay immutable until a reset at a frame boundary.
-    bool attach(std::span<std::uint8_t> bytes,bool resident=false,void(*flushRange)(void*,std::size_t)=nullptr){
-        if(bytes.size()<4096||(resident&&!flushRange))return false;
-        pool=bytes;gpuResident=resident;flush=flushRange;clear();lastClear=Clear::start;return true;
+    using Grow = std::uint8_t* (*)(std::size_t);
+    bool attach(std::span<std::uint8_t> bytes,bool resident=false,void(*flushRange)(void*,std::size_t)=nullptr,
+                std::size_t extra=0,Grow grow=nullptr){
+        if(bytes.size()<4096||(resident&&!flushRange)||(extra&&(!resident||!grow)))return false;
+        pool=bytes;gpuResident=resident;flush=flushRange;
+        overflow={};extraCapacity=extra;allocateOverflow=grow;
+        resetPending=stagePending=false;
+        clear();lastClear=Clear::start;return true;
     }
     bool resident()const{return gpuResident;}
+    bool contains(const void* data,std::size_t bytes)const{
+        if(!gpuResident||!data||!bytes||pool.empty())return false;
+        const auto at=reinterpret_cast<std::uintptr_t>(data);
+        const auto inside=[&](const std::uint8_t* base,std::size_t size){
+            const auto begin=reinterpret_cast<std::uintptr_t>(base);
+            return at>=begin&&at-begin<=size&&bytes<=size-(at-begin);
+        };
+        return inside(pool.data(),cursor)||inside(overflow.data(),overflowUsed);
+    }
     // A new play scene: the deleted scene's models never draw again (their
     // generations are not reused); models kept across scenes decode once
     // more. Emptied at the next frameBegin, behind the loading fade, instead
@@ -196,28 +210,31 @@ public:
     bool frameBegin(){
         if(!resetPending&&!stagePending)return false;
         const bool stage=stagePending;
-        clearedBytes=cursor;clear();
+        clearedBytes=bytesUsed();clear();
+        // The owner may now release the extension without moving any live vertices.
+        if(stage)overflow={};
         if(stage)++stageClears;else ++resets;
         lastClear=stage?Clear::stage:Clear::full;
         resetPending=stagePending=false;
         return stage;
     }
     bool attached()const{return !pool.empty();}
-    void clear(){entries.fill({});cursor=0;used=0;++epoch;}
+    void clear(){entries.fill({});cursor=overflowUsed=0;used=0;growthFailed=false;++epoch;}
     std::uint32_t epoch=1; // bumps on every reset; native records check it
     const std::byte* find(const Key& key,std::size_t bytes){
         if(pool.empty())return nullptr;
         for(std::size_t probe=0,slot=hash(key);probe<maxProbe;++probe,slot=(slot+1)&(entries.size()-1)){
             const auto& e=entries[slot];
             if(!e.bytes)break;
-            if(e.key==key&&e.bytes==bytes){++hits;return reinterpret_cast<const std::byte*>(pool.data()+e.offset);}
+            if(e.key==key&&e.bytes==bytes){++hits;return e.data;}
         }
         ++misses;return nullptr;
     }
     // True when the output is now an entry.
     bool store(const Key& key,std::span<const std::byte> output){
-        if(pool.empty()||output.empty()||output.size()>pool.size()/4||resetPending)return false;
-        if(used>=entries.size()*3/4||output.size()>pool.size()-cursor){
+        if(pool.empty()||output.empty()||output.size()>capacity()/4||resetPending)return false;
+        const auto bytes=(output.size()+15)&~std::size_t(15);
+        if(used>=entries.size()*3/4||(bytes>pool.size()-cursor&&bytes>extraCapacity-overflowUsed)){
             // Resident entries may still be read by queued GPU work this frame.
             if(gpuResident){resetPending=true;return false;}
             clearedBytes=cursor;clear();++resets;lastClear=Clear::full;
@@ -225,10 +242,24 @@ public:
         std::size_t slot=hash(key);
         for(std::size_t probe=0;entries[slot].bytes;++probe,slot=(slot+1)&(entries.size()-1))
             if(probe>=maxProbe||entries[slot].key==key)return false;
-        std::memcpy(pool.data()+cursor,output.data(),output.size());
-        if(flush)flush(pool.data()+cursor,output.size());
-        entries[slot]={key,cursor,output.size()};
-        cursor=(cursor+output.size()+15)&~std::size_t(15);++used;++stores;
+        std::uint8_t* destination;
+        if(bytes<=pool.size()-cursor){
+            destination=pool.data()+cursor;
+            cursor+=bytes;
+        }else{
+            if(growthFailed)return false;
+            if(overflow.empty()){
+                auto* memory=allocateOverflow(extraCapacity);
+                if(!memory){growthFailed=true;return false;}
+                overflow={memory,extraCapacity};
+            }
+            destination=overflow.data()+overflowUsed;
+            overflowUsed+=bytes;
+        }
+        std::memcpy(destination,output.data(),output.size());
+        if(flush)flush(destination,output.size());
+        entries[slot]={key,reinterpret_cast<const std::byte*>(destination),output.size()};
+        ++used;++stores;
         return true;
     }
     // resets: full pool during a scene; stageClears: clearAtStageChange.
@@ -240,11 +271,11 @@ public:
     std::uint64_t paletteHits{},paletteStores{},paletteArena{},paletteReplays{},paletteRefusals{};
     std::size_t clearedBytes{}; // bytes in use when the pool last emptied
     Clear lastClear{Clear::start};
-    std::size_t bytesUsed()const{return cursor;}
-    std::size_t capacity()const{return pool.size();}
+    std::size_t bytesUsed()const{return cursor+overflowUsed;}
+    std::size_t capacity()const{return pool.size()+extraCapacity;}
 private:
     static constexpr std::size_t maxProbe=32;
-    struct Entry {Key key{};std::size_t offset{},bytes{};};
+    struct Entry {Key key{};const std::byte* data{};std::size_t bytes{};};
     static std::size_t hash(const Key& k){
         std::uint32_t h=2166136261u;
         auto mix=[&](std::uint32_t v){h=(h^v)*16777619u;};
@@ -255,6 +286,10 @@ private:
     }
     std::array<Entry,8192> entries{};
     std::span<std::uint8_t> pool{};
+    std::span<std::uint8_t> overflow{};
+    Grow allocateOverflow{};
+    std::size_t extraCapacity{},overflowUsed{};
+    bool growthFailed{};
     std::size_t cursor{},used{};
     bool gpuResident{},resetPending{},stagePending{};
     void(*flush)(void*,std::size_t){};

@@ -5,6 +5,9 @@
 #include "JSystem/JKernel/JKRDecomp.h"
 #include "JSystem/JUtility/JUTException.h"
 #include <os.h>
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/aram_scratch.hpp"
+#endif
 
 JKRAMCommand* JKRAramPiece::prepareCommand(int direction, uintptr_t src, uintptr_t dst, u32 length,
                                            JKRAramBlock* block,
@@ -47,7 +50,7 @@ JKRAMCommand* JKRAramPiece::orderAsync(int direction, uintptr_t source, uintptr_
     JKRAramCommand* message = JKR_NEW_ARGS (JKRGetSystemHeap(), -4) JKRAramCommand;
     JKRAMCommand* command =
         JKRAramPiece::prepareCommand(direction, source, destination, length, block, callback);
-    message->setting(1, command);
+    message->setting(JKRAramCommand::ownedTransfer, command);
 
 #if DEBUG && TARGET_PC
     if (direction == ARAM_DIR_MRAM_TO_ARAM) {
@@ -55,7 +58,18 @@ JKRAMCommand* JKRAramPiece::orderAsync(int direction, uintptr_t source, uintptr_
     }
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    dusk::native::aram_scratch::pendingTransfers.fetch_add(1, std::memory_order_relaxed);
+    if (!OSSendMessage(&JKRAram::sMessageQueue, message, OS_MESSAGE_BLOCK)) {
+        dusk::native::aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
+        JKR_DELETE(message);
+        JKR_DELETE(command);
+        unlock();
+        return NULL;
+    }
+#else
     OSSendMessage(&JKRAram::sMessageQueue, message, OS_MESSAGE_BLOCK);
+#endif
     if (command->mCallback != NULL) {
         sAramPieceCommandList.append(&command->mPieceLink);
     }
@@ -89,10 +103,57 @@ BOOL JKRAramPiece::orderSync(int direction, uintptr_t source, uintptr_t destinat
                              JKRAramBlock* block) {
     lock();
 
+#if defined(DUSK_TARGET_3DS)
+    if (dusk::native::aram_scratch::enabled.load(std::memory_order_relaxed)) {
+        JKRAMCommand command;
+        command.mTransferDirection = direction;
+        command.mSrc = source;
+        command.mDst = destination;
+        command.mAramBlock = block;
+        command.mDataLength = length;
+        using namespace dusk::native;
+        if (aram_scratch::pendingTransfers.load(std::memory_order_acquire) == 0) {
+            // ARQ on the 3DS performs the copy before returning. The mutex
+            // still excludes new queue submissions until it completes.
+            startDMA(&command);
+            aram_scratch::directTransfers.fetch_add(1, std::memory_order_relaxed);
+            unlock();
+            return TRUE;
+        }
+        JKRAramCommand message;
+        message.setting(JKRAramCommand::borrowedTransfer, &command);
+        // Keep FIFO ordering with older asynchronous transfers. The caller
+        // retains both records until the original DMA callback signals it.
+        OSMessage completion;
+        aram_scratch::pendingTransfers.fetch_add(1, std::memory_order_relaxed);
+        if (!OSSendMessage(&JKRAram::sMessageQueue, &message, OS_MESSAGE_BLOCK)) {
+            aram_scratch::pendingTransfers.fetch_sub(1, std::memory_order_release);
+            unlock();
+            return FALSE;
+        }
+        const BOOL done = OSReceiveMessage(&command.mMessageQueue, &completion, OS_MESSAGE_BLOCK);
+        if (done)
+            dusk::native::aram_scratch::stackTransfers.fetch_add(1, std::memory_order_relaxed);
+        unlock();
+        return done;
+    }
+#endif
     JKRAMCommand* command =
         JKRAramPiece::orderAsync(direction, source, destination, length, block, NULL);
+#if defined(DUSK_TARGET_3DS)
+    if (!command) {
+        unlock();
+        return FALSE;
+    }
+#endif
     BOOL result = JKRAramPiece::sync(command, 0);
+#if defined(DUSK_TARGET_3DS)
+    dusk::native::aram_scratch::release = dusk::native::aram_scratch::Release::synchronousCommand;
+#endif
     JKR_DELETE(command);
+#if defined(DUSK_TARGET_3DS)
+    dusk::native::aram_scratch::release = dusk::native::aram_scratch::Release::other;
+#endif
 
     unlock();
     return result;

@@ -161,10 +161,10 @@ void cCcS::ChkAtTg() {
         cCcD_ShapeAttr* pat_sa = (*pat_obj)->GetShapeAttr();
         JUT_ASSERT(338, pat_sa != NULL);
 
-        for (cCcD_Obj** ptg_obj = mpObjTg; ptg_obj < objTgEnd; ++ptg_obj) {
 #if defined(DUSK_TARGET_3DS)
-            dNativeLogic::census.ccAtTgPairs++;
+        dNativeLogic::census.ccAtTgPairs += objTgEnd - mpObjTg;
 #endif
+        for (cCcD_Obj** ptg_obj = mpObjTg; ptg_obj < objTgEnd; ++ptg_obj) {
             if (*ptg_obj == NULL || !(*ptg_obj)->ChkTgSet())
                 continue;
             if (!(*pat_obj)->GetPDivideInfo()->Chk(*(*ptg_obj)->GetPDivideInfo()))
@@ -347,10 +347,10 @@ void cCcS::ChkCo() {
         cCcD_ShapeAttr* pco1_sa = (*pco1_obj)->GetShapeAttr();
         JUT_ASSERT(444, pco1_sa != NULL);
 
-        for (cCcD_Obj** pco2_obj = pco1_obj + 1; pco2_obj < objCoEnd; ++pco2_obj) {
 #if defined(DUSK_TARGET_3DS)
-            dNativeLogic::census.ccCoPairs++;
+        dNativeLogic::census.ccCoPairs += objCoEnd - (pco1_obj + 1);
 #endif
+        for (cCcD_Obj** pco2_obj = pco1_obj + 1; pco2_obj < objCoEnd; ++pco2_obj) {
             if (*pco2_obj == NULL || !(*pco2_obj)->ChkCoSet())
                 continue;
             if (!(*pco1_obj)->GetPDivideInfo()->Chk(*(*pco2_obj)->GetPDivideInfo()))

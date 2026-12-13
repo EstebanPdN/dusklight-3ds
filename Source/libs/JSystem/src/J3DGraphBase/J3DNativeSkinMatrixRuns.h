@@ -48,6 +48,22 @@ struct SkinMatrixProducts {
     }
 };
 
+// Where the helper's bindings and XF loads go. SkinGxOut is the original
+// path: GX. The native Link (J3DNativeLinkMatrices.h) gives one that writes
+// the same calls into a packet's notes instead.
+struct SkinGxOut {
+    void bind(MtxP table, unsigned count) { j3dSys.setModelDrawMtx(reinterpret_cast<Mtx*>(table), count); }
+    void xf(u16 address, const u32* words, u32 count) { GXNativeLoadXf(address, words, count); }
+    void differed(MtxP position) { J3DDifferedTexMtx::load(position); }
+};
+
+// One memo for every caller on the game thread: its answers depend only on
+// the matrices' bytes.
+inline SkinMatrixProducts& skinMatrixProducts() {
+    static SkinMatrixProducts products; // J3D builds its groups on the game thread.
+    return products;
+}
+
 // Each contiguous run updates only the slots its shape supplied. Position and
 // normal writes occupy disjoint XF ranges, and the position array bindings
 // do not read either range. The binding calls keep their order.
@@ -58,14 +74,15 @@ struct SkinMatrixProducts {
 // always the joint table); between two slots of one call only XF words are
 // written, so the second call of the same arguments finds the binding and
 // the stride (CP 0xBC) in place and changes no register, binding or epoch.
-void loadSkinMatrixRuns(const BE(u16)* indices, int slots, const u8* scale,
-                        MtxP base, const J3DModelData& model, MtxP const (&tables)[2],
-                        bool repeatBinds, SkinTextureLoads textures) {
+template <class Out>
+void loadSkinMatrixRunsTo(Out& out, const BE(u16)* indices, int slots, const u8* scale,
+                          MtxP base, const J3DModelData& model, MtxP const (&tables)[2],
+                          bool repeatBinds, SkinTextureLoads textures) {
     u32 positions[skinMatrixSlots * 12];
     u32 normals[skinMatrixSlots * 9];
     unsigned bound = 2;  // no table bound by this call yet
     bool loadDiffered = textures.differed;
-    static SkinMatrixProducts products; // J3D builds its groups on the game thread.
+    SkinMatrixProducts& products = skinMatrixProducts();
     products.beginView(base);
     for (int slot = 0; slot < slots;) {
         if (indices[slot] == 0xffff) {
@@ -79,13 +96,14 @@ void loadSkinMatrixRuns(const BE(u16)* indices, int slots, const u8* scale,
             const unsigned table = model.getDrawMtxFlag(index);
             const unsigned count = table ? model.getWEvlpMtxNum() : model.getJointNum();
             if (repeatBinds || table != bound) {
-                j3dSys.setModelDrawMtx(reinterpret_cast<Mtx*>(tables[table]), count);
+                out.bind(tables[table], count);
                 bound = table;
             }
 
-            auto& joint = products.resolve(drawIndex, table, j3dSys.getModelDrawMtx(drawIndex), scale[drawIndex] == 1);
+            // The table just bound (or still bound) is this slot's.
+            auto& joint = products.resolve(drawIndex, table, tables[table] + 3 * drawIndex, scale[drawIndex] == 1);
             if (loadDiffered) {
-                J3DDifferedTexMtx::load(joint.position);
+                out.differed(joint.position);
                 // J3DDifferedTexMtx's post-matrix branch depends only on the
                 // material and view. Bone writes do not touch its XF bank.
                 loadDiffered = !textures.postMatrices;
@@ -99,13 +117,19 @@ void loadSkinMatrixRuns(const BE(u16)* indices, int slots, const u8* scale,
                 u32 texture[12]{};
                 for (int row = 0; row < 3; ++row)
                     std::memcpy(texture + 4 * row, joint.normal[row], sizeof(joint.normal[row]));
-                GXNativeLoadXf(4 * GX_TEXMTX0 + 12 * slot, texture, 12);
+                out.xf(4 * GX_TEXMTX0 + 12 * slot, texture, 12);
             }
             ++slot;
         } while (slot < slots && indices[slot] != 0xffff);
 
-        GXNativeLoadXf(12 * first, positions, 12 * (slot - first));
-        GXNativeLoadXf(0x400 + 9 * first, normals, 9 * (slot - first));
+        out.xf(12 * first, positions, 12 * (slot - first));
+        out.xf(0x400 + 9 * first, normals, 9 * (slot - first));
     }
+}
+void loadSkinMatrixRuns(const BE(u16)* indices, int slots, const u8* scale,
+                        MtxP base, const J3DModelData& model, MtxP const (&tables)[2],
+                        bool repeatBinds, SkinTextureLoads textures) {
+    SkinGxOut out;
+    loadSkinMatrixRunsTo(out, indices, slots, scale, base, model, tables, repeatBinds, textures);
 }
 } // namespace

@@ -11,7 +11,7 @@ headers=[s/'src/dusk/game_clock.h',s/'extern/aurora/include/aurora/time.hpp',s/'
 inputs=[Path(__file__).resolve(),*sources,*headers];hashes={str(x.relative_to(ROOT)):hashlib.sha256(x.read_bytes()).hexdigest()for x in inputs}
 common=['-std=c++20','-DTARGET_PC=1','-DDUSK_TARGET_3DS=1','-I'+str(s/'src'),'-I'+str(s/'extern/aurora/include'),'-Wall','-Wextra','-Werror']
 commands=[['clang++',*common,'-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',*map(str,sources),'-o',str(out/'test')]]
-arm=['/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage']
+arm=[(os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++',*common,'-O2','-march=armv6k','-mtune=mpcore','-mfloat-abi=hard','-mfpu=vfp','-mtp=soft','-D__3DS__','-fstack-usage']
 for src in sources[:2]: commands.append([*arm,'-c',str(src),'-o',str(out/(src.stem+'-arm.o'))])
 r={'status':'running','origin':'Host deterministic OS ticks, production native time/OS mutex and original simulation algorithm; ARM compile; no gameplay/hardware','input_sha256':hashes,'commands':commands}
 report=out/'results.json';report.write_text(json.dumps(r,indent=2)+'\n')

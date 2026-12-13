@@ -7,6 +7,8 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 using namespace dusk::native::gx;
@@ -505,6 +507,191 @@ static void templateTests(CommandMemory& memory){
     std::printf("paintCalls: %llu direct runs (%llu handed a tail to the interpreter) equal to the interpreter's, bank log included; verify mode 0 mismatches\n",
         static_cast<unsigned long long>(walks),static_cast<unsigned long long>(tails));
 }
+// pktskip (kept register lists), a property test with fixed seeds: a list
+// answered from the kept values leaves what a fresh run of the list leaves.
+// k answers from the kept values, v does and verifies itself (pktskip.txt v),
+// d runs every list. Lists of BP and XF loads, padding and the vertex cache
+// command are walked in a repeating order, so each finds the bank it found
+// the round before unless something changed: now and then a list gets new
+// values or a new structure, the bank is written from outside, a BP mask is
+// left pending, the bank log is left to fill up and be lost. Some lists hold
+// what the mechanism must leave to the run (a CP load, an array base, the
+// palette trigger, an indexed load). One is a material colour and light list
+// that the material-input shortcuts of runListDirect take on k and v and not
+// on d. After every call the three banks (valid bits, epochs, hashes),
+// bindings, command counts and bank logs must be equal. A difference prints
+// a COUNTEREXAMPLE line (seed, call, list) and ends the test with exit 1.
+static const char* keptDifference(const CommandProcessor& fresh,const CommandProcessor& served){
+    if(std::memcmp(&fresh.registers(),&served.registers(),sizeof(CommandRegisters))){
+        const auto& a=fresh.registers();const auto& b=served.registers();
+        if(a.cp!=b.cp)return "CP registers";
+        if(a.bp!=b.bp)return "BP registers";
+        if(a.xf!=b.xf)return "XF registers";
+        if(a.cpValid!=b.cpValid||a.bpValid!=b.bpValid||a.xfValid!=b.xfValid)return "valid bits";
+        if(a.tevColor!=b.tevColor||a.tevColorValid!=b.tevColorValid)return "TEV colour latches";
+        if(a.matrixIndex!=b.matrixIndex||a.matrixIndexValid!=b.matrixIndexValid)return "matrix index mirror";
+        if(a.bpMask!=b.bpMask)return "pending BP mask";
+        if(a.stateEpoch!=b.stateEpoch||a.vertexSetupEpoch!=b.vertexSetupEpoch||a.vertexCacheEpoch!=b.vertexCacheEpoch)return "epochs";
+        if(std::memcmp(&a.stateHash,&b.stateHash,sizeof(a.stateHash)))return "state hash";
+        return "bank (TLUT loads, copy setup or padding)";
+    }
+    if(fresh.statistics().commands!=served.statistics().commands||fresh.statistics().draws!=served.statistics().draws)return "command counts";
+    if(fresh.error()!=served.error()||fresh.errorOffset()!=served.errorOffset())return "error";
+    if(!sameBindings(fresh,served))return "array bindings";
+    const auto& x=fresh.bankStores();const auto& y=served.bankStores();
+    if(x.used!=y.used||x.lost!=y.lost)return "bank log length";
+    if(x.grewValid!=y.grewValid||x.tlutsChanged!=y.tlutsChanged||x.dirtySlots!=y.dirtySlots)return "bank log flags";
+    if(std::memcmp(x.words,y.words,x.used*sizeof(std::uint32_t)))return "bank log words";
+    return nullptr;
+}
+static void keptListSeed(std::uint32_t firstSeed,unsigned calls,CommandProcessor::KeptListCounts& served,CommandProcessor::KeptListCounts& verified,
+                         unsigned& lostCalls){
+    CommandMemory memory;
+    CommandProcessor k(memory),d(memory),v(memory);
+    static std::uint32_t logK[1024],logD[1024],logV[1024];
+    k.attachBankLog(logK);d.attachBankLog(logD);v.attachBankLog(logV);
+    v.setKeptListVerify(true);
+    static CommandProcessor::MaterialInputs inputsK,inputsV;
+    inputsK={};inputsV={};
+    k.useMaterialInputs(&inputsK);v.useMaterialInputs(&inputsV);
+    std::uint32_t seed=firstSeed;auto next=[&]{seed=seed*1664525u+1013904223u;return seed>>8;};
+    alignas(32) static u8 arrays[1024];for(unsigned i=0;i<sizeof(arrays);++i)arrays[i]=u8(i*7+3);
+    MemoryHandle handle;assert(memory.add({arrays,sizeof(arrays)},handle));
+    for(unsigned slot=12;slot<16;++slot)assert(k.bindArray(slot,arrays,sizeof(arrays),16,false)&&d.bindArray(slot,arrays,sizeof(arrays),16,false)&&
+                                               v.bindArray(slot,arrays,sizeof(arrays),16,false));
+    constexpr unsigned lists=24,capacity=640;
+    alignas(32) static u8 storage[lists][capacity];static unsigned sizes[lists];
+    auto put32=[](u8* at,u32 v){at[0]=u8(v>>24);at[1]=u8(v>>16);at[2]=u8(v>>8);at[3]=u8(v);};
+    auto revalue=[&](u8* l,unsigned size){
+        for(unsigned at=0;at<size;){
+            const u8 code=l[at];
+            if(code==GX_LOAD_BP_REG){const u8 reg=l[at+1];put32(l+at+1,(u32(reg)<<24)|(next()&0xffffff));at+=5;}
+            else if(code==GX_LOAD_CP_REG){const u8 reg=l[at+1];put32(l+at+2,reg==0x50||reg==0x60?next()&0x3ff:next());at+=6;}
+            else if(code==GX_LOAD_XF_REG){const unsigned n=((l[at+1]<<8)|l[at+2])+1;for(unsigned i=0;i<n;++i)put32(l+at+5+4*i,next());at+=5+4*n;}
+            else if(code==GX_AURORA){const unsigned off=next()%512;const auto address=std::uint64_t(reinterpret_cast<std::uintptr_t>(arrays+off));
+                put32(l+at+3,u32(address>>32));put32(l+at+7,u32(address));put32(l+at+11,1+next()%(512-off));at+=16;}
+            else if(code==GX_LOAD_INDX_A){l[at+2]=u8(next()%16);at+=5;}
+            else at+=1;
+        }
+    };
+    auto rebuild=[&](unsigned which){
+        u8* l=storage[which];unsigned at=0;
+        const unsigned commands=4+next()%60;
+        // 0: only what is kept; else one command of a kind that is not.
+        const unsigned foreign=next()%6?0:1+next()%4;
+        for(unsigned c=0;c<commands&&at+140<capacity;++c){
+            switch(next()%8){
+            case 0:{const unsigned n=1+next()%3;for(unsigned i=0;i<n;++i)l[at++]=GX_NOP;break;}
+            case 1:l[at++]=GX_CMD_INVL_VC;break;
+            case 2:{u8 reg=u8(next());if(reg==0x52||reg==0x65)reg=0x53;l[at]=GX_LOAD_BP_REG;l[at+1]=reg;at+=5;break;}
+            case 3:l[at]=GX_LOAD_BP_REG;l[at+1]=0xfe;l[at+5]=GX_LOAD_BP_REG;l[at+6]=u8(0xe0+next()%8);at+=10;break;
+            case 4:l[at]=GX_LOAD_BP_REG;l[at+1]=u8(0xe0+next()%8);at+=5;break;
+            case 5:case 6:{
+                // Matrix memory, texture matrices, lights, the registers at
+                // 0x1000 (0x1008, the matrix indices and the texgens among them).
+                const unsigned n=1+next()%(next()%4?4:24);const unsigned kind=next()%4;
+                const u16 address=kind==0?u16(0x1000+next()%(0x58-n)):kind==1?u16(next()%(0x400-n)):kind==2?u16(0x600+next()%(0x80-n)):u16(0x1018-next()%2);
+                l[at]=GX_LOAD_XF_REG;l[at+1]=0;l[at+2]=u8(n-1);l[at+3]=u8(address>>8);l[at+4]=u8(address);at+=5+4*n;break;}
+            default:l[at]=GX_LOAD_BP_REG;l[at+1]=u8(0x28+next()%8);at+=5;break;
+            }
+        }
+        switch(foreign){
+        case 1:l[at]=GX_LOAD_CP_REG;l[at+1]=0x70;at+=6;break;
+        case 2:l[at]=GX_AURORA;l[at+1]=u8((GX_AURORA_LOAD_ARRAYBASE+3)>>8);l[at+2]=u8(GX_AURORA_LOAD_ARRAYBASE+3);l[at+15]=0;at+=16;break;
+        case 3:l[at]=GX_LOAD_BP_REG;l[at+1]=0x64;l[at+5]=GX_LOAD_BP_REG;l[at+6]=0x65;at+=10;break;
+        case 4:l[at]=GX_LOAD_INDX_A;l[at+1]=0;l[at+3]=0x10;l[at+4]=0x40;at+=5;break;
+        default:break;
+        }
+        while(at<16||at%32)l[at++]=GX_NOP;
+        sizes[which]=at;revalue(l,at);
+    };
+    for(unsigned i=0;i<lists;++i)rebuild(i);
+    // List 0: the TEV colour block and two lights as J3D writes them.
+    {
+        u8* l=storage[0];unsigned at=0;
+        constexpr u8 regs[]{0xe2,0xe3,0xe3,0xe3,0xe4,0xe5,0xe5,0xe5,0xe6,0xe7,0xe7,0xe7,0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7};
+        for(unsigned i=0;i<20;++i){l[at]=GX_LOAD_BP_REG;l[at+1]=regs[i];l[at+2]=u8(i>=12?0x80:0);l[at+3]=3;l[at+4]=regs[i];at+=5;}
+        for(unsigned slot:{0u,7u})for(auto [off,count]:{std::pair{10u,3u},{4u,6u},{3u,1u},{13u,3u}}){
+            const unsigned address=0x600+16*slot+off;
+            l[at]=GX_LOAD_XF_REG;l[at+1]=0;l[at+2]=u8(count-1);l[at+3]=u8(address>>8);l[at+4]=u8(address);at+=5;
+            for(unsigned n=0;n<count;++n){l[at]=0x82;l[at+1]=0;l[at+2]=u8(n);l[at+3]=u8(off);at+=4;}
+        }
+        while(at%32)l[at++]=GX_NOP;
+        sizes[0]=at;
+    }
+    auto fail=[&](unsigned call,unsigned which,const char* who,const char* part){
+        std::printf("COUNTEREXAMPLE kept lists (pktskip): seed=%08lx call=%u list=%u bytes=%u: %s differs from a fresh run of the list in %s\n",
+            static_cast<unsigned long>(firstSeed),call,which,sizes[which],who,part);
+        std::fflush(stdout);std::exit(1);
+    };
+    lostCalls=0;
+    for(unsigned n=0;n<calls;++n){
+        const unsigned which=n%lists;
+        const unsigned change=next()%600;
+        if(which!=0){if(change<5)revalue(storage[which],sizes[which]);else if(change==5)rebuild(which);}
+        else if(change<3)storage[0][14]^=2; // one colour value of the block
+        if(next()%700==0){const u32 reg=0x28+next()%8,value=next()&0xffffff;assert(k.writeBp(u8(reg),value)&&d.writeBp(u8(reg),value)&&v.writeBp(u8(reg),value));}
+        if(next()%700==0){const u32 words[2]{next(),next()};const u16 at=u16(0x1040+next()%8);assert(k.writeXf(at,words)&&d.writeXf(at,words)&&v.writeXf(at,words));}
+        if(next()%900==0){const u32 mask=next()&0xffffff;assert(k.writeBp(0xfe,mask)&&d.writeBp(0xfe,mask)&&v.writeBp(0xfe,mask));}
+        // A round's log: restarted most rounds, left to fill up in the others.
+        if(which==0&&next()%5!=0){k.restartBankLog();d.restartBankLog();v.restartBankLog();}
+        const std::span<const u8> list{storage[which],sizes[which]};
+        const bool ranK=k.executeList(list,true,true,true),ranD=d.executeList(list,true,true),ranV=v.executeList(list,true,true,true);
+        if(ranK!=ranD)fail(n,which,"the kept answer","the result of the call");
+        if(ranV!=ranD)fail(n,which,"verify mode","the result of the call");
+        if(const char* part=keptDifference(d,k))fail(n,which,"the kept answer",part);
+        if(const char* part=keptDifference(d,v))fail(n,which,"verify mode",part);
+        if(d.bankStores().lost)++lostCalls;
+    }
+    served=k.keptListCounts();verified=v.keptListCounts();
+    if(verified.mismatches||served.mismatches||served.outside||verified.outside){
+        std::printf("COUNTEREXAMPLE kept lists (pktskip): seed=%08lx: verify mode counted %llu mismatches (parts %lx), %llu lists moved the bank outside their footprint\n",
+            static_cast<unsigned long>(firstSeed),static_cast<unsigned long long>(verified.mismatches),static_cast<unsigned long>(verified.mismatchParts),
+            static_cast<unsigned long long>(served.outside+verified.outside));
+        std::fflush(stdout);std::exit(1);
+    }
+    // The comparison itself sees a wrong answer: one register of k alone.
+    assert(k.writeBp(0x2b,(k.registers().bp[0x2b]^1u)&0xffffff));
+    if(!keptDifference(d,k)){
+        std::printf("COUNTEREXAMPLE kept lists (pktskip): seed=%08lx: a register written on one processor alone was not seen as a difference\n",
+            static_cast<unsigned long>(firstSeed));
+        std::fflush(stdout);std::exit(1);
+    }
+    if(!(inputsK.colorRuns>0&&inputsK.lightRuns>0)){
+        std::printf("COUNTEREXAMPLE kept lists (pktskip): seed=%08lx: the material input shortcuts never ran\n",static_cast<unsigned long>(firstSeed));
+        std::fflush(stdout);std::exit(1);
+    }
+    assert(memory.remove(handle));
+}
+static void keptListTests(){
+    setCompiledLists(true,false);
+    constexpr std::uint32_t seeds[]{0x1b873593u,0x9e3779b9u,0x85ebca6bu,0xc2b2ae35u,0x27d4eb2fu,0x165667b1u};
+    constexpr unsigned calls=60000;
+    CommandProcessor::KeptListCounts total{},checked{};unsigned lostTotal=0;
+    for(const auto seed:seeds){
+        CommandProcessor::KeptListCounts served{},verified{};unsigned lost=0;
+        keptListSeed(seed,calls,served,verified,lost);
+        // The run must have used what it tests.
+        if(!(served.hits>calls/4&&served.recorded>200&&served.otherBank>20&&served.otherBytes>20&&served.refused>0&&served.rested>0&&
+             verified.verified>calls/4&&verified.hits==0&&lost>100)){
+            std::printf("COUNTEREXAMPLE kept lists (pktskip): seed=%08lx: the run did not exercise the kept lists (hits=%llu kept=%llu other-bank=%llu other-bytes=%llu refused=%llu rested=%llu verified=%llu lost-log calls=%u)\n",
+                static_cast<unsigned long>(seed),static_cast<unsigned long long>(served.hits),static_cast<unsigned long long>(served.recorded),
+                static_cast<unsigned long long>(served.otherBank),static_cast<unsigned long long>(served.otherBytes),static_cast<unsigned long long>(served.refused),
+                static_cast<unsigned long long>(served.rested),static_cast<unsigned long long>(verified.verified),lost);
+            std::fflush(stdout);std::exit(1);
+        }
+        std::printf("kept lists (pktskip) seed %08lx: %llu calls, %llu answered from the kept values, %llu runs kept, %llu other bank, %llu other bytes, %llu refused, %llu rested, %llu without room in the log, %u with the log lost; verify mode %llu answers checked, 0 mismatches\n",
+            static_cast<unsigned long>(seed),static_cast<unsigned long long>(served.calls),static_cast<unsigned long long>(served.hits),
+            static_cast<unsigned long long>(served.recorded),static_cast<unsigned long long>(served.otherBank),static_cast<unsigned long long>(served.otherBytes),
+            static_cast<unsigned long long>(served.refused),static_cast<unsigned long long>(served.rested),static_cast<unsigned long long>(served.noLog),lost,
+            static_cast<unsigned long long>(verified.verified));
+        total.calls+=served.calls;total.hits+=served.hits;checked.verified+=verified.verified;lostTotal+=lost;
+    }
+    std::printf("PASS kept lists (pktskip): %u fixed seeds, %llu calls, %llu answered from the kept values and equal to a fresh run of the list after every call "
+                "(bank with valid bits, epochs and hashes, bindings, command counts, bank log; %u calls with the log lost); verify mode %llu answers checked, 0 mismatches\n",
+        unsigned(std::size(seeds)),static_cast<unsigned long long>(total.calls),static_cast<unsigned long long>(total.hits),lostTotal,
+        static_cast<unsigned long long>(checked.verified));
+}
 // paintCalls: a malformed list fails in runListDirect where and as it fails
 // in execute(): the same error, offset, bank and command count. Each case is
 // a few good commands, then one that is cut short or refused, then more.
@@ -989,6 +1176,17 @@ int main(){
     assert(!topology.store(std::span(cacheStorage).first(12),3,fixture));
     auto invalidFixture=fixture;invalidFixture.vertexCount=65536;
     assert(!topology.store(std::span(mixed).first(12),3,invalidFixture));
+    // A generation-bound entry needs only its 9 vertex and 6 index bytes.
+    const auto packet=std::span(mixed).first(12);
+    assert(topology.attach(std::span(cacheStorage).first(15)));
+    assert(!topology.store(packet,3,fixture));
+    assert(topology.store(packet,3,fixture,42));
+    const auto saved=topology.find(packet,3,42);
+    assert(saved&&std::equal(saved.vertices.begin(),saved.vertices.end(),fixture.vertices.begin()));
+    assert(std::equal(saved.indices.begin(),saved.indices.end(),fixture.indices.begin()));
+    assert(!topology.find(packet,3,43)&&!topology.find(packet,3));
+    assert(topology.store(packet,3,fixture,43));
+    assert(!topology.find(packet,3,42)&&topology.find(packet,3,43));
     puts("PASS packet snapshot cache: exact ordered triangles, same-address mutations, current arrays/VAT/state, stale lifetime rejection, bounded eviction, reset and alias/extent refusal");
     deduplicated.reset();assert(deduplicated.execute(std::span(original).first(geometryOffset)));
     deduplicated.setPrimitiveBatchScratch({batchVertices,batchIndices,128,hashSlots,{hashSlots.data(),128}});
@@ -1011,6 +1209,7 @@ int main(){
     maskedWriteTests(memory);
     stateHashTests(memory);
     {CommandMemory templateMemory;bpReplayTests(templateMemory);templateTests(templateMemory);directErrorTests(templateMemory);materialInputTests(templateMemory);}
+    keptListTests();
     {CommandMemory heldMemory;heldListTests(heldMemory);currentMatrixTests(heldMemory);}
     {CommandMemory setupMemory;setupMemoTests(setupMemory);}
     materialMemoTests(memory);

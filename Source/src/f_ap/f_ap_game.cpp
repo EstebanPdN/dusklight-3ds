@@ -33,6 +33,10 @@
 
 #include <tracy/Tracy.hpp>
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_meter2_info.h"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#endif
 
 fapGm_HIO_c::fapGm_HIO_c() {
     mUsingHostIO = true;
@@ -826,6 +830,21 @@ void fapGm_Execute() {
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
     duskExecute();
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+    // Lower-screen companion: duskExecute() is not built on 3DS, so its
+    // per-frame consumers run here, before the process tree executes.
+    dusk::companion::beginFrame();
+    if (dusk::companion::consumeTransformRequest()) {
+        if (daAlink_c* link = daAlink_getAlinkActorClass()) {
+            link->tryQuickTransform();
+        }
+    }
+    if (dusk::companion::consumeWarpRequest()) {
+        dMeter2Info_setMapStatus(3);
+    }
+    dusk::companion::flushQueuedSounds();
 #endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)

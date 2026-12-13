@@ -223,6 +223,10 @@ struct CommandDrawContext {
 // context. Requires an open indexed GPU frame and registered typed GX map
 // bindings. Raw BP image-address resources remain explicit rejection.
 bool drawGxCommand(const gx::CommandDraw&,void* context);
+// Native Link PICA (link-pica.txt): every report line, the verify verdict
+// among them, after draining the worker; at the finished test's end and at
+// shutdown (game_startup.cpp reportNativeLink).
+void reportLinkPicaTotals();
 void preparedDrawStatistics(std::uint64_t& hits,std::uint64_t& misses,std::uint64_t& stores,std::uint64_t& fallbacks);
 void nativeShapeStatistics(std::uint64_t& hits,std::uint64_t& misses,std::uint64_t& records,std::uint64_t& keyMisses);
 // Constant refreshes/refusals of recorded materials and, for key misses on
@@ -309,6 +313,15 @@ bool deferNativeRun(std::span<const std::uint8_t> run,bool arraysFixed,void* con
 // Primitive runs queued, and runs kept on the game thread because their
 // arrays could change.
 void nativeRunStatistics(std::uint64_t& queued,std::uint64_t& refusedForArrays);
+// Why deferNativeRun kept the producer's last primitive run (it is then drawn
+// right there, behind the draw barrier): not deferring now (outside the
+// painter's 3D lists, a retained screen recording, the queue resting), arrays
+// in writable memory without duskNativeArraysStable, a J3D shape's own list
+// (its shape was not queued), or the queue refused the record (too large).
+enum class RunRefusal : unsigned {none,notDeferred,writableArrays,shapeList,queue,count};
+// The cause of the last refusal (a RunRefusal), cleared: the draw barrier
+// reads it to name what made a draw sync (gx_worker_ctru.cpp).
+unsigned takeNativeRunRefusal();
 // Palette split: lit multi-texture draws whose matrices overflow the palette
 // are drawn as consecutive runs of their triangles, each with its own
 // palette, instead of on the CPU vertex route. On by default (SD file

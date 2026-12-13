@@ -42,6 +42,15 @@ int platformInvalidateRetainedDepthA(); // Separately labeled FINAL observation.
 bool platformReleaseRetainedDepth(); // Does not free either live allocation.
 bool initializeFramebuffers(FramebufferHandle,unsigned pixelWidth,unsigned pixelHeight);
 bool beginFramebufferFrame();
+#if defined(__3DS__)
+void requestReducedScene(bool enabled);
+bool reducedSceneRequested();
+bool selectFramebufferScene(bool eligible);
+bool composeFramebufferScene();
+void runFramebufferSceneComposite();
+bool lastSceneWasReduced();
+unsigned sceneScaleQueuedPictures();
+#endif
 // Outer frame begin retains previous depth for the game's queued peeks. The
 // renderer must cross this boundary before its first new draw, after peeks and
 // after the previous C3D_FrameEnd presentation. A full explicit render clear

@@ -326,8 +326,7 @@ void J3DShape::loadCurrentMtx() const {
 void J3DShape::loadPreDrawSetting() const {
     if (sOldVcdVatCmd != mVcdVatCmd) {
 #if defined(DUSK_TARGET_3DS)
-        static const auto vtxIndex = dusk::native::registerGxNamedProfile("j3d.preDraw.vtx");
-        dusk::native::GxNamedProfileScope vtxScope(vtxIndex);
+        dusk::native::GxNamedProfileScope vtxScope(DUSK_GX_PROFILE_INDEX("j3d.preDraw.vtx"));
 #endif
         J3D_CALL_VERTEX_SETUP(mVcdVatCmd, kVcdVatDLSize);
         sOldVcdVatCmd = mVcdVatCmd;
@@ -347,8 +346,7 @@ void J3DShape::setArrayAndBindPipeline() const {
 
 // The rest of setArrayAndBindPipeline (also the direct record's way back).
 void J3DShape::bindMtxArrays() const {
-    static const auto bindIndex = dusk::native::registerGxNamedProfile("j3d.bindMtx");
-    dusk::native::GxNamedProfileScope bindScope(bindIndex);
+    dusk::native::GxNamedProfileScope bindScope(DUSK_GX_PROFILE_INDEX("j3d.bindMtx"));
     const auto count = j3dSys.getModel()->getModelData()->getDrawMtxNum();
     j3dSys.setModelDrawMtx(mDrawMtx[*mCurrentViewNo], count);
     j3dSys.setModelNrmMtx(mNrmMtx[*mCurrentViewNo], count);
@@ -367,6 +365,7 @@ extern "C" void duskNativeStaticGeometry(u32 generation, const void* list);
 extern "C" bool duskNativeDrawShape(u32 generation, const void* list, u32 size);
 u32 duskNativeDynamicReasons[4];
 #include "../../../../platforms/3ds/runtime/model_lod.hpp"
+#include "../../../../platforms/3ds/runtime/skin_palette.hpp"
 J3DShape::NativeLod J3DShape::sNativeLod;
 #endif
 
@@ -401,26 +400,27 @@ bool J3DNativeSkinDraw(J3DShape* shape, u32 generation);  // J3DNativeSkinPalett
 // (features::Id::skinPalette) draws them as runs instead, unless it takes a
 // level of detail this picture: the levels were cut for the shape's own
 // groups and a merged run has none. So a far shape sends fewer indices and a
-// near one (drawn whole anyway) fewer draws.
+// near one (drawn whole anyway) fewer draws. The rule is
+// runtime/skin_palette.hpp lodReducesShape (I-PICA-23, Tools/3ds/test_skin_palette.py).
 void J3DShape::drawMtxGroups(u16 first, bool firstLoaded, u32 generation) const {
-    const bool reduced = sNativeLod.shape != NULL &&
-        (sNativeLod.scene != 0 || (dusk::native::features::diababaStage && sNativeLod.shadow != 0));
-    if (first == 0 && !firstLoaded && generation != 0 && !reduced &&
+    namespace skin = dusk::native::skin;
+    const bool reduced = skin::lodReducesShape(sNativeLod.shape != NULL, sNativeLod.scene, sNativeLod.shadow,
+                                               dusk::native::features::diababaStage);
+    if (skin::mayMergeGroups(first, firstLoaded, generation, reduced) &&
         J3DNativeSkinDraw(const_cast<J3DShape*>(this), generation))
         return;
     for (u16 n = mMtxGroupNum, i = first; i < n; i++) {
         if (mShapeMtx[i] != NULL && !(firstLoaded && i == first)) {
-            static const auto mtxIndex = dusk::native::registerGxNamedProfile("j3d.shapeMtxLoad");
-            dusk::native::GxNamedProfileScope mtxScope(mtxIndex);
+            dusk::native::GxNamedProfileScope mtxScope(DUSK_GX_PROFILE_INDEX("j3d.shapeMtxLoad"));
             mShapeMtx[i]->load();
         }
         if (mShapeDraw[i] != NULL) {
-            static const auto queueIndex = dusk::native::registerGxNamedProfile("j3d.queueShape");
-            dusk::native::GxNamedProfileScope queueScope(queueIndex);
+            dusk::native::GxNamedProfileScope queueScope(DUSK_GX_PROFILE_INDEX("j3d.queueShape"));
             // Levels of detail replace the index lists of a recorded list's
             // batches (generation 0 lists are never recorded).
             const auto* lod = static_cast<const dusk::native::model_lod::Shape*>(sNativeLod.shape);
-            const bool reduced = lod != NULL && generation != 0 && i < lod->groups && (sNativeLod.scene | sNativeLod.shadow) != 0;
+            const bool reduced = skin::lodReducesGroup(lod != NULL, generation, i, lod != NULL ? lod->groups : 0,
+                                                       sNativeLod.scene, sNativeLod.shadow);
             if (reduced) {
                 duskNativeLodSelect(&lod->group[i], sNativeLod.scene, sNativeLod.shadow);
             }
@@ -444,8 +444,7 @@ void J3DShape::drawFast() const {
 #if !defined(DUSK_TARGET_3DS)
     ZoneScoped;
 #else
-    static const auto setupIndex = dusk::native::registerGxNamedProfile("j3d.vtxSetup");
-    dusk::native::GxNamedProfileSpan setupSpan(setupIndex);
+    dusk::native::GxNamedProfileSpan setupSpan(DUSK_GX_PROFILE_INDEX("j3d.vtxSetup"));
 #endif
     if (sOldVcdVatCmd != mVcdVatCmd) {
         J3D_CALL_VERTEX_SETUP(mVcdVatCmd, kVcdVatDLSize);
@@ -482,6 +481,133 @@ void J3DShape::drawFast() const {
 }
 
 #if defined(DUSK_TARGET_3DS)
+// ---- the native Link (platforms/3ds/runtime/link_native.hpp) ----
+#include "../../../../platforms/3ds/runtime/link_native.hpp"
+#include "JSystem/J3DGraphBase/J3DShapeMtx.h"
+extern "C" void duskNativeLinkShape(dusk::native::linknative::Notes* notes, u32 generation, const void* list, u32 size);
+namespace {
+bool J3DNativeSkinWouldDraw(J3DShape* shape, u32 generation);  // J3DNativeSkinPalette.h
+void J3DNativeSkinQuestionCounts(u32& state, u32& refused);
+void J3DNativeSkinSetQuestionCounts(u32 state, u32 refused);
+// J3D_LOAD_CURRENT_MTX while a tape captures (duskNativeLoadCurrentMtx): the
+// two index words as CP registers, then as their XF pair.
+void linkCurrentMtx(dusk::native::linknative::Notes* notes, const J3DCurrentMtx& mtx) {
+    const u32 both[2] = {mtx.getMtxIdxRegA(), mtx.getMtxIdxRegB()};
+    notes->cp(0x30, both[0]);
+    notes->cp(0x40, both[1]);
+    notes->xf(0x1018, both, 2);
+}
+}
+
+// loadPreDrawSetting.
+unsigned J3DShape::nativeLinkPreDraw(dusk::native::linknative::Notes* notes) const {
+    if (mVcdVatCmd == NULL)
+        return unsigned(dusk::native::linknative::Fallback::shapeData);
+    if (sOldVcdVatCmd != mVcdVatCmd) {
+        notes->list(mVcdVatCmd, kVcdVatDLSize, false);
+        sOldVcdVatCmd = mVcdVatCmd;
+    }
+    linkCurrentMtx(notes, mCurrentMtx);
+    return 0;
+}
+
+// drawFast with drawMtxGroups, statement for statement: every GX call is the
+// note a tape's capture makes of it, every J3D assignment is the same one.
+// What these notes do not cover is refused before or where the walk would
+// reach it; the caller then puts J3D's state back, so a refusal half way
+// leaves nothing behind.
+unsigned J3DShape::nativeLinkDrawFast(dusk::native::linknative::Notes* notes) const {
+    using dusk::native::linknative::Fallback;
+    namespace skin = dusk::native::skin;
+    if (mVcdVatCmd == NULL || mVertexData == NULL || mShapeMtx == NULL || mShapeDraw == NULL || mDrawMtx == NULL ||
+        mNrmMtx == NULL || j3dSys.getModel() == NULL || j3dSys.getShapePacket() == NULL)
+        return unsigned(Fallback::shapeData);
+    // J3DShpFlag_NoMtx loads the base matrix by itself and calls its lists.
+    if (checkFlag(J3DShpFlag_NoMtx))
+        return unsigned(Fallback::shapeData);
+    // The CPU pipelines, NBT and the model's LOD flag load other matrices
+    // (and the LOD flag keeps a cache of them between shapes).
+    if ((mFlags & 0x1C) != 0 || mHasNBT || J3DShapeMtx::getLODFlag())
+        return unsigned(Fallback::pipeline);
+    if (J3DDifferedTexMtx::sTexGenBlock != NULL)
+        return unsigned(Fallback::differedMatrix);
+    // nativeGeneration's test without its diagnostic counts: on the archive's
+    // own arrays loadVtxArray binds nothing and the shapes are recorded ones.
+    const u32 generation = j3dSys.getVtxPos() == mVertexData->getVtxPosArray() &&
+                                   j3dSys.getVtxNrm() == mVertexData->getVtxNrmArray() &&
+                                   j3dSys.getVtxCol() == mVertexData->getVtxColorArray(0) ?
+                               mVertexData->mNativeGeneration : 0;
+    if (generation == 0)
+        return unsigned(Fallback::cpuArrays);
+    Mtx* const drawMtx = mDrawMtx[*mCurrentViewNo];
+    Mtx33* const nrmMtx = mNrmMtx[*mCurrentViewNo];
+    if (drawMtx == NULL || nrmMtx == NULL)
+        return unsigned(Fallback::shapeData);
+
+    if (sOldVcdVatCmd != mVcdVatCmd) {
+        notes->list(mVcdVatCmd, kVcdVatDLSize, false);
+        sOldVcdVatCmd = mVcdVatCmd;
+    }
+    if (sEnvelopeFlag != 0 && !mHasPNMTXIdx)
+        linkCurrentMtx(notes, mCurrentMtx);
+
+    // setArrayAndBindPipeline: the pipeline, loadVtxArray (nothing, above),
+    // bindMtxArrays (j3dSys.setModelDrawMtx and setModelNrmMtx: the member
+    // and GXSETARRAY's binding, little endian).
+    J3DShapeMtx::setCurrentPipeline((mFlags & 0x1C) >> 2);
+    const u32 count = j3dSys.getModel()->getModelData()->getDrawMtxNum();
+    j3dSys.mModelDrawMtx = drawMtx;
+    notes->bind(GX_POS_MTX_ARRAY - GX_VA_POS, drawMtx, count * sizeof(Mtx), sizeof(Mtx), true);
+    j3dSys.mModelNrmMtx = nrmMtx;
+    notes->bind(GX_NRM_MTX_ARRAY - GX_VA_POS, nrmMtx, count * sizeof(Mtx33), sizeof(Mtx33), true);
+    J3DShapeMtx::sCurrentScaleFlag = mScaleFlagArray;
+    J3DShapeMtx::sNBTFlag = mHasNBT;
+    sEnvelopeFlag = mHasPNMTXIdx;
+    J3DShapeMtx::sTexMtxLoadType = getTexMtxLoadType();
+
+    // drawMtxGroups(0, false, generation).
+    const bool reducedShape = skin::lodReducesShape(sNativeLod.shape != NULL, sNativeLod.scene, sNativeLod.shadow,
+                                                    dusk::native::features::diababaStage);
+    if (skin::mayMergeGroups(0, false, generation, reducedShape) &&
+        J3DNativeSkinWouldDraw(const_cast<J3DShape*>(this), generation))
+        return unsigned(Fallback::skinMerge);
+    const auto* lod = static_cast<const dusk::native::model_lod::Shape*>(sNativeLod.shape);
+    for (u16 n = mMtxGroupNum, i = 0; i < n; i++) {
+        if (mShapeMtx[i] != NULL) {
+            dusk::native::GxNamedProfileScope mtxScope(DUSK_GX_PROFILE_INDEX("linknative.matrices"));
+            if (!J3DNativeLinkMtxLoad(mShapeMtx[i], notes))
+                return unsigned(Fallback::matrixType);
+        }
+        if (mShapeDraw[i] != NULL) {
+            const void* list = mShapeDraw[i]->getDisplayList();
+            const u32 size = mShapeDraw[i]->getDisplayListSize();
+            // A capture ends at a shape without a list.
+            if (list == NULL || size == 0)
+                return unsigned(Fallback::shapeData);
+            const bool reduced = skin::lodReducesGroup(lod != NULL, generation, i, lod != NULL ? lod->groups : 0,
+                                                       sNativeLod.scene, sNativeLod.shadow);
+            if (reduced) {
+                duskNativeLodSelect(&lod->group[i], sNativeLod.scene, sNativeLod.shadow);
+            }
+            duskNativeLinkShape(notes, generation, list, size);
+            if (reduced) {
+                duskNativeLodSelect(NULL, 0, 0);
+            }
+        }
+    }
+    return 0;
+}
+
+J3DShape::NativeLinkCounts J3DShape::nativeLinkCounts() {
+    NativeLinkCounts counts;
+    J3DNativeSkinQuestionCounts(counts.skinState, counts.skinRefused);
+    return counts;
+}
+
+void J3DShape::setNativeLinkCounts(const NativeLinkCounts& counts) {
+    J3DNativeSkinSetQuestionCounts(counts.skinState, counts.skinRefused);
+}
+
 extern "C" bool duskNativeDirectList(const void* list, u32 size);
 extern "C" bool duskNativeDirectCurrentMtx(u32 a, u32 b);
 extern "C" bool duskNativeDirectBind(unsigned slot, const void* data, u32 size, u32 stride);
@@ -961,8 +1087,7 @@ const char* J3DNativeInstancesShapeRefusal(J3DShape* shape) {
 }
 
 void J3DNativeInstancesDraw(J3DShape* shape, const J3DShapePacket& carrier, const J3DNativeInstances& batch) {
-    static const auto profileIndex = dusk::native::registerGxNamedProfile("j3d.instances");
-    dusk::native::GxNamedProfileScope profile(profileIndex);
+    dusk::native::GxNamedProfileScope profile(DUSK_GX_PROFILE_INDEX("j3d.instances"));
     J3DModel* const* models = batch.models;
     const int count = batch.count;
     J3DModel* carrierModel = carrier.getModel();

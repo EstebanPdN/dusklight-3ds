@@ -26,6 +26,25 @@
 #include "d/d_msg_object.h"
 #include "d/d_pane_class.h"
 #include <cstring>
+#if defined(DUSK_TARGET_3DS)
+#include "d/d_meter2.h"
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#include <algorithm>
+#include <cmath>
+
+// Item-button usability (X, Y, slots I/II), snapshot per frame in
+// setButtonIconAlpha and read by the companion through isItemUsable: the
+// live dMeter2Info bits are reset before the companion paints.
+static bool sItemUsable[4] = {true, true, true, true};
+
+// The A/B cluster's corner offset while the companion owns the lower screen:
+// its top on the first heart's top, its right edge as far from the screen's
+// right as that heart is from the left. Measured from the drawn panes
+// (drawScreenWithCompanionPartition) until two pictures agree, then kept;
+// exec adds it to the cluster's position.
+static f32 sCornerDX = 0.0f, sCornerDY = 0.0f;
+static int sCornerStable = 0, sCornerTries = 0;
+#endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
 #include "dusk/game_clock.h"
@@ -73,6 +92,93 @@ void dAnchorHudScale(CPaneMgr* i_pane, HudCorner i_corner, f32* io_x, f32* io_y,
 }  // namespace
 
 #include "d_meter2_draw_vdt.inc"
+
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+// P37 (platforms/3ds/runtime/hud_tape.hpp): the HUD tape replays the 2D pass
+// in three pictures of four instead of drawing it, so a level sound the draw
+// starts (seStartLevel must be called in every frame to keep playing) was
+// called in one picture of four. The draw notes it here; m_Do_graphic.cpp
+// starts it again in the pictures the pass is replayed keyed (P56: a
+// periodic replay steps the draw, sound included: hudReplayStep).
+static u32 sHudLevelSound;
+#define DUSK_3DS_HUD_LEVEL_SOUND(id) (sHudLevelSound = (id))
+void dMeter2Draw_hudLevelSoundBegin() {
+    sHudLevelSound = 0;
+}
+// P56: only for the meter in the replayed pass's list (an entry), not for a
+// meter drawn in the 2D list of every picture, which starts it itself.
+void dMeter2Draw_hudLevelSoundReplay(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (sHudLevelSound != 0 && meter != NULL && static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry) {
+        Z2GetAudioMgr()->seStartLevel(JAISoundID(sHudLevelSound), NULL, 0, 0, 1.0f, 1.0f, -1.0f, -1.0f, 0);
+    }
+}
+// P56: counters the draw advances once per drawn pass with the original ++
+// (field_0x756, field_0x558, the talk screen's field_0x35c) moved one step in
+// one picture of four with the periodic tape. m_Do_graphic.cpp now steps them
+// in every picture the tape is replayed in (not in keyed replays: those skip
+// a pure draw, which steps nothing): the draw's own code runs with this flag
+// set, which leaves out the drawing, so every step, == test and sound falls
+// in the picture it falls in when the pass is drawn in every picture.
+static bool sHudReplayStep;
+bool dMeter2Draw_hudStepOnly() {
+    return sHudReplayStep;
+}
+void dMeter2Draw_setHudStepOnly(bool i_on) {
+    sHudReplayStep = i_on;
+}
+// m_Do_graphic.cpp, for each entry of the replayed pass's list.
+void dMeter2Draw_hudReplayStep(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (meter != NULL && meter->getMeterDrawPtr() != NULL &&
+        static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry)
+    {
+        meter->getMeterDrawPtr()->hudReplayStep();
+    }
+}
+// P60: the state above is advanced once per paint, and a picture slower than
+// a tick (game_startup.cpp) carries several logic ticks of which only the first
+// paints (f_pc_manager.cpp): k ticks moved it one step, slower than the logic
+// and than the GameCube, which paints at every tick. Now every tick whose
+// paint is skipped steps it as that paint would have (hudReplayStep: the
+// draw's code, nothing drawn) for the entries the last paint drew, before the
+// tick's logic as a paint is; a paint advances it by one tick (picture_frames()
+// is 1 in a paint). Its frame-scaled rest keeps the paint's ticks
+// (presentation_frames()). One tick a picture skips no paint: unchanged.
+static u32 sHudPaint;
+static u32 sHudMeterPaint;
+// f_pc_manager.cpp, at each paint.
+void dMeter2Draw_hudPaintBegin() {
+    ++sHudPaint;
+}
+u32 dMeter2Draw_hudPaint() {
+    return sHudPaint;
+}
+// m_Do_graphic.cpp, for each entry of the HUD pass, drawn or replayed (draw() marks the meter of the 2D list).
+void dMeter2Draw_hudPaintMark(const void* i_entry) {
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (meter != NULL && static_cast<const void*>(meter->getMeterDrawPtr()) == i_entry) {
+        sHudMeterPaint = sHudPaint;
+    }
+}
+void dMsgScrnTalk_hudTickStep();
+// f_pc_manager.cpp, at each logic tick that skips its paint. The level sound
+// the HUD pass's draw noted stays that draw's (a tick's step starts its own).
+void dMeter2Draw_hudTickStep() {
+    dusk::game_clock::PresentationFramesScope oneTick(1.0f);
+    dusk::game_clock::set_picture_frames(1.0f);
+    const u32 level = sHudLevelSound;
+    dMeter2_c* meter = dMeter2Info_getMeterClass();
+    if (sHudMeterPaint == sHudPaint && meter != NULL && meter->getMeterDrawPtr() != NULL) {
+        meter->getMeterDrawPtr()->hudReplayStep();
+    }
+    dMsgScrnTalk_hudTickStep();
+    sHudLevelSound = level;
+}
+#else
+#define DUSK_3DS_HUD_LEVEL_SOUND(id) ((void)0)
 #endif
 
 dMeter2Draw_c::dMeter2Draw_c(JKRExpHeap* mp_heap) {
@@ -697,13 +803,14 @@ void dMeter2Draw_c::exec(u32 i_status) {
             mpButtonParent->scale(g_drawHIO.mRingHUDButtonsScale, g_drawHIO.mRingHUDButtonsScale);
         }
     } else {
-        if (mButtonsPosX != g_drawHIO.mMainHUDButtonsPosX ||
-            mButtonsPosY != g_drawHIO.mMainHUDButtonsPosY)
-        {
-            mButtonsPosX = g_drawHIO.mMainHUDButtonsPosX;
-            mButtonsPosY = g_drawHIO.mMainHUDButtonsPosY;
+        const bool corner = dusk::companion::hudOnLowerScreen();
+        const f32 mainPosX = g_drawHIO.mMainHUDButtonsPosX + (corner ? sCornerDX : 0.0f);
+        const f32 mainPosY = g_drawHIO.mMainHUDButtonsPosY + (corner ? sCornerDY : 0.0f);
+        if (mButtonsPosX != mainPosX || mButtonsPosY != mainPosY) {
+            mButtonsPosX = mainPosX;
+            mButtonsPosY = mainPosY;
 
-            mpButtonParent->paneTrans(g_drawHIO.mMainHUDButtonsPosX, g_drawHIO.mMainHUDButtonsPosY);
+            mpButtonParent->paneTrans(mainPosX, mainPosY);
         }
 
         if (mButtonsScale != g_drawHIO.mMainHUDButtonsScale) {
@@ -724,6 +831,11 @@ void dMeter2Draw_c::draw() {
     }
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // P60: this paint drew the meter, so its skipped ticks step it (dMeter2Draw_hudTickStep).
+    sHudMeterPaint = sHudPaint;
+#endif
+
     J2DGrafContext* graf_ctx = dComIfGp_getCurrentGrafPort();
     graf_ctx->setup2D();
 
@@ -736,12 +848,24 @@ void dMeter2Draw_c::draw() {
     }
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // While the companion owns the lower screen, the top screen skips the
+    // panes it shows (state is still computed; only drawing is skipped).
+    const bool companionHud = dusk::companion::hudOnLowerScreen();
+    drawScreenWithCompanionPartition(graf_ctx);
+#else
     mpScreen->draw(0.0f, 0.0f, graf_ctx);
+#endif
     drawKanteraScreen(1);
     drawKanteraScreen(2);
 
     DUSK_DESKTOP_BLOCK(!touchControlsEnabled)
     for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+        if (companionHud) {
+            break;  // X/Y counts live on the companion
+        }
+#endif
         if (mpItemXY[i] != NULL) {
             for (int j = 0; j < 3; j++) {
                 f32 temp_f30 = mItemParams[i].num_scale * 16.0f;
@@ -760,6 +884,11 @@ void dMeter2Draw_c::draw() {
     }
 
     for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+        if (companionHud) {
+            break;  // the lantern gauges sit on the companion's X/Y buttons
+        }
+#endif
         mpKanteraMeter[i]->drawSelf();
     }
 
@@ -779,6 +908,11 @@ void dMeter2Draw_c::draw() {
         }
 
         for (int i = 0; i < 2; i++) {
+#if defined(DUSK_TARGET_3DS)
+            if (companionHud) {
+                break;  // X/Y pulses follow their buttons to the companion
+            }
+#endif
             if (field_0x620[i] > 0.0f) {
                 drawPikari(mpBTextXY[i], &field_0x620[i], g_drawHIO.mButtonXYPikariScale,
                            g_drawHIO.mButtonXYPikariFrontOuter, g_drawHIO.mButtonXYPikariFrontInner,
@@ -789,6 +923,33 @@ void dMeter2Draw_c::draw() {
     }
     DUSK_DESKTOP_BLOCK_END
 
+#if defined(DUSK_TARGET_3DS)
+    {
+        // P56: the light drops' sequence (field_0x756) and the sparkles it
+        // starts are stepped in every picture the HUD tape replays
+        // (hudReplayStep), so they advance here by this picture only, not by
+        // the P37 catch-up of the replayed pictures.
+        dusk::game_clock::PresentationFramesScope pictureOnly(dusk::game_clock::picture_frames());
+        drawLightDropPikari();
+    }
+#else
+    drawLightDropPikari();
+#endif
+
+#if TARGET_PC && !defined(DUSK_TARGET_3DS)
+    if (!touchControlsEnabled && field_0x738 > 0.0f) {
+#else
+    if (field_0x738 > 0.0f) {
+#endif
+        drawPikari(mpButtonMidona, &field_0x738, g_drawHIO.mMidnaIconPikariScale,
+                   g_drawHIO.mMidnaIconPikariFrontOuter, g_drawHIO.mMidnaIconPikariFrontInner,
+                   g_drawHIO.mMidnaIconPikariBackOuter, g_drawHIO.mMidnaIconPikariBackInner,
+                   g_drawHIO.mMidnaIconPikariAnimSpeed, 3);
+    }
+}
+
+// The light drops' sparkles, moved out of draw() (P56: hudReplayStep runs it too).
+void dMeter2Draw_c::drawLightDropPikari() {
     if (mpLightDropParent->getAlphaRate() != 0.0f) {
         f32 var_f28 = g_drawHIO.mLightDrop.mPikariScaleNormal;
         f32 var_f29 = g_drawHIO.mLightDrop.mDropPikariAnimSpeed;
@@ -862,18 +1023,207 @@ void dMeter2Draw_c::draw() {
             }
         }
     }
-
-#if TARGET_PC && !defined(DUSK_TARGET_3DS)
-    if (!touchControlsEnabled && field_0x738 > 0.0f) {
-#else
-    if (field_0x738 > 0.0f) {
-#endif
-        drawPikari(mpButtonMidona, &field_0x738, g_drawHIO.mMidnaIconPikariScale,
-                   g_drawHIO.mMidnaIconPikariFrontOuter, g_drawHIO.mMidnaIconPikariFrontInner,
-                   g_drawHIO.mMidnaIconPikariBackOuter, g_drawHIO.mMidnaIconPikariBackInner,
-                   g_drawHIO.mMidnaIconPikariAnimSpeed, 3);
-    }
 }
+
+#if defined(DUSK_TARGET_3DS)
+// P56: one picture of what the draw advances with the original ++ (the oxygen
+// meter's blink field_0x558 and its level sound, the light drops' sequence
+// field_0x756 and the sparkles it starts), for a picture whose pass the HUD
+// tape replays: the draw's own code in the draw's order, nothing drawn.
+void dMeter2Draw_c::hudReplayStep() {
+    sHudReplayStep = true;
+    drawKanteraScreen(1);
+    drawKanteraScreen(2);
+    drawLightDropPikari();
+    sHudReplayStep = false;
+}
+
+// The top-screen half of the HUD partition. The companion shows the magic /
+// oil parent, rupees and keys, X/Y with their items, the d-pad cross, Midna's
+// Z button and glyph and the wolf X/Y words; the top screen keeps the hearts,
+// the light-drop vessel and A/B. The panes are hidden only around the screen
+// draw and restored right after, so every visibility flag and alpha the game
+// computes (and the companion reads) stays the game's own.
+void dMeter2Draw_c::drawScreenWithCompanionPartition(J2DGrafContext* i_graf) {
+    if (!dusk::companion::hudOnLowerScreen()) {
+        mpScreen->draw(0.0f, 0.0f, i_graf);
+        return;
+    }
+
+    // A pause window (collection, map, options, ...; window status 1 and 3-10)
+    // keeps the game's A/B on its frame; with the cluster in the screen's
+    // corner it would sit on the window, so the top screen leaves it out.
+    // The item wheel (2) places A/B itself and keeps them.
+    const u8 window = dMeter2Info_getWindowStatus();
+    CPaneMgr* const pausedCluster = window != 0 && window != 2 ? mpButtonParent : NULL;
+    CPaneMgr* lowerPanes[] = {mpMagicParent, mpRupeeKeyParent, mpButtonXY[0], mpButtonXY[1],
+        mpItemXY[0], mpItemXY[1], mpButtonCrossParent, mpButtonMidona, mpButtonXY[2],
+        mpTextXY[0], mpTextXY[1], pausedCluster};
+    const int count = sizeof(lowerPanes) / sizeof(lowerPanes[0]);
+    bool wasVisible[count];
+    for (int i = 0; i < count; i++) {
+        J2DPane* pane = lowerPanes[i] != NULL ? lowerPanes[i]->getPanePtr() : NULL;
+        wasVisible[i] = pane != NULL && pane->isVisible();
+        if (wasVisible[i]) {
+            pane->hide();
+        }
+    }
+
+    mpScreen->draw(0.0f, 0.0f, i_graf);
+
+    for (int i = 0; i < count; i++) {
+        if (wasVisible[i]) {
+            lowerPanes[i]->getPanePtr()->show();
+        }
+    }
+    measureCompanionCorner();
+}
+
+// See sCornerDX. The panes' global vertices are the ones this draw computed.
+void dMeter2Draw_c::measureCompanionCorner() {
+    if (sCornerStable >= 2 || sCornerTries >= 24 || mButtonsPosX != g_drawHIO.mMainHUDButtonsPosX + sCornerDX ||
+        mButtonsPosY != g_drawHIO.mMainHUDButtonsPosY + sCornerDY)
+    {
+        return;  // kept, or the ring's position is in use
+    }
+    J2DPane* const heart = mpLifeParts[0] != NULL ? mpLifeParts[0]->getPanePtr() : NULL;
+    J2DPane* const cluster[] = {mpButtonA != NULL ? mpButtonA->getPanePtr() : NULL,
+                                mpButtonB != NULL ? mpButtonB->getPanePtr() : NULL,
+                                mpUzu != NULL ? mpUzu->getPanePtr() : NULL};
+    if (heart == NULL || !heart->isVisible() || mpLifeParent->getAlphaRate() <= 0.0f ||
+        mpButtonParent->getAlphaRate() <= 0.0f)
+    {
+        return;
+    }
+    f32 right = -1.0e9f, top = 1.0e9f;
+    for (J2DPane* pane : cluster) {
+        if (pane == NULL || !pane->isVisible()) {
+            continue;
+        }
+        for (u8 v = 0; v < 4; v++) {
+            const Vec at = pane->getGlbVtx(v);
+            right = std::max(right, at.x);
+            top = std::min(top, at.y);
+        }
+    }
+    if (right < -1.0e8f) {
+        return;
+    }
+    const Vec h0 = heart->getGlbVtx(0), h3 = heart->getGlbVtx(3);
+    const f32 heartLeft = std::min(h0.x, h3.x), heartTop = std::min(h0.y, h3.y);
+    const f32 dx = (mDoGph_gInf_c::getMaxXF() - (heartLeft - mDoGph_gInf_c::getMinXF())) - right;
+    const f32 dy = heartTop - top;
+    if (std::fabs(dx) < 0.5f && std::fabs(dy) < 0.5f) {
+        sCornerStable++;
+        return;
+    }
+    sCornerStable = 0;
+    sCornerTries++;
+    // The cluster moves in its parent's space (n_all, scaled by mParentScale).
+    const f32 parentScale = g_drawHIO.mParentScale > 0.0f ? g_drawHIO.mParentScale : 1.0f;
+    sCornerDX += dx / parentScale;
+    sCornerDY += dy / parentScale;
+}
+
+bool dMeter2Draw_c::isItemUsable(int i_btn) {
+    if (i_btn < 0 || i_btn > 3) {
+        return false;
+    }
+    return sItemUsable[i_btn];
+}
+
+bool dMeter2Draw_c::getActionTextXY(int i_xy, char* o_out, int i_cap) {
+    if (o_out == NULL || i_cap <= 0) {
+        return false;
+    }
+    o_out[0] = '\0';
+    if (i_xy < 0 || i_xy > 1 || mpTextXY[i_xy] == NULL || mpTextXY[i_xy]->getPanePtr() == NULL ||
+        mpXYText[0][i_xy] == NULL || mpXYText[0][i_xy]->getPanePtr() == NULL)
+    {
+        return false;
+    }
+    // The partition never touches these flags (see above), so the game's own
+    // visibility decides whether a word is shown.
+    if (!mpTextXY[i_xy]->getPanePtr()->isVisible()) {
+        return false;
+    }
+    const char* text =
+        (const char*)static_cast<J2DTextBox*>(mpXYText[0][i_xy]->getPanePtr())->getStringPtr();
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    strncpy(o_out, text, i_cap - 1);
+    o_out[i_cap - 1] = '\0';
+    return true;
+}
+
+bool dMeter2Draw_c::isOxygenActive() {
+    // Ride the game's own fade (mMeterAlphaRate) so the companion bar comes
+    // and goes on the top-screen meter's timing.
+    return mMeterAlphaRate[2] > 0.0f && dComIfGp_getMaxOxygen() > 0;
+}
+
+bool dMeter2Draw_c::isButtonClusterVisible() {
+    // The companion keeps its cluster through cutscenes, menus and pauses
+    // that fade the top-screen buttons.
+    return mpButtonParent != NULL;
+}
+
+bool dMeter2Draw_c::isMidnaButtonLit() {
+    if (mpButtonMidona == NULL || mpButtonMidona->getPanePtr() == NULL) {
+        return false;
+    }
+    return mpButtonMidona->getPanePtr()->getAlpha() != 0;
+}
+
+// First textured picture in a pane subtree. Prefers colour textures over
+// intensity ones (formats 0-3): button subtrees start with greyscale drop
+// shadows that would otherwise win.
+static J2DPicture* companionFindPicture(J2DPane* i_pane, bool i_colorOnly) {
+    if (i_pane == NULL) {
+        return NULL;
+    }
+    if (i_pane->getKind() == MULTI_CHAR('PIC1') || i_pane->getKind() == MULTI_CHAR('PIC2')) {
+        J2DPicture* pic = (J2DPicture*)i_pane;
+        if (pic->getTexture(0) != NULL && (!i_colorOnly || pic->getTexture(0)->getFormat() > 3)) {
+            return pic;
+        }
+    }
+    for (J2DPane* child = i_pane->getFirstChildPane(); child != NULL;
+         child = child->getNextChildPane())
+    {
+        J2DPicture* pic = companionFindPicture(child, i_colorOnly);
+        if (pic != NULL) {
+            return pic;
+        }
+    }
+    return NULL;
+}
+
+static J2DPicture* companionBestPicture(CPaneMgr* i_mgr) {
+    if (i_mgr == NULL || i_mgr->getPanePtr() == NULL) {
+        return NULL;
+    }
+    J2DPicture* pic = companionFindPicture(i_mgr->getPanePtr(), true);
+    if (pic == NULL) {
+        pic = companionFindPicture(i_mgr->getPanePtr(), false);
+    }
+    return pic;
+}
+
+const ResTIMG* dMeter2Draw_c::getMidnaIconTimg() {
+    J2DPicture* face = companionBestPicture(mpButtonMidona);
+    if (face == NULL || face->getTexture(0) == NULL) {
+        return NULL;
+    }
+    const ResTIMG* timg = face->getTexture(0)->getTexInfo();
+    if (timg == NULL || timg->width == 0 || timg->height == 0) {
+        return NULL;
+    }
+    return timg;
+}
+
+#endif
 
 void dMeter2Draw_c::initLife() {
     if (dComIfGs_getLife() > dComIfGs_getMaxLifeGauge()) {
@@ -1487,6 +1837,14 @@ void dMeter2Draw_c::drawPikari(CPaneMgr* i_pane, f32* i_framep, f32 i_scale,
                                JUtility::TColor i_moyaBlack, JUtility::TColor i_moyaWhite,
                                JUtility::TColor i_moyabsBlack, JUtility::TColor i_moyabsWhite,
                                f32 param_7, u8 param_8) {
+#if defined(DUSK_TARGET_3DS)
+    if (sHudReplayStep) {
+        // P56: a replayed picture steps the frame only; no position needed.
+        drawPikari(0.0f, 0.0f, i_framep, i_scale, i_moyaBlack, i_moyaWhite, i_moyabsBlack,
+                   i_moyabsWhite, param_7, param_8);
+        return;
+    }
+#endif
     Vec pos = i_pane->getGlobalVtxCenter(false, 0);
     drawPikari(pos.x, pos.y, i_framep, i_scale, i_moyaBlack, i_moyaWhite, i_moyabsBlack,
                i_moyabsWhite, param_7, param_8);
@@ -1557,6 +1915,12 @@ void dMeter2Draw_c::drawPikari(f32 i_posX, f32 i_posY, f32* i_framep, f32 i_scal
             mDoAud_seStart(Z2SE_NAVI_BLINK, NULL, 0, 0);
         } else if (*i_framep == 18.0f && param_9 == 2) {
             mDoAud_seStart(Z2SE_SY_ITEM_COMBINE_ICON, NULL, 0, 0);
+        }
+#endif
+#if defined(DUSK_TARGET_3DS)
+        // P56: a picture the HUD tape replays steps the frame; the tape draws.
+        if (sHudReplayStep) {
+            return;
         }
 #endif
 
@@ -1802,6 +2166,7 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
             if (mMeterAlphaRate[i_meterType] > 0.0f) {
                 Z2GetAudioMgr()->seStartLevel(Z2SE_SWIM_TIMER_BLINK_2, NULL, 0, 0, 1.0f, 1.0f,
                                               -1.0f, -1.0f, 0);
+                DUSK_3DS_HUD_LEVEL_SOUND(Z2SE_SWIM_TIMER_BLINK_2);
             }
         } else if (oxygen_percent <= 0.5f) {
             mpMagicMeter->setBlackWhite(JUtility::TColor(200, 200, 255, 255),
@@ -1811,6 +2176,7 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
             if (mMeterAlphaRate[i_meterType] > 0.0f) {
                 Z2GetAudioMgr()->seStartLevel(Z2SE_SWIM_TIMER_BLINK_1, NULL, 0, 0, 1.0f, 1.0f,
                                               -1.0f, -1.0f, 0);
+                DUSK_3DS_HUD_LEVEL_SOUND(Z2SE_SWIM_TIMER_BLINK_1);
             }
         } else {
             mpMagicMeter->setBlackWhite(JUtility::TColor(200, 200, 255, 255),
@@ -1840,6 +2206,14 @@ void dMeter2Draw_c::drawKanteraScreen(u8 i_meterType) {
     mpMagicParent->paneTrans(field_0x5e4[i_meterType], field_0x5f0[i_meterType]);
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+    // P56: a picture the HUD tape replays steps the blink; the tape draws.
+    // Everything above is state the companion reads; only the draw itself
+    // stays off the top screen while the companion owns the lower screen.
+    if (sHudReplayStep || dusk::companion::hudOnLowerScreen()) {
+        return;
+    }
+#endif
     mpKanteraScreen->draw(0.0f, 0.0f, graf_ctx);
 }
 
@@ -3496,7 +3870,11 @@ void dMeter2Draw_c::setButtonIconMidonaAlpha(u32 param_0) {
                 field_0x738 = 18.0f;
             }
 
-#if !TARGET_PC || defined(DUSK_TARGET_3DS)
+// P37: on 3DS too the Midna icon's sparkle (drawPikari, case 3, built with
+// TARGET_PC) plays this sound and vibration when its frame passes 18. Here
+// it played again in every logic tick while the frame stayed at 18: with the
+// HUD tape the draw that moves it on runs in one picture of four.
+#if !TARGET_PC
             if (field_0x738 == 18.0f) {
                 mDoAud_seStart(Z2SE_SY_HINT_BUTTON_BLINK, NULL, 0, 0);
                 dMeter2Info_set2DVibration();
@@ -3564,6 +3942,18 @@ void dMeter2Draw_c::setButtonIconMidonaAlpha(u32 param_0) {
 
 void dMeter2Draw_c::setButtonIconAlpha(int i_no, u8 unused0, u32 unused1, bool unused2) {
     JUT_ASSERT(0, i_no < SELECT_MAX_e);
+
+#if defined(DUSK_TARGET_3DS)
+    // The use-button bits are only truthful between Link's execute (which
+    // sets them) and the reset at the end of the meter's execute; this runs
+    // inside that window every frame, so snapshot all four item buttons here,
+    // before the visibility gate below.
+    if (i_no == 0) {
+        for (int b = 0; b < 4; b++) {
+            sItemUsable[b] = dMeter2Info_isUseButton(dMeter2Info_useButtonBitForItemBtn(b));
+        }
+    }
+#endif
 
     if (DUSK_DESKTOP_ORIGINAL(isExecuting() ? (mpItemXY[i_no]->isVisible() || mpLightXY[i_no]->isVisible() || mpButtonXY[i_no]->isVisible())
                                    : s_follow_xy[i_no].live, mpItemXY[i_no]->isVisible() || mpLightXY[i_no]->isVisible() || mpButtonXY[i_no]->isVisible())) {

@@ -29,6 +29,25 @@ void row(const std::array<float,4>& v){std::printf("[%.9g,%.9g,%.9g,%.9g]",doubl
 }
 int main(){
     {
+        RigidVertexPlan p{};
+        RasterColorPlan color{};
+        color.channels[0].mask=3;
+        for(auto& light:color.lights){
+            light.cosine={1,0,0};
+            light.distance={1,0,0.002f};
+        }
+        assert(writeRigidLightRows(p,color,false,false,false));
+        assert(p.uniforms[20][3]==1 && p.uniforms[24][3]==-1);
+        color.lights[1].distance[1]=0.01f;
+        assert(writeRigidLightRows(p,color,false,false,false));
+        assert(p.uniforms[20][3]==-1 && p.uniforms[24][3]==0);
+        color.lights[0].cosine[1]=0.2f;
+        assert(writeRigidLightRows(p,color,false,false,false));
+        assert(p.uniforms[20][3]==0);
+        assert(writeRigidLightRows(p,color,false,true,true));
+        assert(p.uniforms[20][3]==2 && p.lights==1);
+    }
+    {
         // The unnormalised environment coordinate must keep its magnitude.
         // Equal 3x3 rows may share PICA uniforms even with bone translation.
         CommandRegisters r{};

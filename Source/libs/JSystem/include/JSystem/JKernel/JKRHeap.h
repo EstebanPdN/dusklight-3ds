@@ -125,9 +125,18 @@ public:
     void removeDisposer(JKRDisposer* disposer) { mDisposerList.remove(&disposer->mLink); }
     void lock() const { OSLockMutex(const_cast<OSMutex*>(&mMutex)); }
     void unlock() const { OSUnlockMutex(const_cast<OSMutex*>(&mMutex)); }
+    // 3DS port: the end-of-run dump reads heap totals only when no other thread holds the heap.
+    bool tryLock() const { return OSTryLockMutex(const_cast<OSMutex*>(&mMutex)); }
     u32 getHeapSize() { return mSize; }
 
 protected:
+#if defined(DUSK_TARGET_3DS)
+    JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag, bool deferPublication);
+#endif
+    void publishChildHeap(JKRHeap* parent);
+    JKRHeap* findInHeapTree(void* ptr) const;
+    JKRHeap* findInAllHeaps(void* ptr) const;
+
     /* 0x00 */  // vtable
     /* 0x04 */  // JKRDisposer
     /* 0x18 */ OSMutex mMutex;

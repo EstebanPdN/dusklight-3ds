@@ -66,6 +66,11 @@ def assemble(work):
     problems = []
     if len(shbin.code) > 512:
         problems.append('%d code words (the vertex unit holds 512)' % len(shbin.code))
+    for pc, word in enumerate(shbin.code):
+        if word >> 26 in (0x24, 0x25, 0x26):  # CALL, CALLC, CALLU
+            end = ((word >> 10) & 0xfff) + (word & 0xff)
+            if end >= 512:
+                problems.append(f'call at word {pc} returns at {end}, outside the vertex program store')
     if len(shbin.descs) > 128:
         problems.append('%d operand descriptors (128)' % len(shbin.descs))
     first = shbin.programs[0]
@@ -204,6 +209,14 @@ def sweep_plan(rng):
             u[b][3] = 1.0
             u[b + 1][3] = -1.0
             u[b + 2][3] = u[b + 3][3] = u[b + 3][1] = 0.0
+    # The first colour's w chooses the light loop in writeRigidLightRows.
+    for n in range(lights):
+        if u[20 + 4 * n][3] >= 0:
+            u[20 + 4 * n][3] = 0.0
+    if dark and lights == 1:
+        u[20][3] = 2.0
+    elif all(u[20 + 4 * n][3] < 0 for n in range(lights)):
+        u[20][3] = 1.0
     roles = [rng.choice((0, 1, 1, 1, -1, 0.5)) for _ in range(3)]
     if rng.random() < 0.15:
         roles[0] = 2.0
@@ -242,9 +255,28 @@ def sweep_plan(rng):
 
 def run_one(shbin, program, plan, vertex):
     lights = plan['lights']
-    bools = 1 if plan['key'] & FOG_ONLY else 0
+    far = plan.get('far', 0)
+    bools = (1 if plan['key'] & FOG_ONLY else 0) | (2 if far else 0)
+    # farlights (gx_pica.cpp uploadRigidUniforms): i0 loops the near lights,
+    # i1 the far ones from the first far record, b1 calls farLights.
+    far_loop = (far - 1, 4 * (lights - far), 4, 0) if far else (0, 0, 0, 0)
     return pica.run(shbin, program, vertex, plan['rows'] + [[0.0] * 4, [0.0] * 4],
-                    ints=((lights - 1, 0, 4, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)), bools=bools)
+                    ints=((lights - far - 1, 0, 4, 0), far_loop, (0, 0, 0, 0), (0, 0, 0, 0)), bools=bools)
+
+
+def far_plan(plan):
+    """The plan with its last light as a far light (runtime/gx_rigid_vertex.hpp
+    placeFarLights): row 0 a unit direction, row 1 the scaled colour."""
+    lights = plan['lights']
+    if lights < 2:
+        return None
+    rows = [row.copy() for row in plan['rows']]
+    b = 19 + 4 * (lights - 1)
+    x, y, z = rows[b][:3]
+    length = (x * x + y * y + z * z) ** 0.5 or 1.0
+    rows[b] = [pica.f32(x / length), pica.f32(y / length), pica.f32(z / length), 0.0]
+    rows[b + 1] = [rows[b + 1][0], rows[b + 1][1], rows[b + 1][2], 0.0]
+    return dict(plan, rows=rows, far=1)
 
 
 def same_bits(a, b):
@@ -265,8 +297,9 @@ def compare(shbin, plans, choices, label, totals, seen=None):
         t = totals.setdefault(variant, [0, 0, 0])
         fast_lights = [20 + 4 * n for n in range(plan['lights']) if plan['rows'][20 + 4 * n][3] < 0]
         regular = None
-        if fast_lights:
+        if fast_lights or plan['rows'][20][3] > 0:
             rows = [row.copy() for row in plan['rows']]
+            rows[20][3] = 0.0
             for n in fast_lights:
                 rows[n][3] = 0.0
             regular = dict(plan, rows=rows)
@@ -325,6 +358,27 @@ def main(argv):
                    for p in plans for v in p['vertices']):
                 print('self-check: %s on the plans of %s gave no difference' % (other.index, names[variant]))
                 failures += 1
+        # farlights: with b1 on the general program and every variant still
+        # run the same operations (bit-identical outputs), and the far call
+        # changes the colour somewhere (it runs, from the right record).
+        far_failures = far_vertices = far_changed = 0
+        for plan, (_recorded, key, variant) in zip(sweep, choose(helper, work / 'sweep.bin')):
+            far = far_plan(plan)
+            if far is None:
+                continue
+            for vertex in plan['vertices'][:4]:
+                general = run_one(shbin, shbin.programs[0], far, vertex)
+                chosen = run_one(shbin, shbin.programs[variant], far, vertex) if variant else general
+                off = run_one(shbin, shbin.programs[0], dict(far, far=0, lights=plan['lights'] - 1), vertex)
+                far_vertices += 1
+                far_changed += not same_bits(general.outputs, off.outputs)
+                if not same_bits(general.outputs, chosen.outputs):
+                    far_failures += 1
+                    if far_failures <= 5:
+                        print('far lights: key %08x variant %d: outputs differ' % (key, variant))
+        print('far lights: %d vertices, %d changed by the far call, %d general/variant differences' %
+              (far_vertices, far_changed, far_failures))
+        failures += far_failures + (far_changed == 0)
         recorded_vertices = 0
         for path in args.recorded:
             plans = read_plans(path)

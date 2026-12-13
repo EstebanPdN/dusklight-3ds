@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Check ARM archive admission and allocated-relocation filtering in the probe."""
 import argparse, hashlib, json, subprocess
+import os
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
 out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
-compiler=Path('/opt/devkitpro/devkitARM/bin/arm-none-eabi-g++')
+compiler=Path((os.environ.get('DEVKITPRO') or '/opt/devkitpro')+'/devkitARM/bin/arm-none-eabi-g++')
 sources={
  'root': '.section .text.root,"ax",%progbits\n.global dusk_probe_root\ndusk_probe_root:\n bl dusk_probe_provider\n bl dusk_probe_missing\n bx lr\n',
  'provider': '.section .text.provider,"ax",%progbits\n.global dusk_probe_provider\ndusk_probe_provider:\n bx lr\n.section .text.unused,"ax",%progbits\n.global dusk_probe_unused\ndusk_probe_unused:\n bl dusk_probe_unreachable\n bx lr\n'}

@@ -18,6 +18,9 @@
 
 #include <tracy/Tracy.hpp>
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#endif
 
 DUSK_GAME_DATA JUTGamePad* mDoCPd_c::m_gamePad[4];
 
@@ -137,6 +140,23 @@ void mDoCPd_c::read() {
         interface2++;
 #endif
     }
+
+#if defined(DUSK_TARGET_3DS)
+    // Lower-screen companion presses, after the 3DS-to-GameCube mapping so the
+    // physical buttons cannot overwrite them: the X/Y circle holds X or Y,
+    // the Midna portrait gives one frame of a real Z.
+    {
+        static u32 sCompanionPrevHoldMask = 0;
+        const u32 holdMask = dusk::companion::padHoldMask();
+        if (dusk::companion::consumeZPress()) {
+            m_cpadInfo[0].mButtonFlags |= PAD_TRIGGER_Z;
+            m_cpadInfo[0].mPressedButtonFlags |= PAD_TRIGGER_Z;
+        }
+        m_cpadInfo[0].mButtonFlags |= holdMask;
+        m_cpadInfo[0].mPressedButtonFlags |= holdMask & ~sCompanionPrevHoldMask;
+        sCompanionPrevHoldMask = holdMask;
+    }
+#endif
 }
 
 void mDoCPd_c::convert(interface_of_controller_pad* pInterface, JUTGamePad* pPad) {

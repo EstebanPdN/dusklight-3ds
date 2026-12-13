@@ -70,7 +70,8 @@ def main():
              '-include', str(source / 'include/global.h'), '-Wno-multichar', '-Wno-deprecated-declarations']
     cases.append(('bootstrap', [native / 'tests/bootstrap_test.cpp', *[source / x for x in kernel]], game, []))
     pad = ['platforms/3ds/runtime/' + x + '.cpp' for x in ['pad_mapping', 'pad_clamp', 'pad_bootstrap']]
-    pad += ['libs/JSystem/src/JUtility/JUTGamePad.cpp', 'src/m_Do/m_Do_controller_pad.cpp']
+    pad += ['libs/JSystem/src/JUtility/JUTGamePad.cpp', 'src/m_Do/m_Do_controller_pad.cpp',
+            'platforms/3ds/runtime/companion_bridge.cpp']
     cases.append(('native-pad', [native / 'tests/native_pad_test.cpp', *[source / x for x in kernel + pad]], game, []))
     try:
         for name, sources, extra, arguments in cases:

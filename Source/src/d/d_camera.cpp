@@ -11581,6 +11581,61 @@ static int camera_draw(camera_process_class* i_this) {
     return 1;
 }
 
+#if defined(DUSK_TARGET_3DS)
+// L32: the view matrices camera_draw makes, on a logic tick that enters no
+// draw lists (dScnPly_LogicOnlyDraw, d_s_play.cpp). The GameCube draws every
+// tick, so after each tick's execute camera_draw remakes the projection, the
+// inverse view and the projection x view matrices, and the next tick's logic
+// reads them: dCamera_c::pointInSight (lock-on and event cameras),
+// mDoLib_project and mDoLib_pos2camera (the view-area checks of E_SM, E_FS,
+// E_FK and E_DT, the boomerang's sight, the falling bridge parts). The 3DS
+// enters the draw lists only on a picture's last tick, so the other ticks of
+// a picture read the matrices of the previous picture, and the logic
+// depended on how the ticks were grouped into pictures. Here: the same
+// statements in the same order on the same view values, under the gates of
+// fpcDw_Execute, fpcLf_Draw and fopCam_Draw. Nothing is drawn; j3dSys, the
+// audio camera and the focus lines stay with the drawing tick.
+// Tools/3ds/test_camera_view_ticks.py checks these against camera_draw.
+void dCamera_LogicOnlyView(void* i_proc) {
+    const s16 name = fpcM_GetName(i_proc);
+    if (name != fpcNm_CAMERA_e && name != fpcNm_CAMERA2_e) {
+        return;
+    }
+    if (fpcM_IsPause(i_proc, 2) || ((leafdraw_class*)i_proc)->unk_0xBC != 0 || dComIfGp_isPauseFlag()) {
+        return;
+    }
+    camera_process_class* process = (camera_process_class*)i_proc;
+    C_MTXPerspective(process->view.projMtx, process->view.fovy, process->view.aspect, process->view.near_, process->view.far_);
+    mDoMtx_lookAt(process->view.viewMtx, &process->view.lookat.eye, &process->view.lookat.center,
+                  &process->view.lookat.up, process->view.bank);
+    cMtx_inverse(process->view.viewMtx, process->view.invViewMtx);
+    MTXCopy(process->view.viewMtx, process->view.viewMtxNoTrans);
+    process->view.viewMtxNoTrans[0][3] = 0.0f;
+    process->view.viewMtxNoTrans[1][3] = 0.0f;
+    process->view.viewMtxNoTrans[2][3] = 0.0f;
+    cMtx_concatProjView(process->view.projMtx, process->view.viewMtx, process->view.projViewMtx);
+}
+
+// P63 (logic.txt nodrawtick): the view matrix camera_draw hands to j3dSys
+// (j3dSys.setViewMtx), which fopAcM_cullingCheck reads for every actor drawn
+// after the camera, on a logic tick that enters no draw lists
+// (fopAc_LogicOnlyNotDrawn, f_op_actor.cpp). NULL when the draw chain would
+// not reach camera_draw: the gates of fpcDw_Execute, fpcLf_Draw and
+// fopCam_Draw. j3dSys itself is not written.
+MtxP dCamera_LogicOnlyCullView(void* i_proc) {
+    const s16 name = fpcM_GetName(i_proc);
+    if (name != fpcNm_CAMERA_e && name != fpcNm_CAMERA2_e) {
+        return NULL;
+    }
+    leafdraw_class* leaf = (leafdraw_class*)i_proc;
+    if (fpcM_IsPause(i_proc, 2) || (!leaf->draw_interp_frame && !dusk::game_clock::is_sim_frame()) ||
+        leaf->unk_0xBC != 0 || dComIfGp_isPauseFlag()) {
+        return NULL;
+    }
+    return ((camera_process_class*)i_proc)->view.viewMtx;
+}
+#endif
+
 static int init_phase1(camera_class* i_this) {
     camera_process_class* camera = (camera_process_class*)i_this;
     int camera_id = get_camera_id(i_this);

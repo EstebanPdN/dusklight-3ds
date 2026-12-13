@@ -1,7 +1,9 @@
+#include "runtime/ram_cuts.hpp"
 #include "runtime/gx_foliage_lod.hpp"
 #include "runtime/gx_resident_cull.hpp"
 #include "gx_pica.hpp"
 #include "gx_geometry_pica.hpp"
+#include "runtime/gx_ordered_strip.hpp"
 #include "runtime/gpu_sync.hpp"
 #include "runtime/gx_compact_cache.hpp"
 #include "runtime/gx_fog_visibility.hpp"
@@ -34,9 +36,12 @@ extern "C" {
 #include "runtime/retained_draw.hpp"
 #include "runtime/guarded_draw_ctru.hpp"
 #include "runtime/pica_indexed_packet.hpp"
+#include "runtime/gx_profile.hpp"
+#include "runtime/vertex_weld.hpp"
 extern "C" void C3Di_UpdateContext();
 extern "C" void __real_C3D_DrawElements(GPU_Primitive_t,int,int,const void*);
 #endif
+#include "runtime/vertex_order.hpp"
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -128,16 +133,60 @@ bool setVertexBuffer(const void* vertices,std::size_t stride){
 }
 // Persistent linear index pool for native shape records; reset only at a
 // frame boundary (queued GPU work may still read it).
-std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
+std::uint16_t* indexPool{};std::size_t indexPoolCapacity{},indexPoolUsed{},indexPoolPeak{};std::uint32_t indexPoolEpoch=1;bool indexPoolResetPending{};
 struct ResidentIndexList {std::uint32_t hash{},offset{},count{};};
 std::array<ResidentIndexList,1024> residentIndexLists;
+std::uint8_t* residentVertices{};
+std::uint8_t* extraVertices{};
 unsigned residentIndexReuses{},residentIndexBytesSaved{};
+#if defined(__3DS__)
+struct ResidentStrip {const std::uint16_t* source;unsigned count,offset,length;};
+std::array<ResidentStrip,128> residentStrips;
+unsigned residentStripCount{}, residentStripUsed{}, residentStripDraws{}, residentStripSaved{};
+constexpr unsigned stripCapacity=32*1024;
+std::uint16_t* stripIndices{};
+#endif
+// Twins of resident lists (perf_features.hpp vertexOrder): the same triangles
+// in the order of runtime/vertex_order.hpp, in linear memory of their own so
+// that a full twin pool never empties the resident one. A slot whose twin is
+// its source is a list that keeps its own order (no fewer misses, or no room).
+// Drawing-side state, like the resident strips above.
+struct ResidentTwin {const std::uint16_t* source;const std::uint16_t* twin;std::uint32_t count;};
+std::array<ResidentTwin,2048> residentTwins;
+constexpr unsigned twinCapacity=128*1024; // indices: 256 KiB
+std::uint16_t* twinIndices{};
+struct TwinWork {vertex_order::Scratch order;std::uint32_t seen[2048];};
+TwinWork* twinWork{};
+bool twinUnavailable{};
+unsigned twinUsed{},twinPeak{},twinLists{},twinKept{},twinFull{};
+std::uint32_t twinMissesBefore{},twinMissesAfter{},twinDraws{};
+// A list is ordered at its first draw, on the drawing thread, and a new room
+// brings many first draws at once (console run f698060c, counting image: 2.6
+// ms a list, 246 ms in one picture). A picture orders lists until it has
+// spent twinPictureTicks (3 ms of svcGetSystemTick's 268,111,856 a second,
+// looked at before each list); the others keep their own order, without a
+// table entry, and are asked again at their next draw. The report gives the
+// time in all, in the picture that ordered the most, and the draws that waited.
+constexpr std::uint64_t twinPictureTicks=3*268112;
+std::uint64_t twinTicksPicture{},twinTicksTotal{},twinTicksLongest{};
+unsigned twinWaited{};
+std::uint64_t twinTicksNow(){
+#if defined(__3DS__)
+    return svcGetSystemTick();
+#else
+    return 0; // host fixtures have no clock
+#endif
+}
 void resetResidentIndices(){
     residentIndexLists.fill({});
     residentIndexReuses=residentIndexBytesSaved=0;
     indexPoolUsed=0;
     indexPoolResetPending=false;
     ++indexPoolEpoch;
+#if defined(__3DS__)
+    residentStripUsed=residentStripCount=0;
+#endif
+    if(twinLists){residentTwins.fill({});twinUsed=twinLists=0;}
 }
 // 1 MiB since Alpha 12 (512 KiB before). A full arena mid-picture waits for
 // the whole GPU queue before reuse: console Alpha 11, F_SP104 r1, 6 waits per
@@ -162,6 +211,7 @@ gx::FogVisibility fogVisibility;
 // when the screen is recorded inside a HUD tape recording.
 gx::GpuGeometryArena* screenOuter=&arena;
 std::size_t tapeFlushed{};
+std::size_t tapeLastUsed{}; // hudchange verify: what the last recording took
 bool tapeOverflow{};
 // Retained 2D screens: one buffer for every kept recording. screenArena is
 // attached to the bytes after the last recording for the time of one
@@ -174,6 +224,18 @@ gx::GpuGeometryArena screenArena;
 std::size_t screenBase{},screenAt{},screenFlushed{};
 bool screenOverflow{},screenAppending{};
 bool kernelFlush{};
+// A HUD tape or retained-screen recording whose closing flush GSP refused:
+// the recording is dropped, but its draws are already in this frame's
+// command list, so every later publication retries the range until it
+// succeeds (P16 counterexample: the watermark used to advance anyway and the
+// list ran with those bytes still in the CPU cache). [0] tape, [1] screen.
+struct UnpublishedRange {u8* at{};std::size_t bytes{};};
+std::array<UnpublishedRange,2> unpublished{};
+void keepUnpublished(UnpublishedRange& range,u8* at,std::size_t bytes){
+    if(!range.bytes){range={at,bytes};return;}
+    u8* const begin=std::min(range.at,at);u8* const end=std::max(range.at+range.bytes,at+bytes);
+    range={begin,std::size_t(end-begin)};
+}
 // Caster snapshots can outlive several reclaims of the frame arena. Each
 // page has a stable GPU address, even when another page has to be allocated.
 struct alignas(16) CasterGeometryPage {
@@ -224,6 +286,7 @@ inline std::uint8_t guardCode(const gx::GpuVertex& v){
 // One polygon corner: an original vertex (index) or a new one per half.
 struct ClipCorner {int original;gx::GpuVertex v[2];};
 std::vector<gx::GpuVertex> clipExtra[2];
+std::vector<gx::GpuVertex> clipSource; // the source copied aside (P52, below)
 std::vector<std::uint16_t> clipIndices;
 std::vector<std::uint8_t> clipCodes;
 // 0: nothing to clip (draw the batch as is). 1: `out` holds the clipped mesh
@@ -282,8 +345,17 @@ int clipForHardware(const gx::GpuGeometryBatch& batch,unsigned halves,gx::GpuGeo
     if(!active->commit(batch))return -1;
     if(clipIndices.empty())return 2;
     if(!reserveGxGeometry(total*halves,clipIndices.size()*indexCopies,out))return -1;
+    // A reservation that reclaimed the frame arena starts at its beginning and
+    // can overlap the committed source batch, which the copies below still
+    // read: then the source goes aside first. P52 counterexample: with pairs,
+    // the first half's new corners overwrote the second half's originals
+    // before they were copied. Without a reclaim the two never overlap.
+    std::span<const gx::GpuVertex> source=batch.vertices;
+    {const auto outBegin=reinterpret_cast<std::uintptr_t>(out.vertices.data()),outEnd=outBegin+out.vertices.size_bytes();
+     const auto sourceBegin=reinterpret_cast<std::uintptr_t>(batch.vertices.data()),sourceEnd=sourceBegin+batch.vertices.size_bytes();
+     if(outBegin<sourceEnd&&sourceBegin<outEnd){clipSource.assign(batch.vertices.begin(),batch.vertices.end());source=clipSource;}}
     for(unsigned h=0;h<halves;++h){
-        std::copy(batch.vertices.begin()+h*count,batch.vertices.begin()+(h+1)*count,out.vertices.begin()+h*total);
+        std::copy(source.begin()+h*count,source.begin()+(h+1)*count,out.vertices.begin()+h*total);
         std::copy(clipExtra[h].begin(),clipExtra[h].end(),out.vertices.begin()+h*total+count);
     }
     std::copy(clipIndices.begin(),clipIndices.end(),out.indices.begin());
@@ -301,6 +373,12 @@ bool initializeGxGeometry(){
 }
 void destroyGxGeometry(){
     fogVisibility={};
+    if(residentVertices){
+        gx::setStaticCompactCache(nullptr);
+        linearFree(residentVertices);
+        residentVertices=nullptr;
+    }
+    if(extraVertices){linearFree(extraVertices);extraVertices=nullptr;}
     while(casterPages){
         auto* page=casterPages;
         casterPages=page->next;
@@ -312,9 +390,16 @@ void destroyGxGeometry(){
     if(tapeMemory)linearFree(tapeMemory);
     tapeMemory=nullptr;tapeArena={};active=&arena;
     if(screenMemory)linearFree(screenMemory);
-    screenMemory=nullptr;screenArena={};screenBase=0;
+    screenMemory=nullptr;screenArena={};screenBase=0;unpublished={};
     if(indexPool)linearFree(indexPool);
     indexPool=nullptr;indexPoolCapacity=0;
+#if defined(__3DS__)
+    if(stripIndices)linearFree(stripIndices);
+    stripIndices=nullptr;residentStripDraws=residentStripSaved=0;
+#endif
+    if(twinIndices)linearFree(twinIndices);
+    twinIndices=nullptr;twinUnavailable=false; // a failed allocation is tried again
+    twinLists=1; // empties the table below: its twins are gone
     resetResidentIndices();
     attributeContext=nullptr;bufferContext=nullptr;resendAttributes=resendBuffers=true;
 }
@@ -332,8 +417,13 @@ bool beginGxGeometryFrame(){
     // resets in play; every record using them carries an old epoch.
     bool stageClear=false;
     if(auto* cache=gx::staticCompactCache()){stageClear=cache->frameBegin();fogVisibility.reset(cache->epoch);}
-    if(stageClear)indexPoolResetPending=true;
+    if(stageClear){
+        indexPoolResetPending=true;
+        if(extraVertices){linearFree(extraVertices);extraVertices=nullptr;}
+    }
     invalidatePicaCommandState();
+    if(twinTicksPicture>twinTicksLongest)twinTicksLongest=twinTicksPicture;
+    twinTicksPicture=0;
     ++gx::textureFrameCounter;
     if(clipStats.clipped&&gx::textureFrameCounter%30==0){
         static unsigned reports;
@@ -354,6 +444,11 @@ void setGxGeometryKernelFlush(bool enabled){kernelFlush=enabled;}
 // The committed bytes of a tape recording in progress: its draws are in the
 // command list like any others, so every submission publishes them too.
 static bool flushTapeGeometry(){
+    for(auto& range:unpublished){
+        if(!range.bytes)continue;
+        if(R_FAILED(GSPGPU_FlushDataCache(range.at,range.bytes)))return reject("GX geometry cache flush failed");
+        range={};
+    }
     if(screenArena.inFrame()){
         const auto used=screenArena.used();
         if(used>screenFlushed){
@@ -383,6 +478,13 @@ bool flushGxGeometry(){
     if(R_FAILED(flushed))return reject("GX geometry cache flush failed");
     flushedBytes=committed;return true;
 }
+namespace {unsigned unflushedLists{};}
+bool flushGxGeometryForList(){
+    if(flushGxGeometry()||flushGxGeometry())return true;  // the watermark only moves on success
+    ++unflushedLists;
+    return false;
+}
+unsigned unflushedGxLists(){return unflushedLists;}
 // A draw submitted before its reservation is committed (the console GPU guard
 // runs a new kind of draw alone, at once): publish the reserved bytes too. The
 // committed watermark is unchanged; they are flushed again with their block.
@@ -428,15 +530,18 @@ bool endGxTapeGeometry(){
     if(!recording)return false;
     bool okay=!tapeOverflow;
     const auto used=tapeArena.used();
+    tapeLastUsed=used;
     if(used>tapeFlushed){
-        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed)))okay=false;
+        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed))){
+            okay=false;keepUnpublished(unpublished[0],static_cast<u8*>(tapeMemory)+tapeFlushed,used-tapeFlushed);
+        }
         tapeFlushed=used;
     }
     // A reservation left pending belongs to a draw that failed: no tape, and
     // the arena starts clean again.
     if(!tapeArena.end()){
         okay=false;tapeArena={};
-        if(!tapeArena.attach({static_cast<std::byte*>(tapeMemory),tapeBudget})){linearFree(tapeMemory);tapeMemory=nullptr;}
+        if(!tapeArena.attach({static_cast<std::byte*>(tapeMemory),tapeBudget})){linearFree(tapeMemory);tapeMemory=nullptr;unpublished[0]={};}
     }
     return okay;
 }
@@ -468,7 +573,9 @@ bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes){
     bool okay=!screenOverflow;
     const auto used=screenArena.used();
     if(used>screenFlushed){
-        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed)))okay=false;
+        if(R_FAILED(GSPGPU_FlushDataCache(static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed))){
+            okay=false;keepUnpublished(unpublished[1],static_cast<u8*>(screenMemory)+screenAt+screenFlushed,used-screenFlushed);
+        }
         screenFlushed=used;
     }
     // A reservation left pending belongs to a draw that failed.
@@ -482,6 +589,7 @@ bool endGxScreenGeometry(std::size_t& at,std::size_t& bytes){
 void recycleGxScreenGeometry(){if(active!=&screenArena){screenBase=0;screenArena={};}}
 const void* gxScreenGeometryMemory(std::size_t& bytes){bytes=screenBudget;return screenMemory;}
 const void* gxTapeGeometryMemory(std::size_t& bytes){bytes=tapeMemory?tapeBudget:0;return tapeMemory;}
+std::size_t gxTapeGeometryLastUsed(){return tapeLastUsed;}
 std::size_t gxScreenGeometryUsed(){return screenBase;}
 std::size_t gxScreenGeometryCapacity(){return screenBudget;}
 bool reserveGxGeometry(std::size_t vertices,std::size_t indices,gx::GpuGeometryBatch& out){
@@ -830,9 +938,49 @@ void emitRetainedTriangles(GPU_Primitive_t primitive,int count,int type,const vo
 }
 }
 #endif
+bool gxIndexBufferWord(const void* indices,std::uint32_t& word){
+#ifdef __3DS__
+    const u32 pa=indices?osConvertVirtToPhys(indices):0;
+    if(!pa||!bufferContext||pa<bufferContext->base_paddr)return false;
+    word=(pa-bufferContext->base_paddr)|0x80000000u;
+    return true;
+#else
+    (void)indices;(void)word;
+    return false;
+#endif
+}
+#ifdef __3DS__
+// What ordering and welding a resident draw would leave of its vertex store
+// misses (gx_profile.hpp GxVertexStoreOwner). The measured gpu stage only: the
+// work memory (about 130 KiB) is taken at the first counted draw and kept.
+void gxCountResidentDraw(const void* vertices,unsigned stride,const std::uint16_t* indices,unsigned count){
+    if(!gxVertexStoreCounting.load(std::memory_order_relaxed))[[likely]]return;
+    constexpr unsigned longest=16384;
+    struct Work { vertex_order::Scratch order;vertex_weld::Scratch weld;std::uint16_t welded[longest],ordered[longest]; };
+    static Work* work;static bool refused;
+    if(!vertices||!indices||!count||refused)return;
+    if(!work&&!(work=new(std::nothrow) Work)){refused=true;return;}
+    const unsigned current=gxDrawOwnerNow();
+    auto& sum=gxOwnerVertexStore[current<gxProcessProfileCapacity?current:0];
+    const auto now=vertex_store::count(indices,count,gxVertexStoreSeen.data());
+    sum.resident+=count;sum.residentMisses24+=now.misses24;sum.residentDistinct+=now.distinct;
+    if(count>longest){
+        // Too long for the work memory: counted as it is.
+        sum.ordered24+=now.misses24;sum.welded+=now.distinct;sum.weldedOrdered24+=now.misses24;return;
+    }
+    vertex_order::order(indices,work->ordered,count,work->order);
+    sum.ordered24+=vertex_store::count(work->ordered,count,gxVertexStoreSeen.data()).misses24;
+    sum.welded+=vertex_weld::weld(vertices,stride,indices,work->welded,count,work->weld);
+    vertex_order::order(work->welded,work->ordered,count,work->order);
+    sum.weldedOrdered24+=vertex_store::count(work->ordered,count,gxVertexStoreSeen.data()).misses24;
+}
+#endif
 // Native engine: draw persistent resident vertices/indices (no frame arena).
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained){
     if(!vertices||!indices||!indexCount||indexCount%3)return reject("GX resident rigid draw invalid");
+#ifdef __3DS__
+    gxCountResidentDraw(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex),indices,indexCount);
+#endif
     if(!setVertexLayout(1))return reject("GX attribute state unavailable");
     if(!setVertexBuffer(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))
         return reject("GX resident rigid address invalid");
@@ -844,6 +992,38 @@ bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigne
     C3D_DrawElements(GPU_TRIANGLES,indexCount,C3D_UNSIGNED_SHORT,indices);
     return true;
 }
+#if defined(__3DS__)
+bool drawResidentRigidStrip(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture){
+    if(indexCount<48||!residentIndexRange(indices,indexCount))return false;
+    const ResidentStrip* cached=nullptr;
+    for(unsigned k=0;k<residentStripCount;++k){
+        const auto& entry=residentStrips[k];
+        if(entry.source==indices&&entry.count==indexCount){cached=&entry;break;}
+    }
+    if(!cached){
+        if(residentStripCount==residentStrips.size()||indexCount>stripCapacity-residentStripUsed)return false;
+        if(!stripIndices)stripIndices=static_cast<std::uint16_t*>(linearMemAlign(stripCapacity*sizeof(*indices),32));
+        if(!stripIndices)return false;
+        auto* out=stripIndices+residentStripUsed;
+        const auto length=gx::buildOrderedStrip({indices,indexCount},{out,indexCount});
+        const bool keep=length&&length<=indexCount-indexCount/8&&R_SUCCEEDED(GSPGPU_FlushDataCache(out,length*sizeof(*out)));
+        auto& entry=residentStrips[residentStripCount++];
+        entry={indices,indexCount,residentStripUsed,keep?unsigned(length):0u};
+        if(keep)residentStripUsed+=(unsigned(length)+7u)&~7u;
+        cached=&entry;
+    }
+    if(!cached->length||!setVertexLayout(1)||
+       !setVertexBuffer(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))return false;
+    C3D_DrawElements(GPU_TRIANGLE_STRIP,cached->length,C3D_UNSIGNED_SHORT,stripIndices+cached->offset);
+    ++residentStripDraws;residentStripSaved+=indexCount-cached->length;
+    return true;
+}
+void reportResidentRigidStrips(){
+    if(residentStripDraws)OSReport("Native E_S2 strips: draws=%u indices saved=%u resident lists=%u\n",
+        residentStripDraws,residentStripSaved,residentStripCount);
+    residentStripDraws=residentStripSaved=0;
+}
+#endif
 const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs){
     if(active!=&arena||runs.size>gx::resident_cull::maxRuns)return nullptr;
     const auto ranges=std::span(runs.ranges,runs.size);
@@ -906,9 +1086,12 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigne
         // 1 MiB: with 256 KiB the pool filled up to five times per zone in
         // Azahar (D_MN11 r6), and each full reset retires every record using
         // it, so the next frames record again. 256 KiB if linear memory is short.
+        // ram-cuts.txt indices=1 (ram_cuts.hpp): 512 KiB, the peak + 30 %
+        // and more of every forge.test run that logged a clear.
         static bool unavailable;
         if(unavailable)return nullptr;
-        for(const std::size_t bytes:{std::size_t(1024*1024),std::size_t(256*1024)}){
+        const std::size_t first=ramcuts::on(ramcuts::Cut::indices)?512*1024:1024*1024;
+        for(const std::size_t bytes:{first,std::size_t(256*1024)}){
             indexPool=static_cast<std::uint16_t*>(linearMemAlign(bytes,16));
             if(indexPool){indexPoolCapacity=bytes/sizeof(std::uint16_t);break;}
         }
@@ -939,13 +1122,75 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigne
     auto* out=indexPool+indexPoolUsed;std::memcpy(out,source,count*sizeof(std::uint16_t));
     if(R_FAILED(GSPGPU_FlushDataCache(out,count*sizeof(std::uint16_t))))return nullptr;
     if(freeSlot)*freeSlot={hash,std::uint32_t(indexPoolUsed),count};
-    indexPoolUsed+=aligned;return out;
+    indexPoolUsed+=aligned;if(indexPoolUsed>indexPoolPeak)indexPoolPeak=indexPoolUsed;return out;
+}
+void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes){
+    peakBytes=indexPoolPeak*sizeof(std::uint16_t);capacityBytes=indexPoolCapacity*sizeof(std::uint16_t);
 }
 std::uint32_t residentIndexEpoch(){return indexPoolEpoch;}
+bool residentIndexRange(const std::uint16_t* indices,unsigned count){
+    if(!indexPool||!indices||!count)return false;
+    const auto start=reinterpret_cast<std::uintptr_t>(indexPool),at=reinterpret_cast<std::uintptr_t>(indices);
+    const auto usedBytes=indexPoolUsed*sizeof(*indices);
+    return at>=start&&at-start<=usedBytes&&count<=(usedBytes-(at-start))/sizeof(*indices);
+}
+const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigned count){
+    // Under 16 triangles a list can hardly lose a vertex it needs again.
+    if(count<48||count%3||twinUnavailable||!residentIndexRange(indices,count))return indices;
+    unsigned slot=unsigned((reinterpret_cast<std::uintptr_t>(indices)>>4)*2654435761u)%residentTwins.size();
+    for(unsigned probe=0;probe<8;++probe,slot=(slot+1)%residentTwins.size()){
+        auto& entry=residentTwins[slot];
+        if(entry.source==indices&&entry.count==count){twinDraws+=entry.twin!=indices;return entry.twin;}
+        if(entry.source)continue;
+        // The list's first draw of this fill of the pool.
+        if(twinTicksPicture>=twinPictureTicks){++twinWaited;return indices;}
+        const std::uint64_t started=twinTicksNow();
+        if(!twinWork&&!(twinWork=new(std::nothrow) TwinWork{})){twinUnavailable=true;return indices;}
+        if(!twinIndices&&!(twinIndices=static_cast<std::uint16_t*>(linearMemAlign(twinCapacity*sizeof(std::uint16_t),32)))){
+            twinUnavailable=true;return indices;
+        }
+        const unsigned aligned=(count+7u)&~7u;
+        const std::uint16_t* twin=indices;
+        if(aligned<=twinCapacity-twinUsed){
+            auto* out=twinIndices+twinUsed;
+            vertex_order::order(indices,out,count,twinWork->order);
+            const unsigned before=vertex_store::count(indices,count,twinWork->seen).misses24;
+            const unsigned after=vertex_store::count(out,count,twinWork->seen).misses24;
+            // A twin must save one vertex program run in sixteen to be worth its memory.
+            if(after+before/16<=before&&R_SUCCEEDED(GSPGPU_FlushDataCache(out,count*sizeof(*out)))){
+                twin=out;twinUsed+=aligned;if(twinUsed>twinPeak)twinPeak=twinUsed;
+                ++twinKept;twinMissesBefore+=before;twinMissesAfter+=after;
+            }
+        }else ++twinFull;
+        entry={indices,twin,count};++twinLists;
+        twinDraws+=twin!=indices;
+        const std::uint64_t spent=twinTicksNow()-started;
+        twinTicksPicture+=spent;twinTicksTotal+=spent;
+        return twin;
+    }
+    return indices;
+}
+void reportOrderedResidentIndices(){
+    if(!twinLists&&!twinKept)return;
+    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u order_us=%u longest_picture_us=%u waited=%u\n",
+        twinLists,twinKept,unsigned(twinMissesBefore),unsigned(twinMissesAfter),unsigned(twinDraws),unsigned(twinUsed*sizeof(std::uint16_t)),
+        unsigned(twinPeak*sizeof(std::uint16_t)),unsigned(twinCapacity*sizeof(std::uint16_t)),twinFull,
+        unsigned(twinTicksTotal*1000/268112),unsigned(twinTicksLongest*1000/268112),twinWaited);
+}
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
-    auto* pool=static_cast<u8*>(linearMemAlign(bytes,16));
+    // Keep a stable base for common scenes. Larger scenes can grow to the
+    // same limit without invalidating pointers in queued draws or records.
+    const auto base=std::min<std::size_t>(bytes,2*1024*1024);
+    auto* pool=static_cast<u8*>(linearMemAlign(base,16));
     if(!pool)return false;
-    if(cache.attach({pool,bytes},true,[](void* at,std::size_t size){GSPGPU_FlushDataCache(at,size);}))return true;
+    const auto grow=[](std::size_t size){
+        extraVertices=static_cast<u8*>(linearMemAlign(size,16));
+        return extraVertices;
+    };
+    if(cache.attach({pool,base},true,[](void* at,std::size_t size){GSPGPU_FlushDataCache(at,size);},bytes-base,grow)){
+        residentVertices=pool;
+        return true;
+    }
     linearFree(pool);return false;
 }
 const char* gxGeometryFailure(){return failure;}

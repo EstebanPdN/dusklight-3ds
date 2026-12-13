@@ -1376,6 +1376,27 @@ public:
         PROC_MAX,
     };
 
+#if defined(DUSK_TARGET_3DS)
+    // 3DS companion: four item buttons. X, Y and the lower screen's slot
+    // buttons I/II occupy bits 0-3, so itemTrigger()/itemButton()
+    // (1 << mSelectItemId) cover select-item indices 2/3 with no remap. The
+    // other buttons shift up; the mask fields are u16 because BTN_R = 0x100.
+    enum daAlink_ITEM_BTN {
+        /* 0x001 */ BTN_X = (1 << 0),
+        /* 0x002 */ BTN_Y = (1 << 1),
+        /* 0x004 */ BTN_S1 = (1 << 2),
+        /* 0x008 */ BTN_S2 = (1 << 3),
+        /* 0x010 */ BTN_Z = (1 << 4),
+        /* 0x020 */ BTN_B = (1 << 5),
+        /* 0x040 */ BTN_A = (1 << 6),
+        /* 0x080 */ BTN_L = (1 << 7),
+        /* 0x100 */ BTN_R = (1 << 8),
+    };
+    // Item-select buttons Link polls; also checkItemSetButton's "bound to no
+    // button" sentinel.
+    static const int ITEM_BTN_COUNT = 4;
+    typedef u16 ItemBtnMask;
+#else
     enum daAlink_ITEM_BTN {
         /* 0x01 */ BTN_X = (1 << 0),
         /* 0x02 */ BTN_Y = (1 << 1),
@@ -1385,6 +1406,9 @@ public:
         /* 0x20 */ BTN_L = (1 << 5),
         /* 0x40 */ BTN_R = (1 << 6),
     };
+    static const int ITEM_BTN_COUNT = 2;
+    typedef u8 ItemBtnMask;
+#endif
 
     /**
      * Moving direction calculated from an angle
@@ -1587,8 +1611,8 @@ public:
     bool checkLv2MiddleBossBgRide(s16 i_procName);
     bool getSlidePolygon(cM3dGPla* o_tripla);
     BOOL checkSlope() const;
-    BOOL itemTriggerCheck(u8 i_btnFlag);
-    BOOL itemButtonCheck(u8 i_btnFlag);
+    BOOL itemTriggerCheck(ItemBtnMask i_btnFlag);
+    BOOL itemButtonCheck(ItemBtnMask i_btnFlag);
     BOOL itemButton();
     BOOL itemTrigger();
     BOOL spActionButton();
@@ -1823,6 +1847,7 @@ public:
     void shadowDraw();
 #if defined(DUSK_TARGET_3DS)
     bool isShadowProfileBody(const J3DModel* model) const { return model && model == mpLinkModel; }
+    bool isPlayingSumou() const { return mProcID >= PROC_SUMOU_MOVE && mProcID <= PROC_SUMOU_STAGGER; }
     bool isShadowProfileEquipment(const J3DModel* model) const;
 #endif
     void modelCalc(J3DModel* i_model);
@@ -3794,7 +3819,7 @@ public:
     }
 
     BOOL escapeTrigger() {
-        mUseButtonFlags |= (u8)BTN_B;
+        mUseButtonFlags |= (ItemBtnMask)BTN_B;
         return mItemTrigger & (BTN_A | BTN_B);
     }
 
@@ -4137,9 +4162,9 @@ public:
     /* 0x02F5C */ LIGHT_INFLUENCE mMagneBootsPlight;
     /* 0x02F7C */ u8 field_0x2f7c[16];
     /* 0x02F8C */ u8 field_0x2f8c;
-    /* 0x02F8D */ u8 mItemTrigger;
-    /* 0x02F8E */ u8 mItemButton;
-    /* 0x02F8F */ u8 field_0x2f8f;
+    /* 0x02F8D */ ItemBtnMask mItemTrigger;
+    /* 0x02F8E */ ItemBtnMask mItemButton;
+    /* 0x02F8F */ ItemBtnMask field_0x2f8f;
     /* 0x02F90 */ u8 field_0x2f90;
     /* 0x02F91 */ u8 field_0x2f91;
     /* 0x02F92 */ u8 mLeftHandIndex;
@@ -4170,8 +4195,8 @@ public:
     /* 0x02FAB */ u8 field_0x2fab;
     /* 0x02FAC */ u8 mExitDirection;
     /* 0x02FAD */ u8 mPeepExitID;
-    /* 0x02FAE */ u8 mUseButtonFlags;
-    /* 0x02FAF */ u8 field_0x2faf;
+    /* 0x02FAE */ ItemBtnMask mUseButtonFlags;
+    /* 0x02FAF */ ItemBtnMask field_0x2faf;
     /* 0x02FB0 */ u8 field_0x2fb0;
     /* 0x02FB1 */ u8 mWolfLockNum;
     /* 0x02FB2 */ u8 mMidnaTalkDelayTimer;
@@ -4571,6 +4596,13 @@ public:
 #if TARGET_PC
     void handleWolfHowl();
     void handleQuickTransform();
+#if defined(DUSK_TARGET_3DS)
+    // Silent (no sound, no side effects): the lower-screen companion polls it
+    // every frame to light its transform corner.
+    bool checkQuickTransformOK();
+    // SYS_ERROR when the check fails, otherwise starts the transformation.
+    void tryQuickTransform();
+#endif
     bool checkAimContext();
     bool checkAimInputContext();
 

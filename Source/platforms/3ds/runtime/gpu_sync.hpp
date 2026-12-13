@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include "shadow_gpu_tags.h"
 struct OSThread;
 
@@ -16,12 +17,17 @@ GpuCompletion platformCompleteGpuFor(GpuCompleteReason reason,std::uint64_t time
 // Queue waits are bounded; FrameSync retains the SDK's VBlank synchronization.
 bool platformBeginGpuFrame(std::uint8_t flags);
 bool platformEndGpuFrame(std::uint8_t flags);
-// Raw replay bypasses the SDK's framebuffer dirty bit. Render owner only.
+struct PicturePace;
+bool platformEndGpuFramePaced(std::uint8_t flags,PicturePace& pace);
+// Raw replay must mark the current list as drawn before a split. Render owner only.
 void platformMarkGpuRawDraws();
 // Capture the public GPU command span immediately after C3D_FrameBegin.
 bool platformBeginGpuCommands();
 // Keep a conservative complete-draw reserve. Reclaim only after real completion.
 bool platformPrepareGpuDraw();
+// P38: at least `words` command words left in the frame's arena (a raw tape
+// replay), after the same reclaim when needed. Render owner only.
+bool platformEnsureGpuWords(std::uint32_t words);
 // Reserve consecutive public GX entries before a compound SDK operation. This
 // drains/reclaims completed queue entries only; CPU command/geometry storage is
 // retained. Main render owner only; no submission may intervene before use.
@@ -37,6 +43,14 @@ enum class GpuShadowProfileMode : std::uint8_t { off, pass, runs };
 inline GpuShadowProfileMode gpuShadowProfileMode{};
 bool platformSubmitGpuShadowBoundary();
 void platformSetGpuShadowTag(unsigned tag);
+// Test harness only (ab=nofill, novert, bare): what the PICA is given less of
+// from the next command list on. Bit 0: every scissor rectangle becomes the
+// one pixel at the origin (no fill). Bit 1: every draw keeps three vertices
+// (no vertex work). Bit 2: every index reads vertex 0 (the vertex program
+// runs as often, no triangle is set up). The picture is lost while a bit is set; the CPU side and
+// the state words of each draw are unchanged, so the GPU time that remains is
+// what the commands themselves cost. Any thread.
+void platformSetGpuAblation(unsigned mask);
 // Submit automatically every N prepared draws (0 disables). Render owner only.
 void platformSetGpuChunkDraws(unsigned draws);
 // While held, prepared draws do not start an automatic submission, so the
@@ -72,9 +86,23 @@ GpuFrameTelemetry platformTakeGpuTelemetry();
 enum GpuPhase : unsigned {gpuPhaseFrame,gpuPhaseSky,gpuPhaseWorld,gpuPhaseShadows,gpuPhaseActors,gpuPhaseTranslucent,
                           gpuPhaseParticles,gpuPhaseEffects,gpuPhase2D,gpuPhaseCount,gpuPhaseNone=~0u};
 inline bool gpuPhasesOn{};
-// The phase of a painter call by its name (once per call site); gpuPhaseNone
-// leaves the current phase.
-unsigned gpuPhaseForPainterCall(const char* name);
+// Classify literal painter names at compile time. Screen effects take
+// precedence over the generic 2D and particle labels.
+constexpr unsigned gpuPhaseForPainterCall(const char* name){
+    if(!name)return gpuPhaseNone;
+    const std::string_view call(name);
+    const auto has=[call](const char* word){return call.find(word)!=std::string_view::npos;};
+    for(const char* word:{"2DScreen","IndScreen","Zxlu","Filter","motionBlure","drawDepth2","Bloom","3Dlast","Invisible"})
+        if(has(word))return gpuPhaseEffects;
+    if(has("2D")||has("Item3D")||has("item3d")||has("Cursor"))return gpuPhase2D;
+    if(has("particle"))return gpuPhaseParticles;
+    if(has("Sky"))return gpuPhaseSky;
+    if(has("Shadow"))return gpuPhaseShadows;
+    if(has("Xlu"))return gpuPhaseTranslucent;
+    if(has("OpaListBG")||has("DarkBG")||has("Middle"))return gpuPhaseWorld;
+    if(has("OpaList"))return gpuPhaseActors;
+    return gpuPhaseNone;
+}
 void markGpuPhaseSlow(unsigned phase);
 inline void markGpuPhase(unsigned phase){if(gpuPhasesOn)[[unlikely]]markGpuPhaseSlow(phase);}
 // Diagnostic and submission switches, set once at start (game_startup.cpp):

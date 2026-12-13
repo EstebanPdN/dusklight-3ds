@@ -26,10 +26,26 @@
 // first draw and after a replay, and its vertices live in a buffer frame
 // begins do not reset.
 //
-// What a replay does not reproduce: bank words a pane wrote with the value
-// they already had at the recording, when they hold another value now. Draws
-// that follow a screen and rely on such a word are not known; the screen's
-// own closing state (J2DScreen::draw) is always executed for real.
+// P42 (I-HUD-6): a replay leaves the bank a fresh draw would leave. A
+// recording is kept under gx::screenBankKey of the bank before it (the state
+// hash plus every other register word; not the XF matrix memory) and found
+// only under the key of the bank as it is now; the XF words its draw wrote
+// (whole words, matrix memory included) are tracked and replayed even when
+// they kept their value.
+// Before P42 a replay over another bank missed: words a pane wrote with the
+// value they already had; the bits a pane did not write of a word it changed
+// in part (a masked BP write, a read-modify-write of a CP word); and the
+// matrix index, which a replay always set to the recording's
+// (tests/hud_rows_bank_test.cpp). The screen's own closing state
+// (J2DScreen::draw) is always executed for real.
+//
+// P19 (I-HUD-16): a recording's first draw sends every Citro3D group whole,
+// so its words also held state no pane reads and no key covers: the normal
+// rows of the multi-texture route (the 3D scene's last normal matrix) and the
+// blend constant (the last faded actor's opacity). Both are fixed at the
+// source: zero normal rows for draws that read no normal
+// (gx_rigid_vertex.hpp), the constant zero at each recording's start
+// (gx_pica.cpp resetPicaBlendConstant). Neither ever reached a pixel.
 //
 // A recording is not kept (the screen is simply drawn every picture) when a
 // texture it binds can be rewritten by the game and its content is not part

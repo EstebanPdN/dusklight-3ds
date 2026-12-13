@@ -196,6 +196,45 @@ void validatingCachePalette(){
     setStaticCompactCache(nullptr);staticGeometryHint={};
     std::puts("PASS validating compact cache keys the shared normal rows: compact layouts hit with uncached bytes, inexpressible placements stay uncached");
 }
+void residentGrowth(){
+    std::array<u8,8192> primary{};
+    static std::array<u8,4096> secondary{};
+    static unsigned allocations{};
+    const auto grow=[](std::size_t bytes)->u8* {
+        assert(bytes==secondary.size());
+        return ++allocations==2?nullptr:secondary.data();
+    };
+    auto cache=std::make_unique<StaticCompactCache>();
+    assert(cache->attach(primary,true,countFlush,secondary.size(),grow));
+    assert(cache->capacity()==12288);
+    StaticCompactCache::Key key{};
+    std::array<std::byte,2048> data{};
+    for(unsigned stage=1;stage<=3;++stage){
+        for(unsigned i=0;i<4;++i){
+            key.generation=i+1;
+            assert(cache->store(key,data));
+        }
+        assert(allocations==stage-1);
+        const auto* prior=cache->find(key,data.size());
+        assert(prior&&cache->contains(prior,data.size()));
+        key.generation=5;
+        if(stage==2){
+            assert(!cache->store(key,data)&&!cache->store(key,data));
+            assert(allocations==2);
+        }else{
+            assert(cache->store(key,data));
+            const auto* extra=cache->find(key,data.size());
+            assert(extra==reinterpret_cast<const std::byte*>(secondary.data()));
+            assert(cache->contains(extra,data.size())&&!cache->contains(extra,data.size()+1));
+        }
+        key.generation=4;
+        assert(cache->find(key,data.size())==prior);
+        cache->clearAtStageChange();
+        assert(cache->contains(prior,data.size()));
+        assert(cache->frameBegin());
+        assert(!cache->contains(prior,data.size())&&!cache->contains(secondary.data(),1));
+    }
+}
 void stageClearProtocol(){
     for(const bool resident:{false,true}){
         std::vector<u8> memory(16*1024);auto owner=std::make_unique<StaticCompactCache>();auto& cache=*owner;
@@ -417,13 +456,28 @@ void vertexWarpPass(){
             submit(constant(),warped,false);
             ++textureFrameCounter;
             submit(constant(),warped,true);
+            const unsigned id=residentWarpId(cache,constant().vertexWarp);
+            assert(id);
+            auto changed=constant().vertexWarp;
+            changed.wrapT^=1;
+            assert(!residentWarpId(cache,changed));
+            changed=constant().vertexWarp;
+            changed.functional[0][0]+=1;
+            assert(!residentWarpId(cache,changed));
+            changed=constant().vertexWarp;
+            changed.constantMap=false;
+            assert(!residentWarpId(cache,changed));
             auto moved=warpPlan(.35f);moved.vertexWarp.constantMap=true;
+            assert(!residentWarpId(cache,moved.vertexWarp));
             submit(moved,scrolled,false);
             submit(moved,scrolled,true);
+            assert(residentWarpId(cache,moved.vertexWarp)&&residentWarpId(cache,moved.vertexWarp)!=id);
             submit(warpPlan(.35f),scrolled,false);
             submit(constant(),warped,true);
             cache.clear();
+            assert(!residentWarpId(cache,constant().vertexWarp));
             submit(constant(),warped,false);
+            assert(residentWarpId(cache,constant().vertexWarp)!=id);
             submit(constant(),warped,true);
             // clear() removed the plain entry too.
             auto reset=plain();assert(decode(f,reset,output));
@@ -452,6 +506,7 @@ int main(){
     }
     vertexWarpPass();
     replayRebuildsCompactLayout();
+    residentGrowth();
     stageClearProtocol();
     compactPaletteEntries(true);
     compactPaletteEntries(false);

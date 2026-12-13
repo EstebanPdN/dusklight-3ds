@@ -1,4 +1,5 @@
 #include "gx_vertex_decode.hpp"
+#include "gx_pica_math.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -34,8 +35,8 @@ float scalar(std::span<const u8> data,u8 type,bool little,float scale) {
 }
 void color(std::span<const u8> data,u8 type,bool little,float* out) {
     if(type==GX_RGB8 || type==GX_RGBX8 || type==GX_RGBA8) {
-        for(unsigned i=0;i<3;++i)out[i]=data[i]/255.0f;
-        out[3]=type==GX_RGBA8?data[3]/255.0f:1.0f;return;
+        for(unsigned i=0;i<3;++i)out[i]=normalizedByte[data[i]];
+        out[3]=type==GX_RGBA8?normalizedByte[data[3]]:1.0f;return;
     }
     const u32 v=integer(data,little);
     if(type==GX_RGB565) {

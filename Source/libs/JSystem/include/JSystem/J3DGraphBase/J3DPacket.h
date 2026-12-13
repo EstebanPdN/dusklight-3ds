@@ -19,6 +19,9 @@ class J3DShape;
 class J3DTexMtx;
 class J3DTexMtxObj;
 class J3DTexture;
+#if defined(DUSK_TARGET_3DS)
+namespace dusk::native::linknative { struct Notes; }
+#endif
 
 enum J3DDiffFlag {
     J3DDiffFlag_MatColor         = 0x1,
@@ -127,6 +130,9 @@ public:
 
 #if defined(DUSK_TARGET_3DS)
     static thread_local GDLObj sGDLObj;
+    u32 nativeMaterialRevision();
+    u32 mNativeMaterialRevision = 0;
+    bool mNativeOwnsList = false;
 #else
     static DUSK_GAME_DATA GDLObj sGDLObj;
     static DUSK_GAME_DATA s32 sInterruptFlag;
@@ -249,7 +255,10 @@ public:
     // material packet's tape, plus one (0: none). The tape checks that it
     // still belongs to this packet.
     /* 0x18 */ u32 mNativeTape;
-    /* 0x1C */ char unk_0x1C[0x20 - 0x1C];
+    // The native Link's kept diff (J3DNativeLinkDiff.h): the place of a
+    // material packet's record, plus one (0: none). The record checks that
+    // it still belongs to this packet.
+    /* 0x1C */ u32 mNativeDiff;
 #else
     /* 0x14 */ char unk_0x14[0x20 - 0x14];
 #endif
@@ -270,6 +279,9 @@ public:
     void drawFast();
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
     int drawNativeDirect(); // drawFast as a direct record (J3DPacket.cpp): a J3DShape::NativeDirect
+    // drawFast as direct notes (the native Link, J3DPacket.cpp): 0, or a
+    // linknative::Fallback.
+    unsigned drawNativeLink(dusk::native::linknative::Notes* notes);
 #endif
 
     virtual ~J3DShapePacket();
@@ -354,6 +366,11 @@ public:
 #endif
 #if defined(DUSK_TARGET_3DS) && !defined(DUSK_PICA_GAME_DRAW)
     bool drawNativeDirect(int kind);
+    // The native Link (platforms/3ds/runtime/link_native.hpp): the packet's
+    // notes written from J3D's data instead of captured from its GX calls.
+    // A linknative::End; anything but `shipped` leaves J3D's state as it was.
+    int drawNativeLink();
+    unsigned nativeLinkNotes(dusk::native::linknative::Notes* notes);
 #endif
 
 public:

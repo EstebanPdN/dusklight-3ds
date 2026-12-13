@@ -99,6 +99,10 @@ public:
     virtual void load() const;
     virtual void loadNrmMtx(int, u16) const {}
     virtual void loadNrmMtx(int, u16, f32 (*)[4]) const;
+#if defined(DUSK_TARGET_3DS)
+    // The native Link (J3DNativeLinkMtxLoad): the table load() walks.
+    const BE(u16)* nativeIndexTable() const { return mUseMtxIndexTable; }
+#endif
 
 private:
     /* 0x8 */ u16 mUseMtxNum;
@@ -134,5 +138,16 @@ public:
     virtual u32 getType() const { return 'SMYB'; }
     virtual void load() const;
 };
+
+#if defined(DUSK_TARGET_3DS)
+// The native Link (platforms/3ds/runtime/link_native.hpp; J3DShapeMtx.cpp):
+// what `mtx`->load() gives GX, written into a packet's notes instead: the
+// same array bindings and XF words in the same order, and the same J3D state
+// behind them. Covered: J3DShapeMtxConcatView and J3DShapeMtxMultiConcatView
+// on pipeline 0 without NBT, the LOD flag or differed texture matrices.
+// False: another type or state; nothing was written or changed.
+namespace dusk::native::linknative { struct Notes; }
+bool J3DNativeLinkMtxLoad(const J3DShapeMtx* mtx, dusk::native::linknative::Notes* notes);
+#endif
 
 #endif /* J3DSHAPEMTX_H */

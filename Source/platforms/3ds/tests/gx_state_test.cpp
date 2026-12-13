@@ -14,6 +14,10 @@
 #include <vector>
 
 // Host diagnostics for the original J2D/math units; failures remain fatal.
+extern "C" void duskNativeZeroNormalize(const void*,float,float,float) {
+    std::fputs("Unexpected zero-vector normalization in GX fixture\n",stderr);
+    std::abort();
+}
 extern "C" void OSReport(const char* message, ...) {
     va_list args; va_start(args, message); std::vfprintf(stderr, message, args); va_end(args);
 }

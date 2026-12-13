@@ -6,6 +6,7 @@
 class CPaneMgr;
 class CPaneMgrAlpha;
 class J2DAnmColorKey;
+class J2DGrafContext;
 class J2DAnmTransformKey;
 class JKRExpHeap;
 class JKRHeap;
@@ -53,6 +54,10 @@ public:
                                    JUtility::TColor, JUtility::TColor, f32, u8);
     void drawPikariHakusha(f32, f32, f32, f32, JUtility::TColor, JUtility::TColor,
                                           JUtility::TColor, JUtility::TColor);
+    void drawLightDropPikari();
+#if defined(DUSK_TARGET_3DS)
+    void hudReplayStep();
+#endif
     void changeTextureLife(int, bool, u8);
     void drawLife(s16, s16, f32, f32);
     void setAlphaLifeChange(bool);
@@ -179,6 +184,30 @@ public:
 
     bool lightDropRowUsed() const;
     void resetRows();
+#endif
+
+#if defined(DUSK_TARGET_3DS)
+    // Lower-screen companion accessors. All read state the top-screen HUD
+    // computes every frame, whether or not the panes are drawn up there.
+    // Item button i_btn (0 X, 1 Y, 2 slot I, 3 slot II) usable this frame;
+    // a snapshot taken in setButtonIconAlpha, because the use bits are reset
+    // before the companion paints.
+    bool isItemUsable(int i_btn);
+    // The wolf X (0) / Y (1) action word ("Sense", "Dig"), copied into o_out.
+    // False when the game shows none.
+    bool getActionTextXY(int i_xy, char* o_out, int i_cap);
+    // The oxygen bar is live (rides the game's own fade).
+    bool isOxygenActive();
+    // The companion's X/Y cluster is drawn (always, once the HUD exists).
+    bool isButtonClusterVisible();
+    // Midna's Z button prompt is lit (its pane alpha is not zero).
+    bool isMidnaButtonLit();
+    // Midna's portrait on the Z button (the first colour picture of midona_n).
+    const ResTIMG* getMidnaIconTimg();
+    // draw() helper: the top-screen half of the HUD partition.
+    void drawScreenWithCompanionPartition(J2DGrafContext* i_graf);
+    // The A/B cluster's corner offset (d_meter2_draw.cpp sCornerDX).
+    void measureCompanionCorner();
 #endif
 
     /* 0x004 */ item_params mItemParams[4];

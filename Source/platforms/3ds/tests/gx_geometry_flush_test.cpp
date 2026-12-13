@@ -169,7 +169,10 @@ namespace dusk::native {
 void dropPendingCapture(){}
 // As in gx_pica.cpp: a new frame sends the attribute and buffer blocks again.
 void invalidatePicaCommandState(){invalidateGxGeometryBindings();}
-namespace gx {StaticCompactCache* staticCompactCache(){return nullptr;}}
+namespace gx {
+StaticCompactCache* staticCompactCache(){return nullptr;}
+void setStaticCompactCache(StaticCompactCache* cache){assert(!cache);}
+}
 bool platformBeginGpuCommands(){assert(queued.empty());return true;}
 GpuCompletion platformReserveGpuEntries(unsigned n,std::uint64_t){assert(n==2);return GpuCompletion::complete;}
 GpuCompletion platformCompleteGpu(std::uint64_t){++completions;if(!flushGxGeometry())return GpuCompletion::exhausted;executeQueue();return GpuCompletion::complete;}

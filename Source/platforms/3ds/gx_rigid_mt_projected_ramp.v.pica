@@ -31,12 +31,11 @@
     call litColour
     mov r12.xy, v2.xy
     mov r12.zw, k.yy
-    mov r13, v5
     dp4 r4.x, u[85], r12
-    dp4 r4.y, u[86], r13
+    dp4 r4.y, u[86], v5
     add r6.x, r4.x, r4.y
     dp4 r4.x, u[87], r12
-    dp4 r4.y, u[88], r13
+    dp4 r4.y, u[88], v5
     add r6.y, r4.x, r4.y
     mov r6.zw, k.xxxx
     call projectedHere

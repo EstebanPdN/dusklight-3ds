@@ -223,6 +223,51 @@ def check_review_fixes():
     assert len(re.findall(r'reportDivideRange\((?:x|y|z)DivVar[13], var[13]\)', cc)) == 6
 
 
+def core_idle_problems(console):
+    """The per-core idle counters cost nothing when off (L29): their threads start only from
+    coreIdleBegin, after its idle_cores= check; the counters are read only there and in
+    coreIdleMark, which returns at once without an open book; coreIdleMark is called only where
+    a room case's phase changes (stepTour's ended branch), never once per picture; and both
+    return at once in the public build (harnessBuilt)."""
+    problems = []
+    begin = console[console.index('void coreIdleBegin(){'):]
+    begin = begin[:begin.index('\n}\n')]
+    if not begin.startswith('void coreIdleBegin(){\n    if constexpr(!harnessBuilt)return;\n'):
+        problems.append('coreIdleBegin does not return at once in the public build')
+    guard, start = begin.find('if(!harness.idleCores)return;'), begin.find('coreidle::start(')
+    if guard < 0 or start < 0 or guard > start:
+        problems.append('coreIdleBegin starts a thread before its idle_cores= check')
+    mark = console[console.index('void coreIdleMark(unsigned next){'):]
+    mark = mark[:mark.index('\n}\n')]
+    if 'if constexpr(!harnessBuilt)return;\n    if(!coreBook.open)return;\n' not in mark or mark.find('coreidle::read(') < mark.find('if(!coreBook.open)return;'):
+        problems.append('coreIdleMark reads the counters before its open-book check')
+    if console.count('coreidle::start(') != 1:
+        problems.append(f'{console.count("coreidle::start(")} calls of coreidle::start (one: coreIdleBegin)')
+    readers = [m.start() for m in re.finditer(r'coreidle::read\(', console)]
+    if len(readers) != 2:
+        problems.append(f'{len(readers)} calls of coreidle::read (two: coreIdleBegin, coreIdleMark)')
+    calls = [m.start() for m in re.finditer(r'coreIdleMark\(', console)]
+    run = console[console.index('    case tourRun:{\n'):]
+    run = run[:run.index('    case tourDump:')]
+    ended = run[run.index('        if(ended){'):]
+    if len(calls) != 2 or 'coreIdleMark(tour.phase+1);' not in ended:
+        problems.append('coreIdleMark is called elsewhere than at a phase change of stepTour')
+    return problems
+
+
+def check_core_idle_sources():
+    console = (RUNTIME / 'dev_console.cpp').read_text()
+    problems = core_idle_problems(console)
+    assert not problems, problems
+    # Negative controls: a thread started before the switch is read, and a mark in every picture.
+    started = console.replace('    if(!harness.idleCores)return;\n    if(!coreIdleStarted){', '    if(!coreIdleStarted){', 1)
+    assert core_idle_problems(started), 'negative control: an unconditional start was not refused'
+    every = console.replace('        captureScheduledTourPicture(status);\n        bool wrote=false;',
+                            '        captureScheduledTourPicture(status);\n        coreIdleMark(tour.phase);\n        bool wrote=false;', 1)
+    assert every != console and core_idle_problems(every), 'negative control: a per-picture mark was not refused'
+    return 2
+
+
 RESUME_TEST = r'''
 #include "tour_elapsed.hpp"
 #include <cstdio>
@@ -277,7 +322,7 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     g, lss, at = load('generate_zone_table'), load('list_stage_spawns'), load('analyze_tour')
-    record = {'status': 'running', 'scope': 'host Python and clang++: generator rules, spawn fields, analyzer statuses, log line lengths, resume rule, review fixes', 'cases': {}}
+    record = {'status': 'running', 'scope': 'host Python and clang++: generator rules, spawn fields, analyzer statuses, log line lengths, resume rule, review fixes, tour routes', 'cases': {}}
     try:
         check_start_points(g)
         record['cases']['start_points'] = 'PASS'
@@ -295,12 +340,42 @@ def main():
         record['cases']['review_fixes'] = 'PASS'
         check_resume_rule(out)
         record['cases']['resume_rule'] = 'PASS'
+        controls = check_core_idle_sources()
+        record['cases']['core_idle_off'] = f'PASS ({controls} negative controls refused)'
         street = out / 'street_survey'
         subprocess.run(['clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-I', str(RUNTIME), str(RUNTIME.parent / 'tests/street_survey_test.cpp'),
                         '-o', str(street)], check=True)
         subprocess.run([str(street)], check=True)
         record['cases']['castle_street_survey'] = 'PASS'
+        route = out / 'tour_route'
+        subprocess.run(['clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        '-I', str(RUNTIME), str(RUNTIME.parent / 'tests/tour_route_test.cpp'),
+                        '-o', str(route)], check=True)
+        run = subprocess.run([str(route)], capture_output=True, text=True, timeout=60)
+        (out / 'tour_route.txt').write_text(run.stdout + run.stderr)
+        assert run.returncode == 0 and run.stdout.strip().endswith('pass'), run.stdout + run.stderr
+        record['cases']['tour_route'] = 'PASS'
+        # The exhaustive proof of the route's angle helpers (all 2^32 angleError pairs):
+        # -O2 without sanitizers, a few seconds; the sanitizer build above covers the code paths.
+        exhaustive = out / 'tour_route_exhaustive'
+        subprocess.run(['clang++', '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-I', str(RUNTIME), str(RUNTIME.parent / 'tests/tour_route_exhaustive_test.cpp'),
+                        '-o', str(exhaustive)], check=True)
+        run = subprocess.run([str(exhaustive)], capture_output=True, text=True, timeout=300)
+        (out / 'tour_route_exhaustive.txt').write_text(run.stdout + run.stderr)
+        assert run.returncode == 0 and run.stdout.strip().endswith(': 0 counterexamples'), run.stdout + run.stderr
+        record['cases']['tour_route_exhaustive'] = 'PASS (' + run.stdout.strip().split(': ')[-1] + ')'
+        # L29-L31 (L31b: the action phase stays near its start; L30b: the console's wolf camera): action slots against a simulated Link, view turns against a simulated wolf
+        # camera, the idle counters' arithmetic (each with its negative control inside).
+        props = out / 'tour_route_properties'
+        subprocess.run(['clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                        '-I', str(RUNTIME), str(RUNTIME.parent / 'tests/tour_route_property_test.cpp'),
+                        '-o', str(props)], check=True)
+        run = subprocess.run([str(props)], capture_output=True, text=True, timeout=300)
+        (out / 'tour_route_properties.txt').write_text(run.stdout + run.stderr)
+        assert run.returncode == 0 and run.stdout.strip().endswith(' 0 counterexamples'), run.stdout + run.stderr
+        record['cases']['tour_route_properties'] = 'PASS (' + run.stdout.strip().splitlines()[-1] + ')'
         if args.spawns:
             table = out / 'zone_table.inc'
             sys.argv = ['generate_zone_table.py', '--spawns', str(args.spawns), '--output', str(table)]

@@ -100,14 +100,16 @@ namespace {
 struct RunResult { std::array<u8,32> list{}; std::array<u8,64> grown{}; u32 offset{}; bool panicked{}, inGrown{}; unsigned grows{}; };
 alignas(32) u8 runList[32]; alignas(32) u8 runGrown[64]; GDLObj runGrownObj; unsigned runGrows;
 void growRun() { ++runGrows; GDInitGDLObj(&runGrownObj, runGrown, sizeof(runGrown)); GDSetCurrent(&runGrownObj); }
-template<class F> RunResult runOnce(F&& write, u32 offset, bool callback, bool bytewise) {
+template<class F> RunResult runOnce(F&& write, u32 offset, bool callback, bool bytewise, bool cache = false) {
   memset(runList, 0xcd, sizeof(runList)); memset(runGrown, 0xab, sizeof(runGrown)); runGrows = 0;
   GDLObj list{}; GDInitGDLObj(&list, runList, sizeof(runList)); GDSetCurrent(&list); GDSetCurrOffset(offset);
   GDSetOverflowCallback(callback ? growRun : nullptr);
   dusk_native_gd_bytewise = bytewise;
+  dusk_native_tls_cache = cache;
   RunResult r;
   try { write(); } catch (const Panic&) { r.panicked = true; }
   dusk_native_gd_bytewise = 0;
+  dusk_native_tls_cache = 0;
   r.inGrown = __GDCurrentDL == &runGrownObj; r.offset = u32(__GDCurrentDL->ptr - __GDCurrentDL->start); r.grows = runGrows;
   memcpy(r.list.data(), runList, sizeof(runList)); memcpy(r.grown.data(), runGrown, sizeof(runGrown));
   GDSetOverflowCallback(nullptr); GDSetCurrent(nullptr);
@@ -129,15 +131,20 @@ void testCommandRuns() {
     [] { GDWrite_u16(0x1234); }, [] { GDWrite_u24(0x123456); }, [] { GDWrite_u32(0x12345678); },
     [] { GDWrite_u64(0x0123456789abcdefULL); }, [] { GDWrite_f32(3.25f); },
     [] { const u8 data[11]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}; GDWrite_data(data, sizeof(data)); },
+    [] { GDSetArraySized(GX_VA_POS, storage, sizeof(storage), 12, true); },
+    [] { const GXVtxDescList desc[]{{GX_VA_POS, GX_INDEX16}, {GX_VA_CLR0, GX_INDEX8}, {GX_VA_NULL, GX_NONE}}; GDSetVtxDescv(desc); },
   };
   unsigned cases = 0;
   for (Write write : writes)
     for (bool callback : {false, true})
       for (u32 offset = 0; offset <= 32; ++offset) {
-        const RunResult a = runOnce(write, offset, callback, true), b = runOnce(write, offset, callback, false);
-        assert(a.list == b.list && a.grown == b.grown && a.offset == b.offset && a.panicked == b.panicked &&
-               a.inGrown == b.inGrown && a.grows == b.grows);
-        ++cases;
+        const auto reference = runOnce(write, offset, callback, true);
+        for (bool cache : {false, true}) {
+          const auto run = runOnce(write, offset, callback, false, cache);
+          assert(reference.list == run.list && reference.grown == run.grown && reference.offset == run.offset &&
+                 reference.panicked == run.panicked && reference.inGrown == run.inGrown && reference.grows == run.grows);
+          ++cases;
+        }
       }
-  printf("command runs: %u cases equal to the per-byte writer\n", cases);
+  printf("command runs: %u cases equal to the per-byte writer with TLS cache off and on\n", cases);
 }

@@ -10,6 +10,9 @@
 #include "helpers/endian_gx.hpp"
 
 class J3DShapeMtx;
+#if defined(DUSK_TARGET_3DS)
+namespace dusk::native::linknative { struct Notes; }
+#endif
 
 /**
  * @ingroup jsystem-j3d
@@ -173,6 +176,19 @@ public:
     // for the scene and the shadow caster; null shape: drawn whole.
     struct NativeLod { const void* shape; u8 scene, shadow; };
     static NativeLod sNativeLod;
+    // The native Link (platforms/3ds/runtime/link_native.hpp): what
+    // loadPreDrawSetting and drawFast give GX, written into a packet's notes
+    // instead, with J3D's own state left as those calls leave it. 0: done;
+    // else a linknative::Fallback: the packet takes the captured walk, from
+    // the J3D state its caller saved.
+    unsigned nativeLinkPreDraw(dusk::native::linknative::Notes* notes) const;
+    unsigned nativeLinkDrawFast(dusk::native::linknative::Notes* notes) const;
+    // Diagnostic counts a direct attempt moves as the walk does: marked
+    // before the attempt and put back when the walk follows it, so that
+    // nothing is counted twice.
+    struct NativeLinkCounts { u32 skinState, skinRefused; };
+    static NativeLinkCounts nativeLinkCounts();
+    static void setNativeLinkCounts(const NativeLinkCounts& counts);
 #endif
 
     void onFlag(u32 flag) { mFlags |= flag; }

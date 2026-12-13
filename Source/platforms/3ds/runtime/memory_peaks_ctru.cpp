@@ -1,14 +1,23 @@
 #include "memory_peaks.hpp"
 
+#include "application_dump_ctru.hpp"
+#include "aram_profile.hpp"
+
 #include "../gx_geometry_pica.hpp"
 #include "../gx_texture_pica.hpp"
 #include "font_pages.hpp"
+#include "ram_cuts.hpp"
 #include "gx_compact_cache.hpp"
 #include "gx_copy_images.hpp"
 #include "gx_framebuffer.hpp"
 #include "gx_state.hpp"
+#include "gx_worker.hpp"
 #include "texture_resources.hpp"
 #include "JSystem/JKernel/JKRExpHeap.h"
+#include "JSystem/JKernel/JKRAram.h"
+#include "JSystem/JKernel/JKRAramHeap.h"
+#include "JSystem/JAudio2/JASHeapCtrl.h"
+#include <dolphin/ar.h>
 #include "JSystem/JKernel/JKRHeap.h"
 #include "m_Do/m_Do_ext.h"
 #include <3ds.h>
@@ -43,14 +52,18 @@ Watched watched[] = {
     {"system", +[]() -> JKRHeap* { return JKRHeap::getSystemHeap(); }, false, {}, {}},
     {"root", +[]() -> JKRHeap* { return JKRHeap::getRootHeap(); }, false, {}, {}},
 };
-Lowest linearFree, vramFree;
+Lowest linearFree, vramFree, aramAudioFree, aramGraphFree;
+Lowest applicationFree;
+unsigned applicationSamples{},belowThirtyPercent{};
 Highest textures, geometry, copies, offscreen, fontPages, textureResources, textureObjects, staticGeometry;
 bool eachPicture;
 unsigned samples;
 
-void read(Watched& entry, JKRHeap* heap) {
-    entry.free.note(std::uint32_t(heap->getTotalFreeSize()));
+std::uint32_t read(Watched& entry, JKRHeap* heap) {
+    const auto available=std::uint32_t(heap->getTotalFreeSize());
+    entry.free.note(available);
     entry.largest.note(std::uint32_t(heap->getFreeSize()));
+    return available;
 }
 // The arena comes from fresh pages (zeros) and JKernel fills nothing in this
 // build, so a page that is still all zeros was never used by anything, the
@@ -89,10 +102,43 @@ bool everyPicture() { return eachPicture; }
 
 void sample() {
     ++samples;
-    linearFree.note(linearSpaceFree());
+    const auto linear=linearSpaceFree();
+    linearFree.note(linear);
+    std::uint32_t audio=0,graph=0,uncommitted=0;
+    // The ARAM stand-in (aram.cpp, 16 MiB of the libc heap): the audio heap
+    // (JASKernel, 10 MiB) and the graph heap (JKRAram) inside it.
+    if (ARCheckInit()) {
+        if (auto* heap=JASKernel::getAramHeap()) {
+            audio=heap->getTotalFreeSize();
+            aramAudioFree.note(audio);
+        }
+        if (JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr) {
+            graph=JKRAram::getAramHeap()->getTotalFreeSize();
+            aramGraphFree.note(graph);
+        }
+        // A zero-length query reads the allocation counters without scanning pages.
+        if(eachPicture)uncommitted=ARGetSize()-aram::pageStats(0,0).committedBytes;
+    }
     vramFree.note(vramSpaceFree());
+    std::uint32_t arenaFree=0;
     for (auto& entry : watched)
-        if (auto* heap = entry.heap()) read(entry, heap);
+        if (auto* heap = entry.heap()) arenaFree+=read(entry, heap);
+    if(eachPicture){
+        // JKR free lists exclude child heaps. libc already owns the arena and
+        // committed ARAM, so count their unused storage once. VRAM is separate.
+        const auto region=osGetMemRegionSize(MEMREGION_APPLICATION);
+        const auto used=osGetMemRegionUsed(MEMREGION_APPLICATION);
+        const auto inUse=std::uint32_t(mallinfo().uordblks);
+        if(region&&used<=region&&inUse<=libcBytes()){
+            const std::uint64_t available=std::uint64_t(region-used)+libcBytes()-inUse+
+                linear+arenaFree+audio+(graph>uncommitted?graph-uncommitted:0);
+            if(available<=region){
+                ++applicationSamples;
+                applicationFree.note(std::uint32_t(available));
+                if(available*10<std::uint64_t(region)*3)++belowThirtyPercent;
+            }
+        }
+    }
     textures.note(std::uint32_t(gxTextureBytes()));
     geometry.note(std::uint32_t(gxGeometryBytes()));
     copies.note(std::uint32_t(copyImageBytes()));
@@ -105,17 +151,24 @@ void sample() {
     if (const auto* cache = gx::staticCompactCache()) staticGeometry.note(std::uint32_t(cache->bytesUsed()));
 }
 
+namespace { bool censusSkipped = false; }
+
 void write(std::FILE* file) {
     sample();
     using ul = unsigned long;
     const auto region = ul(osGetMemRegionSize(MEMREGION_APPLICATION)), used = ul(osGetMemRegionUsed(MEMREGION_APPLICATION));
+    const auto unreserved = region >= used ? region - used : 0ul;
     // The packager's rule (Tools/3ds/memory_budget.py): 256 KiB of the region stay free.
     constexpr ul reserve = 256 * 1024;
     std::fprintf(file, "[memory peaks]\npeaks_read=%s (%u samples)\n"
         "region_bytes=%lu\nregion_used=%lu\nregion_free=%lu\nimage_bytes=%lu\nimage_room_keeping_256k=%lu\n",
         eachPicture ? "every picture (SD switch memory-peaks.txt)" : "every 30 pictures",
-        samples, region, used, region - used, ul(__end__ - __start__), region - used > reserve ? region - used - reserve : 0ul);
+        samples, region, used, unreserved, ul(__end__ - __start__), unreserved > reserve ? unreserved - reserve : 0ul);
+    if (used > region) std::fputs("region_counter_valid=0\n",file);
     const auto heap = mallinfo();
+    if(eachPicture)std::fprintf(file,
+        "application_free_samples=%u\napplication_free_lowest=%lu\napplication_below_30_percent=%u\n",
+        applicationSamples,ul(applicationSamples?applicationFree.value():0),belowThirtyPercent);
     const auto claimedPeak = ul(__malloc_max_sbrked_mem);
     std::fprintf(file, "libc_heap_bytes=%lu\nlibc_claimed_peak=%lu\nlibc_never_claimed=%lu\nlibc_claimed_now=%lu\n"
         "libc_in_use_now=%lu\nlibc_free_chunks_now=%lu\nmain_stack_bytes=%lu\nmain_stack_deepest=%lu\n",
@@ -137,28 +190,57 @@ void write(std::FILE* file) {
     unsigned objects = 0, objectCapacity = 0;
     gx::textureObjectUsage(objects, objectCapacity);
     const auto* cache = gx::staticCompactCache();
+    // Allocated at the first capture (benchmark_capture.hpp, tour_visual_capture.hpp);
+    // until branch ramcut they were 1.5 MiB of bss in every session.
+    std::fprintf(file, "capture_storage_bytes=%lu\n", ul(captureStorageBytes()));
+    {
+        std::size_t peak = 0, capacity = 0;
+        residentIndexUsage(peak, capacity);
+        std::fprintf(file, "ram_cuts=%s\nresident_index_peak=%lu of %lu\n", ramcuts::text(), ul(peak), ul(capacity));
+        // The GX worker's record ring (libc, 1 MiB at gx-overlap level 1-2):
+        // the most bytes queued at once since the start.
+        const auto& queue = gxworker::queue();
+        std::fprintf(file, "gx_worker_ring_peak=%lu of %lu\ngx_worker_ring_full=%llu\n",
+                     ul(queue.counters().ringPeakWords * 4),ul(std::size_t(queue.capacityWords()) * 4),
+                     static_cast<unsigned long long>(queue.counters().ringFull));
+    }
     std::fprintf(file, "texture_cache_peak=%lu\ngeometry_peak=%lu\ncopy_images_peak=%lu\noffscreen_peak=%lu\n"
         "font_pages_peak=%lu\ntexture_resources_peak=%lu\ntexture_objects_peak=%lu of %u\nstatic_geometry_peak=%lu of %lu\n",
         ul(textures.highest), ul(geometry.highest), ul(copies.highest), ul(offscreen.highest), ul(fontPages.highest),
         ul(textureResources.highest), ul(textureObjects.highest), objectCapacity, ul(staticGeometry.highest),
         ul(cache ? cache->capacity() : 0));
+    // ARAM: the storage is calloc'd and only transfers write it, so a page of
+    // zeros was never used (wave data of silence would read as unused too:
+    // a lower bound of the use). last_written_end: the end of the highest
+    // page with data, what the storage could shrink to without moving a block.
+    if (ARCheckInit()) {
+        const auto size = ARGetSize();
+        const auto storage = aram::pageStats(0, size);
+        std::fprintf(file, "aram_bytes=%lu\naram_committed_bytes=%lu\naram_never_written=%lu\naram_last_written_end=%lu\n"
+            "aram_tail_commit_offset=%lu\naram_tail_commit_bytes=%lu\n"
+            "aram_audio_bytes=%lu\naram_audio_free_lowest=%lu\naram_graph_bytes=%lu\naram_graph_free_lowest=%lu\n",
+            ul(size), ul(storage.committedBytes), ul(storage.zeroBytes), ul(storage.lastNonzeroPageEnd),
+            ul(storage.tailCommitOffset), ul(storage.tailCommitBytes),
+            ul(JASKernel::getAramSize()), ul(aramAudioFree.value()),
+            ul(JKRAram::getManager() != nullptr && JKRAram::getAramHeap() != nullptr ? JKRAram::getAramHeap()->mSize : 0),
+            ul(aramGraphFree.value()));
+    }
+    if (!censusSkipped) writeCensus(file);
 }
+
+void skipCensus(bool on) { censusSkipped = on; }
 
 void log() {
     using ul = unsigned long;
-    const auto find = [](const char* name) -> Watched& {
-        for (auto& entry : watched)
-            if (!__builtin_strcmp(entry.name, name)) return entry;
-        return watched[0];
-    };
-    const auto& zelda = find("zelda");
-    const auto& game = find("game");
-    const auto& archive = find("archive");
-    OSReport("Native memory peaks: libc claimed %lu of %lu; lowest free: linear %lu, zelda %lu (block %lu), game %lu (block %lu), "
-             "archive %lu (block %lu); region free %lu; %s\n",
-        ul(__malloc_max_sbrked_mem), ul(libcBytes()), ul(linearFree.value()), ul(zelda.free.value()), ul(zelda.largest.value()),
-        ul(game.free.value()), ul(game.largest.value()), ul(archive.free.value()), ul(archive.largest.value()),
-        ul(osGetMemRegionSize(MEMREGION_APPLICATION) - osGetMemRegionUsed(MEMREGION_APPLICATION)),
+    const auto region = osGetMemRegionSize(MEMREGION_APPLICATION);
+    const auto used = osGetMemRegionUsed(MEMREGION_APPLICATION);
+    OSReport("Native memory peaks: samples=%u libc never claimed=%lu linear free=%lu VRAM free=%lu region free=%lu; %s\n",
+        samples, ul(libcBytes()) - ul(__malloc_max_sbrked_mem), ul(linearFree.value()), ul(vramFree.value()),
+        region >= used ? ul(region - used) : 0ul,
         eachPicture ? "read every picture" : "read every 30 pictures");
+    for (const auto& entry : watched)
+        if (entry.free.value() != UINT32_MAX)
+            OSReport("Native heap low: %s free=%lu largest=%lu bytes\n",
+                entry.name, ul(entry.free.value()), ul(entry.largest.value()));
 }
 }

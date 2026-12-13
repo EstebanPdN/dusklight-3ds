@@ -112,6 +112,15 @@ static u32 duskOwnerTicks[DUSK_GX_OWNERS];
 static u16 duskOwnerLists[DUSK_GX_OWNERS];
 static u32 duskOwnerPhaseTicks[DUSK_GX_TAGS];
 static u16 duskOwnerPhaseLists[DUSK_GX_TAGS];
+// The same measured lists by the texture and blend state they leave on the
+// PICA (gpu_sync_ctru.cpp gpuTextureClass, one draw per list): the class is
+// taken from duskGxQueueTexClass when the entry is added and kept in bits
+// 16-21 of the record's owner word (duskGxJobOwnersCopy masks them out).
+#define DUSK_GX_TEXCLASSES 64
+volatile u32 duskGxQueueTexClass;
+static u8 duskEntryTexClass[DUSK_GX_ENTRY_TAGS];
+static u32 duskTexClassTicks[DUSK_GX_TEXCLASSES];
+static u16 duskTexClassLists[DUSK_GX_TEXCLASSES];
 static unsigned duskJobKind(u32 word0)
 {
 	switch (word0 & 0xff)
@@ -131,7 +140,8 @@ static void duskJobSubmitted(const u32* data, unsigned entryIndex)
 	record->event = ~0u;
 	record->assumed = 0;
 	record->tag = duskEntryTag[entryIndex % DUSK_GX_ENTRY_TAGS] % DUSK_GX_TAGS;
-	record->owner = duskEntryOwner[entryIndex % DUSK_GX_ENTRY_TAGS];
+	record->owner = duskEntryOwner[entryIndex % DUSK_GX_ENTRY_TAGS] |
+		((u32)(duskEntryTexClass[entryIndex % DUSK_GX_ENTRY_TAGS] % DUSK_GX_TEXCLASSES) << 16);
 	duskJobsSubmitted++;
 	if (!duskInFlight)
 	{
@@ -170,7 +180,9 @@ static void duskJobCompleted(GSPGPU_Event irq)
 	{
 		const u32 owner = record->owner & (DUSK_GX_OWNER_TIMED - 1);
 		const u32 spent = (u32)(record->completed - record->submitted);
+		const u32 texClass = (record->owner >> 16) % DUSK_GX_TEXCLASSES;
 		duskOwnerTicks[owner] += spent; duskOwnerLists[owner]++;
+		duskTexClassTicks[texClass] += spent; duskTexClassLists[texClass]++;
 		duskOwnerPhaseTicks[record->tag % DUSK_GX_TAGS] += spent; duskOwnerPhaseLists[record->tag % DUSK_GX_TAGS]++;
 	}
 	if (kind == 0)
@@ -240,6 +252,14 @@ void duskGxOwnerTimesTake(u32* ownerTicks, u16* ownerLists, u32* phaseTicks, u16
 	memcpy(ownerLists, duskOwnerLists, sizeof(duskOwnerLists)); memset(duskOwnerLists, 0, sizeof(duskOwnerLists));
 	memcpy(phaseTicks, duskOwnerPhaseTicks, sizeof(duskOwnerPhaseTicks)); memset(duskOwnerPhaseTicks, 0, sizeof(duskOwnerPhaseTicks));
 	memcpy(phaseLists, duskOwnerPhaseLists, sizeof(duskOwnerPhaseLists)); memset(duskOwnerPhaseLists, 0, sizeof(duskOwnerPhaseLists));
+	LightLock_Unlock(&queueLock);
+}
+// Copies and clears the sums by texture class (DUSK_GX_TEXCLASSES of each).
+void duskGxTextureTimesTake(u32* ticks, u16* lists)
+{
+	LightLock_Lock(&queueLock);
+	memcpy(ticks, duskTexClassTicks, sizeof(duskTexClassTicks)); memset(duskTexClassTicks, 0, sizeof(duskTexClassTicks));
+	memcpy(lists, duskTexClassLists, sizeof(duskTexClassLists)); memset(duskTexClassLists, 0, sizeof(duskTexClassLists));
 	LightLock_Unlock(&queueLock);
 }
 // The owner and the painter-phase tag of the same records duskGxJobRingCopy
@@ -324,6 +344,7 @@ void gxCmdQueueAdd(gxCmdQueue_s* queue, const gxCmdEntry_s* entry)
 		svcBreak(USERBREAK_PANIC); // Shouldn't happen.
 	memcpy(&queue->entries[queue->numEntries], entry, sizeof(gxCmdEntry_s));
 	duskEntryTag[queue->numEntries % DUSK_GX_ENTRY_TAGS] = (u8)duskGxQueueTag;
+	duskEntryTexClass[queue->numEntries % DUSK_GX_ENTRY_TAGS] = (u8)duskGxQueueTexClass;
 	duskEntryOwner[queue->numEntries % DUSK_GX_ENTRY_TAGS] =
 		(u16)((duskGxQueueOwner < DUSK_GX_OWNERS ? duskGxQueueOwner : 0) | (duskGxOwnerTiming ? DUSK_GX_OWNER_TIMED : 0));
 	LightLock_Lock(&queueLock);

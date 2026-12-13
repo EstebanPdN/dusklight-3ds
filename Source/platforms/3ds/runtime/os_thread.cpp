@@ -1,4 +1,5 @@
 #include "os_thread.hpp"
+#include "profile.hpp"
 #include "thread_backend.hpp"
 #include "bootstrap.hpp"
 #include "primitives.hpp"
@@ -53,7 +54,7 @@ struct ThreadExit { void* value; };
 // storage (Alpha 21 on the console: an exit while the title was still loading
 // ended in "Corrupt native thread mutex ownership"). Destructors that unlock
 // such a mutex on the way up find it not theirs, which OSUnlockMutex ignores.
-[[noreturn]] void leave(void* value) { native::releaseCurrentThreadMutexes(); throw ThreadExit{value}; }
+[[noreturn]] void leave(void* value) { native::releaseCurrentThreadMutexes(); native::profile::beforeUnwind(); throw ThreadExit{value}; }
 struct State {
     std::int32_t lock{}, changed{};
     State() { native::lockInit(&lock); native::conditionInit(&changed); }
@@ -411,6 +412,14 @@ void sleepThreadWhile(OSThreadQueue* queue, const bool* paused) {
 }
 
 namespace dusk::native {
+#if !defined(__3DS__)
+// The host contract uses the real JKR constructors with a host thread backend.
+// APT placement exists only in the console backend.
+bool createLoaderThread(const char*,OSThread* record,void* (*entry)(void*),void* argument,
+                        void* stackTop,std::uint32_t size,int priority,std::uint16_t attr,int core){
+    return createThreadOnCore(record,entry,argument,stackTop,size,priority,attr,core);
+}
+#endif
 bool createThreadOnCore(OSThread* record, void* (*entry)(void*), void* argument,
                     void* stackTop, std::uint32_t size, int priority, std::uint16_t attr, int core) {
     // -2 the title's core; 0-3 a core of the New 3DS (the kernel decides: 1

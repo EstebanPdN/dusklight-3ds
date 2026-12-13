@@ -10,7 +10,11 @@
 #endif
 
 JASTaskThread::JASTaskThread(int priority, int msgCount, u32 stackSize) :
-    JKRThread(JASDram, stackSize, msgCount, priority)
+    JKRThread(JASDram, stackSize, msgCount, priority
+#if defined(DUSK_TARGET_3DS)
+      , "audio"
+#endif
+    )
 {
     field_0x84 = false;
     OSInitThreadQueue(&threadQueue_);

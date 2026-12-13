@@ -33,7 +33,11 @@ DUSK_GAME_DATA OSMessage JKRDecomp::sMessageBuffer[8] = {0};
 
 DUSK_GAME_DATA OSMessageQueue JKRDecomp::sMessageQueue = {0};
 
-JKRDecomp::JKRDecomp(s32 priority) : JKRThread(stack_size, 0x10, priority) {
+JKRDecomp::JKRDecomp(s32 priority) : JKRThread(stack_size, 0x10, priority
+#if defined(DUSK_TARGET_3DS)
+    , "decomp"
+#endif
+) {
     resume();
 }
 

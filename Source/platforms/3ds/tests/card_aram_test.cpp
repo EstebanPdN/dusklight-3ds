@@ -1,5 +1,7 @@
 #include <dolphin/card.h>
 #include "../runtime/tour_card.hpp"
+#include "../runtime/aram_profile.hpp"
+#include "../runtime/ram_cuts.hpp"
 #include <dolphin/ar.h>
 #include <cassert>
 #include <cstdio>
@@ -45,7 +47,39 @@ std::vector<unsigned char> containerBytes(){
     assert(std::fclose(input)==0);return bytes;
 }
 }
-int main(){
+int main(int argc,char** argv){
+    if(argc==2&&!std::strcmp(argv[1],"--aram-tail")){
+        using dusk::native::aram::pageStats;
+        assert(dusk::native::ramcuts::parse("aramtail=1")==0);
+        std::array<u32,3> lengths{};
+        assert(ARInit(lengths.data(),lengths.size())==0x4000);
+        const auto size=ARGetSize();
+        const auto prefix=pageStats(0,size).committedBytes;
+        assert(size-prefix==1536*1024);
+        alignas(32) std::array<u8,32> source{},output{};
+        source.fill(0x3c);
+        output.fill(0xff);
+        ARQRequest request{};
+        const auto read=[&](u32 offset){
+            ARQPostRequest(&request,1,ARAM_DIR_ARAM_TO_MRAM,0,offset,reinterpret_cast<uintptr_t>(output.data()),output.size(),nullptr);
+        };
+        read(prefix);
+        assert((output==std::array<u8,32>{})&&pageStats(0,size).committedBytes==prefix);
+        // The last 16 bytes on each side must retain their order and content.
+        const auto across=prefix-16;
+        ARQPostRequest(&request,1,ARAM_DIR_MRAM_TO_ARAM,0,reinterpret_cast<uintptr_t>(output.data()),across,output.size(),nullptr);
+        assert(pageStats(0,size).committedBytes==prefix);
+        ARQPostRequest(&request,1,ARAM_DIR_MRAM_TO_ARAM,0,reinterpret_cast<uintptr_t>(source.data()),across,source.size(),completed);
+        read(across);
+        assert(callbackRan&&output==source);
+        const auto pages=pageStats(0,size);
+        assert(pages.committedBytes==size&&pages.zeroBytes==size-8192&&pages.lastNonzeroPageEnd==prefix+4096);
+        assert(pages.tailCommitOffset==prefix&&pages.tailCommitBytes==16);
+        read(size-output.size());
+        assert((output==std::array<u8,32>{}));
+        std::puts("Lazy ARAM tail preserves zero reads, crossing writes, and page accounting");
+        return 0;
+    }
     // Only this test's working directory is touched; no user/game save input.
     assert(mkdir("sdmc:",0777)==0);assert(mkdir("sdmc:/3ds",0777)==0);
     for(const char* game:{"GZ2E","GZ2P"}){

@@ -20,6 +20,46 @@ jobs:
         run: python3 Tools/3ds/check_publication.py
       - name: Run synthetic host checks
         run: python3 Tools/3ds/test_public_host.py
+      - name: Check the forge.test analysis tools (synthetic runs only)
+        run: |
+          for test in Tools/3ds/test_forge_*.py; do python3 -I "$test"; done
+      - name: Property tests of fixed bugs and invariants (host only; docs/INVARIANTS.md)
+        run: |
+          for test in test_logic_pace test_reuse_properties test_mirror_room test_model_loader_tex1 test_dump_chord test_raster_channels test_screen_mix test_screen_key_inputs test_hud_text_properties test_hud_change_inputs test_gx_arena_reservations test_rigid_origin test_world_mip_bias test_missing_vertex_color test_depth_clamp test_world_mips test_vram_textures test_texture_retention test_gate_ab test_record_key test_record_store; do
+            python3 -I "Tools/3ds/$test.py"
+          done
+          # test_screen_key_inputs (P19, I-HUD-16): its vertex-program and Citro3D parts skip without devkitPro.
+          # test_hud_change_inputs (C5, I-HUD-17): hudchange's key against every input of the HUD pass, with negative controls.
+          # test_record_key (C3, I-PICA-38): the trimmed record key (keytrim) with the real planners; three negative controls.
+          # test_record_store (C3b, I-PICA-39): recstore's split and partial records equal fresh draws; two negative controls.
+          # P23: runners that take an output directory (test_depth_clamp skips its picasso part here).
+          python3 -I Tools/3ds/test_gpu_canary.py --output "$RUNNER_TEMP/gpu-canary"
+          python3 -I Tools/3ds/test_skin_palette.py --output "$RUNNER_TEMP/skin-palette"
+          # Harness and tools rows (P26): measurements, warp wait, resume, travel, route clock, rsync copy;
+          # the protocol capture gate on the tree. The CSV contract (test_forge_readers) runs with test_forge_*.
+          # test_harness_rows also holds I-TEST-20 (L31b: a game event holds the route phase's clock).
+          python3 -I Tools/3ds/test_harness_rows.py
+          # Zone harness tooling and the tour route properties (L29-L31; L31b: the action phase stays near its start; L30b: the console's wolf camera).
+          python3 -I Tools/3ds/test_zone_harness.py --output "$RUNNER_TEMP/zone-harness"
+          python3 -I Tools/3ds/check_protocol_capture.py
+      - name: Pace, thread, logic, loading, HUD and build invariants (P22, P24, P25; host only)
+        run: |
+          # test_hud_counters: HUD draw-time counters under the HUD tape (P56) and the howl screen's facts (P59);
+          # test_hud_ticks: the same counters by logic tick in pictures of several ticks (P60).
+          # test_jkr_list_locks: the JKR volume and DVD lists under their locks (P61, I-THR-23).
+          # test_camera_view_ticks: camera matrices made on every logic tick, not only drawing ticks (L32).
+          # test_not_drawn_ticks: the actors' "not drawn" condition on ticks that draw nothing (P63, logic.txt nodrawtick).
+          # test_howl_guide_ticks: the howl guide sparkles never skip a note at up to maxTicks a picture (P62).
+          # test_freeze_last_resort: a stalled forge.test run always returns to the receiver (P65, I-TEST-18);
+          # its source gate's object-level call graph skips without devkitARM.
+          for test in test_pace_threads test_logic_rows test_load_build test_hud_rows test_hud_counters test_hud_ticks test_jkr_list_locks test_howl_guide_ticks test_camera_view_ticks test_not_drawn_ticks test_freeze_last_resort; do
+            python3 -I "Tools/3ds/$test.py"
+          done
+          # Source gates with judged lists. The devkitARM parts of check_save_layout and
+          # check_diagnostics_off skip on a runner without the toolchain.
+          for gate in check_feature_switch_sites check_sd_writer_sites check_original_only_sites check_save_layout check_diagnostics_off check_learned_strikes; do
+            python3 -I "Tools/3ds/$gate.py"
+          done
       - name: Check native offline conversion and bank formats
         run: |
           python3 Tools/3ds/test_j3d_native_geometry.py --output Build/ci-native-geometry

@@ -27,6 +27,9 @@
 #if TARGET_PC
 #include "dusk/memory.h"
 #endif
+#if defined(DUSK_TARGET_3DS)
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
+#endif
 
 #if TARGET_PC && !defined(DUSK_TARGET_3DS)
 #include "dusk/memory.h"
@@ -45,6 +48,11 @@ f32 dGetUserHudScale() {
 #endif
 
 int dMeter2_c::_create() {
+#if defined(DUSK_TARGET_3DS)
+    // The companion reads the meter through dMeter2Info_getMeterClass(),
+    // which is set before construction finishes: never leave this dangling.
+    mpMeterDraw = NULL;
+#endif
     DUSK_DESKTOP_ONLY(mPresentationTargets = {});
     stage_stag_info_class* stag_info = dComIfGp_getStageStagInfo();
     u32 heapBytes=dStage_stagInfo_GetUpButton(stag_info)==1 ?
@@ -394,7 +402,20 @@ int dMeter2_c::_draw() {
         dComIfGd_set2DOpaTop(mpMeterDraw);
     }
 
-    if (mpEmpButton != NULL) {
+    bool empButton = mpEmpButton != NULL;
+#if defined(DUSK_TARGET_3DS)
+    // With the companion on the lower screen, a pause window (collection,
+    // map, options, ...; window status 1 and 3-10) shows no A/B guide on the
+    // top screen: the cluster sits in the screen's corner, over the window's
+    // frame. The item wheel (2) keeps its buttons.
+    {
+        const u8 window = dMeter2Info_getWindowStatus();
+        if (dusk::companion::hudOnLowerScreen() && window != 0 && window != 2) {
+            empButton = false;
+        }
+    }
+#endif
+    if (empButton) {
         dComIfGd_set2DOpaTop(mpEmpButton);
     }
 
@@ -450,6 +471,12 @@ int dMeter2_c::_delete() {
     fopMsgM_destroyExpHeap(mpSubHeap);
     fopMsgM_destroyExpHeap(mpHeap);
     emphasisButtonDelete();
+#if defined(DUSK_TARGET_3DS)
+    // The companion reads these globals every frame: clear them whenever this
+    // meter dies (stale pointers crashed it on stage changes and game over).
+    dMeter2Info_setMeterMapClass(NULL);
+    dMeter2Info_setMeterClass(NULL);
+#endif
     return 1;
 }
 
@@ -1903,6 +1930,20 @@ void dMeter2_c::moveButtonXY() {
         spC[i] = 0;
     }
 
+#if defined(DUSK_TARGET_3DS)
+    // While the companion owns the lower screen the HUD partition hides the
+    // X/Y panes by hand, so their game-side visibility goes stale
+    // (drawButtonXY only re-asserts it on a status change). Redraw X/Y on
+    // every partition change so the game state rebuilds it.
+    static bool sXYOnLowerPrev = false;
+    const bool xyOnLower = dusk::companion::hudOnLowerScreen();
+    if (sXYOnLowerPrev != xyOnLower) {
+        sXYOnLowerPrev = xyOnLower;
+        sp8[0] = 1;
+        sp8[1] = 1;
+    }
+#endif
+
     if (field_0x33c != g_drawHIO.mButtonXScale) {
         field_0x33c = g_drawHIO.mButtonXScale;
         sp8[0] = 1;
@@ -2235,7 +2276,15 @@ void dMeter2_c::moveButtonCross() {
         temp_f31 = mpMap->getMapDispEdgeTop();
         temp_f1 = (temp_f31 - mpMeterDraw->getButtonCrossParentInitTransY()) - 15.0f;
 
-        if (mpMap->isDispPosInsideFlg()) {
+        // With the minimap on the companion there is nothing on the top
+        // screen to clear: hold the d-pad at its map-hidden position.
+        bool mapInside = mpMap->isDispPosInsideFlg();
+#if defined(DUSK_TARGET_3DS)
+        if (dusk::companion::hudOnLowerScreen()) {
+            mapInside = false;
+        }
+#endif
+        if (mapInside) {
             if (field_0x1b4 < g_drawHIO.mButtonCrossMoveFrame) {
                 field_0x1b4++;
                 draw_cross = true;

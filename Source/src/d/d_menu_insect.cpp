@@ -30,6 +30,7 @@
 #endif
 #include "dusk/version.hpp"
 #endif
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 typedef void (dMenu_Insect_c::*initFunc)();
 static initFunc map_init_process[] = {
@@ -204,7 +205,7 @@ void dMenu_Insect_c::_draw() {
                               g_drawHIO.mInsectListScreen.mConfirmOptionPosY_4x3 + 209.0f);
         DUSK_DESKTOP_ONLY(mpSelect_c->presentAnims());
         mpSelect_c->draw(0.0f, 0.0f);
-        mpIconScreen->draw(0.0f, 0.0f, grafPort);
+        DUSK_PAUSE_GUIDE(mpIconScreen->draw(0.0f, 0.0f, grafPort));
     }
 }
 

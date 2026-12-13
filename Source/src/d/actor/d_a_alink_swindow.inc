@@ -141,7 +141,15 @@ int daAlink_c::loadShieldModelDVD() {
 
         if (mShieldChangeWaitTimer == 2) {
             mShieldModel = NULL;
+#if defined(DUSK_TARGET_3DS)
+            if (!dComIfG_resDelete(&mShieldPhaseReq, mShieldArcName)) {
+                // resDelete no-ops while a load is in progress; force-unregister
+                // before freeAll (same as loadModelDVD).
+                dComIfG_deleteObjectResMain(mShieldArcName);
+            }
+#else
             dComIfG_resDelete(&mShieldPhaseReq, mShieldArcName);
+#endif
             cPhs_Reset(&mShieldPhaseReq);
             mpShieldArcHeap->freeAll();
             setShieldArcName();

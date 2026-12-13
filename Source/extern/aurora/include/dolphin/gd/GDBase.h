@@ -27,6 +27,10 @@ extern _Thread_local GDLObj* __GDCurrentDL;
 void GDNativeCheck(u32 size);
 // logic.txt gdwrite=0: every byte through __GDWrite, as before Alpha 21 (A/B).
 extern unsigned char dusk_native_gd_bytewise;
+// logic.txt tlscache=1 enables caching the list slot in bounded native writes.
+extern unsigned char dusk_native_tls_cache;
+void GDNativeWriteSlow(GDLObj** current, const u8* data, u32 count);
+int GDNativeTryWrite(const u8* data, u32 count);
 u32 GDNativeGetOffset(const GDLObj* dl);
 void GDNativeSetOffset(u32 offset);
 void GDSetCurrent(GDLObj* dl);
@@ -75,14 +79,15 @@ inline static void __GDWrite(u8 data) {
 // bytes do not all fit, each one takes __GDWrite's checked path as before, so
 // the overflow callback and its failures see the same calls.
 inline static void __GDWriteBytes(const u8* data, u32 count) {
-    GDLObj* const dl = __GDCurrentDL;
+    GDLObj** const current = &__GDCurrentDL;
+    GDLObj* const dl = *current;
     if (!dusk_native_gd_bytewise && dl && dl->ptr < dl->top && (u32)(dl->top - dl->ptr) >= count) {
         u8* const at = dl->ptr;
         for (u32 i = 0; i < count; i++) at[i] = data[i];
         dl->ptr = at + count;
         return;
     }
-    for (u32 i = 0; i < count; i++) __GDWrite(data[i]);
+    GDNativeWriteSlow(current, data, count);
 }
 #else
 inline static void __GDWriteBytes(const u8* data, u32 count) {

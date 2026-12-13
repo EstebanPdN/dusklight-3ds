@@ -24,6 +24,14 @@ void commandTextureBinding(unsigned unit);
 // The same, with textureBinding(unit) already asked by the caller (`bound`
 // its answer, `texture` the binding): nothing between the two changes it.
 void commandTextureBinding(unsigned unit,const Texture& texture,bool bound);
+// The native Link (link_native.hpp): GXLoadTexObj(object,unit) without the
+// stream. The object becomes the unit's binding (loadTextureObject, as the
+// call does), and `writes` gets the five BP writes commandTextureBinding
+// gives the stream, in its order, as register/value pairs. False, with the
+// binding made and nothing written, for what those five writes do not cover:
+// a texture that is not available, a palette texture (three more writes), a
+// filter GX does not have. The caller then makes the real call.
+bool directTextureBinding(void* object,unsigned unit,std::uint32_t writes[10]);
 // Game policy (see CommandDrawContext::skipUnsupportedDraws): a texture object
 // whose image this port never retained leaves its unit without an image, so
 // the draws that sample it are left out and counted instead of ending the game.

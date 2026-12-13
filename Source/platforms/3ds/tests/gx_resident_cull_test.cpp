@@ -1,8 +1,11 @@
 #include "gx_resident_cull.hpp"
 #include "gx_spring_visibility.hpp"
+#include "gx_ordered_strip.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace rc = dusk::native::gx::resident_cull;
@@ -49,6 +52,28 @@ static void checkClipping() {
     assert(!bounds.add(invalid));
 }
 
+static void checkCoarsePlanes() {
+    std::mt19937 generator(0x3d5);
+    std::uniform_real_distribution<float> value(-10000.f, 10000.f);
+    for (unsigned sample = 0; sample < 50000; ++sample) {
+        float plane[]{value(generator), value(generator), value(generator), value(generator)};
+        rc::Box bounds{};
+        for (unsigned i = 0; i < 3; ++i) {
+            bounds.center[i] = value(generator);
+            bounds.extent[i] = std::fabs(value(generator)) * .25f;
+        }
+        // Compare to the full plane test, including near-boundary inputs.
+        const auto& c = bounds.center;
+        const auto& e = bounds.extent;
+        const float dot = plane[0]*c[0] + plane[1]*c[1] + plane[2]*c[2];
+        const float reach = std::fabs(plane[0])*e[0] + std::fabs(plane[1])*e[1] + std::fabs(plane[2])*e[2];
+        if (sample % 2) plane[3] = reach - dot + value(generator);
+        const float scale = std::fabs(plane[0]*c[0]) + std::fabs(plane[1]*c[1]) +
+                            std::fabs(plane[2]*c[2]) + std::fabs(plane[3]) + reach;
+        assert(rc::coarseOutside(plane, bounds) == (dot + plane[3] - reach > scale / 1024.f));
+    }
+}
+
 static void checkPalette() {
     auto uniforms = projection();
     // Vertices from two bones can form one triangle across the screen.
@@ -73,6 +98,40 @@ static void checkPalette() {
     assert(runs[1].bound.row == rc::mixedRows && runs[1].end == 6);
     assert(runs[2].bound.row == 31 && runs[2].end == 9);
     assert(rc::buildPaletteRuns(indices, vertex, std::span(runs).first(2)) == 0);
+
+    rc::PaletteClipInputs input;
+    input.save(runs,uniforms);
+    assert(input.count==10&&input.matches(uniforms));
+    auto changed=uniforms;
+    changed[19][2]=3.f;
+    assert(input.matches(changed));
+    changed[33][1]=1.f;
+    assert(!input.matches(changed));
+    changed=uniforms;
+    changed[6][0]=2.f;
+    assert(!input.matches(changed));
+    input.save(runs,changed);
+    assert(input.matches(changed)&&!input.matches(uniforms));
+
+    rc::DrawPlaneCache<94, 2> cache;
+    for (const auto row : {0u, 31u, rc::mixedRows, 0u, 31u, 0u}) {
+        const auto* cached = cache.find(uniforms, row, rc::allPlanes);
+        if (row == rc::mixedRows) {
+            assert(cached == nullptr);
+            continue;
+        }
+        rc::Planes live;
+        assert(cached && rc::makePlanes(uniforms, row, rc::allPlanes, live));
+        for (unsigned q = 0; q < live.size(); ++q) {
+            assert((*cached)[q].coeff == live[q].coeff);
+            assert((*cached)[q].magnitude == live[q].magnitude);
+        }
+    }
+    assert(cache.count == 2 && cache.reused == 3);
+    rc::DrawPlaneCache<94, 1> invalid;
+    assert(invalid.find(uniforms, 92, rc::allPlanes) == nullptr);
+    assert(invalid.find(uniforms, 0, rc::allPlanes));
+    assert(invalid.find(uniforms, 31, rc::allPlanes) == nullptr);
 }
 
 static void checkRuns() {
@@ -264,11 +323,42 @@ static void checkSpringDensity() {
     assert(spring::thinFoliage(bad,vertices,std::size(vertices),scratch)==0);
 }
 
+static void checkOrderedStrips() {
+    using dusk::native::gx::buildOrderedStrip;
+    using Index=std::uint16_t;
+    using Triangle=std::array<Index,3>;
+    const auto normalize=[](Triangle t){return std::min({t,Triangle{t[1],t[2],t[0]},Triangle{t[2],t[0],t[1]}});};
+    const auto expand=[&](std::span<const Index> strip){
+        std::vector<Triangle> triangles;
+        for(std::size_t i=2;i<strip.size();++i){
+            Triangle t{strip[i-2],strip[i-1],strip[i]};
+            if(i&1)std::swap(t[0],t[1]);
+            if(t[0]!=t[1]&&t[1]!=t[2]&&t[2]!=t[0])triangles.push_back(normalize(t));
+        }
+        return triangles;
+    };
+    const Index originalStrip[]{0,1,2,3,4,5,5,9,9,10,11,12,13};
+    auto expected=expand(originalStrip);
+    std::vector<Index> originalTriangles;
+    for(const auto& tri:expected)originalTriangles.insert(originalTriangles.end(),tri.begin(),tri.end());
+    std::array<Index,64> out{};
+    const auto n=buildOrderedStrip(originalTriangles,out);
+    assert(n<originalTriangles.size()&&expand(std::span(out).first(n))==expected);
+    assert(buildOrderedStrip(originalTriangles,std::span(out).first(n-1))==0);
+    assert(buildOrderedStrip(std::span(originalTriangles).first(2),out)==0);
+    const Index shortOdd[]{10,11,12, 13,14,15, 16,16,16, 16,17,18};
+    const auto odd=buildOrderedStrip(shortOdd,out);
+    const std::vector<Triangle> oddExpected{{10,11,12},{13,14,15},{16,17,18}};
+    assert(expand(std::span(out).first(odd))==oddExpected);
+}
+
 int main() {
     checkSpringDensity();
     checkSpringEnvelope();
     checkClipping();
+    checkCoarsePlanes();
     checkPalette();
     checkRuns();
     checkOrderedBoundsAndRuns();
+    checkOrderedStrips();
 }

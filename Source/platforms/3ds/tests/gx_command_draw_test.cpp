@@ -72,14 +72,19 @@ std::array<TextureHandle,3> protectedTextures{};
 // Immediate record parity (end of main): what each rigid submission sent,
 // as the multi-texture upload sees it (rows below the palette end and from
 // paletteLimit up, light loop, matrices) plus the 32-byte vertex records.
+// `order`: submission order across both capture kinds; `resident`: the
+// plan's static (pool) vertex records (record_store_property_test.cpp).
 struct RigidCapture {
     std::vector<std::array<float,4>> rows;unsigned lights{},matrices{};
     std::vector<std::byte> records;std::vector<u16> indices;
     RasterPlan raster;PicaMaterialPlan material;
+    unsigned order{};const void* resident{};unsigned recordBytes{};
 };
 std::vector<RigidCapture>* rigidCaptures;
+unsigned captureOrder;
 RigidCapture captureRows(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p){
     RigidCapture c;const unsigned count=p.uniformCount();
+    c.order=captureOrder++;c.resident=p.staticVertices;c.recordBytes=unsigned(p.recordBytes());
     for(unsigned n=0;n<count;++n)c.rows.push_back(p.uniforms[n]);
     for(unsigned n=std::max(count,p.paletteLimit());n<94;++n)c.rows.push_back(p.uniforms[n]);
     c.lights=p.lights;c.matrices=p.matrices;c.raster=r;c.material=m;
@@ -131,8 +136,10 @@ const std::uint16_t* allocateResidentIndices(const std::uint16_t* indices,unsign
 static unsigned refuseResidentAt{};
 static const uint16_t* expectedRecipe;
 static unsigned receivedRecipes;
+// gx_pica.cpp vertexOrder: this fixture draws every list in its own order.
+const std::uint16_t* nativeOrderedIndices(const RasterPlan&,const std::uint16_t* indices,unsigned){return indices;}
 bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const RigidVertexPlan& p,const void* vertices,const std::uint16_t* indices,unsigned count,unsigned,bool chained,
-                       const NativeRigidLevels* levels){
+                       const NativeRigidLevels* levels,bool){
     assert(nativeReplayFixture&&nativeCaptures&&"resident replay is outside this adapter fixture");
     if (levels) {
         assert(expectedRecipe && levels->foliage==expectedRecipe && levels->foliageWords==3);
@@ -146,7 +153,7 @@ bool submitNativeRigid(const RasterPlan& r,const PicaMaterialPlan& m,const Rigid
 }
 // Native PICA blocks stay off here (no SD switch on the host): nothing is
 // ever captured or replayed from a block.
-void requestPicaBlockCapture(){}
+void requestPicaBlockCapture(bool){}
 void cancelPicaBlockCapture(){}
 bool takePicaBlockCapture(PicaBlockCapture&){return false;}
 bool submitPicaBlock(const std::uint32_t*,unsigned,bool,const RigidVertexPlan&,const void*,const std::uint16_t*,unsigned,unsigned){
@@ -1912,6 +1919,21 @@ int main(){
             assert(sameRows(rebuilt[n].rows,fromCache[n].rows,"retained base vs live planner",n));
             assert(sameMaterialPlan(rebuilt[n].rows.material,fromCache[n].rows.material));
         }
+        using namespace dusk::native::features;
+        assert(parse("lightonce=1 recordprobe=1")==0);
+        const auto workerMask=maskOf("lightonce")|maskOf("recordprobe");
+        assert(workerMask&&(chosenMask()&workerMask)==workerMask);
+        setWithout(workerMask);
+        assert(!on(Id::replayLighting)&&!on(Id::recordProbe));
+        setWithout(0);
+        const auto sharedLights=run(true);
+        const auto warmLights=run(true);
+        for(unsigned n=0;n<fromCache.size();++n){
+            assert(sameRows(fromCache[n].rows,sharedLights[n].rows,"shared replay lighting",n));
+            assert(sameRows(fromCache[n].rows,warmLights[n].rows,"warm replay lighting",n));
+            assert(sameMaterialPlan(fromCache[n].rows.material,warmLights[n].rows.material));
+        }
+        std::puts("PASS worker replay switches: cached combiner dependencies preserve live light rows");
         {
             rigidCaptures=&referenceDraws;
             auto archive=textures[0];TextureHandle handle{};GXTexObj obj;
@@ -1932,6 +1954,7 @@ int main(){
             rigidCaptures=nullptr;
             std::puts("PASS retained texture lifetime: retiring the CPU token invalidates a warm continuation before another submit");
         }
+        assert(parse("lightonce=0 recordprobe=0")==0);
         {
             // An unread BP change misses Alpha26's stock key. The cached
             // translation must submit through the original geometry route,
@@ -2027,6 +2050,85 @@ int main(){
             ++pool.epoch;
             assert(!duskNativeDrawShape(generation,listA.data(),listA.size()));
             nativeCaptures=nullptr;
+        }
+        // A material using TEX0 to sample a static displacement map. The
+        // destination vertices are immutable only under the matched plan.
+        for(bool indexed:{false,true}){
+            const auto old=processor.registers();
+            auto archive=textures[2];
+            for(unsigned n=32;n<archive.size();++n)archive[n]=u8(120+n%17);
+            TextureHandle handle{};
+            assert(registerTexture(archive,handle,true));
+            GXTexObj obj;
+            GXInitTexObj(&obj,archive.data()+32,8,8,GX_TF_I8,GX_CLAMP,GX_CLAMP,GX_FALSE);
+            GXLoadTexObj(&obj,GX_TEXMAP2);
+            GXSetVtxDesc(GX_VA_PNMTXIDX,indexed?GX_DIRECT:GX_NONE);
+            assert(stream.finish());
+            const auto mode=processor.registers().bp[0];
+            assert(stream.writeBp(0,(mode&~(7u<<16))|(1u<<16))&&stream.writeBp(0x10,0x270));
+            assert(stream.writeBp(6,256u|(1u<<22))&&stream.writeBp(7,(2048u-128u)<<11)&&stream.writeBp(8,1u<<22));
+            assert(stream.writeBp(0x25,0)&&stream.writeBp(0x27,2)&&stream.finish());
+            std::vector<u8> list{u8(GX_TRIANGLES),0,6};
+            for(unsigned i=0;i<6;++i){
+                if(indexed)list.push_back(0);
+                list.insert(list.end(),{0,u8(i%3),0,u8((i+1)%3),0,u8((i+2)%3)});
+            }
+            const u32 id=generation+440+unsigned(indexed);
+            pool.clear();
+            record.allowVertexIndirect=true;
+            std::vector<RigidCapture> fresh;
+            rigidCaptures=&fresh;
+            auto reference=[&]{
+                assert(arena.end()&&arena.begin());
+                duskNativeStaticGeometry(id,list.data());
+                assert(processor.execute(list));
+                duskNativeStaticGeometry(0,nullptr);
+            };
+            const auto before=warpRecords;
+            reference();
+            if(!indexed){
+                // A duplicate call in one picture is not evidence that
+                // the texture stays still across pictures.
+                reference();
+                assert(!fresh.back().resident && warpRecords==before);
+                ++textureFrameCounter;
+                reference();
+                assert(!fresh.back().resident && warpRecords==before);
+            }
+            ++textureFrameCounter;
+            reference();
+            assert(fresh.back().resident && warpRecords>before);
+            assert(!std::memcmp(fresh.front().records.data(),fresh.back().resident,fresh.front().records.size()));
+            std::vector<NativeCapture> actual;
+            nativeCaptures=&actual;
+            for(int frame=0;frame<4;++frame){
+                frameState(78+frame,177,1.5f,0x605070+frame,520+frame,8);
+                shapeMatrix(-20.f+frame);
+                assert(duskNativeDrawShape(id,list.data(),list.size()));
+                reference();
+                const auto& a=actual.back();
+                const auto& b=fresh.back();
+                assert(!a.chained && a.vertices==b.resident && a.indexCount==b.indices.size());
+                assert(!std::memcmp(a.indices,b.indices.data(),a.indexCount*sizeof(u16)));
+                assert(sameRows(a.rows,b,"resident warp",frame));
+                assert(sameMaterialPlan(a.rows.material,b.material));
+                assert(!std::memcmp(&a.rows.raster,&b.raster,rasterBytes));
+            }
+            // The indirect matrix is outside the trimmed shape key.
+            // A changed coefficient must invalidate the old baked records.
+            assert(stream.writeBp(6,128u|(1u<<22))&&stream.finish());
+            assert(!duskNativeDrawShape(id,list.data(),list.size()));
+            assert(actual.size()==4);
+            nativeCaptures=nullptr;rigidCaptures=nullptr;
+            record.allowVertexIndirect=false;
+            GXSetVtxDesc(GX_VA_PNMTXIDX,GX_NONE);
+            GXLoadTexObj(&objects[2],GX_TEXMAP2);assert(stream.finish());
+            GXDestroyTexObj(&obj);assert(unregisterTexture(handle));
+            // Put the old BP state back through the stream, keeping the
+            // register bank's state epoch monotonic for later draw tests.
+            for(unsigned reg:{0u,6u,7u,8u,0x10u,0x25u,0x27u})assert(stream.writeBp(reg,old.bp[reg]));
+            assert(stream.finish());
+            std::printf("PASS resident warp (indexed matrices %d): fresh geometry, poses, colours and uniforms, then rejected changed indirect matrix\n",int(indexed));
         }
         std::printf("PASS retained base: live light/texgen/fog/projection/pose and palette rows; storage, generation and arena invalidation\n");
         processor.setSink(nullptr);setStaticCompactCache(nullptr);nativeReplayFixture=false;
@@ -2159,6 +2261,61 @@ int main(){
         for(unsigned i=0;i<3;++i)assert(cpu[0][i].position==cpu[1][i].position&&cpu[0][i].color==cpu[1][i].color&&cpu[0][i].texcoord==cpu[1][i].texcoord);
         processor.setSink(nullptr);setImmediateDrawRecords(true);
         std::puts("PASS missing vertex colour: no CLR0 reads opaque white; GPU rows and records equal a white CLR0 draw, CPU route equal too");
+    }
+    // Clip-disabled draws (I-PICA-8, CL Alpha 7): a perspective draw with GX
+    // clipping off takes the multi-texture route (the single-texture one
+    // refuses it) with the depth clamp switch u[10].w = 1, which keeps the
+    // general program's z in [-w, 0] (Tools/3ds/test_depth_clamp.py); the same
+    // draw with clipping on has 0, and nothing else differs. Immediate records
+    // and their replays keep the switch of the draw they serve.
+    {
+        const float perspective[16]{.5f,0,.05f,0,0,.7f,-.1f,0,0,0,-1.01f,-10,0,0,-1,0};GXSetProjection(perspective,GX_PERSPECTIVE);
+        GXSetBlendMode(GX_BM_NONE,GX_BL_ONE,GX_BL_ZERO,GX_LO_COPY);GXSetAlphaCompare(GX_ALWAYS,0,GX_AOP_AND,GX_ALWAYS,0);
+        GXSetChanCtrl(GX_COLOR0A0,GX_FALSE,GX_SRC_REG,GX_SRC_VTX,GX_LIGHT_NULL,GX_DF_NONE,GX_AF_NONE);
+        GXSetNumTexGens(1);GXSetTexCoordGen2(GX_TEXCOORD0,GX_TG_MTX2x4,GX_TG_TEX0,GX_IDENTITY,GX_FALSE,GX_PTIDENTITY);
+        GXSetNumTevStages(1);GXSetTevOrder(GX_TEVSTAGE0,GX_TEXCOORD0,GX_TEXMAP0,GX_COLOR0A0);GXSetTevOp(GX_TEVSTAGE0,GX_MODULATE);
+        const float shape[12]{1,.2f,0,-20,0,1,.3f,7,.1f,0,1,-100};GXLoadPosMtxImm(shape,GX_PNMTX0);GXSetCurrentMtx(GX_PNMTX0);
+        GXClearVtxDesc();GXSetVtxDesc(GX_VA_POS,GX_DIRECT);GXSetVtxDesc(GX_VA_CLR0,GX_DIRECT);GXSetVtxDesc(GX_VA_TEX0,GX_DIRECT);
+        GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_POS,GX_POS_XYZ,GX_F32,0);GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_CLR0,GX_CLR_RGBA,GX_RGBA8,0);
+        GXSetVtxAttrFmt(GX_VTXFMT0,GX_VA_TEX0,GX_TEX_ST,GX_F32,0);assert(stream.writeBp(0xf1,0)&&stream.finish());
+        list={u8(GX_TRIANGLES),0,3};
+        for(unsigned i=0;i<3;++i){scalar(10.f+i*40);scalar(15.f+i*20);scalar(-float(i));list.insert(list.end(),{200,150,100,255});scalar(.1f*i);scalar(.2f*i);}
+        CommandDrawContext clip;clip.allowRigidGpu=true;
+        processor.setSink([](const CommandDraw& draw,void* data){return drawGxCommand(draw,data);},&clip);
+        const bool clipOrder[]{false,true,true,false,true,true,false};
+        std::uint64_t clipHits=0;
+        for(const bool records:{false,true}){
+            setImmediateDrawRecords(records);
+            std::uint64_t hits0,misses0,stores0,fallbacks0;immediateDrawStatistics(hits0,misses0,stores0,fallbacks0);
+            std::vector<RigidCapture> gpu;rigidCaptures=&gpu;
+            for(const bool disabled:clipOrder){
+                const u32 mode=disabled;assert(stream.writeXf(0x1005,{&mode,1})&&stream.finish());
+                assert(arena.end()&&arena.begin());assert(processor.execute(list));
+            }
+            rigidCaptures=nullptr;
+            std::uint64_t hits1,misses1,stores1,fallbacks1;immediateDrawStatistics(hits1,misses1,stores1,fallbacks1);
+            if(records)clipHits=hits1-hits0;
+            assert(gpu.size()==std::size(clipOrder)&&!clip.rejected&&clip.submitted==gpu.size()*(records?2:1));
+            for(unsigned n=0;n<gpu.size();++n){
+                const auto& g=gpu[n];
+                if(g.rows[10][3]!=(clipOrder[n]?1.f:0.f)){
+                    std::fprintf(stderr,"COUNTEREXAMPLE I-PICA-8 records=%u draw=%u clip disabled=%u: u[10].w=%g\n",unsigned(records),n,
+                                 unsigned(clipOrder[n]),double(g.rows[10][3]));
+                    assert(false);
+                }
+                assert(g.rows.size()>=17&&g.rows[13][2]==1); // the multi-texture program's unit 0
+                // Everything but the switch equals the clip-enabled draw.
+                auto rows=g.rows;rows[10][3]=0;
+                assert(rows.size()==gpu[0].rows.size()&&!std::memcmp(rows.data(),gpu[0].rows.data(),rows.size()*sizeof(rows[0])));
+                assert(g.records==gpu[0].records&&g.indices==gpu[0].indices);
+            }
+        }
+        const u32 enabled=0;assert(stream.writeXf(0x1005,{&enabled,1})&&stream.finish());
+        processor.setSink(nullptr);setImmediateDrawRecords(true);
+        assert(clipHits>0); // the replays were exercised
+        std::printf("PASS clip-disabled draws: multi-texture route with the depth clamp switch on (u[10].w = 1), clip-enabled 0, "
+                    "all else equal; with immediate records %llu replays of %zu draws keep it\n",
+                    static_cast<unsigned long long>(clipHits),std::size(clipOrder));
     }
     // One-attribute formats (2026-11-16, compact reject 58 before): a
     // position-only unlit draw takes the multi-texture GPU route. Its records

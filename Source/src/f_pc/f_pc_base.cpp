@@ -202,6 +202,10 @@ int fpcBs_SubCreate(base_process_class* i_proc) {
     switch (result) {
     case cPhs_NEXT_e:
     case cPhs_COMPLEATE_e:
+#if defined(DUSK_TARGET_3DS)
+        if (dusk::native::harnessCountersOn)
+            dusk::native::harnessCounters.creates.fetch_add(1, std::memory_order_relaxed);
+#endif
         fpcBs_DeleteAppend(i_proc);
         i_proc->state.create_phase = cPhs_NEXT_e;
         return cPhs_NEXT_e;

@@ -19,6 +19,12 @@ bool endGxGeometryFrame();
 // CPU reservations are excluded until commit; successful flushes alone advance
 // the watermark. No draw reads the arena before this publication boundary.
 bool flushGxGeometry();
+// For a list Citro3D submits by itself (GX_ProcessCommandList wrap): the list
+// is always sent (dropping it would leave the frame waiting for its P3D
+// interrupt), so the flush is tried twice and every list sent with geometry
+// still unflushed is counted (K-CACHE-1, tests/gx_cache_rule_property_test.cpp).
+bool flushGxGeometryForList();
+unsigned unflushedGxLists();
 bool flushPendingGxGeometry();
 // Console A/B switch: publish arena bytes with the kernel cache flush instead
 // of a GSP request (same range, no IPC round trip). Off until hardware confirms it.
@@ -32,6 +38,8 @@ bool beginGxTapeGeometry();
 bool endGxTapeGeometry();
 // Alpha 26: the HUD tape's vertex memory (null before its first recording).
 const void* gxTapeGeometryMemory(std::size_t& bytes);
+// hudchange verify (hud_tape_ctru.cpp): the bytes the last recording took.
+std::size_t gxTapeGeometryLastUsed();
 // Retained 2D screens (runtime/screen_tape.hpp). A third buffer that frame
 // begins do not reset, shared by every kept recording. A recording either
 // takes the bytes after the last one (at = gxScreenGeometryAppend) or writes
@@ -107,6 +115,16 @@ bool submitGxCompactFogGeometry(const gx::GpuGeometryBatch&,const gx::RigidVerte
 void redrawGxGeometry(std::span<const std::uint16_t>);
 // Native engine resident draws: persistent vertices/indices, no frame arena.
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained=false);
+#if defined(__3DS__)
+// Attempts a smaller equivalent strip for an immutable, resident range.
+// False leaves the caller's original triangle draw available.
+bool drawResidentRigidStrip(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture);
+void reportResidentRigidStrips();
+#endif
+// The index buffer word C3D_DrawElements writes for `indices` under the
+// buffer context the last draw set ((physical address - base) | 1 << 31, 16-bit
+// indices). False without one (the host, an address below the base).
+bool gxIndexBufferWord(const void* indices,std::uint32_t& word);
 // Optional index-only copy into the current frame arena. Capacity failure
 // leaves the ordinary resident draw available and never waits for the GPU.
 const std::uint16_t* stageGxIndexRuns(std::span<const std::uint16_t> source,const gx::resident_cull::Runs& runs);
@@ -115,6 +133,22 @@ bool stageFoliageGeometry(const void*& sceneVertices,const std::uint16_t*& scene
                           std::span<const std::uint16_t> recipe,const std::array<float,4>* rows);
 const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count);
 std::uint32_t residentIndexEpoch();
+bool residentIndexRange(const std::uint16_t* indices,unsigned count);
+// The list a resident draw sends for `indices` when the order of its
+// triangles is free (perf_features.hpp vertexOrder): its twin, the same
+// triangles ordered for the PICA's vertex store, made at the first call and
+// kept until the resident pool is emptied; or `indices` itself (a list outside
+// the pool, under 16 triangles, no fewer misses, no room, or first seen in a
+// picture that has spent its 3 ms of ordering: asked again at the next draw,
+// so whoever keys on the list's pointer sees the plain one first and the twin
+// later). The thread that draws.
+const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigned count);
+// One line of what the twins did since the start: lists seen, twins kept, their
+// misses of a store of 24 before and after, draws sent with a twin.
+void reportOrderedResidentIndices();
+// The resident index pool: the most it held since the start, and its size
+// ([memory peaks] resident_index_peak; ram_cuts.hpp indices).
+void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes);
 // Attach a GPU-readable linear pool to the native static geometry cache.
 bool attachResidentStaticGeometry(gx::StaticCompactCache&,std::size_t bytes);
 const char* gxGeometryFailure();

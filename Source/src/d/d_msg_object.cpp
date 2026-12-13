@@ -2567,7 +2567,12 @@ void dMsgObject_c::setSmellTypeLocal(u8 smellType) {
     mSmellType = smellType;
     dComIfGs_onItemFirstBit(smellType);
     dComIfGs_setCollectSmell(mSmellType);
+#if !defined(DUSK_TARGET_3DS)
+    // On 3DS select index 2 is the companion's slot I binding (an inventory
+    // slot index); parking the scent's item number there would wipe it. The
+    // scent is read through dComIfGs_getCollectSmell (set above).
     dComIfGs_setSelectItemIndex(2, mSmellType);
+#endif
 }
 
 u8 dMsgObject_c::getSelectCursorPosLocal() {

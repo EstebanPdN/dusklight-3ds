@@ -38,6 +38,13 @@
 #define strcpy SafeStringCopy
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+// A save is the bytes of dSv_save_c (card_to_memory). The 3DS builds before
+// Alpha 2 used short enums: saves stay valid only while the size (and, by
+// Tools/3ds/check_save_layout.py, every field) is the same (I-LOAD-8).
+static_assert(sizeof(dSv_save_c) == 0x958, "dSv_save_c must stay 0x958 bytes: saves of earlier builds");
+#endif
+
 static u8 dSv_item_rename(u8 i_itemNo) {
     switch (i_itemNo) {
     case dItemNo_OIL_BOTTLE_2_e:
@@ -349,7 +356,13 @@ void dSv_player_item_c::setItem(int i_slotNo, u8 i_itemNo) {
         setLineUpItem();
     }
 
-    for (int i = DEFAULT_SELECT_ITEM_INDEX; i < MAX_SELECT_ITEM - 1; i++) {
+#if defined(DUSK_TARGET_3DS)
+    // Slots I/II live on select indices 2/3: refresh the whole set.
+    const int selEnd = MAX_SELECT_ITEM;
+#else
+    const int selEnd = MAX_SELECT_ITEM - 1;
+#endif
+    for (int i = DEFAULT_SELECT_ITEM_INDEX; i < selEnd; i++) {
         if (i_slotNo == dComIfGs_getSelectItemIndex(i)) {
             dComIfGp_setSelectItem(i);
         }
@@ -359,7 +372,12 @@ void dSv_player_item_c::setItem(int i_slotNo, u8 i_itemNo) {
 u8 dSv_player_item_c::getItem(int i_slotNo, bool i_checkCombo) const {
     if (i_slotNo < MAX_ITEM_SLOTS) {
         if (i_checkCombo) {
+#if defined(DUSK_TARGET_3DS)
+            // Combos can live on the slot buttons (select indices 2/3) too.
+            for (int i = 0; i < MAX_SELECT_ITEM; i++) {
+#else
             for (int i = 0; i < SELECT_ITEM_NUM; i++) {
+#endif
                 if ((i_slotNo == dComIfGs_getSelectItemIndex(i) || i_slotNo == dComIfGs_getMixItemIndex(i)) &&
                     dComIfGs_getMixItemIndex(i) != dItemNo_NONE_e)
                 {
@@ -1272,20 +1290,51 @@ void dSv_memory_c::init() {
     mBit.init();
 }
 
+#if defined(DUSK_TARGET_3DS)
+// Bumped whenever any stage's visited-room bits change (init, on, off); the
+// lower-screen companion keys its dungeon-map re-render on it. Whole-save
+// memcpy paths (file load) bypass it; those also rebuild the map.
+static u32 s_visitedRoomGen = 0;
+
+u32 dSv_visitedRoomGeneration() {
+    return s_visitedRoomGen;
+}
+#endif
+
 void dSv_memory2_c::init() {
     for (int i = 0; i < 2; i++) {
         mVisitedRoom[i] = 0;
     }
+#if defined(DUSK_TARGET_3DS)
+    s_visitedRoomGen++;
+#endif
 }
 
 void dSv_memory2_c::onVisitedRoom(int i_no) {
     JUT_ASSERT(3279, 0 <= i_no && i_no < 64);
+#if defined(DUSK_TARGET_3DS)
+    // Only count real changes: this runs on every room entry.
+    const u32 before = mVisitedRoom[i_no >> 5];
+#endif
     mVisitedRoom[i_no >> 5] |= 1 << (i_no & 0x1F);
+#if defined(DUSK_TARGET_3DS)
+    if (mVisitedRoom[i_no >> 5] != before) {
+        s_visitedRoomGen++;
+    }
+#endif
 }
 
 void dSv_memory2_c::offVisitedRoom(int i_no) {
     JUT_ASSERT(3293, 0 <= i_no && i_no < 64);
+#if defined(DUSK_TARGET_3DS)
+    const u32 before = mVisitedRoom[i_no >> 5];
+#endif
     mVisitedRoom[i_no >> 5] &= ~u32(1 << (i_no & 0x1F));
+#if defined(DUSK_TARGET_3DS)
+    if (mVisitedRoom[i_no >> 5] != before) {
+        s_visitedRoomGen++;
+    }
+#endif
 }
 
 BOOL dSv_memory2_c::isVisitedRoom(int i_no) {
@@ -1773,6 +1822,13 @@ BOOL dSv_info_c::isActor(int i_id, int i_roomNo) const {
     return mZone[zoneNo].getActor().is(i_id);
 }
 
+// stdout is the bottom framebuffer on 3DS, including during name entry.
+#if defined(DUSK_TARGET_3DS)
+#define D_SV_SIZE_REPORT OSReport
+#else
+#define D_SV_SIZE_REPORT printf
+#endif
+
 int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     BOOL lantern_stolen;
     BOOL lantern_dropped;
@@ -1842,7 +1898,7 @@ int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     OS_REPORT("(dSv_reserve_c) size %d\n", sizeof(dSv_reserve_c));
     OS_REPORT("(dSv_MiniGame_c) size %d\n", sizeof(dSv_MiniGame_c));
     OS_REPORT("セーブ全体情報(dSv_save_c) size %d\n", sizeof(dSv_save_c));
-    printf("Write size:%d\n", (int)(card_ptr - var_r29));
+    D_SV_SIZE_REPORT("Write size:%d\n", (int)(card_ptr - var_r29));
 
     // Now that we've saved, reset events if needed
     if (lantern_not_recovered == true) {
@@ -1861,11 +1917,11 @@ int dSv_info_c::memory_to_card(char* card_ptr, int dataNum) {
     }
     
     if (card_ptr - var_r29 > (QUEST_LOG_SIZE - 8)) {
-        printf("SAVE size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(card_ptr - var_r29));
+        D_SV_SIZE_REPORT("SAVE size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(card_ptr - var_r29));
         return -1;
     }
 
-    printf("SAVE size:%d\n", (int)(card_ptr - var_r29));
+    D_SV_SIZE_REPORT("SAVE size:%d\n", (int)(card_ptr - var_r29));
     return 0;
 }
 
@@ -1911,11 +1967,11 @@ int dSv_info_c::card_to_memory(char* i_cardPtr, int i_dataNum) {
 
     OS_REPORT("########### save stage ====> %s\n", dMeter2Info_getSaveStageName());
     if (i_cardPtr - var_r30 > (QUEST_LOG_SIZE - 8)) {
-        printf("LOAD size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
+        D_SV_SIZE_REPORT("LOAD size over(%d/%d)\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
         return -1;
     }
 
-    printf("LOAD size:%d\n", (int)(i_cardPtr - var_r30));
+    D_SV_SIZE_REPORT("LOAD size:%d\n", (int)(i_cardPtr - var_r30));
     return 0;
 }
 
@@ -1932,13 +1988,15 @@ int dSv_info_c::initdata_to_card(char* i_cardPtr, int i_dataNum) {
     i_cardPtr += sizeof(dSv_save_c);
 
     if (i_cardPtr - var_r30 > (QUEST_LOG_SIZE - 8)) {
-        printf("INIT size over %d/%d\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
+        D_SV_SIZE_REPORT("INIT size over %d/%d\n", (QUEST_LOG_SIZE - 8), (int)(i_cardPtr - var_r30));
         return -1;
     }
 
-    printf("INIT size:%d\n", (int)(i_cardPtr - var_r30));
+    D_SV_SIZE_REPORT("INIT size:%d\n", (int)(i_cardPtr - var_r30));
     return 0;
 }
+
+#undef D_SV_SIZE_REPORT
 
 #if DEBUG
 flagFile_c::flagFile_c() {

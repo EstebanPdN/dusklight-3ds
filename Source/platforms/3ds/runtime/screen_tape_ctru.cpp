@@ -20,6 +20,7 @@
 #include <dolphin/os.h>
 #include <algorithm>
 #include <atomic>
+#include <bitset>
 #include <array>
 #include <cstring>
 #include <new>
@@ -78,6 +79,11 @@ struct Tape {
     // (pinImages, endSynced); with keep, a valid recording that is not is
     // recorded again rather than queued for a replay that could be refused.
     bool pinned{};
+    // P42 (I-HUD-6): gx::screenBankKey of the bank before the recording. A
+    // recording is found (and replayed) only under the key of the bank as it
+    // is now: a replay then leaves the bank a fresh draw would leave
+    // (tests/hud_rows_bank_test.cpp).
+    std::uint64_t bankKey{};
 };
 // The slots live in store memory too (allocated with the pools).
 std::span<Tape> tapes{};
@@ -106,6 +112,7 @@ struct Recording {
     bool inPlace{};                     // its vertices go over the slot's old ones
     const Tape* verify{};               // verify mode: the recording this draw is compared with
     bool queued{},sameOwner{};          // Alpha 25: made by the drawing side's jobs (jobBegin)
+    std::uint64_t bankKey{};            // P42: the key of the bank before it (game thread)
 } recording;
 ScreenTapeStatistics stats{};
 // Screens drawn as plain runs while the painter's draws were queued for the
@@ -450,9 +457,37 @@ Heat& heatOf(const void* owner){
     if(h.owner!=owner)h={owner,0,0,0};
     return h;
 }
-Tape* find(const void* owner,std::uint32_t a,std::uint32_t b){
-    for(auto& t:tapes)if(t.owner==owner&&t.a==a&&t.b==b)return &t;
+// P42: begins whose screen had a valid recording of the same fingerprint but
+// under another bank key (drawn and recorded instead of replayed), game thread.
+std::uint64_t bankKeyMisses{};
+Tape* find(const void* owner,std::uint32_t a,std::uint32_t b,std::uint64_t key){
+    bool otherKey=false;
+    for(auto& t:tapes)if(t.owner==owner&&t.a==a&&t.b==b){
+        if(t.bankKey==key)return &t;
+        otherKey|=t.valid;
+    }
+    bankKeyMisses+=otherKey;
     return nullptr;
+}
+// P42: the XF words a recording's draw writes (trackXfWrites), and the set of
+// the recording around it (a screen inside a recorded HUD pass), which gets
+// them too when this one ends.
+std::bitset<0x1058> xfWritten{};
+std::bitset<0x1058>* xfOuter{};
+void startXfTracking(gx::CommandStream& stream){xfOuter=stream.trackXfWrites(&xfWritten);}
+void stopXfTracking(gx::CommandStream* stream){
+    if(!stream)return;
+    (void)stream->trackXfWrites(xfOuter,false);
+    if(xfOuter)*xfOuter|=xfWritten;
+    xfOuter=nullptr;
+}
+// P42: the key of the game thread's bank as it is now, its held words in.
+// False: the stream cannot finish (the screen is drawn plain, as before).
+bool bankKeyNow(std::uint64_t& key){
+    auto* stream=gx::commandStream();
+    if(!stream||!stream->finish())return false;
+    key=gx::screenBankKey(stream->registers());
+    return true;
 }
 // The slot a new recording of `owner` takes: its own older recording once it
 // has tapesPerOwner (never one used in this frame: its commands are queued),
@@ -607,10 +642,11 @@ void reportScreenTape(){
         mode==ScreenTapeMode::off?"off":mode==ScreenTapeMode::verify?"verify":"on",s.begins,s.replayed,s.recorded,s.inPlace,s.plain,
         s.volatileScreens,s.refusedSpan,s.refusedState,s.refusedGeometry,s.refusedSize,s.dropped,s.recycled);
     OSReport("Native retained screens store: kept=%lu words=%lu (pool %lu of %lu) largest=%lu geometry=%lu of %lu bytes bank words replayed=%llu "
-             "verified=%llu mismatches=%llu\n",
+             "verified=%llu mismatches=%llu bank key misses=%llu\n",
         static_cast<unsigned long>(s.tapes),static_cast<unsigned long>(s.words),static_cast<unsigned long>(wordsUsed),
         static_cast<unsigned long>(poolWords),static_cast<unsigned long>(s.largestWords),static_cast<unsigned long>(s.geometryBytes),
-        static_cast<unsigned long>(gxScreenGeometryCapacity()),s.bankWords,s.verified,s.verifyMismatches);
+        static_cast<unsigned long>(gxScreenGeometryCapacity()),s.bankWords,s.verified,s.verifyMismatches,
+        static_cast<unsigned long long>(bankKeyMisses));
     if(plainWhileQueued||queuedReplays||suspendedRecordings)
         OSReport("Native retained screens while runs were queued (gx-overlap): replays queued %llu (drawn %lu, refused on the drawing side %lu), "
             "recorded after a sync %llu, drawn as queued runs %llu\n",
@@ -707,7 +743,9 @@ int queuedBegin(const void* screen,unsigned long fingerprintA,unsigned long fing
     if(mode==ScreenTapeMode::on&&contextKnownUsable){
         ++stats.begins;
         if(!(recordable&1)){++stats.volatileScreens;++plainWhileQueued;return 0;}
-        Tape* same=find(screen,std::uint32_t(fingerprintA),std::uint32_t(fingerprintB));
+        std::uint64_t key{};
+        if(!bankKeyNow(key)){++stats.plain;++plainWhileQueued;return 0;}
+        Tape* same=find(screen,std::uint32_t(fingerprintA),std::uint32_t(fingerprintB),key);
         if(same&&same->volatileScreen){++stats.volatileScreens;++plainWhileQueued;return 0;}
         if(same&&same->valid){
             // The target and the extent are this thread's; the drawing side
@@ -743,6 +781,11 @@ extern "C" int duskScreenTapeBegin(const void* screen,unsigned long fingerprintA
     // handed every queued shape to the game thread and the result was the
     // same plain draw). Its counts are the game thread's.
     using namespace dusk::native;
+    // C5 (I-HUD-17): inside a HUD pass collected in hudchange verify mode the
+    // screen is drawn plainly, after its measure collected what it reads
+    // (hud_tape.hpp plainScreens): every such recording then sends the same
+    // words for an unchanged screen, whatever its own tape's history.
+    if(hudchange::plainScreens)return 0;
     const bool queued=queuedPlain&&nativeRunsDeferred();
     const auto syncsBefore=beginSyncs;
     // Alpha 25: recorded by the drawing side (jobBegin) once Citro3D's
@@ -769,7 +812,8 @@ namespace {
     if(!(recordable&1)){++stats.volatileScreens;return 0;}
     const auto a=std::uint32_t(fingerprintA),b=std::uint32_t(fingerprintB);
     recording.verify=nullptr;
-    Tape* same=find(screen,a,b);
+    if(!bankKeyNow(recording.bankKey)){++stats.plain;return 0;}
+    Tape* same=find(screen,a,b,recording.bankKey);
     if(same){
         if(same->volatileScreen){++stats.volatileScreens;return 0;}
         if(same->valid){
@@ -793,7 +837,10 @@ namespace {
     if(!recording.verify&&!slot){++stats.plain;return 0;}
     // Its old vertices are written over when they are not in this frame's
     // command lists and the region is a real one.
-    const bool inPlace=slot&&slot->owner==screen&&slot->usedFrame!=frameSerial&&slot->geometryCapacity>=256;
+    // Alpha 32: and not under a HUD tape that already ran this frame with the
+    // old words of this screen (hudTapeScreenRewrite; the item wheel freeze).
+    const bool inPlace=slot&&slot->owner==screen&&slot->usedFrame!=frameSerial&&slot->geometryCapacity>=256&&
+        hudTapeScreenRewrite(slot->geometryAt,slot->geometryCapacity);
     if(!(inPlace?beginGxScreenGeometry(slot->geometryAt,slot->geometryCapacity):beginGxScreenGeometry())){
         if(!inPlace)recyclePending=true;
         ++stats.plain;return 0;
@@ -801,6 +848,8 @@ namespace {
     // From here the slot's old recording is gone: its vertices may be written over.
     if(slot)slot->valid=false;
     if(mode==ScreenTapeMode::verify)normalizeContext();
+    // P19: the blend constant no pane reads starts every recording equal.
+    resetPicaBlendConstant();
     platformHoldGpuChunks(true);
     tapeMarkContextChanged();
     recording.active=true;recording.volatileTexture=false;
@@ -810,6 +859,7 @@ namespace {
     recording.copySerial=gxCopySerial;recording.storageSerial=gxTextureStorageSerial;recording.target=activeFramebuffer();
     recording.queued=false;
     *bankBefore=stream->registers();
+    startXfTracking(*stream);
     syncedOpen=true;
     return 1;
 }
@@ -832,6 +882,7 @@ namespace {
     recording.active=false;syncedOpen=false;
     auto* stream=gx::commandStream();
     const bool flushed=stream&&stream->finish();
+    stopXfTracking(stream);
     // The list that carries this screen, kept or not: its state was sent whole.
     gpuCanaryHudTapeList();
     platformHoldGpuChunks(false);
@@ -870,7 +921,7 @@ namespace {
     const u32 oldFirst=own?t.first:0,oldCapacity=own?t.capacity:0,oldBankFirst=own?t.bankFirst:0,oldBankCapacity=own?t.bankCapacity:0;
     const std::size_t oldGeometryAt=own?t.geometryAt:0,oldGeometryCapacity=own?t.geometryCapacity:0;
     t={};
-    t.owner=recording.owner;t.a=recording.a;t.b=recording.b;t.used=++useClock;t.usedFrame=frameSerial;
+    t.owner=recording.owner;t.a=recording.a;t.b=recording.b;t.bankKey=recording.bankKey;t.used=++useClock;t.usedFrame=frameSerial;
     t.first=oldFirst;t.capacity=oldCapacity;t.bankFirst=oldBankFirst;t.bankCapacity=oldBankCapacity;
     if(recording.inPlace){t.geometryAt=oldGeometryAt;t.geometryCapacity=oldGeometryCapacity;}
     else{t.geometryAt=geometryAt;t.geometryCapacity=geometryBytes;}
@@ -880,7 +931,7 @@ namespace {
     }
     // The changed bank words: into the slot's own run when they fit, else a new one.
     bool bankOkay=false;
-    const unsigned bankCount=stream->collectChanges(*bankBefore,{bankChanged,bankWordsPerTape},bankOkay);
+    const unsigned bankCount=stream->collectChanges(*bankBefore,{bankChanged,bankWordsPerTape},bankOkay,&xfWritten);
     if(!bankOkay){++stats.refusedState;return missed();}
     if(bankCount>t.bankCapacity){
         if(bankCount>bankPoolWords-bankUsed){++stats.refusedSize;recyclePending=true;return 0;}
@@ -935,7 +986,9 @@ int jobBegin(const void* screen,std::uint32_t a,std::uint32_t b,int recordable){
         ++stats.plain;++plainWhileQueued;return 0;
     }
     if(!(recordable&1)){++stats.volatileScreens;++plainWhileQueued;return 0;}
-    Tape* same=find(screen,a,b);
+    std::uint64_t key{};
+    if(!bankKeyNow(key)){++stats.plain;++plainWhileQueued;return 0;}
+    Tape* same=find(screen,a,b,key);
     if(same&&same->volatileScreen){++stats.volatileScreens;++plainWhileQueued;return 0;}
     const Tape* verify=nullptr;
     if(same&&same->valid){
@@ -968,13 +1021,14 @@ int jobBegin(const void* screen,std::uint32_t a,std::uint32_t b,int recordable){
         // From here the slot's old recording is gone (the drawing side may
         // write its vertices over); its bank run stays its owner's.
         const u32 bankFirst=sameOwner?slot->bankFirst:0,bankCapacity=sameOwner?slot->bankCapacity:0;
-        slot->owner=screen;slot->a=a;slot->b=b;slot->valid=false;slot->volatileScreen=false;
+        slot->owner=screen;slot->a=a;slot->b=b;slot->bankKey=key;slot->valid=false;slot->volatileScreen=false;
         slot->bankFirst=bankFirst;slot->bankCapacity=bankCapacity;slot->bankCount=0;
         slot->used=++useClock;slot->usedFrame=frameSerial;slot->target=activeFramebuffer();slot->extent=gx::currentTargetExtent;
         slot->pending=true;slot->bankFailed=false;slot->result=0;
     }
     queuedOpen=true;queuedSlot=slot;queuedVerify=verify;queuedOwner=screen;
     *bankBefore=stream->registers();
+    startXfTracking(*stream);
     ++queuedRecordings;
     return 1;
 }
@@ -985,11 +1039,12 @@ int jobEnd(){
     queuedOpen=false;
     auto* stream=gx::commandStream();
     const bool flushed=stream&&stream->finish();
+    stopXfTracking(stream);
     Tape* const slot=queuedSlot;
     queuedSlot=nullptr;queuedVerify=nullptr;
     if(slot){
         bool bankOkay=false;
-        const unsigned bankCount=flushed?stream->collectChanges(*bankBefore,{bankChanged,bankWordsPerTape},bankOkay):0;
+        const unsigned bankCount=flushed?stream->collectChanges(*bankBefore,{bankChanged,bankWordsPerTape},bankOkay,&xfWritten):0;
         if(!bankOkay)slot->bankFailed=true;
         else if(bankCount>slot->bankCapacity&&bankCount>bankPoolWords-bankUsed){slot->bankFailed=true;recyclePending=true;}
         else{
@@ -1015,12 +1070,15 @@ void drawRecordingBegin(const ScreenJob& job){
     if(slot&&!(job.flags&jobSameOwner)){slot->first=slot->capacity=0;slot->geometryAt=slot->geometryCapacity=0;}
     // Its old vertices are written over when they are not in this frame's
     // command lists and the region is a real one (as beginSynced).
-    const bool inPlace=slot&&(job.flags&jobInPlace)&&slot->geometryCapacity>=256;
+    // Alpha 32: hudTapeScreenRewrite as beginSynced (the item wheel freeze).
+    const bool inPlace=slot&&(job.flags&jobInPlace)&&slot->geometryCapacity>=256&&
+        hudTapeScreenRewrite(slot->geometryAt,slot->geometryCapacity);
     if(!(inPlace?beginGxScreenGeometry(slot->geometryAt,slot->geometryCapacity):beginGxScreenGeometry())){
         if(!inPlace)drawingRecycle=true;
         ++drawingStats.plain;return;
     }
     if(job.flags&jobNormalize)normalizeContext();
+    resetPicaBlendConstant(); // P19, as beginSynced
     platformHoldGpuChunks(true);
     tapeMarkContextChanged();
     recording.active=true;recording.queued=true;recording.volatileTexture=false;

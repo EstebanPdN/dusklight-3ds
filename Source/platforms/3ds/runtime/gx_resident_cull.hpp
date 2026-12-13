@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace dusk::native::gx::resident_cull {
@@ -24,6 +25,21 @@ using Uniform = std::array<float, 4>;
 struct Box {
     float center[3], extent[3];
 };
+
+// A box can only be outside if its centre is outside. Compute the support
+// radius and rounding allowance only for planes that can reject it.
+inline bool coarseOutside(const float (&plane)[4], const Box& box) {
+    const float x = plane[0] * box.center[0];
+    const float y = plane[1] * box.center[1];
+    const float z = plane[2] * box.center[2];
+    const float center = x + y + z + plane[3];
+    if (center <= 0.f) return false;
+    const float reach = std::fabs(plane[0]) * box.extent[0] +
+                        std::fabs(plane[1]) * box.extent[1] +
+                        std::fabs(plane[2]) * box.extent[2];
+    const float scale = std::fabs(x) + std::fabs(y) + std::fabs(z) + std::fabs(plane[3]) + reach;
+    return center - reach > scale * (1.f / 1024.f);
+}
 
 struct MatrixBox {
     Box box;
@@ -130,6 +146,32 @@ inline bool makePlanes(std::span<const Uniform> uniforms, unsigned row, unsigned
     if (mask & 0x10) planes[4] = clip[2];
     return true;
 }
+
+// Interleaved runs can revisit a bone after a different bone or a mixed
+// triangle. All runs of this draw see the same projection and palette.
+template<unsigned Rows, unsigned Matrices>
+struct DrawPlaneCache {
+    static_assert(Matrices <= 254);
+    std::array<std::uint8_t, Rows> slots{};
+    std::array<Planes, Matrices> planes;
+    unsigned count{}, reused{};
+
+    const Planes* find(std::span<const Uniform> uniforms, unsigned row, unsigned mask) {
+        if (row >= Rows) return nullptr;
+        auto& slot = slots[row];
+        if (slot > 1) {
+            ++reused;
+            return &planes[slot - 2];
+        }
+        if (slot == 1 || count == Matrices) return nullptr;
+        if (!makePlanes(uniforms, row, mask, planes[count])) {
+            slot = 1;
+            return nullptr;
+        }
+        slot = count + 2;
+        return &planes[count++];
+    }
+};
 
 struct Classification {
     unsigned outside{}, crossing{};
@@ -266,6 +308,35 @@ inline constexpr unsigned mixedRows = ~0u;
 struct PaletteRun {
     MatrixBox bound;
     unsigned end;
+};
+
+// A repeated list uses the same clip decision if its position transforms and
+// projection agree bit for bit. Lighting and TEV rows do not enter the test.
+struct PaletteClipInputs {
+    std::array<std::uint8_t,94> rows;
+    std::array<Uniform,94> values;
+    unsigned count{};
+
+    void save(std::span<const PaletteRun> runs,const std::array<Uniform,94>& uniforms) {
+        std::array<bool,94> used{};
+        for(unsigned n=6;n<10;++n) used[n]=true;
+        for(const auto& run:runs){
+            const auto row=run.bound.row;
+            if(row+std::uint64_t(3)<=used.size())
+                for(unsigned n=row;n<row+3;++n) used[n]=true;
+        }
+        count=0;
+        for(unsigned n=0;n<used.size();++n) if(used[n]){
+            rows[count]=n;
+            values[count++]=uniforms[n];
+        }
+    }
+
+    bool matches(const std::array<Uniform,94>& uniforms) const {
+        for(unsigned n=0;n<count;++n)
+            if(std::memcmp(&values[n],&uniforms[rows[n]],sizeof(Uniform)))return false;
+        return count!=0;
+    }
 };
 
 template<class Vertex>

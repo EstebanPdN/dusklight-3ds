@@ -190,10 +190,12 @@ public:
     f32 getPackPlusZ() { return mPackPlusZ; }
     f32 getPackZ() const { return mPackZ; }
     f32 getTexelPerCm() const { return 1.0f / field_0x58; }
+    u16 getTexSizeX() const { return mTexSizeX; }  // read by the lower-screen companion
     u16 getTexSizeY() const { return mTexSizeY; }
     f32 getRightEdgePlus() { return mRightEdgePlus; }
     f32 getPackX() const { return mPackX; }
     int getStayRoomNo() const { return mStayRoomNo; }
+    f32 getCenterX() const { return mCenterX; }  // read by the lower-screen companion
     f32 getCenterZ() const { return mCenterZ; }
 
     static dMap_c* m_mySelfPointer;

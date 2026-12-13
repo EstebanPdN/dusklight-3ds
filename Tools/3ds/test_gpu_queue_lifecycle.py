@@ -52,6 +52,7 @@ extern "C" {
 #include <3ds/synchronization.h>
 #include <3ds/gpu/gx.h>
 #include <3ds/services/gspgpu.h>
+typedef enum {GFX_TOP, GFX_BOTTOM} gfxScreen_t;
 void GPUCMD_GetBuffer(u32**,u32*,u32*); void GPUCMD_SetBuffer(u32*,u32,u32);
 void GPUCMD_Add(u32,const u32*,u32);
 static inline void GPUCMD_AddWrite(u32 reg,u32 value){GPUCMD_Add(0xf0000|reg,&value,1);}
@@ -65,6 +66,7 @@ Thread threadCreate(ThreadFunc, void*, size_t, int, int, bool);
         'citro3d.h': '''#pragma once
 #include <3ds.h>
 enum { C3D_FRAME_SYNCDRAW=1, C3D_FRAME_NONBLOCK=2 };
+typedef enum { GPU_VERTEX_SHADER, GPU_GEOMETRY_SHADER } GPU_SHADER_TYPE;
 extern "C" void C3D_FrameSplit(u8);
 extern "C" void C3D_FrameSync();
 extern "C" bool C3D_FrameBegin(u8);
@@ -78,7 +80,7 @@ extern "C" u32 C3D_FrameCounter(int);
         path.write_text(content)
     sources = [NATIVE / 'gpu_sync_ctru.cpp', NATIVE / 'ctru_gxqueue.c', NATIVE.parent / 'tests/gpu_queue_lifecycle_test.cpp']
     capture = NATIVE / 'gpu_list_capture_ctru.cpp'
-    inputs = [*sources, capture, NATIVE / 'gpu_list_capture.hpp', Path(__file__).resolve(), NATIVE / 'gpu_sync.hpp', NATIVE / 'shadow_gpu_tags.h', NATIVE / 'clock.hpp',
+    inputs = [*sources, capture, NATIVE / 'gpu_list_capture.hpp', Path(__file__).resolve(), NATIVE / 'gpu_sync.hpp', NATIVE / 'tape_context.hpp', NATIVE / 'shadow_gpu_tags.h', NATIVE / 'clock.hpp',
               CTRU / 'include/3ds/gpu/gx.h']
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     common = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
@@ -99,11 +101,15 @@ extern "C" u32 C3D_FrameCounter(int);
             for command in commands:
                 subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=45)
         receipt['cases'] = []
+        # Lost-event scenarios exercise the optional probe on the simulated SD.
+        probe_switch = out / 'sdmc:/3ds/DuskLight/gpu-probe-on.txt'
+        probe_switch.parent.mkdir(parents=True, exist_ok=True)
+        probe_switch.touch()
         for name in ('delayed', 'postcopy', 'timeout', 'flushfailure', 'foreign',
                      'stoppedfull', 'stoppedquery', 'unrelatedirq', 'headroom', 'tail', 'reserve-timeout', 'bad-reserve', 'callback', 'frame-tail', 'begin', 'frame-timeout',
                      'submit', 'submit-backlog', 'present-guard', 'present-paced', 'chunk-draws',
                      'poll-step', 'complete-reasons', 'gpu-time', 'shadow-gpu-time', 'gpu-list-capture',
-                     'raw-present', 'lost-list', 'stopped-list', 'lost-present', 'lost-copy', 'late-transfer', 'wrong-transfer'):
+                     'raw-present', 'raw-short', 'raw-split', 'lost-list', 'stopped-list', 'lost-present', 'lost-copy', 'late-transfer', 'wrong-transfer'):
             result = subprocess.run([str(out / 'probe'), name], cwd=out, capture_output=True, text=True,
                                     timeout=5, env={**os.environ, 'ASAN_OPTIONS': 'halt_on_error=1',
                                                     'UBSAN_OPTIONS': 'halt_on_error=1'})

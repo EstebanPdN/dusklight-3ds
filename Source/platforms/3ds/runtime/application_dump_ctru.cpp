@@ -30,6 +30,7 @@ extern "C" void OSReport(const char*,...);
 #include "release.hpp"
 #include "frame_telemetry.hpp"
 #include "tour_visual_capture.hpp"
+#include "memory_peaks.hpp"
 
 #ifndef DUSK_DUMP_BUILD_ID
 #define DUSK_DUMP_BUILD_ID "unavailable-rebuild-with-DUSK_DUMP_BUILD_ID"
@@ -311,7 +312,7 @@ bool supplement(void*,const char* dir,Workspace& w,Supplement& out){
 // the text index (what format 1 kept in manifest.txt, map.txt and extras.txt)
 // follows the data. Tools/3ds/verify_application_dump.py reads both formats.
 namespace pack {
-constexpr std::size_t tempBytes=3*1024*1024,stageBytes=512*1024,indexBytes=96*1024;
+constexpr std::size_t fullScratch=3*1024*1024,smallScratch=768*1024,indexBytes=96*1024;
 struct Writer {
     Handle file{};bool open{},failed{};
     u8* out{};std::size_t capacity{},used{},unit{};
@@ -410,22 +411,29 @@ Result runPacked(const Metadata& m,char (&output)[256]){
     if(auto* file=std::fopen("sdmc:/3ds/DuskLight/dump-level.txt","rb")){if(std::fscanf(file,"%d",&level)!=1)level=1;std::fclose(file);}
     if(level<-7)level=-7;
     if(level>3)level=3;
-    std::size_t zstdBytes=0;
+    std::size_t zstdBytes=0,tempBytes=fullScratch;
     if(R_FAILED(svcControlMemory(&temp,0,0,tempBytes,MEMOP_ALLOC_LINEAR,MemPerm(MEMPERM_READ|MEMPERM_WRITE)))||!temp){
-        // The application region can be full while its existing linear heap
-        // still has several MiB available. Page alignment keeps the exclusion exact.
+        // Borrow less from the game when the region cannot fit a separate
+        // block. Higher compression levels keep the larger zstd workspace.
+        if(level<=1)tempBytes=smallScratch;
         heapScratch=linearMemAlign(tempBytes,4096);
         temp=reinterpret_cast<std::uintptr_t>(heapScratch);
     }
     const char* scratchSource=heapScratch?"linear-heap":temp?"temporary-linear-block":"fixed-workspace";
     if(temp){
         auto* base=reinterpret_cast<u8*>(temp);
-        p.stage=base;p.stageCapacity=stageBytes;
-        p.index.text=reinterpret_cast<char*>(base+stageBytes);p.index.capacity=indexBytes;
-        std::size_t at=stageBytes+indexBytes;
+        // The fixed staging page is already excluded from the RAM walk.
+        // Keep lcdTop independent for the frame log and GPU job list.
+        const bool small=tempBytes==smallScratch;
+        const std::size_t stageBytes=small?sizeof(workspace.data):512*1024;
+        const std::size_t stageAllocation=small?0:stageBytes;
+        p.stage=small?workspace.data:base;p.stageCapacity=stageBytes;
+        p.index.text=reinterpret_cast<char*>(base+stageAllocation);p.index.capacity=indexBytes;
+        std::size_t at=stageAllocation+indexBytes;
+        p.writer.unit=small?256*1024:1024*1024;
         if(level){
             zstdBytes=(ZSTD_estimateCCtxSize_usingCParams(ZSTD_getCParams(level,stageBytes,0))+63)&~std::size_t(63);
-            const std::size_t needed=1024*1024+ZSTD_compressBound(stageBytes);
+            const std::size_t needed=p.writer.unit+ZSTD_compressBound(stageBytes);
             if(zstdBytes&&at+zstdBytes+needed<=tempBytes){
                 p.zstd=ZSTD_initStaticCCtx(base+at,zstdBytes);
                 if(p.zstd&&(ZSTD_isError(ZSTD_CCtx_setParameter(p.zstd,ZSTD_c_compressionLevel,level))||
@@ -433,7 +441,7 @@ Result runPacked(const Metadata& m,char (&output)[256]){
                 if(p.zstd)at+=zstdBytes;
             }
         }
-        p.writer.out=base+at;p.writer.capacity=tempBytes-at;p.writer.unit=1024*1024;
+        p.writer.out=base+at;p.writer.capacity=tempBytes-at;
     }else{
         // No free region: the fixed workspace. 64 KiB blocks, no compression.
         temp=0;
@@ -505,7 +513,8 @@ Result runPacked(const Metadata& m,char (&output)[256]){
      std::snprintf(folder,sizeof(folder),"/3ds/DuskLight/dumps/%03u-dump-%04d%02d%02d-%02d%02d%02d%s",number,
         parts.tm_year+1900,parts.tm_mon+1,parts.tm_mday,parts.tm_hour,parts.tm_min,parts.tm_sec,zone);}
     {char name[112];std::snprintf(name,sizeof(name),"sdmc:%s",folder);if(!mkdirOrExists(name))return finish(Result::pathError);}
-    {u8* scratch=temp?p.stage:workspace.lcdTop;const std::size_t capacity=temp?p.stageCapacity:sizeof(workspace.lcdTop);
+    // Screenshots precede the index and frame log, so lcdTop is free here.
+    {u8* scratch=workspace.lcdTop;const std::size_t capacity=sizeof(workspace.lcdTop);
      char name[144];
      std::snprintf(name,sizeof(name),"sdmc:%s/top-screen.bmp",folder);
      const bool topSaved=writeScreenBmp(name,reinterpret_cast<const u8*>(lcd.screencapture[0].framebuf0_vaddr),400,3,scratch,capacity);
@@ -803,7 +812,9 @@ void captureBenchmarkPicture(const FrameTelemetryInput& sample,float fps,int spe
     if(dumpStateReport){
         if(auto* file=fwopen(&info,appendReport)){
             std::fprintf(file,"\n[state]\n");
+            memory_peaks::skipCensus(true); // 32 KiB buffer, render thread
             dumpStateReport(file);
+            memory_peaks::skipCensus(false);
             okay=std::fflush(file)==0&&!std::ferror(file);
             if(std::fclose(file)!=0)okay=false;
         }
@@ -859,6 +870,8 @@ void noteTourVisualTarget(){
     tourVisualTarget=width==240&&height==400&&gfxGetScreenFormat(GFX_TOP)==GSP_BGR8_OES?pixels:nullptr;
 }
 
+std::size_t captureStorageBytes(){return benchmarkPictures.storageBytes()+tourVisualPictures.storageBytes();}
+
 void captureTourVisualPicture(const FrameTelemetryInput& sample,const DevZoneCaptureContext& context,
         TourVisualReason reason){
     const auto start=svcGetSystemTick();
@@ -883,6 +896,12 @@ void captureTourVisualPicture(const FrameTelemetryInput& sample,const DevZoneCap
         picture=tourVisualPictures.reserveWhenAvailable(waitForNativeCaptureProgress);
         OSReport("Native tour visual backpressure: zone=%u frame=%llu wait_us=%.1f\n",context.loadout.zone,
             static_cast<unsigned long long>(sample.frame),double(svcGetSystemTick()-wait)*1e6/SYSCLOCK_ARM11);
+    }
+    if(!picture){
+        // The two pictures are allocated at the first capture (tour_visual_capture.hpp).
+        OSReport("Native tour visual: zone=%u frame=%llu reasons=%u omitted=no-memory\n",context.loadout.zone,
+            static_cast<unsigned long long>(sample.frame),unsigned(reason));
+        return;
     }
     picture->frame=sample.frame;
     picture->submitTick=sample.submitTick;
@@ -947,10 +966,15 @@ bool writeBenchmarkFile(const char* folder,const char* name,Write writer){
     return false;
 }
 bool writeCaptureBmp(const char* folder,const char* name,const u8* data,unsigned width,unsigned pixel){
-    static std::array<u8,54+400*240*3> bmp; // SD writer only
+    // SD writer only. Taken for the write and given back (it was 281 KiB of
+    // bss in every session, captures or not).
+    constexpr std::size_t bmpBytes=54+400*240*3;
     char path[160];
     std::snprintf(path,sizeof(path),"%s/%s",folder,name);
-    if(writeScreenBmp(path,data,width,pixel,bmp.data(),bmp.size()))return true;
+    auto* bmp=static_cast<u8*>(std::malloc(bmpBytes));
+    const bool written=bmp&&writeScreenBmp(path,data,width,pixel,bmp,bmpBytes);
+    std::free(bmp);
+    if(written)return true;
     std::remove(path);
     return false;
 }
@@ -1079,9 +1103,9 @@ void updateApplicationDumpInput(std::uint32_t held) {
     // Public builds dump from the DUMP button on the lower screen. There
     // L+R+A stays with the game: holding L-targeting and the shield while
     // pressing A must not stop the game for a dump.
-    const std::uint32_t chordKeys=betaScreenEnabled()?0u:held;
+    const std::uint32_t chordKeys=dumpChordKeys(held,betaScreenEnabled());
     if(trigger.update(chordKeys,svcGetSystemTick()/(SYSCLOCK_ARM11/1000),active.load()))requestApplicationDump(true);
-    suppressed.store(trigger.suppress() || requested || active.load() || resumeBlocked);
+    suppressed.store(dumpInputSuppressed(trigger.suppress(),requested,active.load(),resumeBlocked));
 }
 bool applicationDumpInputSuppressed(){return suppressed.load();}
 bool applicationDumpActive(){return active.load();}

@@ -251,6 +251,35 @@ int main(){
         assert(collectTextureResources()&&textureResourceBytes()==0&&textureResourceStatistics().owners==0);
     }
     std::puts("Owner index: unrelated releases keep memo answers and fences, own releases retire exactly once");
+    {
+        gx::resetState();auto first=archive(),second=archive();
+        int firstArchive{},secondArchive{},live{},retiring{},borrower{};
+        const auto* firstHeader=first->data()+192;
+        const auto* secondHeader=second->data()+192;
+        assert(registerTextureArchive(&firstArchive,*first)&&registerTextureArchive(&secondArchive,*second));
+        assert(retainArchiveTexture(&live,firstHeader)&&retainArchiveTexture(&retiring,secondHeader));
+        setTextureRetainWithoutOwner(true);
+        setTextureHoldDuringRetirement(true);
+        const auto shares=textureResourceStatistics().sharedWithoutOwner;
+        std::thread shared([&]{assert(retainArchiveTexture(&borrower,firstHeader));});
+        shared.join();
+        assert(textureResourceStatistics().sharedWithoutOwner==shares+1&&textureResourceBytes()==128);
+        releaseTextureResources(&retiring);
+        const auto fences=completions;
+        const auto hits=textureResourceStatistics().heldDuringRetirement;
+        std::thread worker([&]{
+            assert(retainArchiveTexture(&live,firstHeader));
+            assert(!retainArchiveTexture(&retiring,secondHeader));
+        });
+        worker.join();
+        assert(textureResourceStatistics().heldDuringRetirement==hits+1&&completions==fences);
+        assert(collectTextureResources()&&completions==fences+1&&textureResourceBytes()==64);
+        releaseTextureResources(&live);releaseTextureResources(&borrower);
+        unregisterTextureArchive(&firstArchive);unregisterTextureArchive(&secondArchive);
+        assert(collectTextureResources()&&textureResourceBytes()==0);
+        setTextureHoldDuringRetirement(false);
+        setTextureRetainWithoutOwner(false);
+    }
     // Weather GX objects share the owning archive's lifetime, including cached
     // object reuse after a different archive reoccupies exactly the same bytes.
     gx::resetState();auto weather=archive();unsigned previousToken{};

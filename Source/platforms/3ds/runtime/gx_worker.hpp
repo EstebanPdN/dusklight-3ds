@@ -60,7 +60,9 @@ struct QueuedShape {
     // copied into the queue like a run (`list`, `listBytes`).
     std::uint32_t job{};
     // The process whose model the shape belongs to (profile name + 1, 0 none):
-    // measurement only (gx_profile.hpp), never read by the draw itself.
+    // measurement (gx_profile.hpp), the draw rules that gxDrawOwnerNow names
+    // an owner for, and the native Link draws, which take only the player's
+    // shapes (gx_command_draw.cpp linkPicaDraw).
     std::uint32_t owner{};
     // Levels of detail chosen for this matrix group (runtime/model_lod.hpp):
     // its level data (game-thread memory, kept until a stage boundary after
@@ -148,6 +150,8 @@ struct Counters {
     // shapes the game thread drew at the sync that ended an overlap.
     std::uint64_t partialDrains{},overlaps{},overlapsFinished{},overlapShapesByGame{};
     std::uint64_t overlapEndsBy[unsigned(SyncCause::count)]{};
+    // Branch ramcut: the most ring words queued at once (Queue::reserve).
+    std::uint64_t ringPeakWords{};
     // unmarkedBlocks: verify found a bank word the log and the tail left
     // behind (a store the processor does not log); the whole bank was sent.
 };
@@ -241,12 +245,15 @@ public:
     bool nativeAvailable()const{return mirrorProcessor_&&adapter_.native;}
     // Every queued shape has been drawn and the GPU is the caller's. A no-op
     // on the consumer itself (the worker, or the game thread inside sync()).
-    void sync(SyncCause cause=SyncCause::other){
+    void sync(SyncCause cause=SyncCause::other,unsigned finishBudgetMicroseconds=0){
         // A run of the second painter ends first: the shapes it has still to
         // queue were issued before this sync (gx_front.hpp).
         front::claimFrontEnd(front::EndCause::sync);
         if(const auto hook=captureHook)[[unlikely]]if(!consuming())hook();
-        if(owned_.load(std::memory_order_relaxed))[[unlikely]]if(!consuming())drain(cause);
+        if(owned_.load(std::memory_order_relaxed)&&!consuming())[[unlikely]]{
+            if(cause==SyncCause::frameEnd&&finishBudgetMicroseconds)waitForPictureWorker(finishBudgetMicroseconds);
+            drain(cause);
+        }
     }
     // Native packets (runtime/native_packets.hpp): GPU work of the game
     // thread first ends a packet capture in progress, so the packet's shapes
@@ -272,6 +279,7 @@ public:
     void run();   // until stop()
     void stop();  // game thread; the worker leaves run()
     const Counters& counters()const{return counters_;}
+    std::uint32_t capacityWords()const{return capacity_;}
     // True on the thread that is drawing queued shapes right now.
     static bool consuming(){return consumer_;}
     // The shape being drawn by this thread is a primitive run copied into the
@@ -322,6 +330,7 @@ private:
     // `room`: a ring-full sync that stops drawing once `room` words fit at the
     // head (0: every queued record is drawn).
     void drain(SyncCause cause,std::size_t room=0);
+    void waitForPictureWorker(unsigned budgetMicroseconds);
     // Game thread inside drain (the worker parked): `words` fit at the head.
     bool roomFor(std::size_t words)const;
     bool consumeOne(bool worker); // false: nothing left
@@ -364,7 +373,7 @@ private:
     // records) -> running (game thread, after it consumed what was left).
     // resync_: a record was unreadable, the producer sends the whole bank again.
     std::atomic<std::uint32_t> park_{running};
-    std::atomic<bool> resync_{},stopping_{},workerSleeping_{},gameWaiting_{};
+    std::atomic<bool> resync_{},stopping_{},workerSleeping_{},gameWaiting_{},pictureWaiting_{};
     // overlapping_: written by the game thread only (beginOverlap, drain);
     // atomic because the hooks of game code that other threads run too
     // (JKRHeap frees on the loader thread) look at it before they know their

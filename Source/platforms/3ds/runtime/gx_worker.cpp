@@ -60,7 +60,7 @@ bool Queue::start(Mode mode,void* storage,std::size_t bytes,const Adapter& adapt
     adapter_=adapter;platform_=platform;verify_=verify;
     head_=tail_=0;head.store(0);tail.store(0);++publication_;completedTapeCommands_=0;
     sentValid_=sentExtentValid_=sentArraysValid_=false;owned_.store(false);
-    park_.store(running);resync_.store(false);stopping_.store(false);
+    park_.store(running);resync_.store(false);stopping_.store(false);pictureWaiting_.store(false);
     overlapping_.store(false);drainNotice_.store(false);drainedBusy_.store(false);
     mode_=mode;accepting_=true;
     return true;
@@ -72,16 +72,23 @@ std::size_t Queue::largestRecord(std::size_t logWords,std::size_t copiedBytes){
 // behind a record (the wrap marker's) and the head never reaches the tail
 // from behind, so equal indices only ever mean "empty".
 std::uint32_t* Queue::reserve(std::size_t words){
+    // ringPeakWords: the most words queued at once, this record included
+    // ([memory peaks] gx_worker_ring_peak; the ring's size has no other data).
+    const auto noted=[&](std::uint32_t t){
+        const std::uint64_t queuedWords=(head_>=t?head_-t:capacity_-t+head_)+words;
+        if(queuedWords>counters_.ringPeakWords)counters_.ringPeakWords=queuedWords;
+        return ring_+head_;
+    };
     for(;;){
         const std::uint32_t t=tail.load(std::memory_order_acquire);
         if(head_>=t){
-            if(capacity_-head_>words)return ring_+head_;
+            if(capacity_-head_>words)return noted(t);
             if(t>words){
                 // Not enough to the end: the records go on at the start.
                 ring_[head_]=header(wrap,1);head_=0;head.store(0);++counters_.wraps;
                 continue;
             }
-        }else if(t-head_>words)return ring_+head_;
+        }else if(t-head_>words)return noted(t);
         // The consumer is that far behind: the game thread draws what is
         // queued (Alpha 15: only until the record fits, in worker mode).
         ++counters_.ringFull;
@@ -118,7 +125,7 @@ void Queue::pushShape(const gx::CommandRegisters& bank,const gx::BankLog& log,co
     const std::size_t copiedWords=(copiedBytes+3)/4;
     const std::size_t worst=largestRecord(log.used,copiedBytes);
     // Profiled pictures: where a queued shape's time on the game thread goes.
-    static const auto reserveIndex=registerGxNamedProfile("queue.reserve");GxNamedProfileSpan reserveSpan(reserveIndex);
+    GxNamedProfileSpan reserveSpan(DUSK_GX_PROFILE_INDEX("queue.reserve"));
     std::uint32_t* const at=reserve(worst);
     reserveSpan.stop();
     if(!at){
@@ -132,7 +139,7 @@ void Queue::pushShape(const gx::CommandRegisters& bank,const gx::BankLog& log,co
         return;
     }
     std::size_t used=writePrelude(at,bank,log,arrays,extent);
-    static const auto restIndex=registerGxNamedProfile("queue.records");GxNamedProfileSpan restSpan(restIndex);
+    GxNamedProfileSpan restSpan(DUSK_GX_PROFILE_INDEX("queue.records"));
     QueuedShape shape=queued;
     // The bindings the worker's copy holds now are summed too (compactRecords
     // sends them slot by slot): the ones last sent, which J3D cannot change
@@ -166,7 +173,7 @@ std::size_t Queue::writePrelude(std::uint32_t* at,const gx::CommandRegisters& ba
         tailKnown_=compact;
         sentValid_=true;used+=wholeBank;++counters_.fullBanks;
     };
-    static const auto bankIndex=registerGxNamedProfile("queue.bank");GxNamedProfileSpan bankSpan(bankIndex);
+    GxNamedProfileSpan bankSpan(DUSK_GX_PROFILE_INDEX("queue.bank"));
     if(!sentValid_||log.lost)whole();
     else{
         // One record: the processor's stores as they are, then the words
@@ -275,7 +282,7 @@ void Queue::hashShape(const gx::CommandRegisters& bank,const gx::CommandProcesso
 // display lists, the bytes a native record points at) visible to the
 // consumer's acquire load (both default to sequentially consistent).
 void Queue::publish(){
-    static const auto publishIndex=registerGxNamedProfile("queue.publish");GxNamedProfileSpan publishSpan(publishIndex);
+    GxNamedProfileSpan publishSpan(DUSK_GX_PROFILE_INDEX("queue.publish"));
     if(dump_)[[unlikely]]{
         // The words written since the last publish, in ring order: exactly
         // what the consumer will read (gx-front-dump.txt).
@@ -301,7 +308,7 @@ bool Queue::pushNative(const gx::CommandRegisters& bank,const gx::BankLog& log,c
     // only right with a prelude (nativeFits refuses the other case).
     if(prelude&&resync_.exchange(false))sentValid_=sentExtentValid_=sentArraysValid_=false;
     const std::size_t worst=largestRecord(log.used,words*4);
-    static const auto reserveIndex=registerGxNamedProfile("queue.reserve");GxNamedProfileSpan reserveSpan(reserveIndex);
+    GxNamedProfileSpan reserveSpan(DUSK_GX_PROFILE_INDEX("queue.reserve"));
     std::uint32_t* const at=reserve(worst);
     reserveSpan.stop();
     if(!at){++counters_.damaged;return false;}
@@ -346,7 +353,7 @@ bool Queue::emitTape(const gx::CommandRegisters* bank,const gx::BankLog* log,con
     if(!tapeFits(log?log->used:0,words)||shapes>=0x40000000u)return false;
     if(bank&&resync_.exchange(false))sentValid_=sentExtentValid_=sentArraysValid_=false;
     const std::size_t worst=bank?largestRecord(log->used,words*4):words+3+extentWords;
-    static const auto reserveIndex=registerGxNamedProfile("queue.reserve");GxNamedProfileSpan reserveSpan(reserveIndex);
+    GxNamedProfileSpan reserveSpan(DUSK_GX_PROFILE_INDEX("queue.reserve"));
     std::uint32_t* const at=reserve(worst);
     reserveSpan.stop();
     if(!at){++counters_.damaged;return false;}
@@ -359,7 +366,7 @@ bool Queue::emitTape(const gx::CommandRegisters* bank,const gx::BankLog* log,con
         at[0]=header(extentRecord,1+extentWords);std::memcpy(at+1,&extent,sizeof(extent));used=1+extentWords;
         sentExtent_=extent;sentExtentValid_=true;
     }
-    static const auto restIndex=registerGxNamedProfile("queue.tape");GxNamedProfileSpan restSpan(restIndex);
+    GxNamedProfileSpan restSpan(DUSK_GX_PROFILE_INDEX("queue.tape"));
     at[used]=header(tapeRecord,2+words);at[used+1]=shapes|batchFlags;std::memcpy(at+used+2,body,words*sizeof(std::uint32_t));used+=2+words;
     // Verify mode: its model of the worker's copy does not follow a tape.
     if(verify_){sentValid_=false;arraysKnown_=arraysModel_=false;}
@@ -377,7 +384,7 @@ bool Queue::consumeOne(bool worker){
     const std::uint32_t* body=ring_+tail_+1;
     // Measured dump: the record's own work, outside the draws it holds.
     GxQueueRecordScope recordScope;
-    static const auto applyIndex=registerGxNamedProfile("queue.apply");GxNamedProfileSpan applySpan(applyIndex);
+    GxNamedProfileSpan applySpan(DUSK_GX_PROFILE_INDEX("queue.apply"));
     bool sound=words>=1&&words<=capacity_-tail_;
     if(sound)switch(Kind(first&0xff)){
     case wrap:tail_=0;tail.store(0);return true;
@@ -471,6 +478,25 @@ bool Queue::consumeOne(bool worker){
     return true;
 }
 // Game thread: every queued shape drawn, the GPU back with the game thread.
+void Queue::waitForPictureWorker(unsigned budgetMicroseconds){
+    if(mode_!=Mode::threaded||!platform_.now||tail.load(std::memory_order_acquire)==head_)return;
+    // The producer has closed the picture. Keep the render owner and its
+    // command state on the worker while it finishes the published records.
+    const auto start=platform_.now();
+#if defined(__3DS__)
+    const auto entryWait=entry::spanOpen();
+    const auto entryStart=entryWait.on?gxProfileTick():0;
+#endif
+    pictureWaiting_.store(true,std::memory_order_release);
+    if(workerSleeping_.load())platform_.wakeWorker();
+    while(tail.load(std::memory_order_acquire)!=head_&&platform_.now()-start<budgetMicroseconds)
+        platform_.waitForWorker(1000);
+    pictureWaiting_.store(false,std::memory_order_release);
+    counters_.waitMicrosBy[unsigned(SyncCause::frameEnd)]+=platform_.now()-start;
+#if defined(__3DS__)
+    if(entryWait.on)entry::spanClose(entryWait,entry::partSyncWait,gxProfileTick()-entryStart);
+#endif
+}
 void Queue::drain(SyncCause cause,std::size_t room){
     ++counters_.syncs;++counters_.syncsBy[unsigned(cause)];
     const std::uint64_t began=platform_.now?platform_.now():0;
@@ -598,16 +624,17 @@ void Queue::run(){
             drainedBusy_.store(false);
             continue;
         }
+        if(pictureWaiting_.exchange(false,std::memory_order_acq_rel))platform_.workerProgress();
         // Nothing queued. The game thread queues a shape every 100 to 300
         // microseconds while it walks a list: look again for a moment before
         // sleeping (a sleep and its wake-up are two system calls).
         bool more=false;
         for(unsigned n=0;!more&&n<spinRounds;++n)
             more=head.load(std::memory_order_relaxed)!=tail_||park_.load(std::memory_order_relaxed)!=running||stopping_.load(std::memory_order_relaxed)||
-                 drainNotice_.load(std::memory_order_relaxed);
+                 drainNotice_.load(std::memory_order_relaxed)||pictureWaiting_.load(std::memory_order_relaxed);
         if(more)continue;
         workerSleeping_.store(true);
-        if(head.load()==tail_&&park_.load()==running&&!stopping_.load()&&!drainNotice_.load())platform_.workerIdle(2000);
+        if(head.load()==tail_&&park_.load()==running&&!stopping_.load()&&!drainNotice_.load()&&!pictureWaiting_.load())platform_.workerIdle(2000);
         workerSleeping_.store(false);
     }
 }

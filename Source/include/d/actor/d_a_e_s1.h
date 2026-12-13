@@ -93,6 +93,9 @@ public:
     HairSetup mHairSetup[22];
     int mHairRndEnd[3];
     bool mHairSetupReady = false;
+    // logic.txt restdeco (d_native_logic.h): the mane did not move on a tick
+    // the beast was not drawn; the draw method rebases it on the head.
+    bool mHairRested = false;
     // The dark line list retains this packet until the painter draws the actor.
     struct DistantHair : mDoExt_3DlineMat_c {
         e_s1_class* beast;

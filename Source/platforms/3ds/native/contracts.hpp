@@ -22,6 +22,17 @@ struct Vertex {
 static_assert(sizeof(Vertex)==60 && offsetof(Vertex,color)==48 && offsetof(Vertex,boneRows)==52);
 static_assert(sizeof(float)==4 && offsetof(Vertex,uv)==24 && offsetof(Vertex,weights)==56);
 static_assert(std::is_trivially_copyable_v<Vertex> && std::is_standard_layout_v<Vertex>);
+// The attribute loaders of Vertex in buffer order (renderer.cpp builds its
+// layout from this table): shader input register, PICA component format
+// (0 byte, 1 unsigned byte, 2 short, 3 float: the GPU_FORMATS values) and
+// component count. The console PICA needs the buffer stride to equal the sum
+// of the loaders' sizes (3dbrew GPU pitfalls): this assert is that build gate
+// (Tools/3ds/test_vertex_layouts.py also checks each loader's offset).
+struct VertexLoader {std::uint8_t input,format,components;};
+inline constexpr std::array<VertexLoader,8> vertexLoaders{{{0,3,3},{1,3,3},{2,3,2},{3,3,2},{4,3,2},{5,1,4},{6,1,4},{7,1,4}}};
+constexpr unsigned vertexLoaderBytes(const VertexLoader& l){return l.components*(l.format==3?4u:l.format==2?2u:1u);}
+constexpr unsigned vertexLoaderBytes(){unsigned n=0;for(const auto& l:vertexLoaders)n+=vertexLoaderBytes(l);return n;}
+static_assert(vertexLoaderBytes()==sizeof(Vertex));
 struct Palette {
     std::array<Row,paletteSize*3> position{},normal{};
     unsigned count=1;

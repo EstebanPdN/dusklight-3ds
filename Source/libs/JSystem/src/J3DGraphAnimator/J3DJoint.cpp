@@ -95,6 +95,29 @@ void J3DMtxCalcCalcTransformMaya::calcTransform(J3DTransformInfo const& transInf
 
     MtxP anmMtx = mtxBuf->getAnmMtx(jntNo);
 
+#if defined(DUSK_TARGET_3DS)
+    // A translation-only joint leaves the parent's basis unchanged. Use
+    // the same zero signs and summation order as C_MTXConcat, including
+    // its positive zero before each basis dot product.
+    if (!(transInfo.mRotation.x | transInfo.mRotation.y | transInfo.mRotation.z) &&
+        checkScaleOne(transInfo.mScale) &&
+        (joint->getScaleCompensate() != 1 || checkScaleOne(J3DSys::mParentS))) {
+        mtxBuf->setScaleFlag(jntNo, 1);
+        const auto t = transInfo.mTranslate;
+        for (int i = 0; i < 3; ++i) {
+            auto& row = J3DSys::mCurrentMtx[i];
+            const f32 a = row[0], b = row[1], c = row[2];
+            row[0] = 0.0f + a;
+            row[1] = 0.0f + b;
+            row[2] = 0.0f + c;
+            row[3] += c * t.z + (a * t.x + b * t.y);
+        }
+        MTXCopy(J3DSys::mCurrentMtx, anmMtx);
+        J3DSys::mParentS = transInfo.mScale;
+        return;
+    }
+#endif
+
     J3DGetTranslateRotateMtx(transInfo, anmMtx);
 
     if (transInfo.mScale.x == 1.0f && transInfo.mScale.y == 1.0f && transInfo.mScale.z == 1.0f) {
@@ -106,7 +129,7 @@ void J3DMtxCalcCalcTransformMaya::calcTransform(J3DTransformInfo const& transInf
     }
 
     u8 scaleCompensate = joint->getScaleCompensate();
-    if (scaleCompensate == 1) {
+    if (scaleCompensate == 1 && !checkScaleOne(J3DSys::mParentS)) {
         Vec inv;
         inv.x = JMath::fastReciprocal(J3DSys::mParentS.x);
         inv.y = JMath::fastReciprocal(J3DSys::mParentS.y);

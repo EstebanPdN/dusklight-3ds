@@ -2042,7 +2042,14 @@ u8 dComIfGs_getMixItemIndex(int i_no) {
 }
 
 void dComIfGp_setSelectItem(int i_selItemIdx) {
+#if defined(DUSK_TARGET_3DS)
+    // Index 2 is the companion's slot I, a normal item button: the Wii branch
+    // below stores the raw slot number there (wolf down-button), which would
+    // corrupt the slot's resolved item.
+    if (false) {
+#else
     if (i_selItemIdx == SELECT_ITEM_DOWN) {
+#endif
         if (dComIfGs_getSelectItemIndex(i_selItemIdx) != 0xFF) {
             u8 selItem_slotNo = dComIfGs_getSelectItemIndex(i_selItemIdx);
             g_dComIfG_gameInfo.play.setSelectItem(i_selItemIdx, selItem_slotNo);
@@ -2068,8 +2075,14 @@ void dComIfGp_setSelectItem(int i_selItemIdx) {
 u8 dComIfGp_getSelectItem(int i_selItemIdx) {
     u8 playItem = g_dComIfG_gameInfo.play.getSelectItem(i_selItemIdx);
 
+#if defined(DUSK_TARGET_3DS)
+    // The companion's slot buttons (indices 2/3) carry combos too.
+    if (i_selItemIdx >= 0 && i_selItemIdx < 4 &&
+        dComIfGs_getMixItemIndex(i_selItemIdx) != 0xFF)
+#else
     if ((i_selItemIdx == SELECT_ITEM_X || i_selItemIdx == SELECT_ITEM_Y) &&
         dComIfGs_getMixItemIndex(i_selItemIdx) != 0xFF)
+#endif
     {
         u8 saveItem = dComIfGs_getItem(dComIfGs_getMixItemIndex(i_selItemIdx), false);
 

@@ -31,6 +31,17 @@
 #include "dusk/interp/frame_interpolation.h"
 #endif
 
+#if defined(DUSK_TARGET_3DS)
+// The item wheel trace (runtime/freeze_guard_ctru.cpp, SD ring-trace.txt).
+extern "C" void duskRingTraceArm(const char*) __attribute__((weak));
+extern "C" void duskRingTraceStep(const char*) __attribute__((weak));
+#define DUSK_RING_TRACE_ARM(what) do { if (duskRingTraceArm) duskRingTraceArm(what); } while (0)
+#define DUSK_RING_TRACE(what) do { if (duskRingTraceStep) duskRingTraceStep(what); } while (0)
+#else
+#define DUSK_RING_TRACE_ARM(what) do {} while (0)
+#define DUSK_RING_TRACE(what) do {} while (0)
+#endif
+
 class dDlst_MENU_CAPTURE_c : public dDlst_base_c {
 public:
     virtual void draw() {
@@ -45,8 +56,10 @@ public:
 #else
             GXSetTexCopyDst(FB_WIDTH / 2, FB_HEIGHT / 2, (GXTexFmt)mDoGph_gInf_c::getFrameBufferTimg()->format, GX_ENABLE);
 #endif
+            DUSK_RING_TRACE("menu capture: copy");
             GXCopyTex(mDoGph_gInf_c::getFrameBufferTex(), GX_FALSE);
             GXPixModeSync();
+            DUSK_RING_TRACE("menu capture: copied");
 #if TARGET_PC
             // init mTexObj at capture time so the gpu ref survives window resizes
             mCaptureWidth = JUTVideo::getManager()->getRenderWidth();
@@ -1087,13 +1100,16 @@ void dMw_c::dMw_capture_delete() {
     }
 }
 
+
 void dMw_c::dMw_ring_create(u8 i_origin) {
+    DUSK_RING_TRACE_ARM("ring create");
     markMemSize();
     dComIfGp_setHeapLockFlag(1);
 
     mpMenuRing = JKR_NEW dMenu_Ring_c(mpHeap, mpStick, mpCStick, i_origin);
     JUT_ASSERT(2038, mpMenuRing != NULL);
     mpMenuRing->_create();
+    DUSK_RING_TRACE("ring created");
 
     if (mpCapture == NULL) {
         mpCapture = JKR_NEW dDlst_MENU_CAPTURE_c();

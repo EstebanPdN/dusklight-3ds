@@ -59,6 +59,7 @@
 #include "dusk/menu_pointer.h"
 #include "dusk/utilities.hpp"
 #endif
+#include "../../platforms/3ds/runtime/companion_bridge.hpp"
 
 typedef void (dMenu_Collect2D_c::*initFunc)();
 static DUSK_CONSTEXPR initFunc init[] = {
@@ -3217,7 +3218,7 @@ void dMenu_Collect2DTop_c::draw() {
         mpCollect2D->getInsectScreen()->_draw();
     }
     if (mpCollect2D->getIconScreen() != NULL) {
-        mpCollect2D->getIconScreen()->draw(0.0f, 0.0f, graf_port);
+        DUSK_PAUSE_GUIDE(mpCollect2D->getIconScreen()->draw(0.0f, 0.0f, graf_port));
     }
 }
 

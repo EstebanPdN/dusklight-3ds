@@ -96,6 +96,9 @@ struct PaletteShape {
     std::array<std::int8_t,10> matrixOffsets{},normalOffsets{};
     std::array<std::uint8_t,10> matrixOrder{};
     std::uint8_t matrixCount{},multiRowUnits{3},lights{};
+    // farLights (gx_rigid_vertex.hpp): the far ones among `lights`; the kept
+    // words carry the loop counts and b1 for this split.
+    std::uint8_t farLights{};
     bool compactPalette{},multiTexture{},normalsUnused{};
     std::array<float,3> origin{};
 };
@@ -118,6 +121,9 @@ PaletteRows uploadRows(const gx::RigidVertexPlan& plan);
 bool rowsCovered(const UniformLayout& layout,unsigned base,const PaletteRows& rows);
 // Writes those rows of `plan` into the run's uniform data words.
 void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows);
+// Copy a validated capture into a separate buffer with live uniforms in place.
+void copyRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+              unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows);
 
 // A kept block (in the pool, followed by its words, input snapshot, input
 // plan, uniform layout and the caller's facts). Alignment 4: no 64-bit members.

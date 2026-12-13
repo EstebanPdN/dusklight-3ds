@@ -106,41 +106,7 @@
         ifc cmp.x
             mul r3.xyz, u[16].w, v3
         .end
-        mov r6.x, k.y
-        mov r7.x, k.y
-        for lightLoop
-            add r4.xyz, u[aL+19], -r0
-            dp3 r7.z, r4, r4
-            cmp k.x, lt, lt, r7.z
-            ifc cmp.x
-                rsq r5.y, r7.z
-                mul r4.xyz, r4, r5.y
-                cmp u[aL+20].w, lt, lt, r15.x
-                ifc cmp.x
-                    mov r8.x, k.y
-                    mov r7.y, k.x
-                .else
-                    mul r7.y, r7.z, r5.y
-                    dp3 r6.y, u[aL+21], r4
-                    max r6.y, k.x, r6.y
-                    mul r6.z, r6.y, r6.y
-                    mov r11.x, u[aL+19].w
-                    mov r11.y, u[aL+21].w
-                    mov r11.z, u[aL+22].w
-                    dp3 r8.x, r11, r6
-                .end
-                dp3 r8.y, u[aL+22], r7
-                rcp r8.y, r8.y
-                mul r8.x, r8.x, r8.y
-                max r8.x, k.x, r8.x
-                dp3 r8.y, r4, r1
-                max r8.y, k.x, r8.y
-                mul r8.x, r8.x, r8.y
-                mul r8.xyz, u[aL+20], r8.x
-                add r3.xyz, r3, r8
-            .end
-        .end
-        max r3.xyz, k.x, r3
+        call lightSum
         min r3.xyz, k.y, r3
         mov r10, u[93]
         cmp u[14].w, gt, gt, r15.x
@@ -167,7 +133,6 @@
         ; from the normal).
         mov r12.xy, v2.xy
         mov r12.zw, k.yy
-        mov r13, v5
         mov r5, k.xxxx
         mov r6, k.xxxx
         mov r7, k.xxxx
@@ -181,49 +146,49 @@
         cmp u[13].z, eq, lt, r8
         ifc cmp.x
             dp4 r4.x, u[89], r12
-            dp4 r4.y, u[90], r13
+            dp4 r4.y, u[90], v5
             add r5.x, r4.x, r4.y
             dp4 r4.x, u[91], r12
-            dp4 r4.y, u[92], r13
+            dp4 r4.y, u[92], v5
             add r5.y, r4.x, r4.y
         .end
         ifc cmp.y
             dp4 r5.x, u[89], r14
             dp4 r5.y, u[91], r14
-            dp4 r4.x, u[90], r13
-            dp4 r4.y, u[92], r13
+            dp4 r4.x, u[90], v5
+            dp4 r4.y, u[92], v5
             add r5.xy, r5.xy, r4.xy
         .end
         cmp u[13].w, eq, lt, r8
         ifc cmp.x
             dp4 r4.x, u[85], r12
-            dp4 r4.y, u[86], r13
+            dp4 r4.y, u[86], v5
             add r6.x, r4.x, r4.y
             dp4 r4.x, u[87], r12
-            dp4 r4.y, u[88], r13
+            dp4 r4.y, u[88], v5
             add r6.y, r4.x, r4.y
         .end
         ifc cmp.y
             dp4 r6.x, u[85], r14
             dp4 r6.y, u[87], r14
-            dp4 r4.x, u[86], r13
-            dp4 r4.y, u[88], r13
+            dp4 r4.x, u[86], v5
+            dp4 r4.y, u[88], v5
             add r6.xy, r6.xy, r4.xy
         .end
         cmp u[18].w, eq, lt, r8
         ifc cmp.x
             dp4 r4.x, u[81], r12
-            dp4 r4.y, u[82], r13
+            dp4 r4.y, u[82], v5
             add r7.x, r4.x, r4.y
             dp4 r4.x, u[83], r12
-            dp4 r4.y, u[84], r13
+            dp4 r4.y, u[84], v5
             add r7.y, r4.x, r4.y
         .end
         ifc cmp.y
             dp4 r7.x, u[81], r14
             dp4 r7.y, u[83], r14
-            dp4 r4.x, u[82], r13
-            dp4 r4.y, u[84], r13
+            dp4 r4.x, u[82], v5
+            dp4 r4.y, u[84], v5
             add r7.xy, r7.xy, r4.xy
         .end
         mov r5.z, k.y
@@ -250,13 +215,15 @@
                 dp4 r4.z, u[91], r14
                 ; The warp of this vertex, times q so that it survives either divide.
                 ; u[92].w is zero for a draw without one, whatever v5 then holds.
-                mul r10.xy, u[92].ww, r13.xy
+                mul r10.xy, u[92].ww, v5.xy
                 mul r10.xy, r4.zz, r10.xy
                 add r4.xy, r4.xy, r10.xy
+                ; Both forms scale t first (the same product on the same
+                ; value; one word less of the 512 the programs share).
+                mul r4.y, u[92].y, r4.y
                 cmp u[92].z, gt, gt, r15.x
                 ifc cmp.x
                     mul r5.x, u[92].x, r4.x
-                    mul r4.y, u[92].y, r4.y
                     add r5.y, r4.z, -r4.y
                     mov r5.z, r4.z
                 .else
@@ -264,7 +231,6 @@
                     rcp r4.w, r4.z
                     mul r4.x, u[92].x, r4.x
                     mul r5.x, r4.x, r4.w
-                    mul r4.y, u[92].y, r4.y
                     mul r4.y, r4.y, r4.w
                     add r5.y, k.y, -r4.y
                 .end
@@ -277,8 +243,7 @@
     ifc cmp.x
         ; For a proved constant ramp input, keep the same TEV and sampler and
         ; bypass depth/range arithmetic, including a possible zero divisor.
-        mov r8, k.yyyy
-        cmp u[12].x, eq, eq, r8.x
+        cmp u[12].x, eq, eq, r0.w
         ifc cmp.x
             cmp k.x, lt, lt, r2.w
             ifc cmp.x
@@ -303,15 +268,15 @@
                     add r10.y, k.w, -r10.y
                     max r10.y, k.x, r10.y
                     min r10.y, k.w, r10.y
-                    flr r10.z, r10.y
-                    mul r12.x, k.z, r10.z
-                    flr r12.x, r12.x
+                    ; For the clamped coordinate t, floor(t / 2) selects the pair.
+                    ; floor(t) > 2 * floor(t / 2) selects the odd entry.
+                    mul r12.xy, k.zy, r10.yy
+                    flr r12.xy, r12.xy
                     mova a0.x, r12.x
-                    add r12.y, r12.x, r12.x
-                    add r12.y, r10.z, -r12.y
-                    add r10.w, r10.y, -r10.z
+                    add r12.x, r12.x, r12.x
+                    add r10.w, r10.y, -r12.y
                     mov r11, u[a0.x+14]
-                    cmp r12.y, gt, gt, r15.x
+                    cmp r12.y, gt, gt, r12.x
                     ifc cmp.x
                         mov r11.xy, r11.yz
                     .end
@@ -338,8 +303,7 @@
         ; material does not read the vertex colour then).
         cmp u[12].z, gt, gt, r15.x
         ifc cmp.x
-            mov r9.z, k.y
-            cmp u[12].z, gt, gt, r9.z
+            cmp u[12].z, gt, gt, r0.w
             ifc cmp.x
                 mov r3.x, r9.y
             .else
@@ -353,18 +317,15 @@
         mov r8, k.zzzz
         cmp u[13].z, eq, eq, r8.x
         ifc cmp.x
-            mov r5.x, r9.y
-            mov r5.y, r9.z
+            mov r5.xy, r9.yz
         .end
         cmp u[13].w, eq, eq, r8.x
         ifc cmp.x
-            mov r6.x, r9.y
-            mov r6.y, r9.z
+            mov r6.xy, r9.yz
         .end
         cmp u[18].w, eq, eq, r8.x
         ifc cmp.x
-            mov r7.x, r9.y
-            mov r7.y, r9.z
+            mov r7.xy, r9.yz
         .end
     .end
     ; Outputs: the console PICA takes each component of each output register

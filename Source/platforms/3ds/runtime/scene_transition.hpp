@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // Zone transitions with the curtain closed until the zone is ready (Alpha 12).
 //
 // The original reveals a new zone as soon as the play scene's own create is
@@ -28,6 +29,33 @@ bool transitionHeld();
 // The curtain hold is on (not transition-hold-off.txt).
 bool transitionHoldEnabled();
 enum class TransitionEvent { none, warmingStarted, released };
+// The loading stage's decision (duskNativeTransitionMayOpen), pure so the host
+// test (tests/pace_threads_property_test.cpp, I-LOAD-12) runs this code.
+// Progress: fewer creates pending than ever in this hold, or the DVD queue
+// moved (spawners that keep re-creating do not count as progress). Release:
+// ready (nothing created, no DVD command, a player in a room), stalled (no
+// progress for 1 s and no DVD command), or 10 s in all; in that order.
+struct CurtainLoadHold {
+    enum class Release { hold, ready, timeout, stalled };
+    std::uint64_t frequency{}, start{}, lastProgress{};
+    unsigned minCreates{~0u};
+    int lastDvd{-1};
+    float ms(std::uint64_t ticks) const { return float(ticks * 1000.0 / double(frequency)); }
+    void begin(std::uint64_t t) { start = lastProgress = t; minCreates = ~0u; lastDvd = -1; }
+    Release observe(std::uint64_t t, unsigned creates, int dvd, bool player) {
+        if (creates < minCreates || dvd != lastDvd) {
+            if (creates < minCreates) minCreates = creates;
+            lastDvd = dvd;
+            lastProgress = t;
+        }
+        const bool ready = creates == 0 && dvd == 0 && player;
+        // A create can wait for something only a running scene provides: no
+        // progress for a second (and no load in flight) lets the scene start.
+        const bool stalled = dvd == 0 && ms(t - lastProgress) >= 1000.0f;
+        const bool timeout = ms(t - start) >= 10000.0f;
+        return ready ? Release::ready : timeout ? Release::timeout : stalled ? Release::stalled : Release::hold;
+    }
+};
 struct CurtainWarmup {
     unsigned pictures{}, worldPictures{}, readyPictures{};
     void observe(bool paintedWorld,bool idle,float loopMs){

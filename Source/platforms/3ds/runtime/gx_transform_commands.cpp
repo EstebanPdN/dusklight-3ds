@@ -4,6 +4,7 @@
 #include <dolphin/os.h>
 #include <bit>
 #include <cmath>
+#include <cstring>
 
 namespace dusk::native::gx {
 namespace {
@@ -28,6 +29,18 @@ void bp(CommandStream& stream,u8 reg,u32 mask,u32 value,const char* call){
     const u32 previous=regs.bpValid[reg]?regs.bp[reg]:0;
     if(!stream.writeBp(reg,(previous&~mask)|(value&mask)))fail(call);
 }
+// The sampler registers GXLoadTexObj gives a bound texture (BP 0x80, 0x84 and
+// 0x88 of its unit). False for a minification filter outside GX's six.
+struct SamplerWords {u32 mode,lod,attr;};
+bool samplerWords(const Texture& texture,SamplerWords& out){
+    constexpr u32 filters[]{0,4,1,5,2,6};
+    if(texture.minFilter>5)return false;
+    out.mode=texture.wrapS|(texture.wrapT<<2)|(texture.magFilter<<4)|(filters[texture.minFilter]<<5)|
+        (u32(static_cast<u8>(static_cast<int>(texture.lodBias*32)))<<9);
+    out.lod=(texture.minLod*16)|((texture.maxLod*16)<<8);
+    out.attr=(texture.width-1)|((texture.height-1)<<10)|(texture.format<<20);
+    return true;
+}
 }
 void finishCommandBoundary(const char* call){if(auto* stream=commandStream();stream&&!stream->finish())fail(call);}
 void commandTextureBinding(unsigned unit){
@@ -46,12 +59,9 @@ void commandTextureBinding(unsigned unit,const Texture& texture,bool bound){
         if(!stream->writeBp(0xfe,0xffffff)||!stream->writeBp(0x94+offset,0))fail("GXLoadTexObj/resource");
         return;
     }
-    constexpr u32 filters[]{0,4,1,5,2,6};
-    if(texture.minFilter>5)fail("GXLoadTexObj/filter");
-    const u32 mode=texture.wrapS|(texture.wrapT<<2)|(texture.magFilter<<4)|(filters[texture.minFilter]<<5)|
-        (u32(static_cast<u8>(static_cast<int>(texture.lodBias*32)))<<9);
-    const u32 lod=(texture.minLod*16)|((texture.maxLod*16)<<8);
-    const u32 attr=(texture.width-1)|((texture.height-1)<<10)|(texture.format<<20);
+    SamplerWords sampler;
+    if(!samplerWords(texture,sampler))fail("GXLoadTexObj/filter");
+    const u32 mode=sampler.mode,lod=sampler.lod,attr=sampler.attr;
     // Typed state is a complete snapshot, so later partial GD sampler updates
     // preserve its image identity. Reset BP write mask exactly at this boundary.
     if(!stream->writeBp(0xfe,0xffffff)||!stream->writeBp(0x80+offset,mode)||
@@ -64,6 +74,16 @@ void commandTextureBinding(unsigned unit,const Texture& texture,bool bound){
         if(!stream->writeBp(0x64,token)||!stream->writeBp(0x65,tmem|(((colors+15)/16)<<10))||
            !stream->writeBp(0x98+offset,tmem|(u32(texture.bti[9])<<10)))fail("GXLoadTexObj/palette-registers");
     }
+}
+bool directTextureBinding(void* object,unsigned unit,u32 writes[10]){
+    loadTextureObject(object,unit);
+    Texture texture;u32 token;SamplerWords sampler;
+    if(!textureBinding(unit,texture)||!textureCommandToken(texture.image.data(),token)||texture.bti.size()<12||texture.bti[8]||
+       !samplerWords(texture,sampler))return false;
+    const u32 offset=(unit/4)*32+unit%4;
+    const u32 out[10]{0xfe,0xffffff,0x80+offset,sampler.mode,0x84+offset,sampler.lod,0x88+offset,sampler.attr,0x94+offset,token};
+    std::memcpy(writes,out,sizeof(out));
+    return true;
 }
 bool commandProjection(const float* matrix,unsigned type){
     auto* stream=commandStream();if(!stream)return false;

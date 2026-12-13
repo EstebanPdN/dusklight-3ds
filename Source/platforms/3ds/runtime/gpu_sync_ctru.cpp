@@ -1,4 +1,6 @@
 #include "gpu_sync.hpp"
+#include "tape_context.hpp"
+#include "logic_pace.hpp"
 #include "gx_front.hpp"
 #include "gpu_list_capture.hpp"
 #include "clock.hpp"
@@ -7,6 +9,7 @@
 #include "disc.hpp"
 #include "../gx_texture_pica.hpp"
 #include "../gx_geometry_pica.hpp"
+#include "gpu_command_arena.hpp"
 #include <3ds.h>
 #include <3ds/gpu/registers.h>
 #include <citro3d.h>
@@ -62,7 +65,7 @@ bool chunkHold{};std::uint32_t spanSerial{};
 // GPU time diagnostics (platformSetGpuDiagnostics): one draw per list, and
 // the painter phase whose draws the lists being assembled hold.
 bool drawTimes{},frameOneDraw{},previousFrameOneDraw{};unsigned currentPhase{};
-bool rawFrameDraws{},flushRawPresent=true;
+bool flushRawPresent=true;
 std::uint32_t phaseSplits{},phaseSplitsHeld{};
 // LCD retrace count observed when the previous frame's queue (including its
 // display transfer and buffer swap request) was seen complete.
@@ -70,6 +73,12 @@ u32 idleRetrace{};bool idleRetraceValid{};
 // The GSP event thread calls the original queue handler and C3D callback
 // inside this gate. An idle flag alone precedes callback completion in libctru.
 LightLock lifecycleGate=1;
+// Citro3D calls gfxScreenSwapBuffers from its queue completion callback.
+// Both the callback and the paced producer hold lifecycleGate. The wrapper
+// hands the requests back after GPU/LCD work drains, before VBlank waiting.
+std::atomic_bool deferLcdSwaps{};
+std::atomic<unsigned> deferredLcdSwaps{};
+constexpr unsigned swapTop=1,swapTopStereo=2,swapBottom=4;
 bool validQueue(const gxCmdQueue_s* input) {
     return input && input->maxEntries && input->numEntries <= input->maxEntries &&
         input->curEntry <= input->numEntries && input->lastEntry <= input->curEntry;
@@ -114,7 +123,44 @@ extern "C" void duskGxJobMarkAssumed(void);
 extern "C" void duskGxJobTimesTake(void* out,unsigned bytes);
 extern "C" volatile u32 duskGxQueueTag;
 extern "C" volatile u32 duskGxQueueOwner;
+extern "C" volatile u32 duskGxQueueTexClass;
 namespace {
+// GPU time by texture state (the gpu stage of a measured dump, one draw per
+// list): the open list is read just before it is closed, keeping a copy of
+// the texture unit 0 and blend registers it writes, and the list is tagged
+// with a class of the state its draw ran with. 0: texture unit 0 off; else
+// 1+2*(size*6+mips*3+depth)+blend, size 0..4 = largest side <=32/64/128/256/
+// more, depth 0..2 = 24-32/16/4-8 bits per texel. measured_dump.hpp prints
+// the sums as [measure gpu textures]. Diagnostic only: never with drawTimes off.
+struct TextureShadow{u32 config{},dim{},lod{},type{},colorOp{};};
+TextureShadow textureShadow;
+void shadowWrite(unsigned reg,u32 value,u32 mask){
+    u32 bits{};for(unsigned b=0;b<4;++b)if(mask&(1u<<b))bits|=0xFFu<<(8*b);
+    u32* target=reg==0x80?&textureShadow.config:reg==0x82?&textureShadow.dim:reg==0x84?&textureShadow.lod:
+        reg==0x8E?&textureShadow.type:reg==0x100?&textureShadow.colorOp:nullptr;
+    if(target)*target=(*target&~bits)|(value&bits);
+}
+void readOpenList(){
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    for(u32 at=0;buffer&&at+1<offset;){
+        const u32 header=buffer[at+1];
+        const unsigned reg=header&0xFFFF,mask=(header>>16)&15,extra=(header>>20)&255;
+        const bool consecutive=header>>31;
+        if(at+2+extra>offset)break;
+        shadowWrite(reg,buffer[at],mask);
+        for(unsigned i=0;i<extra;++i)shadowWrite(consecutive?reg+1+i:reg,buffer[at+2+i],mask);
+        at+=2+extra+(extra&1);
+    }
+    const auto& s=textureShadow;
+    if(!(s.config&1)){duskGxQueueTexClass=0;return;}
+    const unsigned side=std::max((s.dim>>16)&0x7FF,s.dim&0x7FF);
+    const unsigned sideClass=side<=32?0:side<=64?1:side<=128?2:side<=256?3:4;
+    const unsigned mips=((s.lod>>16)&15)!=0;
+    const unsigned format=s.type&15;
+    const unsigned depth=format<=1?0:format<=6?1:2;
+    const unsigned blend=(s.colorOp>>8)&1;
+    duskGxQueueTexClass=1+2*(sideClass*6+mips*3+depth)+blend;
+}
 struct GxJobTimes {
     std::uint64_t busy[4];
     std::uint64_t idle,turnaround,longestList;
@@ -146,6 +192,17 @@ unsigned lostTransfers{};
 // the guard writes its evidence whatever the helper does.
 constexpr unsigned lostListLimit=4;
 constexpr std::uint64_t probeWaitNanoseconds=700000000ull;
+// The probe above is OFF unless the SD has gpu-probe-on.txt (Alpha 32,
+// 2026-12-09). GSPGPU_ReadHWRegs runs in GSP on core 1, with every other
+// system module; on a stopped PICA it can stall there (Alpha 3: the dump's
+// read of the same registers froze the console). A stalled core 1 takes FS,
+// sockets, ptm and the MCU with it, so the guard's evidence and every reboot
+// route die too: the item wheel freeze of job 0aa08e25 (F_SP108, D-pad Up,
+// 16:09) left no heartbeat, no agent, no Wi-Fi and no Luma dump. The probe's
+// gain never showed on hardware: no "PPF event lost" or "completion event
+// recovered" line in 806 console logs. Without it a silent job goes straight
+// to gpuHang: evidence (the last 32 GSP jobs), then the stuck-game reboot.
+bool probeAllowed{};
 unsigned lostLists{};
 u32* probeList{}; // 16 bytes of linear memory (two FINALIZE writes), made at GX_BindQueue
 struct ProbeHelper {
@@ -210,6 +267,7 @@ bool completedTransfer(const dusk::native::GpuListProbe& probe,const gxCmdEntry_
 // returned block independently, and never copy a block still being filled.
 bool probeSilentJob(gxCmdQueue_s* input,const gxCmdEntry_s& entry,unsigned index,std::uint64_t submitted,unsigned waited,bool final){
     using dusk::native::GpuListProbe;
+    if(!probeAllowed)return false;
     const unsigned type=entry.data[0]&0xff;
     const bool transfer=type==3||type==4;
     GpuListProbe snapshot{};
@@ -350,6 +408,15 @@ std::uint64_t queueTicks(std::uint64_t ns){
 // queue, IRQ handler and completion callback; do not read a private C3D context
 // or replace its callbacks. Linker wrapping supplies the actual binding call.
 extern "C" void __real_GX_BindQueue(gxCmdQueue_s*);
+extern "C" void __real_gfxScreenSwapBuffers(gfxScreen_t,bool);
+extern "C" void __wrap_gfxScreenSwapBuffers(gfxScreen_t screen,bool stereo){
+    if(deferLcdSwaps.load(std::memory_order_relaxed)){
+        const unsigned request=screen==GFX_TOP?swapTop|(stereo?swapTopStereo:0):swapBottom;
+        deferredLcdSwaps.fetch_or(request,std::memory_order_relaxed);
+        return;
+    }
+    __real_gfxScreenSwapBuffers(screen,stereo);
+}
 extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
     if(input)queueFailure.store(false,std::memory_order_release);
     if(input&&!probeList){
@@ -360,6 +427,10 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
         }
         if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-present-flush-off.txt","rb")){
             flushRawPresent=false;std::fclose(file);
+        }
+        if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-probe-on.txt","rb")){
+            probeAllowed=true;std::fclose(file);
+            OSReport("Native GPU guard: gpu-probe-on.txt, a silent job is probed through GSP before its evidence\n");
         }
         if(auto* file=std::fopen("sdmc:/3ds/DuskLight/gpu-lost-list-test.txt","rb")){
             char text[64]{};std::fread(text,1,sizeof(text)-1,file);std::fclose(file);
@@ -378,9 +449,126 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
 // first capture of the title scene sent a stale list (no FINALIZE, no P3D IRQ):
 // every later completion timed out. Azahar has no cache and never showed it.
 // The draws in such a list read the geometry arena, so publish it first too.
+namespace {
+std::atomic<unsigned> gpuAblation{0};
+std::atomic<unsigned> gpuAblationSent{0};
+// Index blocks of the probes, as offsets from the buffer base (each set once,
+// before its mode). A ring: the indices count up and start again after
+// `period`. A pair (`far` set): vertex 0 and vertex `far` in turn, two
+// vertices that a store addressed by the low bits of the index (16, 32 or 64
+// places) would keep in the same place; `period` is then the vertices the
+// draw must have.
+struct GpuAblationBlock { unsigned bit,period,far; };
+constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u,0u},{32u,3u,0u},{256u,16u,0u},{512u,64u,0u},{1024u,256u,0u},
+                                                 {2048u,24u,0u},{4096u,32u,0u},{8192u,48u,0u},{16384u,65u,64u}};
+u32 gpuAblationBlocks[std::size(gpuAblationPatterns)]{};
+// Indices of the draws a ring probe met: given the ring, given one triangle
+// instead (too few indices to be sure the mesh has the ring's vertices), and
+// left alone (a draw that did not name its index buffer in the same list).
+std::atomic<u32> gpuAblationRinged{0},gpuAblationSmall{0},gpuAblationAlone{0};
+// platformSetGpuAblation: rewrite the values of one finished command list.
+// Words come in pairs (value, header); a header names the register, how many
+// more values follow and whether they go to consecutive registers.
+void ablateGpuList(u32* list,u32 bytes,unsigned mode){
+    u32 indexBlock=0;unsigned period=0;
+    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i)if(mode&gpuAblationPatterns[i].bit){indexBlock=gpuAblationBlocks[i];period=gpuAblationPatterns[i].period;}
+    // A ring reads the draw's first `period` vertices. Only a draw with at
+    // least six indices a ring vertex gets it (a mesh has about one vertex for
+    // every three to six indices), so that no index reads past the mesh; the
+    // others repeat their first triangle (the period 3 block).
+    const u32 smallBlock=gpuAblationBlocks[1];
+    u32* indexValue=nullptr;u32 indexCount=0,ringed=0,small=0,alone=0;
+    u32* p=list;u32* const end=list+bytes/4;
+    while(p+1<end){
+        const u32 header=p[1];
+        const unsigned reg=header&0xffffu,extra=(header>>20)&0xffu;const bool consecutive=(header>>31)!=0;
+        u32* const next=p+2+extra+(extra&1u);
+        if(next>end)break;
+        for(unsigned k=0;k<=extra;++k){
+            const unsigned target=consecutive?reg+k:reg;u32& value=k?p[1+k]:p[0];
+            if(mode&1u){
+                if(target==GPUREG_SCISSORTEST_MODE)value=3;
+                else if(target==GPUREG_SCISSORTEST_POS||target==GPUREG_SCISSORTEST_DIM)value=0;
+            }
+            if((mode&2u)&&target==GPUREG_NUMVERTICES&&value>3)value=3;
+            // The indices of a block instead of the draw's own: with period 1
+            // every index reads vertex 0 (the vertex program still runs once an
+            // index, and no triangle has an area), with period 3 the draw's
+            // first triangle is repeated, and so on.
+            if(indexBlock){
+                if(target==GPUREG_INDEXBUFFER_CONFIG)indexValue=&value;
+                else if(target==GPUREG_NUMVERTICES)indexCount=value;
+                else if(target==GPUREG_DRAWELEMENTS){
+                    if(indexValue){
+                        const bool whole=indexCount>=6u*period||!smallBlock;
+                        *indexValue=(*indexValue&0x80000000u)|(whole?indexBlock:smallBlock);
+                        (whole?ringed:small)+=indexCount;
+                    }else alone+=indexCount;
+                    indexValue=nullptr;
+                }
+            }
+            // A viewport without size: every vertex is fetched, computed and
+            // clipped as usual, and every triangle lands on one point.
+            if((mode&8u)&&(target==GPUREG_VIEWPORT_WIDTH||target==GPUREG_VIEWPORT_HEIGHT))value=0;
+            // A viewport of one pixel: the triangles keep an area, none covers more than that pixel.
+            if(mode&16u){
+                if(target==GPUREG_VIEWPORT_WIDTH||target==GPUREG_VIEWPORT_HEIGHT)value=f32tof24(0.5f);
+                else if(target==GPUREG_VIEWPORT_INVW||target==GPUREG_VIEWPORT_INVH)value=f32tof31(2.0f)<<1;
+            }
+            // No texture unit is read.
+            if((mode&64u)&&target==GPUREG_TEXUNIT_CONFIG)value&=~7u;
+            // No probe changes the vertex layout (3dbrew: a vertex's byte count
+            // must equal the sum of its attributes).
+        }
+        p=next;
+    }
+    if(ringed)gpuAblationRinged.fetch_add(ringed,std::memory_order_relaxed);
+    if(small)gpuAblationSmall.fetch_add(small,std::memory_order_relaxed);
+    if(alone)gpuAblationAlone.fetch_add(alone,std::memory_order_relaxed);
+}
+}
+namespace dusk::native {
+void platformSetGpuAblation(unsigned mask){
+    // What the mode that ends here did to the draws' indices.
+    if(const unsigned before=gpuAblation.load(std::memory_order_relaxed);before!=mask){
+        const u32 ringed=gpuAblationRinged.exchange(0,std::memory_order_relaxed),small=gpuAblationSmall.exchange(0,std::memory_order_relaxed),
+            alone=gpuAblationAlone.exchange(0,std::memory_order_relaxed);
+        if(ringed||small||alone)OSReport("Native GPU probe %u: indices given the block %lu, one triangle instead %lu, left alone %lu\n",before,
+            static_cast<unsigned long>(ringed),static_cast<unsigned long>(small),static_cast<unsigned long>(alone));
+    }
+    bool anyBlock=false;
+    for(const auto& pattern:gpuAblationPatterns)anyBlock|=(mask&pattern.bit)!=0;
+    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i){
+        const auto& pattern=gpuAblationPatterns[i];
+        // The period 3 block also stands in for a ring on small draws.
+        if(!((mask&pattern.bit)||(anyBlock&&i==1))||gpuAblationBlocks[i])continue;
+        // 65,536 16-bit indices cover any draw; published once.
+        if(auto* block=static_cast<u16*>(linearAlloc(131072))){
+            for(unsigned k=0;k<65536;++k)block[k]=u16(pattern.far?(k&1u?pattern.far:0u):k%pattern.period);
+            GSPGPU_FlushDataCache(block,131072);
+            gpuAblationBlocks[i]=osConvertVirtToPhys(block)-0x18000000u;
+        }
+        else mask&=~pattern.bit;
+    }
+    gpuAblation.store(mask,std::memory_order_relaxed);
+}
+}
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
-    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread())(void)dusk::native::flushGxGeometry();
+    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
+        const unsigned n=dusk::native::unflushedGxLists();
+        if(n<=8||n%1000==0)OSReport("Native GPU: list %u sent with geometry the cache flush refused (K-CACHE-1)\n",n);
+    }
+    if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{
+        // A change of mode: Citro3D sends its viewport, its scissor rectangle
+        // and its texture units again (C3DiF_Viewport, C3DiF_Scissor,
+        // C3DiF_TexStatus). NEVER its vertex buffers (C3DiF_BufInfo, BIT(3)):
+        // the native paths write those registers themselves, Citro3D's copy is
+        // stale, and sending it stopped the New 3DS's PICA at the first change
+        // of mode in two runs (83e8e9f4 and a2d06d54, 2026-12-13).
+        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
+        if(mode)ablateGpuList(list,bytes,mode);
+    }
     dusk::native::gpuCanaryListSubmitted(list,bytes);
     dusk::native::recordSubmittedGpuList(list,bytes);
     return __real_GX_ProcessCommandList(list,bytes,flags|GX_CMDLIST_FLUSH);
@@ -460,15 +648,33 @@ bool platformPrepareGpuDraw(){
     if(platformReserveGpuEntries(1,500000000)!=GpuCompletion::complete)return false;
     // A full program/state/uniform update is smaller than this32 KiB reserve.
     // Leave room for C3D's flush/invalidate/end commands before recycling.
-    if(size-offset>=8192)return true;
-    ++telemetry.reclaims;++spanSerial;
-    if(platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)!=GpuCompletion::complete)return false;
     // GPUCMD_Split normally advances through the frame's fixed command arena.
     // With every queued read complete, reusing its initial public span is safe;
     // Citro3D's render targets and hardware state remain part of the same frame.
-    GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
-    if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
-    return true;
+    // The rule: runtime/gpu_command_arena.hpp (P52; offset<=size holds here).
+    return command_arena::ensureRoom(size,offset,8192,[]{
+        ++telemetry.reclaims;++spanSerial;
+        return platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)==GpuCompletion::complete;
+    },[]{
+        GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
+        if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
+    });
+}
+// P38: room for a raw replay (hud_tape_ctru.cpp runTape, a queued replay the
+// game thread skipped the pass for). The same reclaim as above when the rest
+// of the arena is shorter; nothing when it is long enough (the usual case).
+bool platformEnsureGpuWords(std::uint32_t words){
+    if(!frameCommands||platformGpuOwner()!=OSGetCurrentThread())return false;
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(offset<=size&&size-offset>=words)return true;
+    if(words>frameCommandWords)return false;
+    return command_arena::ensureRoom(size,offset,words,[]{
+        ++telemetry.reclaims;++spanSerial;
+        return platformCompleteGpuFor(GpuCompleteReason::reclaim,500000000)==GpuCompletion::complete;
+    },[]{
+        GPUCMD_SetBuffer(frameCommands,frameCommandWords,0);
+        if(commandReclaims++<4)OSReport("Native GPU completed command block reclaimed for a replay (%lu words)\n",static_cast<unsigned long>(frameCommandWords));
+    });
 }
 
 void platformSetGpuChunkDraws(unsigned draws){chunkDraws=draws;drawsSinceSubmit=0;partDraws=firstPart&&firstPart<chunkDraws?firstPart:0;}
@@ -567,23 +773,6 @@ GpuFrameTelemetry platformTakeGpuTelemetry(){
     }
     return value;
 }
-// The painter call names of m_Do_graphic.cpp, by the pass they draw. Read
-// once per call site; the order of the tests matters (the 2D screen effects
-// and the 2D particles before the generic words).
-unsigned gpuPhaseForPainterCall(const char* name){
-    if(!name)return gpuPhaseNone;
-    const auto has=[name](const char* word){return std::strstr(name,word)!=nullptr;};
-    for(const char* word:{"2DScreen","IndScreen","Zxlu","Filter","motionBlure","drawDepth2","Bloom","3Dlast","Invisible"})
-        if(has(word))return gpuPhaseEffects;
-    if(has("2D")||has("Item3D")||has("item3d")||has("Cursor"))return gpuPhase2D;
-    if(has("particle"))return gpuPhaseParticles;
-    if(has("Sky"))return gpuPhaseSky;
-    if(has("Shadow"))return gpuPhaseShadows;
-    if(has("Xlu"))return gpuPhaseTranslucent;
-    if(has("OpaListBG")||has("DarkBG")||has("Middle"))return gpuPhaseWorld;
-    if(has("OpaList"))return gpuPhaseActors;
-    return gpuPhaseNone;
-}
 // A painter phase begins: the lists assembled so far belong to the previous
 // one. Game thread only (the painter); the owner check syncs the worker, so
 // everything issued before the mark is in the command buffer now.
@@ -618,6 +807,7 @@ bool submitGpu(bool force){
     if(!force&&validQueue(input)&&input->numEntries-input->lastEntry>=2)return true;
     if(platformReserveGpuEntries(1,500000000)!=GpuCompletion::complete)return false;
     if(!flushGxGeometry()){noteFailure(GpuCompletion::exhausted);return false;}
+    if(drawTimes)readOpenList();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);++spanSerial;
     // C3D_FrameBegin leaves the queue stopped; start it without waiting. The
     // IRQ gate is held only for the SDK call; a busy gate means the event
@@ -661,12 +851,17 @@ bool platformBeginGpuFrame(std::uint8_t flags){
     // between the old callback and C3D's private inFrame transition.
     const bool begun=C3D_FrameBegin(C3D_FRAME_NONBLOCK);
     LightLock_Unlock(&lifecycleGate);
-    if(begun){previousFrameOneDraw=frameOneDraw;frameOneDraw=drawTimes;rawFrameDraws=false;}
+    if(begun){previousFrameOneDraw=frameOneDraw;frameOneDraw=drawTimes;}
     if(!begun&&!(flags&C3D_FRAME_NONBLOCK))noteFailure(GpuCompletion::exhausted);
     return begun;
 }
-void platformMarkGpuRawDraws(){rawFrameDraws=true;}
-bool platformEndGpuFrame(std::uint8_t flags){
+void platformMarkGpuRawDraws(){
+    // Tapes run only with the checked Citro3D context. Mark this list,
+    // like C3D_DrawElements, so C3Di_SplitFrame flushes its framebuffer
+    // before the next transfer. A split consumes this bit exactly once.
+    if(flushRawPresent)__C3D_Context.flags|=tapeContextDrawUsed;
+}
+static bool endGpuFrame(std::uint8_t flags,PicturePace* pace){
     auto* input=queue.load(std::memory_order_acquire);
     if(!input||platformGpuOwner()!=OSGetCurrentThread()){queueFailure.store(true,std::memory_order_release);return false;}
     // Without a per-frame FrameSync, a very short frame after a late one could
@@ -684,23 +879,45 @@ bool platformEndGpuFrame(std::uint8_t flags){
     telemetry.endWaitTicks+=std::uint64_t(svcGetSystemTick())-waitStart;
     if(result!=GpuCompletion::complete){noteFailure(result);return false;}
     if(input->maxEntries<4){LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;}
-    // Raw tape replays bypass Citro3D's DrawUsed bit. If the last SDK
-    // draw was split off, FrameEnd would present without flushing them.
-    if(rawFrameDraws&&flushRawPresent){
-        u32 size{},offset{};GPUCMD_GetBuffer(nullptr,&size,&offset);
-        if(offset>size||size-offset<12){
-            LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;
-        }
-        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_FLUSH,1);
-        GPUCMD_AddWrite(GPUREG_FRAMEBUFFER_INVALIDATE,1);
-        GPUCMD_AddWrite(GPUREG_EARLYDEPTH_CLEAR,1);
+    // The final list may already have been submitted. Let FrameEnd
+    // process only pending words, never a separate flush-only list.
+    // Keep space for the SDK's flush, invalidate, depth clear and finalize.
+    u32 size{},offset{};GPUCMD_GetBuffer(nullptr,&size,&offset);
+    if(offset>size||(offset&&size-offset<12)){
+        LightLock_Unlock(&lifecycleGate);noteFailure(GpuCompletion::exhausted);return false;
     }
     gxCmdQueueStop(input);gxCmdQueueClear(input);
     // Queue all final work while stopped. C3D sets all LCD swap flags, then
     // runs the queue. No finish callback can observe partially assembled state.
+    if(pace)deferLcdSwaps.store(true,std::memory_order_relaxed);
+    if(drawTimes)readOpenList();
     C3D_FrameEnd(flags);
-    LightLock_Unlock(&lifecycleGate);return true;
+    LightLock_Unlock(&lifecycleGate);
+    if(!pace)return true;
+
+    const auto began=std::uint64_t(svcGetSystemTick());
+    const auto completed=idleAndLock(input,began,queueTicks(queueTimeout));
+    deferLcdSwaps.store(false,std::memory_order_relaxed);
+    const unsigned swaps=deferredLcdSwaps.exchange(0,std::memory_order_relaxed);
+    const auto ready=std::uint64_t(svcGetSystemTick());
+    telemetry.endWaitTicks+=ready-began;
+    if(completed!=GpuCompletion::complete){noteFailure(completed);return false;}
+    LightLock_Unlock(&lifecycleGate);
+    auto retrace=C3D_FrameCounter(0);
+    const auto target=pace->target(retrace);
+    while(std::bit_cast<std::int32_t>(retrace-target)<0){
+        gspWaitForVBlank0();
+        retrace=C3D_FrameCounter(0);
+    }
+    if(swaps&swapTop)__real_gfxScreenSwapBuffers(GFX_TOP,(swaps&swapTopStereo)!=0);
+    if(swaps&swapBottom)__real_gfxScreenSwapBuffers(GFX_BOTTOM,false);
+    const auto displayed=std::uint64_t(svcGetSystemTick());
+    telemetry.presentWaitTicks+=displayed-ready;
+    pace->presented(retrace,displayed,ready,nativeTickFrequency*1000ull/59834ull);
+    return true;
 }
+bool platformEndGpuFrame(std::uint8_t flags){return endGpuFrame(flags,nullptr);}
+bool platformEndGpuFramePaced(std::uint8_t flags,PicturePace& pace){return endGpuFrame(flags,&pace);}
 bool platformInvalidateGpuTextures() {
     if (!queue.load(std::memory_order_acquire) || platformGpuOwner() != OSGetCurrentThread())
         return false;
@@ -727,6 +944,7 @@ GpuCompletion completeGpu(GpuCompleteReason reason,const void* caller,std::uint6
     const auto reserved=reserveEntries(input,1,start,ticks);
     if(reserved!=GpuCompletion::complete)return noteFailure(reserved);
     if(!flushGxGeometry())return noteFailure(GpuCompletion::exhausted);
+    if(drawTimes)readOpenList();
     C3D_FrameSplit(GX_CMDLIST_FLUSH);++spanSerial;
     const auto result=idleAndLock(input,start,ticks);
     if(result==GpuCompletion::complete)LightLock_Unlock(&lifecycleGate);

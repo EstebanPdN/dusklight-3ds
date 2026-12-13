@@ -13,6 +13,11 @@ struct dMsgScrnTalk_c : public dMsgScrnBase_c {
     ~dMsgScrnTalk_c();
     void exec();
     void drawSelf();
+    void spiritLetter(int, f32);
+    void resetSpiritLetters();
+#if defined(DUSK_TARGET_3DS)
+    void hudReplayStep();
+#endif
     void arwAnimeInit();
     void arwAnimeMove();
     void dotAnimeInit();

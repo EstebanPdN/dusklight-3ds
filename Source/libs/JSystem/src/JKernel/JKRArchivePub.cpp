@@ -8,12 +8,16 @@
 #include "JSystem/JKernel/JKRHeap.h"
 #include "JSystem/JKernel/JKRMemArchive.h"
 #include "JSystem/JUtility/JUTAssert.h"
+#if defined(DUSK_TARGET_3DS)
+#include "../../../../platforms/3ds/runtime/gx_heap_overlap.hpp"
+#endif
 
 JKRArchive* JKRArchive::check_mount_already(s32 entryNum, JKRHeap* heap) {
     if (heap == NULL) {
         heap = JKRGetCurrentHeap();
     }
 
+    JKR_VOLUME_LIST_GUARD();
     for (JSUListIterator<JKRFileLoader> iterator = sVolumeList.getFirst(); iterator != sVolumeList.getEnd(); ++iterator) {
         if (iterator->getVolumeType() == 'RARC') {
             JKRArchive* archive = (JKRArchive*)iterator.operator->();
@@ -124,6 +128,16 @@ void* JKRArchive::getGlbResource(u32 param_1, const char* path, JKRArchive* arch
         return archive->getResource(param_1, path);
     }
 
+#if defined(DUSK_TARGET_3DS)
+    // I-THR-23: the loaders are called with the list lock released (see lockVolumeList).
+    JKRFileLoader* loaders[kVolumeSnapshotCapacity];
+    const int count = snapshotVolumeList(loaders, kVolumeSnapshotCapacity);
+    for (int i = 0; i < count && !resource; i++) {
+        if (loaders[i]->getVolumeType() == 'RARC') {
+            resource = loaders[i]->getResource(param_1, path);
+        }
+    }
+#else
     for (JSUListIterator<JKRFileLoader> iterator = sVolumeList.getFirst(); iterator != sVolumeList.getEnd(); ++iterator) {
         if (iterator->getVolumeType() == 'RARC') {
             JKRFileLoader* fileLoader = iterator.operator->();
@@ -133,6 +147,7 @@ void* JKRArchive::getGlbResource(u32 param_1, const char* path, JKRArchive* arch
             }
         }
     }
+#endif
 
     return resource;
 }
@@ -255,6 +270,9 @@ void JKRArchive::removeResourceAll() {
         SDIFileEntry* fileEntry = mFiles;
         for (int i = 0; i < mArcInfoBlock->num_file_entries; i++) {
             if (JKAR_DATA(fileEntry)) {
+#if defined(DUSK_TARGET_3DS)
+                if (!dusk::native::retireArchiveBlock(mHeap, JKAR_DATA(fileEntry)))
+#endif
                 JKRFreeToHeap(mHeap, JKAR_DATA(fileEntry));
                 JKAR_DATA(fileEntry) = NULL;
             }

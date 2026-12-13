@@ -32,6 +32,9 @@
 #include "runtime/gx_vertex_variant.hpp"
 #include "runtime/perf_features.hpp"
 #include "runtime/tape_context.hpp"
+#include "runtime/link_pica.hpp"
+#include "runtime/pica_indexed_packet.hpp"
+#include "runtime/guarded_draw_ctru.hpp"
 #include <3ds.h>
 #include <citro3d.h>
 #include <atomic>
@@ -66,6 +69,10 @@ struct SpringFoliageList {
 };
 std::array<SpringFoliageList,spring::foliageBatchCount> springFoliage;
 std::atomic<std::uint32_t> springThinDraws{},springThinFresh{},springThinIndices{};
+#if defined(__3DS__)
+void* beastCasterStorage{};
+std::atomic<std::uint32_t> beastCasterBatches{},beastCasterSaved{};
+#endif
 
 int springFoliageSlot(const gx::RasterPlan& raster,const void* vertices,unsigned count){
     if(features::ordonStage!=features::OrdonStage::spring||gxDrawOwnerNow()!=roomModelOwner||
@@ -142,6 +149,9 @@ bool alphaCached;
 bool intervalPoisoned{},intervalActive{};
 C3D_Tex screenProjectorTexture{};
 C3D_RenderTarget* screenProjectorTarget{};
+#if defined(__3DS__)
+C3D_Tex sceneScaleColor{};
+#endif
 struct ScreenProjectorKey {
     gx::ScreenProjectors::Corners corners{};
     std::array<std::uint64_t,2> handles{};
@@ -352,7 +362,7 @@ bool initializeGxPica() {
     if(R_FAILED(shaderProgramSetVsh(&rigidMtProgram,&rigidMtShader->DVLE[0]))){destroyGxPica();return reject("GX multi-texture vertex shader failed");}
     rigidMtUniforms=shaderInstanceGetUniformLocation(rigidMtProgram.vertexShader,"u");
     rigidMtLoop=shaderInstanceGetUniformLocation(rigidMtProgram.vertexShader,"lightLoop");
-    if(rigidMtUniforms<0||rigidMtUniforms+94>96||rigidMtLoop<0x60||rigidMtLoop>0x63){destroyGxPica();return reject("GX multi-texture uniforms absent");}
+    if(rigidMtUniforms<0||rigidMtUniforms+94>96||rigidMtLoop!=0x60){destroyGxPica();return reject("GX multi-texture uniforms absent");}
     variantsReady=createVertexVariants();
     OSReport("Native vertex variants: %s\n",variantsReady?"ready (features.txt vertex=1 selects them)":"unavailable, the general program draws every plan");
     casterShader=DVLB_ParseFile(reinterpret_cast<u32*>(const_cast<unsigned char*>(gx_caster_shader)),gx_caster_shader_size);
@@ -377,9 +387,17 @@ void destroyGxPica() {
         if(kept.indices)linearFree(kept.indices);
         kept={};
     }
+#if defined(__3DS__)
+    if(beastCasterStorage)linearFree(beastCasterStorage);
+    beastCasterStorage=nullptr;
+#endif
     // C3D_Fini owns render targets. The texture owns its separate VRAM.
     if(screenProjectorTexture.data)C3D_TexDelete(&screenProjectorTexture);
     screenProjectorTexture={};screenProjectorTarget=nullptr;screenProjectorKey={};
+#if defined(__3DS__)
+    if(sceneScaleColor.data)C3D_TexDelete(&sceneScaleColor);
+    sceneScaleColor={};
+#endif
     if(rigidProgramCreated){shaderProgramFree(&rigidProgram);rigidProgramCreated=false;}
     for(unsigned n=1;n<variantProgramsCreated;++n)shaderProgramFree(&variantPrograms[n]);
     variantProgramsCreated=0;variantsReady=false;
@@ -442,7 +460,7 @@ void applyFadedState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& materia
     }
 }
 void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material){
-    if(pruneCommandTextureUnits)pruneUnusedGxTextureUnits(material.textureCount);
+    if(pruneCommandTextureUnits)(void)pruneUnusedGxTextureUnits(material.textureCount);
     auto& a=appliedState;
     const unsigned fade=drawFade;
     if(a.valid&&a.fade==fade&&a.width==gx::currentTargetExtent.pixelWidth&&a.height==gx::currentTargetExtent.pixelHeight&&
@@ -457,6 +475,17 @@ void applyCommandState(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
 }
 }
 void setPicaTextureUnitPruning(bool enabled){pruneCommandTextureUnits=enabled;}
+// P19 (I-HUD-16): a command tape's first draw sends Citro3D's whole effect
+// group, the blend constant (register 0x103) with it. Only a faded draw reads
+// the constant (applyPicaFadeBlend, which sets it in the same call), so a 2D
+// recording carried the fade of the last actor drawn before it: other words
+// than a fresh draw under the same key. The constant starts every recording
+// at zero; a faded state that is still recorded as applied is forgotten, so
+// that the next faded draw sets its own constant again.
+void resetPicaBlendConstant(){
+    C3D_BlendingColor(0);
+    if(appliedState.valid&&appliedState.fade<255)invalidateAppliedState();
+}
 namespace {
 bool intervalTarget(gx::AlphaIntervalTarget& target){
     const auto* fb=C3D_GetFrameBuf();
@@ -595,17 +624,39 @@ static void reportNormalTexgen(const gx::RigidVertexPlan& rigid){
         double(gx::multiRole(rigid,0)),double(gx::multiRole(rigid,1)),double(gx::multiRole(rigid,2)),rigid.lights,rigid.matrices,
         static_cast<unsigned long>(refused.gen),static_cast<unsigned long>(refused.post),static_cast<unsigned long>(refused.code));
 }
-static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,int loop,unsigned count,bool mt,bool fresh){
+static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,int loop,unsigned count,bool mt,bool fresh,bool stableRows=false){
     multiProjectedDraw=mt&&rigid.multiProjected;
     if(mt&&(gx::multiRole(rigid,0)<0||gx::multiRole(rigid,1)<0||gx::multiRole(rigid,2)<0))reportNormalTexgen(rigid);
-    for(unsigned n=0;n<count;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);
+    unsigned n=0;
+    if(stableRows){
+        for(;n<6;++n)setUniformRow(uniforms+n,rigid.uniforms[n],false);
+        for(n=10;n<19;++n)setUniformRow(uniforms+n,rigid.uniforms[n],false);
+        n=rigid.projectionBase();
+        uniformRowsSkipped+=4+n-19;
+    }
+    for(;n<count;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);
     // Multi-texture: the unit rows and the material above the palette. The
     // shader reads the rows of a unit only when its role is 1, -1 or 2, so
     // the rows below (palette or unused) need not be sent.
     if(mt){for(unsigned n=std::max(count,rigid.paletteLimit());n<94;++n)setUniformRow(uniforms+n,rigid.uniforms[n],fresh);}
     else if(rigid.compact||rigid.color.ambientVertex)setUniformRow(uniforms+93,rigid.uniforms[93],fresh);
-    const C3D_IVec want=IVec_Pack(rigid.lights-1,0,4,0);
-    if(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]!=want)*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop)=want;
+    // farLights: the loop (i0) over the lights before the far ones, the far
+    // loop (i1, gx_rigid_mt_parts.v.pica farLights) over the rest, under b1.
+    // Every multi-texture program tests b1; the single-texture one never has
+    // far lights (its plans do not come from writeRigidLightRows).
+    const unsigned far=mt&&rigid.farLights<rigid.lights?rigid.farLights:0;
+    const C3D_IVec want=IVec_Pack(rigid.lights-far-1,0,4,0);
+    if(!stableRows&&(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]!=want))*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop)=want;
+    if(mt&&!stableRows){
+        constexpr int farBool=0x69; // PICA b1 (b0 is the fog-only pass, 0x68)
+        if(far){
+            const C3D_IVec farWant=IVec_Pack(far-1,4*(rigid.lights-far),4,0);
+            if(fresh||C3D_IVUnif[GPU_VERTEX_SHADER][loop+1-0x60]!=farWant)*C3D_IVUnifWritePtr(GPU_VERTEX_SHADER,loop+1)=farWant;
+        }
+        // Only on a change: Citro3D re-sends the bool register whenever it is
+        // set, and with the switch off b1 stays 0 (no word more than before).
+        if(bool(C3D_BoolUnifs[GPU_VERTEX_SHADER]>>(farBool-0x68)&1)!=(far!=0))C3D_BoolUnifSet(GPU_VERTEX_SHADER,farBool,far!=0);
+    }
 }
 // The program a rigid draw runs (the one place it is chosen). A multi-texture
 // plan whose key a variant accepts runs that variant while
@@ -614,14 +665,18 @@ static void uploadRigidUniforms(const gx::RigidVertexPlan& rigid,int uniforms,in
 // which every variant shares: a change of variant re-sends no row.
 namespace {
 struct RigidProgram {shaderProgram_s* program;const shaderProgram_s* layout;std::uint32_t key;unsigned variant;};
+unsigned variantFor(std::uint32_t key){
+    return variantsReady&&variantsAllowed&&features::on(features::Id::vertexVariants)?gx::vertexVariantFor(key):0;
+}
 RigidProgram rigidProgramFor(const gx::RigidVertexPlan& rigid,bool fogOnly,bool generalOnly=false){
     if(!rigid.multiTexture)return {&rigidProgram,&rigidProgram,0,0};
     const std::uint32_t key=gx::vertexPlanKey(rigid.uniforms,rigid.lights,fogOnly);
-    const unsigned variant=!generalOnly&&variantsReady&&variantsAllowed&&features::on(features::Id::vertexVariants)?gx::vertexVariantFor(key):0;
+    const unsigned variant=generalOnly?0:variantFor(key);
     return {variant?&variantPrograms[variant]:&rigidMtProgram,&rigidMtProgram,key,variant};
 }
 }
 void setVertexVariantsAllowed(bool allowed){variantsAllowed=allowed;}
+unsigned linkPicaVariant(const gx::UniformRows& rows,unsigned lights){return variantFor(gx::vertexPlanKey(rows,lights,false));}
 // Census of the multi-texture program's draws by plan kind
 // (runtime/gx_vertex_variant.hpp): draws and indices per key, reported every
 // 300 pictures with the program changes. The drawing side counts; the game
@@ -658,10 +713,15 @@ void recordVertexPlan(std::uint32_t key,const gx::RigidVertexPlan& rigid,const v
     vertexPlanRecorded.store(at+1,std::memory_order_relaxed);
 }
 // A multi-texture draw of `drawn` indices was sent with this plan (key) by
-// program `variant` (0 the general one).
-void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigid,unsigned drawn,const void* vertices,const std::uint16_t* indices){
+// program `variant` (0 the general one). `recordable`: the plan holds every
+// row the draw sent (a native Link draw's plan holds only the rows it
+// patches; the texgen and fixed rows stay in its prepared words), so it may
+// go into vertex-plans.bin.
+void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigid,unsigned drawn,const void* vertices,const std::uint16_t* indices,
+                     bool recordable=true){
     const std::uint32_t key=program.key;
     programIndices[program.variant].fetch_add(drawn,std::memory_order_relaxed);
+    if(rigid.farLights)gx::farLightCounters.lightIndices.fetch_add(std::uint64_t(rigid.farLights)*drawn,std::memory_order_relaxed);
     unsigned slot=(key*0x9E3779B1u)>>26;
     bool counted=false;
     for(unsigned probe=0;probe<vertexPlanCounts.size()&&!counted;++probe,slot=(slot+1)&63){
@@ -673,7 +733,7 @@ void countVertexPlan(const RigidProgram& program,const gx::RigidVertexPlan& rigi
     }
     if(!counted)vertexPlanOverflow.fetch_add(drawn,std::memory_order_relaxed);
     // Acquire: the buffer the game thread allocated before raising the flag.
-    if(vertexPlanRecording.load(std::memory_order_acquire))recordVertexPlan(key,rigid,vertices,indices,drawn);
+    if(recordable&&vertexPlanRecording.load(std::memory_order_acquire))recordVertexPlan(key,rigid,vertices,indices,drawn);
 }
 }
 void reportVertexPlans(){
@@ -729,6 +789,17 @@ void reportVertexPlans(){
 }
 bool alphaIntervalCopySafe(){return !intervalPoisoned&&!intervalActive;}
 void invalidatePicaCommandState(){invalidateAppliedState();uniformOwner=nullptr;boundProgram=nullptr;invalidateGxTextureBindings();invalidateGxGeometryBindings();}
+void invalidatePicaTargetState(){
+    if(!features::on(features::Id::targetState)){
+        invalidatePicaCommandState();
+        return;
+    }
+    // FrameDrawOn changes the framebuffer and sets its default viewport.
+    // The next raster plan applies the viewport and scissor. Rebind textures
+    // so the target's previous GPU writes cannot leave a stale texture cache.
+    invalidateAppliedState();
+    invalidateGxTextureBindings();
+}
 void picaUniformStatistics(std::uint64_t& skipped,std::uint64_t& written){skipped=uniformRowsSkipped;written=uniformRowsWritten;}
 void picaStateFilterStatistics(std::uint64_t& skips,std::uint64_t& applies){skips=appliedSkips;applies=appliedApplies;}
 void setTriangleFogMeshPass(bool enabled){triangleFogMeshPass=enabled;}
@@ -949,7 +1020,7 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     if(!ready||(p.alphaUnion&&!unionMesh)||p.alphaInterval.enabled||!alphaIntervalCopySafe()||!rigid.lights||rigid.lights>8)return reject("PICA rigid state invalid");
     // Profiled frames: the split of a rigid submission (immediate replays and
     // complete draws; native shape replays have submit.*).
-    {static const auto i=registerGxNamedProfile("rigid.prepare");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.prepare"));
     if(!platformPrepareGpuDraw())return reject("PICA command block completion failed");}
     const bool mt=rigid.multiTexture;
     if(mt&&!rigid.compact)return reject("PICA multi-texture requires compact records");
@@ -962,12 +1033,12 @@ bool submitGxRigidGeometry(const gx::RasterPlan& p,const gx::PicaMaterialPlan& m
     const unsigned count=rigid.uniformCount();
     if(!rigid.matrices||rigid.matrices>(rigid.skinEntries?skin::maxMatrices:10)||count>rigid.uniforms.size()||(mt&&count>rigid.paletteLimit()))
         return reject("PICA rigid palette invalid");
-    {static const auto i=registerGxNamedProfile("rigid.uniforms");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.uniforms"));
     uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh);}
     // An alpha union draws with its first test here (the raster's `alpha`).
-    {static const auto i=registerGxNamedProfile("rigid.state");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.state"));
     applyCommandState(p,material);}
-    {static const auto i=registerGxNamedProfile("rigid.draw");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("rigid.draw"));
     if(!(rigid.compact?submitGxCompactRigidGeometry(batch,rigid.staticVertices,mt,mt&&rigid.wideRecord,indices):submitGxGeometry(batch,false))){
         if(unionMesh)invalidateAppliedState();
         return reject(gxGeometryFailure());
@@ -1080,8 +1151,11 @@ const shaderProgram_s* contextProgram(){
     return *reinterpret_cast<const shaderProgram_s* const*>(at);
 }
 struct BlockCapture {
-    bool requested{},active{},held{},done{},multiTexture{};
-    u32* buffer{};u32 start{},end{};std::uint32_t span{};unsigned uniformBase{};
+    // keepCull: the capture keeps the resident cull (Native Link PICA keeps
+    // only the state words and cuts its own runs); culledWhole: the cull left
+    // the captured draw out whole (no words).
+    bool requested{},active{},held{},done{},multiTexture{},foreignUnits{},keepCull{},culledWhole{};
+    u32* buffer{};u32 start{},end{};std::uint32_t span{};unsigned uniformBase{},variant{};
 };
 BlockCapture blockCapture;
 // Before the words of a block: whatever Citro3D still has to send goes out
@@ -1089,15 +1163,18 @@ BlockCapture blockCapture;
 // every group the draw uses is marked changed, the program's constants and
 // int/bool uniforms reloaded, and this file's filters forgotten, so that the
 // draw sends its whole state. Texture units the material does not sample are
-// switched off: a block names no image it does not read.
+// switched off: a block names no image it does not read. Never through
+// C3D_TexBind(unit, nullptr): Citro3D 1.7.1 reads through the null pointer
+// for units 1 and 2 (texture.c, C3D_TexGetType). A unit that holds another
+// renderer's image cannot be emptied safely: no capture (foreignUnits).
 void beginBlockCapture(shaderProgram_s* bound,const gx::PicaMaterialPlan& material){
     auto& c=blockCapture;
-    c.active=c.done=false;
+    c.active=c.done=c.foreignUnits=false;
     if(!tapeContextUsable())return;
     if(contextProgram()!=bound)C3D_BindProgram(bound);
     boundProgram=bound;
     C3Di_UpdateContext();
-    for(unsigned unit=material.textureCount;unit<3;++unit)C3D_TexBind(int(unit),nullptr);
+    if(!pruneUnusedGxTextureUnits(material.textureCount)){c.foreignUnits=true;return;}
     invalidateGxTextureBindings();
     u32 size{};GPUCMD_GetBuffer(&c.buffer,&size,&c.start);
     c.span=platformGpuSpanSerial();
@@ -1130,15 +1207,23 @@ void blockReplayed(){
     ++gxPicaStateSerial;
 }
 }
-void requestPicaBlockCapture(){blockCapture.requested=true;blockCapture.done=false;}
-void cancelPicaBlockCapture(){blockCapture.requested=false;blockCapture.done=false;}
+void requestPicaBlockCapture(bool keepCull){
+    auto& c=blockCapture;
+    c.requested=true;c.done=c.foreignUnits=c.culledWhole=false;c.keepCull=keepCull;c.variant=0;
+}
+void cancelPicaBlockCapture(){
+    auto& c=blockCapture;
+    c.requested=c.done=c.foreignUnits=c.culledWhole=c.keepCull=false;
+}
+bool picaBlockCaptureForeignUnits(){return blockCapture.foreignUnits;}
+bool picaBlockCaptureCulledWhole(){return blockCapture.culledWhole;}
 bool takePicaBlockCapture(PicaBlockCapture& out){
     auto& c=blockCapture;
     if(!c.done)return false;
     c.done=false;
     u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
     if(buffer!=c.buffer||offset<c.end||platformGpuSpanSerial()!=c.span)return false;
-    out={c.buffer+c.start,c.end-c.start,c.uniformBase,c.multiTexture};
+    out={c.buffer+c.start,c.end-c.start,c.uniformBase,c.multiTexture,c.variant};
     return true;
 }
 // Off-screen culling (gx_pica.hpp setGxCulling). Drawing-side state: only
@@ -1176,6 +1261,15 @@ constexpr unsigned paletteRunsCapacity=4096;
 std::unique_ptr<residentCull::PaletteRun[]> paletteRuns;
 unsigned paletteRunsUsed{};
 bool paletteRunsUnavailable{};
+struct PaletteCullResult {
+    const CullEntry* source{};
+    residentCull::PaletteClipInputs inputs;
+    residentCull::Runs runs,exact;
+    std::array<std::int8_t,10> offsets;
+    unsigned skinEntries{},mask{};
+    bool requestedExact{};
+};
+std::unique_ptr<std::array<PaletteCullResult,16>> cachedPaletteResults;
 std::uint32_t cullVertexEpoch{};
 constexpr unsigned edgeRefinementCapacity=2048;
 constexpr unsigned minEdgeIndices=8*residentCull::coarseIndices;
@@ -1183,6 +1277,11 @@ std::uint32_t cullEpoch{};
 bool cullRefine{},cullUnavailable{};
 // Counters for reportGxCulling (game thread): atomics, written by the drawing side.
 std::atomic<std::uint32_t> cullDraws{},cullDrawsWhole{},cullIndicesSeen{},cullIndicesCut{},cullDrawCalls{},cullMisses{},cullFull{};
+std::atomic<std::uint32_t> beastBodyLodDraws{},beastBodyLodIndices{};
+std::atomic<std::uint32_t> mirrorPlaneBuilds{},mirrorPlaneHits{};
+std::atomic<std::uint32_t> mirrorClipHits{},mirrorClipMisses{},mirrorIndexCuts{},mirrorIndexCompactions{};
+std::atomic<std::uint32_t> mirrorLodDraws{},mirrorLodIndices{};
+std::atomic<std::uint32_t> linkBodyLodNative{},linkBodyLodPrepared{},linkBodyLodIndices{};
 std::atomic<std::uint32_t> springCuts{},springUses{},springBuilds{};
 std::atomic<std::uint32_t> foliageBatches{},foliageChanged{},foliageRemoved{};
 struct SpringSelection {
@@ -1330,12 +1429,19 @@ CullEntry* cullEntry(const void* vertices,const std::uint16_t* indices,unsigned 
         for (auto& selection : springSelections) selection = {};
         springScratch.reset();
         cullVertexEpoch=vertexEpoch;
-        std::memset(cullEntries,0,cullEntryCapacity*sizeof(CullEntry));cullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
+        // All-zero is the empty entry. The batch-1203 merge (5f4c459) put the
+        // three resets below inside this line's comment: the epoch then never
+        // matched again, so every submit after the first pool refill cleared
+        // the 2048 entries (~80 KB) and found the block arena full (no cull).
+        std::memset(static_cast<void*>(cullEntries),0,cullEntryCapacity*sizeof(CullEntry));
+        cullBlocksUsed=0;cullRefinementUsed=0;cullEpoch=epoch;
         if(orderedCull){
             std::memset(orderedCull->entries,0,sizeof(orderedCull->entries));
             orderedCullUsed=0;
         }
         paletteRunsUsed=0;
+        if(cachedPaletteResults)
+            for(auto& result:*cachedPaletteResults)result.source=nullptr;
     }
     unsigned slot=unsigned((reinterpret_cast<std::uintptr_t>(indices)>>4)*2654435761u)%cullEntryCapacity;
     for(unsigned probe=0;probe<16;++probe,slot=(slot+1)%cullEntryCapacity){
@@ -1404,15 +1510,18 @@ bool cullCoarseRuns(const gx::RigidVertexPlan& rigid,bool multiTexture,const Cul
     }
     if(!depthClamped){for(unsigned j=0;j<4;++j)planes[planeCount][j]=clip[2][j];++planeCount;}
     for(unsigned q=0;q<planeCount;++q)for(const float value:planes[q])if(!std::isfinite(value))return false;
+    // Adjacent blocks frequently leave the view through the same plane.
+    // Keep that plane first for the rest of this list, with the same bounds.
+    unsigned firstPlane=0;
     for(unsigned b=0;b<e.blocks;++b){
         const auto& block=cullBlocks[e.first+b];
+        if(residentCull::coarseOutside(planes[firstPlane],block))continue;
         bool outside=false;
-        for(unsigned q=0;q<planeCount&&!outside;++q){
-            const float* r=planes[q];
-            const float centre=r[0]*block.center[0]+r[1]*block.center[1]+r[2]*block.center[2]+r[3];
-            const float reach=std::fabs(r[0])*block.extent[0]+std::fabs(r[1])*block.extent[1]+std::fabs(r[2])*block.extent[2];
-            const float scale=std::fabs(r[0]*block.center[0])+std::fabs(r[1]*block.center[1])+std::fabs(r[2]*block.center[2])+std::fabs(r[3])+reach;
-            outside=centre-reach>scale*(1.0f/1024.0f);
+        for(unsigned q=0;q<planeCount;++q){
+            if(q==firstPlane||!residentCull::coarseOutside(planes[q],block))continue;
+            firstPlane=q;
+            outside=true;
+            break;
         }
         const unsigned first=b*cullIndices;
         if (!outside && !runs.add(first,std::min(e.count,first+cullIndices))) return false;
@@ -1460,7 +1569,8 @@ bool cullOrderedRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const 
         residentCull::orderedRuns(planes, mask, ordered.bounds, {cullBlocks + entry.first, entry.blocks},
                                   {orderedCull->boxes + ordered.offset - 1, count}, entry.count, runs, exact);
 }
-bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEntry& entry, residentCull::Runs& runs) {
+bool cullPaletteRuns(const gx::RigidVertexPlan& rigid,bool multiTexture,CullEntry& entry,
+                     residentCull::Runs& runs,residentCull::Runs* exact) {
     if (paletteRunsUnavailable) return false;
     if (!paletteRuns) {
         paletteRuns.reset(new(std::nothrow) residentCull::PaletteRun[paletteRunsCapacity]);
@@ -1485,22 +1595,71 @@ bool cullPaletteRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, CullEn
     const unsigned mask = multiTexture && rigid.uniforms[10][3] > 0 ?
         residentCull::sidePlanes : residentCull::allPlanes;
     const auto* spans = paletteRuns.get() + entry.paletteOffset - 1;
+    const auto copyRuns=[](residentCull::Runs& out,const residentCull::Runs& in){
+        std::copy_n(in.ranges,in.size,out.ranges);
+        out.size=in.size;
+        out.indices=in.indices;
+    };
+    PaletteCullResult* saved=nullptr;
+    if(features::on(features::More::mirrorClipReuse)){
+        if(!cachedPaletteResults)
+            cachedPaletteResults.reset(new(std::nothrow) std::array<PaletteCullResult,16>);
+        if(cachedPaletteResults){
+            unsigned slot=unsigned(&entry-cullEntries)%cachedPaletteResults->size();
+            saved=&(*cachedPaletteResults)[slot];
+            if(saved->source==&entry&&saved->requestedExact==bool(exact)&&saved->mask==mask&&
+               saved->offsets==rigid.matrixOffsets&&saved->skinEntries==rigid.skinEntries&&
+               saved->inputs.matches(rigid.uniforms)){
+                copyRuns(runs,saved->runs);
+                if(exact)copyRuns(*exact,saved->exact);
+                mirrorClipHits.fetch_add(1,std::memory_order_relaxed);
+                return true;
+            }
+            mirrorClipMisses.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
     residentCull::OrderedRuns selected;
     residentCull::Planes planes;
+    constexpr unsigned rows=std::tuple_size_v<gx::UniformRows>;
+    residentCull::DrawPlaneCache<rows,skin::maxMatrices> cache;
+    const bool reusePlanes=features::on(features::More::mirrorPlanes);
+    auto* exactOut=exact;
     unsigned previousRow = residentCull::mixedRows, first = 0;
-    bool canCull = false;
+    const residentCull::Planes* prepared=nullptr;
     for (unsigned i = 0; i < entry.paletteCount; ++i) {
         const auto& [bound, end] = spans[i];
         if (bound.row != previousRow) {
             previousRow = bound.row;
-            canCull = bound.row < rigid.uniforms.size() && placedRow(rigid, bound.row) &&
-                residentCull::makePlanes(rigid.uniforms, bound.row, mask, planes);
+            prepared=nullptr;
+            if (bound.row < rows && placedRow(rigid, bound.row)) {
+                if (reusePlanes) prepared=cache.find(rigid.uniforms,bound.row,mask);
+                else if (residentCull::makePlanes(rigid.uniforms,bound.row,mask,planes)) prepared=&planes;
+            }
         }
-        if (!canCull || !residentCull::classify(planes, bound.box, mask).outside)
+        if (!prepared || !residentCull::classify(*prepared, bound.box, mask).outside) {
             selected.keep(first, end);
+            if(exactOut&&!exactOut->add(first,end)){
+                exactOut->size=exactOut->indices=0;
+                exactOut=nullptr;
+            }
+        }
         first = end;
     }
+    if (reusePlanes) {
+        mirrorPlaneBuilds.fetch_add(cache.count,std::memory_order_relaxed);
+        mirrorPlaneHits.fetch_add(cache.reused,std::memory_order_relaxed);
+    }
     selected.finish(runs);
+    if(saved){
+        saved->source=&entry;
+        saved->requestedExact=bool(exact);
+        saved->mask=mask;
+        saved->offsets=rigid.matrixOffsets;
+        saved->skinEntries=rigid.skinEntries;
+        saved->inputs.save({spans,entry.paletteCount},rigid.uniforms);
+        copyRuns(saved->runs,runs);
+        if(exact)copyRuns(saved->exact,*exact);
+    }
     return true;
 }
 bool cullRuns(const gx::RigidVertexPlan& rigid, bool multiTexture, const CullEntry& entry, residentCull::Runs& runs) {
@@ -1554,6 +1713,24 @@ void reportGxCulling(){
     const unsigned builds=take(springBuilds),uses=take(springUses),cuts=take(springCuts);
     const unsigned thinDraws=take(springThinDraws),thinFresh=take(springThinFresh),thinIndices=take(springThinIndices);
     const unsigned candidates=take(foliageBatches),changed=take(foliageChanged),removed=take(foliageRemoved);
+    const auto beastLevels=take(beastBodyLodDraws),beastSaved=take(beastBodyLodIndices);
+    if(beastLevels)OSReport("Native E_S2 body levels: %u draws, %u indices saved\n",beastLevels,beastSaved);
+    const auto planeBuilds=take(mirrorPlaneBuilds),planeHits=take(mirrorPlaneHits);
+    if(planeBuilds)OSReport("Native Mirror Chamber clip planes: %u built, %u reused\n",planeBuilds,planeHits);
+    const unsigned clipHits=take(mirrorClipHits),clipMisses=take(mirrorClipMisses);
+    if(clipHits||clipMisses)OSReport("Native Mirror Chamber clip results: %u reused, %u rebuilt\n",clipHits,clipMisses);
+    const unsigned packs=take(mirrorIndexCompactions),gateCuts=take(mirrorIndexCuts);
+    if(packs)OSReport("Native Mirror Chamber gate indices: %u lists packed, %u more indices culled\n",packs,gateCuts);
+    const unsigned lodDraws=take(mirrorLodDraws),lodIndices=take(mirrorLodIndices);
+    if(lodDraws)OSReport("Native Mirror mechanism mesh: %u reduced draws, %u indices saved\n",lodDraws,lodIndices);
+    const unsigned linkBodyNative=take(linkBodyLodNative),linkBodyPrepared=take(linkBodyLodPrepared),linkBodyCut=take(linkBodyLodIndices);
+    if(linkBodyNative||linkBodyPrepared)
+        OSReport("Native Link body reduced mesh: %u native, %u prepared PICA draws, %u visible indices saved\n",
+                 linkBodyNative,linkBodyPrepared,linkBodyCut);
+#if defined(__3DS__)
+    const auto batched=take(beastCasterBatches),saved=take(beastCasterSaved);
+    if(batched)OSReport("Native E_S2 shadow batches: %u draws, %u saved draws\n",batched,saved);
+#endif
     if(candidates)OSReport("Native distant foliage over %u pictures: candidate batches=%u changed=%u removed indices=%u\n",
         unsigned(n),candidates,changed,removed);
     if(thinDraws)OSReport("Native SP104 reduced foliage: %u draws (%u fresh), %u source indices removed over 300 pictures\n",thinDraws,thinFresh,thinIndices);
@@ -1563,8 +1740,27 @@ void reportGxCulling(){
         "draw calls %.1f; new lists %lu, cache full %lu\n",cullRefine?" (refined)":cullOn?"":" (off: SD switch)",unsigned(n),draws/n,whole/n,cut/n,seen/n,seen?100.0*cut/seen:0.0,runs/n,
         static_cast<unsigned long>(misses),static_cast<unsigned long>(full));
 }
+// vertexOrder (perf_features.hpp): whether the picture of a draw under `p` is
+// free of the order of its triangles, in a stage whose lists nothing
+// addresses by position: the spring room's batches are identified by their
+// lists (spring::identify, selectSpringFoliage) and the Mirror Chamber's
+// palette runs and strips follow the list's own order.
+bool nativeOrderFree(const gx::RasterPlan& p){
+    // Where two triangles of one list cover a pixel, the order may show: with
+    // blending, which a fade turns on for an opaque plan (applyCommandState),
+    // and with a depth comparison that does not sort by distance (ALWAYS and
+    // NEQUAL let the later triangle win). LESS 1, LEQUAL 3, GREATER 4, GEQUAL 6.
+    const unsigned compare=p.depth.compare;
+    return features::on(features::More::vertexOrder)&&drawFade==255&&p.blend.mode==0&&!p.subtractBlend&&p.depth.enabled&&p.depth.write&&
+        (compare==1||compare==3||compare==4||compare==6)&&
+        !p.alphaUnion&&!p.alphaInterval.enabled&&!springGeometry&&features::ordonStage!=features::OrdonStage::spring&&
+        !features::mirrorChamber;
+}
+const std::uint16_t* nativeOrderedIndices(const gx::RasterPlan& p,const std::uint16_t* indices,unsigned indexCount){
+    return indices&&nativeOrderFree(p)?orderedResidentIndices(indices,indexCount):indices;
+}
 bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,const gx::RigidVertexPlan& rigid,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained,
-                       const NativeRigidLevels* levels){
+                       const NativeRigidLevels* levels,bool verifyStableUniformRows){
     const unsigned fullCount=indexCount;
     GxProfileScope profile(GxProfilePart::submit);
     // An alpha union leaves its second alpha test behind (state invalidated):
@@ -1574,13 +1770,21 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     // A block capture sends the whole state (the same state a continuation
     // runs under) and is never an alpha union (two draws).
     const bool capturing=blockCapture.requested&&!unionMesh&&drawFade==255;
-    blockCapture.requested=false;blockCapture.done=false;
+    // A capture that keeps the cull (Native Link PICA) sends the runs a
+    // native draw sends; the others keep the whole list (replayed under
+    // other cameras).
+    const bool captureCulls=capturing&&blockCapture.keepCull;
+    blockCapture.requested=false;blockCapture.done=false;blockCapture.culledWhole=false;
     if(!chained)++gxPicaStateSerial;
     if(!ready||(p.alphaUnion&&!unionMesh)||p.alphaInterval.enabled||!alphaIntervalCopySafe()||!rigid.lights||rigid.lights>8)return reject("PICA rigid state invalid");
     const bool mt=rigid.multiTexture;
     if(mt&&!rigid.compact)return reject("PICA multi-texture requires compact records");
     // A block capture keeps the general program: kept blocks replay its words.
-    const auto chosen=rigidProgramFor(rigid,false,capturing);
+    // A capture that keeps the cull (Native Link PICA) runs the program
+    // today's draw runs, a variant included: its words carry that program's
+    // configuration and its prepared draw is drawn only under it.
+    const auto chosen=rigidProgramFor(rigid,false,capturing&&!captureCulls);
+    if(capturing)blockCapture.variant=chosen.variant;
     shaderProgram_s* const bound=chosen.program;
     const int uniforms=mt?rigidMtUniforms:rigidUniforms,loop=mt?rigidMtLoop:rigidLoop;
     const unsigned count=rigid.uniformCount();
@@ -1592,7 +1796,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const unsigned owner=gxDrawOwnerNow();
     const bool mirrorGeometry=features::mirrorChamber&&features::on(features::Id::modelLod)&&
         (owner==roomModelOwner||owner==mirrorChainOwner)&&p.depth.enabled&&p.depth.write&&indexCount>=3072;
-    const bool chooseLevel=levels&&levels->scene&&!capturing;
+    // A capture that keeps the cull (the player's shapes, gx_command_draw.cpp
+    // keepLinkCapture) chooses the level as the draw would: its draws are
+    // the ones a native draw sends; a block capture keeps the full list.
+    const bool chooseLevel=levels&&levels->scene&&(!capturing||blockCapture.keepCull);
     const bool compactFoliage=features::on(features::Id::roomFoliage)&&p.alpha.comparison!=7&&
         p.depth.enabled&&p.depth.write&&gxDrawOwnerNow()==roomModelOwner&&!chooseLevel;
     if(!chooseLevel&&mt&&rigid.compact&&!rigid.wideRecord){
@@ -1604,6 +1811,14 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             levels=nullptr;
         }
     }
+    // vertexOrder: from here on the list is its twin (the cull's blocks are
+    // then the twin's). A block capture keeps the whole plain list its replay
+    // draws; a capture that keeps the cull takes what the draw takes (the
+    // prepared draw asks nativeOrderedIndices for the same list); a foliage
+    // recipe addresses the plain list; the levels come ordered from
+    // recordLevels (gx_command_draw.cpp).
+    if(rigid.compact&&(!capturing||captureCulls)&&!verifyStableUniformRows&&!(levels&&levels->foliage))
+        indices=nativeOrderedIndices(p,indices,indexCount);
     residentCull::Runs exact;
     const std::uint16_t* compactIndices=nullptr;
     unsigned compactCount=0;
@@ -1611,12 +1826,14 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     unsigned submittedForLevel=indexCount;
     // Block recording must retain the full list for replay under other cameras.
     // Alpha unions use the full list twice under different tests.
-    if(cullOn&&rigid.compact&&!unionMesh&&!capturing&&indices&&indexCount>=3&&indexCount%3==0){
-        static const auto i=registerGxNamedProfile("submit.cull");GxNamedProfileScope scope(i);
+    if(cullOn&&rigid.compact&&!unionMesh&&(!capturing||captureCulls)&&indices&&indexCount>=3&&indexCount%3==0){
+        GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
         auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
         if(entry) {
+            const bool packMirrorPalette=mirrorGeometry&&entry->row<0&&!chooseLevel&&!capturing&&
+                features::on(features::More::mirrorGatePack);
             if(mirrorGeometry&&entry->row<0){
-                bounded=cullPaletteRuns(rigid,mt,*entry,runs);
+                bounded=cullPaletteRuns(rigid,mt,*entry,runs,packMirrorPalette?&exact:nullptr);
             }else if((wantOrdered||compactFoliage||mirrorGeometry)&&!chooseLevel) {
                 bounded=cullOrderedRuns(rigid,mt,*entry,runs,(compactFoliage||mirrorGeometry)?&exact:nullptr);
                 // Compare with the submission this switch replaces. Leave
@@ -1649,6 +1866,10 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             }else if(useExact){
                 compactIndices=stageGxIndexRuns({indices,indexCount},exact);
                 compactCount=exact.indices;
+                if(compactIndices&&packMirrorPalette){
+                    mirrorIndexCompactions.fetch_add(1,std::memory_order_relaxed);
+                    mirrorIndexCuts.fetch_add(originalCount-compactCount,std::memory_order_relaxed);
+                }
             }
             if(compactIndices)bounded=false;
             if(chooseLevel) {
@@ -1673,10 +1894,41 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
     const std::uint16_t* casterIndices=indices;unsigned casterIndexCount=indexCount;
     if(levels){
         model_lod::DrawCounters counted;
-        if(chooseLevel&&levels->sceneCount<submittedForLevel){
-            counted.reduced=1;counted.indicesSaved=submittedForLevel-levels->sceneCount;
-            indices=levels->scene;indexCount=levels->sceneCount;bounded=false;
-            casterIndices=indices;casterIndexCount=indexCount;
+        const bool mirrorMesh=chooseLevel&&!caster&&owner==mirrorChainOwner&&features::on(features::More::mirrorLod);
+        residentCull::Runs levelRuns;
+        bool levelBounded=false;
+        if((mirrorMesh||(chooseLevel&&levels->linkBody))&&cullOn&&rigid.compact&&bounded&&submittedForLevel){
+            // Compare visible cost, including the off-screen cut on the lower
+            // mesh. Both meshes share the original vertices and live matrices.
+            const auto* lower=levels->scene;
+            if(auto* entry=cullEntry(vertices,lower,levels->sceneCount,sizeof(gx::CompactRigidVertex),false)){
+                if(mirrorMesh&&entry->row<0)
+                    levelBounded=cullPaletteRuns(rigid,mt,*entry,levelRuns,nullptr);
+                if(!levelBounded)levelBounded=cullRuns(rigid,mt,*entry,levelRuns);
+            }
+        }
+        const unsigned levelCount=levelBounded?levelRuns.indices:levels->sceneCount;
+        if(chooseLevel&&levelCount<submittedForLevel){
+            counted.reduced=1;counted.indicesSaved=submittedForLevel-levelCount;
+            indices=levels->scene;indexCount=levels->sceneCount;bounded=levelBounded;
+            if(levelBounded){
+                std::copy_n(levelRuns.ranges,levelRuns.size,runs.ranges);
+                runs.size=levelRuns.size;
+                runs.indices=levelRuns.indices;
+            }
+            if(mirrorMesh){
+                mirrorLodDraws.fetch_add(1,std::memory_order_relaxed);
+                mirrorLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }
+            if(owner==features::shadowBeastOwner&&features::mirrorChamber&&features::on(features::More::beastBodyLod)){
+                beastBodyLodDraws.fetch_add(1,std::memory_order_relaxed);
+                beastBodyLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }else if(levels->linkBody){
+                linkBodyLodNative.fetch_add(1,std::memory_order_relaxed);
+                linkBodyLodIndices.fetch_add(counted.indicesSaved,std::memory_order_relaxed);
+            }else{
+                casterIndices=indices;casterIndexCount=indexCount;
+            }
         }
         if(levels->caster&&levels->casterCount<casterIndexCount){casterIndices=levels->caster;casterIndexCount=levels->casterCount;}
         if(caster&&casterIndexCount<fullCount){counted.shadowReduced=1;counted.shadowIndicesSaved=fullCount-casterIndexCount;}
@@ -1690,36 +1942,63 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
         if(!chained)appliedState.valid=false;
         // The light may still see a caster outside the scene camera.
         if(caster)rememberCaster(rigid,vertices,casterIndices,casterIndexCount,caster);
+        if(capturing)blockCapture.culledWhole=true;
         ++drawCount;return true;
     }
-    {static const auto i=registerGxNamedProfile("submit.prepare");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.prepare"));
     if(!platformPrepareGpuDraw())return reject("PICA command block completion failed");}
     struct CaptureEnd {bool on;bool drawn{};unsigned base;bool mt;~CaptureEnd(){if(on)endBlockCapture(drawn,base,mt);}} captureEnd{capturing,false,unsigned(uniforms),mt};
     if(capturing)beginBlockCapture(bound,material);
     const bool fresh=uniformOwner!=chosen.layout;
-    {static const auto i=registerGxNamedProfile("submit.uniforms");GxNamedProfileScope scope(i);
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.uniforms"));
+    // A continuation keeps its predecessor's projection and light rows.
+    // Require a real uniform upload under its serial: a wholly culled draw
+    // can leave a replay plan available without placing its rows on the PICA.
+    // A different bound program could reload constants into the same layout.
+    static std::uint32_t lastNativeUniformSerial;
+    bool stableRows=chained&&!capturing&&!fresh&&boundProgram==bound&&lastNativeUniformSerial==gxPicaStateSerial&&
+        features::on(features::Id::replayLighting);
+    if(stableRows&&verifyStableUniformRows){
+        const auto matches=[&](unsigned first,unsigned end){
+            for(unsigned n=first;n<end;++n)
+                if(!sameUniformRow(C3D_FVUnif[GPU_VERTEX_SHADER][uniforms+n],rigid.uniforms[n]))return false;
+            return true;
+        };
+        stableRows=matches(6,10)&&matches(19,rigid.projectionBase())&&
+            C3D_IVUnif[GPU_VERTEX_SHADER][loop-0x60]==IVec_Pack(rigid.lights-rigid.farLights-1,0,4,0);
+        if(!stableRows)OSReport("Native replay lighting verify mismatch in stable uniform rows\n");
+    }
     bindProgram(bound);uniformOwner=chosen.layout;
-    uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh);}
-    {static const auto i=registerGxNamedProfile("submit.state");GxNamedProfileScope scope(i);
+    uploadRigidUniforms(rigid,uniforms,loop,count,mt,fresh,stableRows);
+    lastNativeUniformSerial=gxPicaStateSerial;}
+    {GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.state"));
     // A continuation runs under the state its predecessor applied (see above).
     if(chained&&!capturing&&appliedState.valid)++appliedSkips;else applyCommandState(p,material);}
-    static const auto drawIndex=registerGxNamedProfile("submit.draw");GxNamedProfileScope drawScope(drawIndex);
+    GxNamedProfileScope drawScope(DUSK_GX_PROFILE_INDEX("submit.draw"));
     const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes)&&!capturing;
+    const auto drawIndices=[&](const void* v,const std::uint16_t* ix,unsigned n){
+#if defined(__3DS__)
+        if(!capturing&&!unionMesh&&features::stripShadowBeast(owner)&&drawResidentRigidStrip(v,ix,n,mt))return true;
+#endif
+        return drawResidentRigid(v,ix,n,mt,retained);
+    };
     if(compactIndices){
-        if(!drawResidentRigid(sceneVertices,compactIndices,compactCount,mt,retained))return reject(gxGeometryFailure());
+        if(!drawIndices(sceneVertices,compactIndices,compactCount))return reject(gxGeometryFailure());
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(indexCount-compactCount,std::memory_order_relaxed);cullDrawCalls.fetch_add(1,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,compactCount,sceneVertices,compactIndices);
     }else if(bounded){
         for(unsigned r=0;r<runs.size;++r){
             const auto& run=runs.ranges[r];
-            if(!drawResidentRigid(vertices,indices+run.first,run.count,mt,retained))return reject(gxGeometryFailure());
+            if(!drawIndices(vertices,indices+run.first,run.count))return reject(gxGeometryFailure());
         }
+        // A capture reaches the runs only when it keeps the cull (the others draw the whole list).
+        captureEnd.drawn=true;
         cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(indexCount,std::memory_order_relaxed);
         cullIndicesCut.fetch_add(indexCount-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
         if(mt)countVertexPlan(chosen,rigid,runs.indices,vertices,indices+runs.ranges[0].first);
     }else{
-        if(!rigid.compact||!drawResidentRigid(vertices,indices,indexCount,mt,retained)){
+        if(!rigid.compact||!drawIndices(vertices,indices,indexCount)){
             if(unionMesh)invalidateAppliedState();
             return reject(gxGeometryFailure());
         }
@@ -1758,6 +2037,194 @@ bool submitPicaBlock(const std::uint32_t* words,unsigned count,bool multiTexture
     if(caster)rememberCaster(palette,vertices,indices,indexCount,caster);
     ++drawCount;return true;
 }
+namespace {
+// The index buffer word of the native Link draw being emitted (emitLinkKick).
+std::uint32_t linkKickAddress{};
+// Kicks that found no room after their words (never expected: the room for
+// the words and every kick is checked first).
+std::uint32_t linkKicksLost{};
+// Where the last native Link draw's words ended: the command buffer, the
+// offset after its kicks and the span (no submission, reclaim or canary split
+// since). A native draw that starts exactly there follows it with nothing
+// emitted in between: Citro3D sent nothing, so the groups and uniform rows the
+// previous one marked changed are still marked (Citro3D clears a mark only
+// when it sends that state, into the command buffer).
+struct LinkTail {const u32* buffer{};u32 offset{};std::uint32_t span{};bool valid{};};
+LinkTail linkTail;
+std::uint64_t linkStateMarks{},linkStateKept{},linkGuardedDraws{};
+// The indexed draw Citro3D appends after its context update (drawElements.c),
+// with the index buffer word of this run. The GPU guard calls it in place of
+// the library's draw (and again when it isolates the draw).
+void emitLinkKick(GPU_Primitive_t,int count,int,const void*){
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(!buffer||offset>size||size-offset<pica_indexed::count){++linkKicksLost;return;}
+    linkpica::writeKick(buffer+offset,linkKickAddress,u32(count));
+    GPUCMD_SetBufferOffset(offset+pica_indexed::count);
+    __C3D_Context.flags|=c3dDrawUsed; // as C3D_DrawElements
+}
+}
+bool linkPicaRuns(const void* vertices,const std::uint16_t* indices,unsigned indexCount,const gx::RigidVertexPlan& plan,
+                  residentCull::Runs& runs){
+    // The resident cull of submitNativeRigid as it runs for the player's
+    // shapes: a prepared draw is never a level, an alpha union, foliage, a
+    // mirror-chamber or a spring room shape (those need the room's owner or
+    // are refused by gx_command_draw.cpp armLinkCapture), so only the ordered
+    // and the plain runs apply, from the same rows. No counters: the caller
+    // counts what it draws.
+    runs.size=runs.indices=0;
+    if(!cullOn||!indices||indexCount<3||indexCount%3)return false;
+    GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
+    auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry);
+    if(!entry)return false;
+    bool bounded=false;
+    if(features::on(features::Id::worldCull)&&!cullRefine)bounded=cullOrderedRuns(plan,true,*entry,runs,nullptr);
+    if(!bounded){runs.size=runs.indices=0;bounded=cullRuns(plan,true,*entry,runs);}
+    return bounded;
+}
+bool linkPicaList(const void* vertices,const std::uint16_t* indices,unsigned indexCount,std::uint32_t address,
+                  const gx::RigidVertexPlan& plan,const NativeRigidLevels* levels,unsigned caster,LinkPicaList& out){
+    out.indices=indices;out.count=indexCount;out.address=address;out.bounded=false;out.runs.size=out.runs.indices=0;
+    out.levels=levels!=nullptr;out.linkBody=levels&&levels->linkBody;out.reduced=out.saved=out.shadowReduced=out.shadowSaved=0;
+    if(!(levels&&levels->scene))out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
+    else{
+        // As submitNativeRigid with a scene level: the plain cull decides,
+        // the ordered runs refine the full list only when it wins.
+        unsigned submitted=indexCount;
+        if(out.linkBody){
+            out.bounded=linkPicaRuns(vertices,indices,indexCount,plan,out.runs);
+            if(out.bounded)submitted=out.runs.indices;
+        }else if(cullOn&&indices&&indexCount>=3&&indexCount%3==0){
+            GxNamedProfileScope scope(DUSK_GX_PROFILE_INDEX("submit.cull"));
+            if(auto* entry=cullEntry(vertices,indices,indexCount,sizeof(gx::CompactRigidVertex),springGeometry)){
+                out.bounded=cullRuns(plan,true,*entry,out.runs);
+                submitted=out.bounded?out.runs.indices:indexCount;
+                const bool wantOrdered=features::on(features::Id::worldCull)&&!cullRefine;
+                if(wantOrdered&&levels->sceneCount>=submitted&&submitted>=residentCull::minOrderedIndices){
+                    residentCull::Runs ordered;
+                    if(cullOrderedRuns(plan,true,*entry,ordered)&&ordered.indices<=submitted){
+                        std::copy_n(ordered.ranges,ordered.size,out.runs.ranges);
+                        out.runs.size=ordered.size;out.runs.indices=ordered.indices;out.bounded=true;
+                    }
+                }
+            }
+        }
+        residentCull::Runs lower;
+        const bool lowerBounded=out.linkBody&&out.bounded&&submitted&&
+            linkPicaRuns(vertices,levels->scene,levels->sceneCount,plan,lower);
+        const unsigned lowerCount=lowerBounded?lower.indices:levels->sceneCount;
+        if(lowerCount<submitted){
+            std::uint32_t word{};
+            if(!gxIndexBufferWord(levels->scene,word))return false;
+            out.reduced=1;out.saved=submitted-lowerCount;
+            out.indices=levels->scene;out.count=levels->sceneCount;out.address=word;out.bounded=lowerBounded;
+            out.runs.size=lower.size;out.runs.indices=lower.indices;
+            std::copy_n(lower.ranges,lower.size,out.runs.ranges);
+        }
+    }
+    out.caster=out.linkBody?indices:out.indices;out.casterCount=out.linkBody?indexCount:out.count;
+    if(levels){
+        if(levels->caster&&levels->casterCount<out.casterCount){out.caster=levels->caster;out.casterCount=levels->casterCount;}
+        if(caster&&out.casterCount<indexCount){out.shadowReduced=1;out.shadowSaved=indexCount-out.casterCount;}
+    }
+    return true;
+}
+int submitLinkPica(const linkpica::Prepared& p,const std::uint32_t* words,const gx::RigidVertexPlan& plan,
+                   const std::array<std::uint32_t,7>& konst,unsigned caster,bool parse,const LinkPicaList& list,unsigned& indices){
+    GxProfileScope profile(GxProfilePart::submit);
+    GxNamedProfileScope submitScope(DUSK_GX_PROFILE_INDEX("linkpica.submit"));
+    indices=0;
+    if(!ready||!words||!p.stateWords||!list.indices||!list.count||!alphaIntervalCopySafe()||!tapeContextUsable())return -1;
+    const auto& runs=list.runs;
+    const bool bounded=list.bounded;
+    // The levels of detail it draws, counted as submitNativeRigid counts them.
+    auto countLevels=[&]{
+        if(!list.levels)return;
+        model_lod::DrawCounters counted;
+        counted.reduced=list.reduced;counted.indicesSaved=list.saved;
+        counted.shadowReduced=list.shadowReduced;counted.shadowIndicesSaved=list.shadowSaved;
+        model_lod::countDraw(counted);
+        if(list.linkBody&&list.reduced){
+            linkBodyLodPrepared.fetch_add(1,std::memory_order_relaxed);
+            linkBodyLodIndices.fetch_add(list.saved,std::memory_order_relaxed);
+        }
+    };
+    if(bounded&&!runs.size){
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(list.count,std::memory_order_relaxed);cullDrawsWhole.fetch_add(1,std::memory_order_relaxed);
+        countLevels();
+        if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
+        ++drawCount;return 1;
+    }
+    if(!platformPrepareGpuDraw())return -1;
+    // platformPrepareGpuDraw leaves at least 8192 words; Citro3D's own flush,
+    // invalidate and end commands need a few more after the draw.
+    constexpr u32 margin=1024;
+    const u32 kicks=bounded?runs.size:1u;
+    const u32 need=p.stateWords+kicks*pica_indexed::count+margin;
+    u32* buffer{};u32 size{},offset{};GPUCMD_GetBuffer(&buffer,&size,&offset);
+    if(!buffer||offset>size||size-offset<need)return -1;
+    // The words configure the multi-texture program they were captured under
+    // (the general one or a variant: one binary, so its code is the general
+    // program's): the code must be on the PICA, and the framebuffer the draw
+    // goes to must be set.
+    if(p.programVariant&&(!variantsReady||p.programVariant>=variantProgramsCreated))return -1;
+    shaderProgram_s* const bound=p.programVariant?&variantPrograms[p.programVariant]:&rigidMtProgram;
+    if(contextProgram()!=bound)C3D_BindProgram(bound);
+    boundProgram=bound;
+    if(__C3D_Context.flags&(c3dFrameBuf|c3dVshCode|c3dGshCode)){
+        C3Di_UpdateContext();
+        GPUCMD_GetBuffer(&buffer,&size,&offset);
+        if(!buffer||offset>size||size-offset<need)return -1;
+    }
+    // The GPU guard reads the projected mode during each guarded kick: this
+    // draw is never a projected one (its record kind is refused), and the
+    // flag of the draw before it must not be blamed on it.
+    multiProjectedDraw=false;
+    // Write live rows directly into the copy in the command buffer.
+    // Prepared words in the CPU heap stay as captured. The
+    // command buffer is flushed when the list is submitted, after this.
+    const bool follows=linkTail.valid&&linkTail.buffer==buffer&&linkTail.offset==offset&&linkTail.span==platformGpuSpanSerial();
+    {
+        GxNamedProfileScope copyScope(DUSK_GX_PROFILE_INDEX("linkpica.copy"));
+        linkpica::patchCopy(buffer+offset,words,p,plan,konst);
+    }
+    GPUCMD_SetBufferOffset(offset+p.stateWords);
+    const bool raw=!parse&&!gpuCanaryWatchesDraws();
+    const auto chosen=rigidProgramFor(plan,false,!p.programVariant);
+    const std::uint32_t lostBefore=linkKicksLost;
+    auto kick=[&](unsigned first,unsigned count){
+        linkKickAddress=linkpica::runAddress(list.address,first);
+        gxCountResidentDraw(p.vertices,sizeof(gx::CompactRigidVertexMT),list.indices+first,count); // measured gpu stage only
+        if(raw){gxCountOwnerDraw(int(count),list.indices+first,false);emitLinkKick(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first);}
+        else guardedDrawElements(GPU_TRIANGLES,int(count),C3D_UNSIGNED_SHORT,list.indices+first,emitLinkKick);
+        indices+=count;
+    };
+    if(bounded){
+        for(unsigned r=0;r<runs.size;++r)kick(runs.ranges[r].first,runs.ranges[r].count);
+        cullDraws.fetch_add(1,std::memory_order_relaxed);cullIndicesSeen.fetch_add(list.count,std::memory_order_relaxed);
+        cullIndicesCut.fetch_add(list.count-runs.indices,std::memory_order_relaxed);cullDrawCalls.fetch_add(runs.size,std::memory_order_relaxed);
+        countVertexPlan(chosen,plan,runs.indices,p.vertices,list.indices+runs.ranges[0].first,false);
+    }else{
+        kick(0,list.count);
+        countVertexPlan(chosen,plan,list.count,p.vertices,list.indices,false);
+    }
+    countLevels();
+    // Draws the guard did not see one by one: counted, their words parsed
+    // with the next guarded draw's or when the list is submitted.
+    if(raw)gpuCanaryCountRawDraws(kicks);else ++linkGuardedDraws;
+    // Citro3D did not send these words: every group, uniform row and this
+    // file's filters are sent again by the next draw through it (once). After
+    // another native draw with nothing in between, Citro3D's marks are still
+    // set: only the state serial moves.
+    if(follows){++gxPicaStateSerial;++linkStateKept;}
+    else{blockReplayed();++linkStateMarks;}
+    invalidatePicaCommandState();
+    {u32* end{};u32 endSize{},endOffset{};GPUCMD_GetBuffer(&end,&endSize,&endOffset);
+     linkTail={end,endOffset,platformGpuSpanSerial(),end!=nullptr};}
+    if(caster)rememberCaster(plan,p.vertices,list.caster,list.casterCount,caster);
+    ++drawCount;return linkKicksLost!=lostBefore?2:0;
+}
+void linkPicaStateMarks(std::uint64_t& marked,std::uint64_t& kept,std::uint64_t& guarded){marked=linkStateMarks;kept=linkStateKept;guarded=linkGuardedDraws;}
 
 
 // GPU-resident EFB capture (native render-to-texture): the main colour buffer
@@ -1790,6 +2257,10 @@ bool copyCaptureBack(const C3D_Tex& source,const C3D_Tex& destination){
     return true;
 }
 }
+// The item wheel trace (freeze_guard_ctru.cpp, SD ring-trace.txt): weak, so
+// host builds without the game runtime link this file unchanged.
+extern "C" void duskRingTraceStep(const char* step) __attribute__((weak));
+namespace {void ringTrace(const char* step){if(duskRingTraceStep)duskRingTraceStep(step);}}
 bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& plan,unsigned orient){
     if(!ready||!framebuffer||!alphaIntervalCopySafe()||plan.redChannel||plan.format!=6)return captureFail(1);
     unsigned dw{},dh{};auto* dst=static_cast<C3D_Tex*>(gpuCaptureTexture(handle,dw,dh));
@@ -1841,8 +2312,10 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     // Earlier draws must reach the queue before the transfer reads the target.
     if(!flushGxGeometry()||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return captureFail(9);
     const u32 line=fb.width*8*4/16,gap=(sw-fb.width)*8*4/16;
+    ringTrace("capture: transfer submit");
     C3D_SyncTextureCopy(static_cast<u32*>(fb.colorBuf),GX_BUFFER_DIM(line,0),static_cast<u32*>(captureScratch.data),
                         GX_BUFFER_DIM(line,gap),std::size_t(fb.width)*fb.height*4,8);
+    ringTrace("capture: transfer queued");
     if(!platformPrepareGpuDraw()||!C3D_FrameDrawOn(captureTarget))return captureFail(10);
     invalidatePicaCommandState();
     disableStencil();
@@ -1854,6 +2327,11 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
     C3D_TexSetFilter(&captureScratch,GPU_NEAREST,GPU_NEAREST);C3D_TexSetWrap(&captureScratch,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     C3D_TexBind(0,&captureScratch);
+    // Units 1 and 2 may still hold the last draw's samplers, and under water
+    // that is this very surface (the scene capture sampled by the refraction):
+    // the quad below would then render into a texture an enabled unit reads.
+    // Only unit 0 is read here; detach ours (Alpha 32, item wheel freeze hunt).
+    (void)pruneUnusedGxTextureUnits(1);
     C3D_TexEnv* env=C3D_GetTexEnv(0);C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,GPU_PRIMARY_COLOR,GPU_PRIMARY_COLOR);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
     for(int stage=1;stage<6;++stage)C3D_TexEnvInit(C3D_GetTexEnv(stage));
@@ -1906,6 +2384,7 @@ bool gpuCaptureCopy(void* framebuffer,std::uint64_t handle,const ColorCopyPlan& 
     if(padBottom)rectangle(0,fh,fw,th);
     if(padRight&&padBottom)rectangle(fw,fh,tw,th);
     const bool drawn=submitGxGeometry(batch);
+    ringTrace(drawn?"capture: quad submitted":"capture: quad refused");
     if(drawn&&quads>1)++capturePaddingFills;
     if(!drawn)cancelGxGeometry(batch);
     if(drawn&&direct){
@@ -1949,6 +2428,54 @@ bool screenQuad(const std::array<std::array<std::array<float,2>,4>,3>& coordinat
 }
 }
 #if defined(__3DS__)
+bool prepareSceneScaleCopy(){
+    if(!ready||gpuCanaryTransferLevel())return false;
+    if(sceneScaleColor.data)return true;
+    if(!C3D_TexInitWithParams(&sceneScaleColor,nullptr,{256,512,0,GPU_RGBA8,GPU_TEX_2D,true}))return false;
+    C3D_TexSetFilter(&sceneScaleColor,GPU_LINEAR,GPU_LINEAR);
+    C3D_TexSetWrap(&sceneScaleColor,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
+    return true;
+}
+bool compositeSceneScale(void* source,void* destination){
+    if(!sceneScaleColor.data||!source||!destination||!alphaIntervalCopySafe())return false;
+    const auto& input=*abi::frameBuf(source);
+    const auto& output=*abi::frameBuf(destination);
+    if(input.width!=192||input.height!=320||output.width!=240||output.height!=400)return false;
+    // The HUD and its item models get a fresh depth plane. The previous
+    // world plane stays available for the next picture's queued depth peeks.
+    if(!platformClearFramebuffer(destination,0,0)||platformReserveGpuEntries(2,500000000)!=GpuCompletion::complete)return false;
+    const u32 bytesPerTileRow=input.width*8*4;
+    const u32 gapBytes=(sceneScaleColor.width-input.width)*8*4;
+    C3D_SyncTextureCopy(static_cast<u32*>(input.colorBuf),GX_BUFFER_DIM(bytesPerTileRow/16,0),
+                        static_cast<u32*>(sceneScaleColor.data),GX_BUFFER_DIM(bytesPerTileRow/16,gapBytes/16),
+                        std::size_t(input.width)*input.height*4,8);
+    if(!platformBindFramebuffer(destination)||!platformPrepareGpuDraw())return false;
+    disableStencil();
+    C3D_FogGasMode(GPU_NO_FOG,GPU_PLAIN_DENSITY,false);
+    C3D_SetViewport(0,0,output.width,output.height);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE,0,0,0,0);
+    C3D_CullFace(GPU_CULL_NONE);
+    C3D_DepthMap(true,-1,0);
+    C3D_EarlyDepthTest(false,GPU_EARLYDEPTH_GREATER,0);
+    C3D_DepthTest(false,GPU_ALWAYS,GPU_WRITE_COLOR);
+    C3D_AlphaTest(false,GPU_ALWAYS,0);
+    C3D_AlphaBlend(GPU_BLEND_ADD,GPU_BLEND_ADD,GPU_ONE,GPU_ZERO,GPU_ONE,GPU_ZERO);
+    C3D_TexEnvBufUpdate(C3D_Both,0);
+    C3D_TexBind(0,&sceneScaleColor);
+    (void)pruneUnusedGxTextureUnits(1);
+    for(int stage=0;stage<6;++stage)C3D_TexEnvInit(C3D_GetTexEnv(stage));
+    auto* env=C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(env,C3D_Both,GPU_TEXTURE0,GPU_PRIMARY_COLOR,GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
+    // Stay inside the populated rectangle, including the bilinear footprint.
+    const float left=0.5f/sceneScaleColor.width,right=(input.width-0.5f)/sceneScaleColor.width;
+    const float top=1-0.5f/sceneScaleColor.height,bottom=1-(input.height-0.5f)/sceneScaleColor.height;
+    std::array<std::array<std::array<float,2>,4>,3> coordinates{};
+    coordinates[0]={{{left,bottom},{right,bottom},{right,top},{left,top}}};
+    const bool composed=screenQuad(coordinates);
+    invalidatePicaCommandState();
+    return composed;
+}
 bool prepareGxScreenProjectors(const gx::ScreenProjectors& projectors,const std::array<gx::Texture,2>& textures,
                                std::array<float,2>& extent){
     auto* framebuffer=activeFramebuffer();
@@ -2433,6 +2960,76 @@ struct CasterProfileTag {
     void set(unsigned next){tag=next;platformSetGpuShadowTag(next);}
     ~CasterProfileTag(){if(tag)platformSetGpuShadowTag(0);}
 };
+#if defined(__3DS__)
+constexpr unsigned casterBatchSources=4,casterBatchMatrices=24;
+struct BeastCasterSource {
+    const void* vertices{};
+    const std::uint16_t* indices{};
+    unsigned count{},matrices{};
+    std::array<std::int8_t,skin::maxMatrices> rows{};
+    bool operator==(const BeastCasterSource&)const=default;
+};
+struct BeastCasterBatch {
+    std::array<BeastCasterSource,casterBatchSources> source{};
+    const gx::CompactRigidVertexMT* vertices{};
+    const std::uint16_t* indices{};
+    unsigned count{};
+};
+const BeastCasterBatch* prepareBeastCaster(std::span<const CasterDraw* const> draws,const gx::StaticCompactCache& vertices){
+    static_assert(offsetof(gx::CompactRigidVertex,matrix)==offsetof(gx::CompactRigidVertexMT,matrix));
+    static std::array<BeastCasterBatch,32> batches{};
+    static unsigned count{},cursor{};
+    static std::uint32_t vertexEpoch{},indexEpoch{};
+    constexpr unsigned capacity=192*1024;
+    if(!beastCasterStorage||vertexEpoch!=vertices.epoch||indexEpoch!=residentIndexEpoch()){
+        count=cursor=0;
+        vertexEpoch=vertices.epoch;
+        indexEpoch=residentIndexEpoch();
+    }
+    BeastCasterBatch next;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        next.source[i]={d.vertices,d.indices,d.indexCount,d.matrices,d.offsets};
+    }
+    for(unsigned i=0;i<count;++i)if(batches[i].source==next.source)return &batches[i];
+    if(count==batches.size())return nullptr;
+    std::array<unsigned,casterBatchSources> spans{};
+    unsigned totalVertices=0;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        if(!residentIndexRange(d.indices,d.indexCount))return nullptr;
+        spans[i]=1+*std::max_element(d.indices,d.indices+d.indexCount);
+        if(!vertices.contains(d.vertices,spans[i]*sizeof(gx::CompactRigidVertexMT)))return nullptr;
+        totalVertices+=spans[i];next.count+=d.indexCount;
+    }
+    const auto vertexBytes=totalVertices*sizeof(gx::CompactRigidVertexMT);
+    const auto bytes=(vertexBytes+next.count*sizeof(std::uint16_t)+31u)&~std::size_t(31);
+    if(totalVertices>65535||bytes>capacity-cursor)return nullptr;
+    if(!beastCasterStorage)beastCasterStorage=linearMemAlign(capacity,32);
+    if(!beastCasterStorage)return nullptr;
+    auto* at=static_cast<std::byte*>(beastCasterStorage)+cursor;
+    auto* outVertices=reinterpret_cast<gx::CompactRigidVertexMT*>(at);
+    auto* outIndices=reinterpret_cast<std::uint16_t*>(at+vertexBytes);
+    next.vertices=outVertices;next.indices=outIndices;
+    unsigned base=0,matrix=0;
+    for(unsigned i=0;i<draws.size();++i){
+        const auto& d=*draws[i];
+        for(unsigned j=0;j<d.indexCount;++j){
+            const auto source=d.indices[j];
+            gx::CompactRigidVertexMT v;
+            std::memcpy(&v,static_cast<const std::byte*>(d.vertices)+source*sizeof(v),sizeof(v));
+            const auto* offset=std::find(d.offsets.data(),d.offsets.data()+d.matrices,v.matrix[0]);
+            if(offset==d.offsets.data()+d.matrices)return nullptr;
+            v.matrix[0]=std::int8_t(10+3*(matrix+unsigned(offset-d.offsets.data())));
+            outVertices[base+source]=v;
+            *outIndices++=std::uint16_t(base+source);
+        }
+        base+=spans[i];matrix+=d.matrices;
+    }
+    if(R_FAILED(GSPGPU_FlushDataCache(at,bytes)))return nullptr;
+    cursor+=bytes;batches[count]=next;return &batches[count++];
+}
+#endif
 // The thread that draws: every shape issued before the pass has been drawn.
 bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span<const ShadowCasterView> views,
                    GpuShadowProfileMode profile){
@@ -2499,11 +3096,18 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
         C3D_TexEnvSrc(env,C3D_Both,GPU_CONSTANT,GPU_CONSTANT,GPU_CONSTANT);C3D_TexEnvFunc(env,C3D_Both,GPU_REPLACE);
         C3D_TexEnvColor(env,0xffffffff);
         unsigned scissorSlot=0;
+#if defined(__3DS__)
+        std::array<bool,casterDrawCapacity> covered{};
+        const bool mergeBeasts=!profiling&&features::mirrorChamber&&features::on(features::More::beastCasters);
+#endif
         const float fw=float(width),fh=float(height);
         const bool outerReplaying=gxReplaying;const std::uint16_t outerOwner=gxReplayOwner;
         gxCasterPassNow=true;
         for(unsigned n=0;n<draws&&okay;++n){
             const auto& d=casterDraws[n];
+#if defined(__3DS__)
+            if(covered[n])continue;
+#endif
             if(!d.slot||d.slot>views.size()||!views[d.slot-1].used)continue;
             const auto& view=views[d.slot-1];
             if(passTag==DUSK_SHADOW_GPU_SHARED_CLEAR){
@@ -2536,7 +3140,39 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
             setUniformRow(uniforms+7,{sy*view.st[1][0],sy*view.st[1][1],sy*view.st[1][2],sy*view.st[1][3]+oy},false);
             setUniformRow(uniforms+8,{0,0,0,-0.5f},false);
             setUniformRow(uniforms+9,{0,0,0,1},false);
-            if(!drawResidentRigid(d.vertices,d.indices,d.indexCount,mt))okay=false;
+#if defined(__3DS__)
+            if(mergeBeasts&&d.owner==features::shadowBeastOwner&&!d.retained&&d.matrices<=casterBatchMatrices){
+                std::array<const CasterDraw*,casterBatchSources> sources{&d};
+                std::array<unsigned,casterBatchSources> places{n};
+                unsigned take=1,matrices=d.matrices;
+                for(unsigned other=n+1;other<draws&&take<sources.size();++other){
+                    const auto& next=casterDraws[other];
+                    if(covered[other]||next.owner!=d.owner||next.slot!=d.slot||next.retained||
+                       next.matrices>casterBatchMatrices-matrices)continue;
+                    sources[take]=&next;places[take++]=other;matrices+=next.matrices;
+                }
+                const auto* cache=gx::staticCompactCache();
+                const auto* batch=take>1&&cache?prepareBeastCaster({sources.data(),take},*cache):nullptr;
+                if(batch){
+                    unsigned row=10;
+                    for(unsigned k=0;k<take;++k){
+                        const auto& src=*sources[k];
+                        covered[places[k]]=true;
+                        for(unsigned r=0;r<3u*src.matrices;++r)setUniformRow(uniforms+row++,casterRows[src.firstRow+r],false);
+                    }
+                    okay=drawResidentRigid(batch->vertices,batch->indices,batch->count,true);
+                    beastCasterBatches.fetch_add(1,std::memory_order_relaxed);
+                    beastCasterSaved.fetch_add(take-1,std::memory_order_relaxed);
+                    ++drawCount;
+                    continue;
+                }
+            }
+#endif
+            bool drawn=false;
+#if defined(__3DS__)
+            if(features::stripShadowBeast(d.owner))drawn=drawResidentRigidStrip(d.vertices,d.indices,d.indexCount,mt);
+#endif
+            if(!drawn&&!drawResidentRigid(d.vertices,d.indices,d.indexCount,mt))okay=false;
             else {
                 ++drawCount;
                 if(d.retained){
@@ -2573,6 +3209,230 @@ bool runCasterPass(const void* identity,unsigned width,unsigned height,std::span
     }
     return true;
 }
+}
+
+// Step 0.5 of PICA_PROTOCOL.md (gx_pica.hpp runPicaProbe). The draw goes
+// through the steps submitNativeRigid takes for a resident record, without
+// its cull, level and caster work: palette rows written into the plan,
+// platformPrepareGpuDraw, program bind, uploadRigidUniforms (the row filter
+// against Citro3D's mirror), applyCommandState, drawResidentRigid (the
+// guarded C3D_DrawElements, where Citro3D sends the dirty rows and state).
+namespace {
+constexpr unsigned probeRings=15,probeSegments=20,probeVertices=probeRings*probeSegments; // 300
+constexpr unsigned probeIndices=1002,probeBones=20,probeLights=4;
+static_assert(probeIndices%6==0&&probeIndices/6<=(probeRings-1)*probeSegments);
+static_assert(skin::row(probeBones-1)+3<=89&&skin::paletteRow==19+4*probeLights);
+struct PicaProbe {
+    gx::RigidVertexPlan plan;
+    std::array<std::array<std::array<float,4>,3*probeBones>,2> poses; // two poses, alternated draw by draw
+    gx::RasterPlan raster;
+    std::array<gx::PicaMaterialPlan,2> material; // alternated: every draw applies its state
+    std::array<std::array<float,4>,2> ambient,materialColor;
+    gx::CompactRigidVertex* vertices;std::uint16_t* indices;
+    std::uint64_t reportTick,tickCost;
+    std::uint32_t serial;
+    // Since the last report (once a second).
+    struct Stats {
+        std::array<std::uint32_t,1024> histogram; // total microseconds per draw, last bin = 1023 and more
+        std::uint64_t ticks,maxTicks,prepTicks,uploadTicks,stateTicks,drawTicks,rows,words;
+        std::uint32_t draws,wordSamples,pictures,skipped,failed;
+        const char* skip;
+    } s;
+};
+PicaProbe* picaProbe{};
+bool picaProbeMt{},picaProbeBroken{};
+}
+extern "C" OSThread* OSGetCurrentThread();
+namespace gx {bool finishCompactRigidUniforms(RigidVertexPlan&,const std::array<float,2>&);}
+void setPicaProbe(unsigned draws,bool multiTexture){picaProbeDraws=draws;picaProbeMt=multiTexture;}
+namespace {
+// The prepared mesh and its rows, built once at the first picture.
+// The port's own heap (std::malloc), never a game (JKR) heap: global new
+// takes the game's current heap.
+static_assert(std::is_trivially_destructible_v<PicaProbe>);
+PicaProbe* buildPicaProbe(){
+    void* memory=std::malloc(sizeof(PicaProbe));
+    if(!memory)return nullptr;
+    auto* p=new(memory) PicaProbe{};
+    p->vertices=static_cast<gx::CompactRigidVertex*>(linearAlloc(probeVertices*sizeof(gx::CompactRigidVertex)));
+    p->indices=static_cast<std::uint16_t*>(linearAlloc(probeIndices*sizeof(std::uint16_t)));
+    if(!p->vertices||!p->indices){
+        if(p->vertices)linearFree(p->vertices);
+        if(p->indices)linearFree(p->indices);
+        std::free(p);return nullptr;
+    }
+    // A tube 50 units wide and 120 tall (Link's body is about 140), bones in
+    // patches of 15 vertices, every vertex one matrix (3 rows, compact palette).
+    for(unsigned r=0;r<probeRings;++r)for(unsigned s=0;s<probeSegments;++s){
+        const unsigned n=r*probeSegments+s,bone=n*probeBones/probeVertices;
+        const float a=6.2831853f*float(s)/probeSegments,c=std::cos(a),sn=std::sin(a);
+        auto& v=p->vertices[n];
+        v={};v.position={25.f*c,-60.f+120.f*float(r)/(probeRings-1),25.f*sn};
+        v.normal={std::int16_t(16383.f*c),0,std::int16_t(16383.f*sn)};
+        v.texcoord={std::int16_t(s*64),std::int16_t(r*64)};
+        v.matrix={std::int8_t(skin::row(bone)),std::int8_t(skin::row(bone))};
+        v.color={255,255,255,255};
+    }
+    for(unsigned q=0,at=0;at<probeIndices;++q){
+        const unsigned r=q/probeSegments,s=q%probeSegments,s1=(s+1)%probeSegments;
+        const auto i0=std::uint16_t(r*probeSegments+s),i1=std::uint16_t(r*probeSegments+s1);
+        const auto i2=std::uint16_t(i0+probeSegments),i3=std::uint16_t(i1+probeSegments);
+        for(const auto i:{i0,i2,i1,i1,i2,i3})p->indices[at++]=i;
+    }
+    if(R_FAILED(GSPGPU_FlushDataCache(p->vertices,probeVertices*sizeof(gx::CompactRigidVertex)))||
+       R_FAILED(GSPGPU_FlushDataCache(p->indices,probeIndices*sizeof(std::uint16_t)))){
+        linearFree(p->vertices);linearFree(p->indices);std::free(p);return nullptr;
+    }
+    // Two poses: each bone turned a little about z and moved, so that every
+    // palette row differs from the draw before (all 60 are sent each draw).
+    for(unsigned pose=0;pose<2;++pose)for(unsigned k=0;k<probeBones;++k){
+        const float t=(pose?0.02f:-0.02f)*float(k%5),c=std::cos(t),sn=std::sin(t);
+        auto* m=&p->poses[pose][3*k];
+        m[0]={c,-sn,0,pose*0.5f};m[1]={sn,c,0,0.25f*float(k)*float(pose)};m[2]={0,0,1,0};
+    }
+    auto& rigid=p->plan;
+    rigid.matrixOffsets.fill(-1);rigid.normalOffsets.fill(-1);
+    rigid.multiTexture=picaProbeMt;rigid.multiRowUnits=0; // no texture unit rows: palette up to row 92
+    rigid.lights=probeLights;rigid.indexedMatrices=true;
+    rigid.compactPalette=true;rigid.matrices=probeBones;rigid.skinEntries=probeBones;rigid.skinPaletteBase=skin::paletteRow;
+    rigid.paletteEnd=skin::rowsReached(probeBones);
+    rigid.decodedNormalScale=1.f/16384.f;rigid.decodedTex0Scale=1.f/256.f;
+    rigid.color.lit=1;rigid.color.material={1,1,1,1};rigid.color.ambient={0.2f,0.2f,0.2f,1};
+    auto& u=rigid.uniforms;
+    // Clip = (x/125, y/125, -w/2, 1): on screen, inside the reversed depth range.
+    u[6]={0.008f,0,0,0};u[7]={0,0.008f,0,0};u[8]={0,0,0,-0.5f};u[9]={0,0,0,1};
+    u[10]=rigid.color.ambient;
+    for(unsigned i=0;i<probeLights;++i){
+        const unsigned n=19+4*i;
+        u[n]={150.f*float(i)-225.f,200.f,300.f,1};u[n+1]={0.3f,0.3f,0.3f,1};u[n+2]={0,0,1,0};u[n+3]={1,0,0,0};
+    }
+    for(unsigned k=0;k<probeBones;++k)std::copy_n(&p->poses[0][3*k],3,&u[skin::row(k)]);
+    if(!gx::finishCompactRigidUniforms(rigid,{1.f,1.f})||rigid.uniformCount()!=skin::rowsReached(probeBones)){
+        linearFree(p->vertices);linearFree(p->indices);std::free(p);return nullptr;
+    }
+    p->ambient={std::array<float,4>{0.2f,0.2f,0.2f,1},{0.25f,0.2f,0.2f,1}};
+    p->materialColor={std::array<float,4>{0.9f,0.8f,0.7f,1},{0.7f,0.8f,0.9f,1}};
+    // Off-screen: alpha test NEVER kills every fragment after the combiners;
+    // depth test NEVER and no colour, alpha or depth write keep any pixel out
+    // even without it. No stencil, no blend, no fog (applyCommandRaster).
+    auto& r=p->raster;
+    r.scissor=gx::picaScissor({0,0,gx::currentTargetExtent.logicalWidth,gx::currentTargetExtent.logicalHeight});
+    r.depth={true,0,false};r.alpha={0,0};r.alphaSecond={7,0};r.cull=0;r.writeRgb=false;r.writeAlpha=false;
+    for(unsigned m=0;m<2;++m){
+        auto& mat=p->material[m];
+        mat.stageCount=std::uint8_t(1+m);
+        mat.stages[0].rgb={gx::MaterialFunction::replace,{{{gx::MaterialSource::primary,gx::MaterialOperand::color}}}};
+        mat.stages[0].alpha={gx::MaterialFunction::replace,{{{gx::MaterialSource::primary,gx::MaterialOperand::alpha}}}};
+        mat.stages[0].constant={10,20,30,255};
+        if(m){
+            mat.stages[1].rgb={gx::MaterialFunction::modulate,{{{gx::MaterialSource::previous,gx::MaterialOperand::color},{gx::MaterialSource::constant,gx::MaterialOperand::color}}}};
+            mat.stages[1].alpha={gx::MaterialFunction::replace,{{{gx::MaterialSource::previous,gx::MaterialOperand::alpha}}}};
+            mat.stages[1].constant={200,100,50,255};
+        }
+    }
+    // Cost of one svcGetSystemTick, to read the parts (four inside each timed draw).
+    const std::uint64_t first=svcGetSystemTick();
+    std::uint64_t last=first;
+    for(unsigned n=0;n<16;++n)last=svcGetSystemTick();
+    p->tickCost=(last-first)/16;
+    p->reportTick=last;
+    return p;
+}
+void reportPicaProbe(PicaProbe& probe,std::uint64_t now){
+    if(now-probe.reportTick<SYSCLOCK_ARM11)return;
+    auto& p=probe.s;
+    const double us=1e6/double(SYSCLOCK_ARM11),n=p.draws?double(p.draws):1.0;
+    unsigned p95=0;
+    if(p.draws){
+        const std::uint64_t want=(std::uint64_t(p.draws)*95+99)/100;
+        std::uint64_t seen=0;
+        while(p95+1<p.histogram.size()&&(seen+=p.histogram[p95])<want)++p95;
+    }
+    const char* program=picaProbeMt?"multi-texture":"rigid";
+    OSReport("Native PICA probe: program=%s draws=%lu pictures=%lu skipped=%lu us/draw mean=%.1f p95=%u max=%.0f parts prep=%.1f upload=%.1f state=%.1f draw=%.1f\n",
+        program,static_cast<unsigned long>(p.draws),static_cast<unsigned long>(p.pictures),static_cast<unsigned long>(p.skipped),
+        double(p.ticks)*us/n,p95,double(p.maxTicks)*us,double(p.prepTicks)*us/n,double(p.uploadTicks)*us/n,double(p.stateTicks)*us/n,double(p.drawTicks)*us/n);
+    const std::uint64_t elapsed=now-probe.reportTick;
+    OSReport("Native PICA probe uniforms: rows/draw=%.1f bytes/draw=%.0f bytes/s=%llu; command words/draw=%.0f; tick=%.2f us (4 in each draw)%s%s\n",
+        double(p.rows)/n,16.0*double(p.rows)/n,static_cast<unsigned long long>(16*p.rows*SYSCLOCK_ARM11/elapsed),
+        p.wordSamples?double(p.words)/p.wordSamples:0.0,double(probe.tickCost)*us,p.failed?"; draw refused: ":"",p.failed?gxPicaFailure():"");
+    if(p.skip)OSReport("Native PICA probe: pictures skipped or cut short: %s\n",p.skip);
+    p={};probe.reportTick=now;
+}
+}
+void runPicaProbe(){
+    if(!picaProbeDraws||picaProbeBroken)return;
+    if(!picaProbe){
+        if(!ready||!(picaProbeMt?rigidMtProgramCreated:rigidProgramCreated))return;
+        // A stop of the single-texture program learned by the GPU guard: the
+        // next start must not draw it again (it would stop again).
+        if(!picaProbeMt&&gpuCanaryRigidSingleRefused()){
+            picaProbeBroken=true;
+            OSReport("Native PICA probe: off, the GPU guard learned a stop of the single-texture rigid program on this console\n");
+            return;
+        }
+        // With the canaries off (the default) a stop in a probe draw is
+        // recorded unattributed and teaches the guard nothing: a start after
+        // any GPU stop runs without the probe, so a stop never repeats.
+        if(gpuCanaryPreviousStartStoppedGpu()){
+            picaProbeBroken=true;
+            OSReport("Native PICA probe: off for this start: the start before ended on a GPU stop (gpu-hangs.txt); the next start draws it again\n");
+            return;
+        }
+        picaProbe=buildPicaProbe();
+        if(!picaProbe){picaProbeBroken=true;OSReport("Native PICA probe: off, no memory for the mesh\n");return;}
+        OSReport("Native PICA probe: on, %u draws a picture, program %s, %u vertices %u indices %u bones %u lights, %u uniform rows\n",
+            picaProbeDraws,picaProbeMt?"gx_rigid_mt.v.pica":"gx_rigid.v.pica",probeVertices,probeIndices,probeBones,probeLights,
+            picaProbe->plan.uniformCount());
+    }
+    auto& probe=*picaProbe;auto& p=probe.s;
+    ++p.pictures;
+    // The caller holds the GPU (after the picture's sync); a loan to the
+    // worker would end here (platformGpuOwner syncs on the game thread).
+    if(!ready||!alphaIntervalCopySafe()||!gx::currentTargetExtent.valid()||platformGpuOwner()!=OSGetCurrentThread()){
+        ++p.skipped;p.skip=!ready?"renderer not ready":"alpha interval, target or GPU owner";
+        reportPicaProbe(probe,svcGetSystemTick());return;
+    }
+    auto& plan=probe.plan;
+    const auto chosen=rigidProgramFor(plan,false,true);
+    const bool mt=plan.multiTexture;
+    const int uniforms=mt?rigidMtUniforms:rigidUniforms,loop=mt?rigidMtLoop:rigidLoop;
+    const unsigned count=plan.uniformCount();
+    const bool retained=retainedDraw::compiled&&features::on(features::Id::retainedShapes);
+    const unsigned savedFade=drawFade;drawFade=255;
+    auto& u=plan.uniforms;
+    for(unsigned d=0;d<picaProbeDraws;++d){
+        const std::uint64_t t0=svcGetSystemTick();
+        // The bones of this draw, its material colour and ambient.
+        const auto& pose=probe.poses[(probe.serial+d)&1];
+        for(unsigned k=0;k<probeBones;++k)std::memcpy(&u[skin::row(k)],&pose[3*k],3*sizeof(u[0]));
+        const unsigned m=d&1;
+        u[10]=probe.ambient[m];u[93]=probe.materialColor[m];
+        ++gxPicaStateSerial; // never a continuation of the draw before
+        if(!platformPrepareGpuDraw()){++p.failed;break;}
+        u32* buffer{};u32 size{},start{};GPUCMD_GetBuffer(&buffer,&size,&start);
+        const std::uint64_t t1=svcGetSystemTick();
+        const bool fresh=uniformOwner!=chosen.layout;
+        const auto rowsBefore=uniformRowsWritten;
+        bindProgram(chosen.program);uniformOwner=chosen.layout;
+        uploadRigidUniforms(plan,uniforms,loop,count,mt,fresh);
+        p.rows+=uniformRowsWritten-rowsBefore;
+        const std::uint64_t t2=svcGetSystemTick();
+        applyCommandState(probe.raster,probe.material[m]);
+        const std::uint64_t t3=svcGetSystemTick();
+        if(!drawResidentRigid(probe.vertices,probe.indices,probeIndices,mt,retained)){++p.failed;break;}
+        const std::uint64_t t4=svcGetSystemTick();
+        u32* after{};u32 afterSize{},end{};GPUCMD_GetBuffer(&after,&afterSize,&end);
+        if(after==buffer&&end>=start){p.words+=end-start;++p.wordSamples;}
+        const std::uint64_t total=t4-t0;
+        p.ticks+=total;p.maxTicks=std::max(p.maxTicks,total);
+        p.prepTicks+=t1-t0;p.uploadTicks+=t2-t1;p.stateTicks+=t3-t2;p.drawTicks+=t4-t3;
+        ++p.histogram[std::min<std::uint64_t>(total*1000000/SYSCLOCK_ARM11,p.histogram.size()-1)];
+        ++p.draws;
+    }
+    drawFade=savedFade;++probe.serial;
+    if(p.failed)p.skip="a draw was refused (reason on the uniforms line)";
+    reportPicaProbe(probe,svcGetSystemTick());
 }
 
 int gxBoundProgramKind(){

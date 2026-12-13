@@ -1,5 +1,8 @@
 #include "gx_worker_runtime.hpp"
+#include "profile.hpp"
 #include "gx_worker_sync.hpp"
+#include "gx_heap_overlap.hpp"
+#include "aram_scratch.hpp"
 #include "gx_front.hpp"
 #include "native_packets.hpp"
 #include "packet_tape.hpp"
@@ -9,6 +12,8 @@
 #include "screen_effects.hpp"
 #include "bootstrap.hpp"
 #include "os_thread.hpp"
+#include "gx_profile.hpp"
+#include "perf_features.hpp"
 #include <3ds.h>
 #include <dolphin/os.h>
 #include <atomic>
@@ -24,7 +29,8 @@ extern "C" void _fini();
 // gx_command_draw.cpp: conditional sections (gx_worker_sync.hpp).
 namespace dusk::native {void nativeSectionStatistics(std::uint64_t& queued,std::uint64_t& skipped,std::uint64_t& shapesSkipped,std::uint64_t& runsDropped);
 void nativeRunStatistics(std::uint64_t& queued,std::uint64_t& refusedForArrays);
-void nativeWorkerStatistics(std::uint64_t& queued,std::uint64_t& lists,std::uint64_t& failures);}
+void nativeWorkerStatistics(std::uint64_t& queued,std::uint64_t& lists,std::uint64_t& failures);
+unsigned takeNativeRunRefusal();}
 extern "C" std::uint8_t __start__[];
 namespace dusk::native {
 namespace {
@@ -42,6 +48,35 @@ constexpr int workerPriority=12;
 OSThread workerRecord;
 OSThread* gameRecord{};
 bool threadRunning{};
+bool heapOverlapTrace{};
+unsigned freshHeapPublications{};
+bool onOverlappingGameThread(){
+    return threadRunning&&OSGetCurrentThread()==gameRecord&&gxworker::queue().overlapping()&&
+        !gxworker::Queue::consuming();
+}
+bool admitFreshHeapPublication(){
+    if(!onOverlappingGameThread()||!features::on(features::More::heapPublish))return false;
+    ++freshHeapPublications;
+    return true;
+}
+void reportHeapOverlap(const HeapOverlapSite& site){
+    auto& queue=gxworker::queue();
+    const bool trace=(heapOverlapTrace||entry::active())&&threadRunning&&OSGetCurrentThread()==gameRecord&&queue.overlapping()&&!gxworker::Queue::consuming();
+    if(!trace){gxOverlapSync(1);return;}
+    constexpr const char* operations[]{"attach","detach","destroy","free","freeAll","freeTail","resize"};
+    const auto before=queue.counters().drawnByGame;
+    const auto begin=gxProfileTick();
+    gxOverlapSync(1);
+    const auto elapsed=gxProfileTick()-begin;
+    const auto shapes=queue.counters().drawnByGame-before;
+    if(elapsed>SYSCLOCK_ARM11/200||shapes>=16){
+        constexpr const char* aramKinds[]{"none","sync-command","decoder"};
+        OSReport("Native GX heap handoff: op=%s caller=%p heap=%p block=%p tick=%llu ms=%.2f draws=%llu aram=%s\n",
+                 operations[unsigned(site.mutation)],site.caller,site.heap,site.block,
+                 static_cast<unsigned long long>(begin),double(elapsed)*1000.0/SYSCLOCK_ARM11,
+                 static_cast<unsigned long long>(shapes),aramKinds[unsigned(aram_scratch::release)]);
+    }
+}
 Handle wakeEvent{},progressEvent{};
 std::uint32_t gameFpscr{};
 // The game thread's core (startGxWorker, before the worker thread is created).
@@ -194,6 +229,30 @@ void wanted(void* site){
 }
 // Overlap syncs by where they came from (reason of gxOverlapSync).
 std::uint64_t overlapHooks[5]{};
+// Draw syncs of the game processor that found shapes queued (the draw
+// barrier, syncGxWorkerForDraw), by why the draw was not queued itself (the
+// RunRefusal of gx_command_draw.hpp the barrier took: 0 a draw that was no
+// deferred run, 1 runs not deferred now, 2 runs with arrays in writable
+// memory, 3 a J3D shape's own list, 4 the queue refused the record), and by
+// the draw's owner (gx_profile.hpp: profile name + 1, 800 and up unowned
+// lists): how many, the shapes the game thread drew there in the worker's
+// place, its ticks there. Always on: one look per draw sync. The periodic
+// report prints them: the cause of a takeover that the sync lines only call
+// "draw" (zone 321, Ganondorf's cape, 2026-12-09).
+struct DrawSyncCount {std::uint32_t syncs{},shapes{};std::uint64_t ticks{};};
+std::array<DrawSyncCount,5> drawSyncsByWhy{};
+struct DrawSyncOwner {std::uint32_t owner{};DrawSyncCount count{};bool used{};};
+std::array<DrawSyncOwner,6> drawSyncOwners{};
+void noteDrawSync(unsigned why,std::uint32_t shapes,std::uint64_t ticks){
+    auto& count=drawSyncsByWhy[why<drawSyncsByWhy.size()?why:0];
+    ++count.syncs;count.shapes+=shapes;count.ticks+=ticks;
+    const std::uint32_t owner=gxDrawOwnerNow();
+    for(auto& entry:drawSyncOwners){
+        if(entry.used&&entry.owner!=owner)continue;
+        entry.used=true;entry.owner=owner;++entry.count.syncs;entry.count.shapes+=shapes;entry.count.ticks+=ticks;
+        break;
+    }
+}
 void gpuToWorker(){platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,true,wanted);}
 bool frontWord{};
 }
@@ -216,12 +275,21 @@ void gxSessionWords(bool front){
 // The game processor's draw barrier (game_startup.cpp): it is about to draw.
 void syncGxWorkerForDraw(){
     auto& queue=gxworker::queue();
-    if(queue.busy()&&!gxworker::Queue::consuming()&&threadRunning)reportDrawSync(queue.overlapping());
+    const unsigned why=takeNativeRunRefusal();
+    if(queue.busy()&&!gxworker::Queue::consuming()&&threadRunning){
+        reportDrawSync(queue.overlapping());
+        const auto before=queue.counters().drawnByGame;
+        const auto start=svcGetSystemTick();
+        queue.sync(gxworker::SyncCause::draw);
+        noteDrawSync(why,std::uint32_t(queue.counters().drawnByGame-before),svcGetSystemTick()-start);
+        return;
+    }
     queue.sync(gxworker::SyncCause::draw);
 }
 namespace {
 void gpuToGame(){platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,false,wanted);}
 void* run(void*){
+    profile::startThread("worker");
     // The game thread's rounding mode, flush-to-zero and default-NaN bits:
     // the replay computes the same floats on either thread.
     writeFpscr((readFpscr()&0xf80000ffu)|(gameFpscr&~0xf80000ffu));
@@ -262,6 +330,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         std::fclose(file);
     }
     gameRecord=gameThread=OSGetCurrentThread();gameFpscr=readFpscr();gameCore=svcGetProcessorID();
+    profile::startThread("game");
     gameStackTop=static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
     // Deferred mode has no worker, but the GPU functions still draw what is
     // queued before they go on (the same order as with the worker).
@@ -300,6 +369,8 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         gxSessionWords(frontWord);
     }
     gxWorkerSyncHook=+[]{syncAt(__builtin_return_address(0));};
+    gxHeapOverlapHook=reportHeapOverlap;
+    gxFreshHeapPublicationHook=admitFreshHeapPublication;
     fatalRelayHook=relayWorkerFatal;gpuHangRelayHook=relayWorkerGpuHang;
     gxWorkerConsumingHook=+[]{return gxworker::Queue::consuming();};
     reportTick=svcGetSystemTick();
@@ -307,6 +378,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
     return true;
 }
 bool gxWorkerDrawing(){return threadRunning;}
+bool gxWorkerDrawThread(){return OSGetCurrentThread()==&workerRecord;}
 void stopGxWorker(){
     auto& queue=gxworker::queue();
     if(queue.mode()==gxworker::Mode::off)return;
@@ -342,7 +414,16 @@ void stopGxWorker(){
 // drawing and no trial is started for a while (600 pictures, doubling up to
 // 4800). A rest can therefore cost at most a trial, never a picture rate
 // below the one without the worker. SD switch gx-rest-measured-off.txt:
-// the Alpha 13 rule. The automatic test's onecore phase switches the queue
+// the Alpha 13 rule.
+//
+// Alpha 33: a trial that is plainly lost ends at once. On the console no
+// trial was ever won: twelve in the stored run logs up to 2026-12-13, each
+// lost by 1.7 to 3.4 times (551 against 227 us a draw in Phantom Zant's room),
+// and each of its 30 pictures was painted at about half speed: two seconds of
+// it. After earlyPictures judged pictures, painting more than earlyLoss times
+// slower than with the worker ends the trial; a trial that may still win runs
+// its whole length as before. Test builds, SD switch gx-trial-test.txt: a
+// trial every 240 judged pictures whatever the worker's share. The automatic test's onecore phase switches the queue
 // off (testWants) and its still phase keeps it on without a rest
 // (testMeasuring).
 namespace {
@@ -354,6 +435,8 @@ constexpr unsigned lowShareLimit=24,firstRest=180,longestRest=1440,probeLength=2
 // Measured rests.
 constexpr unsigned trialLength=30,firstQuiet=600,longestQuiet=4800,onWindowPictures=96,leastPictures=12,leastDraws=16;
 constexpr double trialMargin=0.04;
+constexpr unsigned earlyPictures=4;
+constexpr double earlyLoss=1.25;
 struct Window {
     std::uint64_t ticks{},draws{};unsigned pictures{};
     void add(std::uint64_t paint,std::uint32_t drawn){ticks+=paint;draws+=drawn;++pictures;}
@@ -365,6 +448,7 @@ Window withWorker,resting_;
 bool trial{};
 unsigned trialLeft{},quietPictures{},quietLength{};
 std::uint64_t trials{},trialsWon{};
+unsigned trialTestEvery{},trialTestPictures{};
 }
 void wantGxWorker(bool on,bool measuring){
     testWants=on;testMeasuring=measuring;
@@ -373,6 +457,7 @@ void wantGxWorker(bool on,bool measuring){
     if(queue.mode()!=gxworker::Mode::off)queue.accept(testWants&&!resting&&!trial);
 }
 void setGxWorkerMeasuredRests(bool on){measuredRests=on;}
+void setGxWorkerTrialTest(unsigned everyPictures){trialTestEvery=everyPictures;}
 namespace {bool trialsHeld{};}
 bool gxWorkerResting(){return resting||trial;}
 void holdGxWorkerTrials(bool hold){trialsHeld=hold;}
@@ -408,8 +493,11 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
     if(trial){
         ++restedPictures;
         if(draws>=leastDraws)resting_.add(paintTicks,draws);
-        if(--trialLeft)return;
-        trial=false;++trials;
+        const bool lostEarly=resting_.pictures>=earlyPictures&&withWorker.pictures>=leastPictures&&
+            resting_.perDraw()>withWorker.perDraw()*earlyLoss;
+        if(--trialLeft&&!lostEarly)return;
+        const unsigned trialTaken=trialLength-trialLeft;
+        trial=false;trialLeft=0;++trials;
         const double off=resting_.perDraw(),on=withWorker.perDraw();
         const bool restWins=resting_.pictures>=leastPictures&&withWorker.pictures>=leastPictures&&off>0&&on>0&&off<on*(1.0-trialMargin);
         if(restWins){
@@ -425,7 +513,7 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
         quietLength=quietLength?std::min(2*quietLength,longestQuiet):firstQuiet;quietPictures=quietLength;
         lowPictures=0;queue.accept(testWants);
         if(trialsWon<=12||!(trialsWon&(trialsWon-1)))OSReport("Native GX worker: keeps drawing: with it %.1f us a draw, a %u-picture trial without it %.1f "
-            "(%u and %u pictures); next trial in %u pictures at the earliest; trial %llu\n",us(on),trialLength,us(off),withWorker.pictures,resting_.pictures,
+            "(%u and %u pictures); next trial in %u pictures at the earliest; trial %llu\n",us(on),trialTaken,us(off),withWorker.pictures,resting_.pictures,
             quietLength,static_cast<unsigned long long>(trials));
         return;
     }
@@ -433,11 +521,12 @@ void restMeasured(gxworker::Queue& queue,std::uint64_t queued,std::uint64_t byWo
     if(!testWants||testMeasuring||queued<16)return;
     if(draws>=leastDraws){withWorker.age(onWindowPictures);withWorker.add(paintTicks,draws);}
     if(2*byWorker<queued)++lowPictures;else if(lowPictures)--lowPictures;
-    if(quietPictures){--quietPictures;return;}
+    const bool forced=trialTestEvery&&++trialTestPictures>=trialTestEvery;
+    if(quietPictures&&!forced){--quietPictures;return;}
     // A measurement runs: the trial waits for it (the share goes on counting).
     if(trialsHeld)return;
-    if(lowPictures>=lowShareLimit&&withWorker.pictures>=leastPictures){
-        trial=true;trialLeft=trialLength;resting_={};lowPictures=0;
+    if((forced||lowPictures>=lowShareLimit)&&withWorker.pictures>=leastPictures){
+        trial=true;trialLeft=trialLength;resting_={};lowPictures=0;trialTestPictures=0;
         queue.accept(false);
     }
 }
@@ -581,6 +670,34 @@ void reportGxWorker(bool always){
                 used>0?text:" -",double(refused-lastRefused)/pictures,static_cast<unsigned long long>(failures-lastFailures));
         lastRefused=refused;lastFailures=failures;
     }
+    {
+        // Draw syncs that found shapes queued, by why the draw stayed on the
+        // game thread (syncs/shapes the game thread drew there/ms a picture:
+        // other = a draw that was no run, notdeferred, arrays = writable
+        // arrays, list = a J3D shape's own list, queue = the record refused;
+        // gx_command_draw.hpp RunRefusal), and by the draw's owner. Only when
+        // there were any; lines under 250 characters (the log cuts longer ones).
+        std::uint32_t any=0;
+        for(const auto& count:drawSyncsByWhy)any+=count.syncs;
+        if(any){
+            static const char* const whys[]={"other","notdeferred","arrays","list","queue"};
+            static_assert(std::size(whys)==std::tuple_size_v<decltype(drawSyncsByWhy)>);
+            char text[180];int used=0;
+            for(unsigned n=0;n<std::size(whys)&&used>=0&&std::size_t(used)<sizeof(text)-40;++n){
+                const auto& count=drawSyncsByWhy[n];
+                used+=std::snprintf(text+used,sizeof(text)-used,"%s %s %lu/%lu/%.3f",n?",":"",whys[n],static_cast<unsigned long>(count.syncs),
+                    static_cast<unsigned long>(count.shapes),ms(count.ticks)/pictures);
+            }
+            OSReport("Native GX draw syncs with shapes queued, last %u pictures, by why (syncs/shapes/ms a picture):%s\n",
+                picturesSinceReport,text);
+            used=0;
+            for(const auto& entry:drawSyncOwners)if(entry.used&&used>=0&&std::size_t(used)<sizeof(text)-32)
+                used+=std::snprintf(text+used,sizeof(text)-used," %lu:%lu/%lu",static_cast<unsigned long>(entry.owner),
+                    static_cast<unsigned long>(entry.count.syncs),static_cast<unsigned long>(entry.count.shapes));
+            if(used>0)OSReport("Native GX draw syncs by owner (profile+1 or 800+GxUnowned:syncs/shapes):%s\n",text);
+            drawSyncsByWhy={};drawSyncOwners={};
+        }
+    }
     // Native packets (native_packets.hpp): their lines over the same pictures.
     packets::report(picturesSinceReport);
     // Packet tapes (packet_tape.hpp): theirs.
@@ -589,6 +706,9 @@ void reportGxWorker(bool always){
 }
 }
 namespace dusk::native {
+void traceGxHeapOverlap(bool enabled){heapOverlapTrace=enabled;}
+bool gxGameThreadOverlap(){return onOverlappingGameThread();}
+unsigned gxFreshHeapPublications(){return freshHeapPublications;}
 // gxOverlapSyncHook (gx_worker_sync.hpp): game code that frees, creates or
 // rewrites what a queued draw may read (1 an allocation ends or the heap tree
 // changes, 2 a process deletion, 3 a creation is pending, 4 a model whose

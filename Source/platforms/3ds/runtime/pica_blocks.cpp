@@ -1,4 +1,5 @@
 #include "pica_blocks.hpp"
+#include "gx_bank_delta.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -10,8 +11,9 @@ namespace {
 constexpr unsigned wordsOf(std::size_t bytes){return unsigned((bytes+3)/4);}
 bool rowBit(const std::array<std::uint32_t,3>& mask,unsigned row){return row<96&&(mask[row/32]>>(row%32))&1;}
 void setRowBit(std::array<std::uint32_t,3>& mask,unsigned row){if(row<96)mask[row/32]|=1u<<(row%32);}
-bool wordValid(const gx::CommandRegisters& r,const Range& range,unsigned i){
-    return range.bank?bool(r.bpValid[range.first+i]):bool(r.xfValid[range.first+i]);
+std::uint32_t inputMask(const gx::CommandRegisters& r,const Range& range){
+    return range.bank?gx::registerMask(r.bpValid,range.first,range.count):
+                      gx::registerMask(r.xfValid,range.first,range.count);
 }
 const std::uint32_t* wordsAt(const gx::CommandRegisters& r,const Range& range){
     return range.bank?r.bp.data()+range.first:r.xf.data()+range.first;
@@ -59,8 +61,7 @@ void takeInputs(const gx::CommandRegisters& r,const InputPlan& plan,std::uint32_
     std::uint32_t* masks=out;
     for(unsigned i=0;i<plan.count;++i){const auto& range=plan.ranges[i];std::memcpy(masks,wordsAt(r,range),range.count*4u);masks+=range.count;}
     for(unsigned i=0;i<plan.count;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         masks[i]=mask;
     }
 }
@@ -73,8 +74,7 @@ int changedInput(const gx::CommandRegisters& r,const InputPlan& plan,const std::
         values+=range.count;
     }
     for(unsigned i=0;i<plan.count&&changed<0;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         if(mask!=values[i])changed=int(i);
     }
     if(changed<0)return -1;
@@ -93,8 +93,7 @@ bool sameInputs(const gx::CommandRegisters& r,const InputPlan& plan,const std::u
         values+=range.count;
     }
     for(unsigned i=0;i<plan.count;++i){
-        const auto& range=plan.ranges[i];std::uint32_t mask=0;
-        for(unsigned w=0;w<range.count;++w)mask|=std::uint32_t(wordValid(r,range,w))<<w;
+        const auto mask=inputMask(r,plan.ranges[i]);
         if(mask!=values[i])return false;
     }
     return true;
@@ -167,7 +166,7 @@ WordPlace describeWord(std::span<const std::uint32_t> run,std::uint32_t where){
 
 bool placePalette(const gx::CommandRegisters& r,unsigned position,const PaletteShape& s,gx::RigidVertexPlan& p){
     p.matrixOffsets.fill(-1);p.normalOffsets.fill(-1);p.matrices=0;p.compactPalette=false;p.paletteEnd=0;
-    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.projectedTexture=false;
+    p.multiTexture=s.multiTexture;p.multiRowUnits=s.multiRowUnits;p.lights=s.lights;p.farLights=s.farLights;p.projectedTexture=false;
     p.normalsUnused=s.normalsUnused;p.pairedUnits=0;p.viewPositionTexgen=false;p.foldedOrigin={};
     if(position>27||position%3||!gx::addRigidMatrix(r,position,p))return false;
     if(s.compactPalette)gx::restartCompactPalette(p);
@@ -221,21 +220,50 @@ bool rowsCovered(const UniformLayout& layout,unsigned base,const PaletteRows& ro
     };
     return rows.firstEnd<=rows.second&&check(0,rows.firstEnd)&&check(rows.second,rows.end);
 }
-void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
-    for(const auto [first,end]:{std::pair<unsigned,unsigned>{0,rows.firstEnd},std::pair<unsigned,unsigned>{rows.second,rows.end}}){
-        if(first>=end)continue;
-        const unsigned low=(base+first)*4,high=(base+end)*4;
-        for(unsigned s=0;s<layout.count;++s){
-            const auto& seg=layout.segments[s];
-            const unsigned from=std::max<unsigned>(low,seg.rowWord),to=std::min<unsigned>(high,seg.rowWord+seg.count);
-            for(unsigned w=from;w<to;++w){
-                // C3D_FVec holds w, z, y, x: word k of a row is component 3-k.
+namespace {
+// findUniformWords emits disjoint segments in command order. Copy only
+// the gaps between live rows, including any headers splitting a vector.
+template<bool copy>
+void writeRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+               unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    unsigned cursor=0;
+    for(unsigned s=0;s<layout.count;++s){
+        const auto& seg=layout.segments[s];
+        for(const auto [first,end]:{std::pair<unsigned,unsigned>{0,rows.firstEnd},std::pair<unsigned,unsigned>{rows.second,rows.end}}){
+            const unsigned from=std::max<unsigned>((base+first)*4,seg.rowWord);
+            const unsigned to=std::min<unsigned>((base+end)*4,seg.rowWord+seg.count);
+            if(from>=to)continue;
+            const unsigned at=seg.at+(from-seg.rowWord);
+            if constexpr(copy){
+                if(at>cursor)std::memcpy(run+cursor,kept+cursor,(at-cursor)*sizeof(*run));
+                cursor=at+(to-from);
+            }
+            auto* out=run+at;
+            auto partial=[&](unsigned w){
                 const unsigned row=w/4-base,k=w%4;
                 std::uint32_t value;std::memcpy(&value,&plan.uniforms[row][3-k],4);
-                run[seg.at+(w-seg.rowWord)]=value;
+                *out++=value;
+            };
+            unsigned w=from;
+            while(w<to&&(w&3))partial(w++);
+            // C3D_FVec is stored in w,z,y,x order. Preserve the float bits.
+            for(;w+4<=to;w+=4,out+=4){
+                const auto& v=plan.uniforms[w/4-base];
+                std::memcpy(out,&v[3],4);std::memcpy(out+1,&v[2],4);
+                std::memcpy(out+2,&v[1],4);std::memcpy(out+3,&v[0],4);
             }
+            while(w<to)partial(w++);
         }
     }
+    if constexpr(copy)if(cursor<count)std::memcpy(run+cursor,kept+cursor,(count-cursor)*sizeof(*run));
+}
+}
+void patchRows(std::uint32_t* run,const UniformLayout& layout,unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    writeRows<false>(run,nullptr,0,layout,base,plan,rows);
+}
+void copyRows(std::uint32_t* run,const std::uint32_t* kept,unsigned count,const UniformLayout& layout,
+              unsigned base,const gx::RigidVertexPlan& plan,const PaletteRows& rows){
+    writeRows<true>(run,kept,count,layout,base,plan,rows);
 }
 
 void Store::attach(std::uint32_t* p,std::uint32_t words,unsigned count,std::uint32_t* table,std::uint8_t* h){

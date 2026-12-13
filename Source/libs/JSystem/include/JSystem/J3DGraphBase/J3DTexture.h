@@ -10,6 +10,20 @@
 #include "helpers/gx_helper.h"
 #if defined(DUSK_TARGET_3DS)
 #include "JSystem/JKernel/JKRDisposer.h"
+namespace dusk::native::linknative { struct Notes; }
+// The native Link (platforms/3ds/runtime/link_native.hpp): while `notes` is
+// set (J3DMatPacket::drawNativeLink, around the material's load), loadGX
+// writes its texture load into them instead of calling GX. `load`: GXLoadTexObj
+// as notes (gx_command_draw.cpp duskNativeLinkTexture; given with the notes,
+// so that this file links without the draw adapter); false: not covered.
+// `refused`: a load the notes do not cover came by; the packet takes the
+// captured walk.
+struct J3DNativeLinkTextures {
+    dusk::native::linknative::Notes* notes;
+    bool (*load)(dusk::native::linknative::Notes* notes, void* object, unsigned unit);
+    bool refused;
+};
+extern thread_local J3DNativeLinkTextures j3dNativeLinkTextures;
 #endif
 
 /**

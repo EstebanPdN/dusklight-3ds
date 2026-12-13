@@ -81,6 +81,16 @@
 //          picture. A model shadow that becomes a blob ("shadow", "shadowpx")
 //          is drawn as both over a band before the threshold, the blob
 //          growing as darkness moves to it from the model shadow.
+//          (2026-12-05, the owner: "the fade must be on everything that pops")
+//          In time too: the opacity shown moves at most fadeStepPerPicture a
+//          picture (timedOpacity), so what the rules switch at once (an event
+//          starting or ending, a lock-on, a camera cut) fades over about a
+//          third of a second; during an event and for the locked-on actor the
+//          far plane's band is kept (farOnlyConfig), as the clipper still cuts
+//          there. What an actor draws besides its models follows its opacity:
+//          the twilight citizens' spirit flames (emitter alpha), line material
+//          0 strands as material 1 (width), and the packets of flag cloth and
+//          the wall chain (entryFadedPacket: translucent list, opacity).
 //
 // sdmc:/3ds/DuskLight/lod.txt, read once at boot: words separated by spaces or
 // lines. "none" turns every rule off (the original game), "alpha13" restores
@@ -381,6 +391,15 @@ inline unsigned actorOpacity(float radius, float distance, const Config& c, floa
     return unsigned(opacity * 255.0f + 0.5f);
 }
 
+// The rules an actor keeps while it is exempt from "fade" (during an event, the locked-on actor):
+// only the far plane's band, because the clipper still cuts it there. Size and hard distance off.
+inline Config farOnlyConfig(const Config& c) {
+    Config only = c;
+    only.actorPixels = 0.0f;
+    only.actorFar = 1.0e9f;
+    return only;
+}
+
 // A model drawn opaque in its previous picture stays opaque until its
 // opacity falls under 255 - fadeHysteresis: an actor standing at the start
 // of its band does not move between the opaque and the faded path (two
@@ -388,6 +407,53 @@ inline unsigned actorOpacity(float radius, float distance, const Config& c, floa
 constexpr unsigned fadeHysteresis = 8;
 inline unsigned fadeWithHysteresis(unsigned opacity, unsigned previous) {
     return previous >= 255 && opacity + fadeHysteresis >= 255 ? 255u : opacity;
+}
+
+// Rule "fade" in time (2026-12-05): an actor's opacity moves toward what the rules above give by
+// at most fadeStepPerPicture a picture. Some things switch the rules in one picture: an event
+// starting or ending (every actor is exempt while it runs), a lock-on (that actor is exempt), a
+// camera cut. Before, every faded or hidden walker of Castle Town appeared at once when a talk
+// began and vanished at once when it ended; now they fade over about a third of a second.
+// Walking and turning change the opacity far slower than the step, so they are followed exactly.
+// Keyed by the process id; an entry not used for staleFadePictures starts again from the rules'
+// value (an actor coming back into view, or a new one, is drawn as the rules say at once).
+constexpr unsigned fadeStepPerPicture = 24;
+constexpr unsigned staleFadePictures = 30;
+constexpr unsigned fadeSlots = 512;  // a power of two
+struct TimedFade {
+    unsigned id = 0, phase = 0;
+    unsigned char shown = 255;
+    bool used = false;
+};
+inline TimedFade timedFades[fadeSlots];
+inline unsigned timedOpacity(unsigned id, unsigned target, unsigned phase, TimedFade* table = timedFades) {
+    if (target > 255) target = 255;
+    const unsigned home = (id * 2654435761u) >> 23;
+    TimedFade* free = nullptr;
+    for (unsigned i = 0; i < 8; ++i) {
+        TimedFade& slot = table[(home + i) & (fadeSlots - 1)];
+        if (slot.used && slot.id == id) {
+            if (slot.phase != phase) {
+                const unsigned age = phase - slot.phase;
+                if (age > staleFadePictures) {
+                    slot.shown = static_cast<unsigned char>(target);
+                } else {
+                    const unsigned step = fadeStepPerPicture * age;
+                    const unsigned shown = slot.shown;
+                    slot.shown = static_cast<unsigned char>(
+                        target > shown ? (target - shown > step ? shown + step : target)
+                                       : (shown - target > step ? shown - step : target));
+                }
+                slot.phase = phase;
+            }
+            return slot.shown;
+        }
+        if (!free && (!slot.used || phase - slot.phase > staleFadePictures)) free = &slot;
+    }
+    if (free) {
+        *free = TimedFade{id, phase, static_cast<unsigned char>(target), true};
+    }
+    return target;  // a new actor, or no slot free: the rules' value, as before
 }
 
 // Rule "fade" for grass and flowers: the share of tufts kept at this
@@ -464,6 +530,21 @@ inline bool foliageHidden(const Config& c, float depth, int index) {
     return c.grass[0] > 0.0f && depth > c.grass[0] && (index & 1) != 0;
 }
 
+// Grass and flowers are drawn in runs of one fade opacity. The fade is a
+// ramp over the distance, so tufts in the fade band each had an opacity of
+// their own and broke the run (Faron Woods, console 2026-12-01: 107 grass
+// draws a picture, the CPU and the PICA past 33 ms). Their opacity is drawn
+// in eight steps (at most 16 of 255 apart from the ramp) and each step's
+// tufts in one run: kFoliageRunLevels[k], drawn from the most opaque down
+// (d_grass.inc, d_flower.inc; tests/foliage_runs_property_test.cpp).
+constexpr unsigned kFoliageRunLevelCount = 9;
+constexpr unsigned kFoliageRunLevels[kFoliageRunLevelCount] = {255, 240, 208, 176, 144, 112, 80, 48, 16};
+inline unsigned foliageRunLevelIndex(unsigned opacity) {
+    return opacity >= 248 ? 0u : 8u - (opacity >> 5);
+}
+inline unsigned foliageRunLevelMask(unsigned opacity) {
+    return opacity == 0 ? 0u : 1u << foliageRunLevelIndex(opacity);
+}
 
 }  // namespace dNativeLod
 
@@ -627,7 +708,8 @@ inline bool roomShapeTooSmall(const Mtx mtx, const Vec& min, const Vec& max, f32
 // Rule "fade": the opacity of a sphere (local center/radius under mtx = view
 // x model) by actorOpacity, its distance measured from the camera (the view
 // space origin) to its near edge.
-inline unsigned sphereOpacity(const Mtx mtx, const Vec& center, f32 radius, f32 far = 1.0e9f, bool sphereClip = true) {
+inline unsigned sphereOpacity(const Mtx mtx, const Vec& center, f32 radius, f32 far = 1.0e9f, bool sphereClip = true,
+                              bool farOnly = false) {
     const f32 scale = std::sqrt(mtx[0][0] * mtx[0][0] + mtx[1][0] * mtx[1][0] +
                                 mtx[2][0] * mtx[2][0]);
     const f32 x = mtx[0][0] * center.x + mtx[0][1] * center.y + mtx[0][2] * center.z + mtx[0][3];
@@ -636,7 +718,7 @@ inline unsigned sphereOpacity(const Mtx mtx, const Vec& center, f32 radius, f32 
     const f32 r = radius * scale;
     const f32 distance = std::sqrt(x * x + y * y + z * z) - r;
     // J3DUClipper transforms the center but takes the sphere radius in world units.
-    const unsigned opacity = std::min(actorOpacity(r, distance, config(), far),
+    const unsigned opacity = std::min(actorOpacity(r, distance, farOnly ? farOnlyConfig(config()) : config(), far),
         sphereClip && far < 1.0e9f && r > radius ? unsigned(255.f * fadeRamp(distance + r - radius,
             far, farBand(config())) + .5f) : 255u);
     if (far < 1.0e9f && config().census) {
@@ -647,10 +729,10 @@ inline unsigned sphereOpacity(const Mtx mtx, const Vec& center, f32 radius, f32 
     return opacity;
 }
 
-inline unsigned sphereOpacity(const Mtx mtx, const Vec& min, const Vec& max, f32 far = 1.0e9f) {
+inline unsigned sphereOpacity(const Mtx mtx, const Vec& min, const Vec& max, f32 far = 1.0e9f, bool farOnly = false) {
     const Vec center = {(min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f, (min.z + max.z) * 0.5f};
     const f32 dx = max.x - min.x, dy = max.y - min.y, dz = max.z - min.z;
-    return sphereOpacity(mtx, center, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz), far, false);
+    return sphereOpacity(mtx, center, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz), far, false, farOnly);
 }
 
 // Grass/flower level of detail in steps (see "grass" above).
@@ -675,21 +757,6 @@ inline unsigned foliageDrawOpacity(const Mtx view, const Vec& pos, int index, bo
     ++census.foliageTested;
     census.foliageHidden += opacity == 0;
     return opacity;
-}
-
-// Grass and flowers are drawn in runs of one fade opacity. The fade is a
-// ramp over the distance, so tufts in the fade band each had an opacity of
-// their own and broke the run (Faron Woods, console 2026-12-01: 107 grass
-// draws a picture, the CPU and the PICA past 33 ms). Their opacity is drawn
-// in eight steps (at most 16 of 255 apart from the ramp) and each step's
-// tufts in one run: kFoliageRunLevels[k], drawn from the most opaque down.
-constexpr unsigned kFoliageRunLevelCount = 9;
-constexpr unsigned kFoliageRunLevels[kFoliageRunLevelCount] = {255, 240, 208, 176, 144, 112, 80, 48, 16};
-inline unsigned foliageRunLevelIndex(unsigned opacity) {
-    return opacity >= 248 ? 0u : 8u - (opacity >> 5);
-}
-inline unsigned foliageRunLevelMask(unsigned opacity) {
-    return opacity == 0 ? 0u : 1u << foliageRunLevelIndex(opacity);
 }
 
 inline bool hideFoliage(const Mtx view, const Vec& pos, int index) {

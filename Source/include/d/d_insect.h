@@ -32,6 +32,13 @@ public:
         return true;
 #endif
     }
+    // Where the depth answer of a peek goes: nowhere when the port skips the
+    // depth query (I-LOGIC-19). The peek still takes its slot in the 64-slot
+    // queue (dDlst_peekZ_c::newData), so a later peek of the same picture
+    // (the lantern, the sun) is refused exactly where the original refuses
+    // it; dDlst_peekZ_c::peekData reads no depth for a slot without a
+    // destination (and none at all when every slot is one).
+    u32* particleDepthDst(u8 location, u32* dst) { return needsParticleDepth(location) ? dst : NULL; }
     void setItemNo(u8 i_itemNo) { m_itemNo = i_itemNo; }
     void setSaveBitNo(s16 i_saveBitNo) { m_saveBitNo = i_saveBitNo; }
     bool CheckZ() { return (u32)field_0x57c > field_0x578; }

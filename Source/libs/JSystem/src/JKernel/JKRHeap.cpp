@@ -56,7 +56,22 @@ DUSK_GAME_DATA JKRHeap* JKRHeap::sRootHeap;
 
 #if defined(DUSK_TARGET_3DS)
 // The second-core worker's overlap hook (null in host builds and until set).
-#include "../../../../platforms/3ds/runtime/gx_worker_sync.hpp"
+#include "../../../../platforms/3ds/runtime/gx_heap_overlap.hpp"
+
+namespace {
+struct HeapTreeLock {
+    struct Mutex {
+        OSMutex value;
+        Mutex() { OSInitMutex(&value); }
+    };
+    static OSMutex* mutex() {
+        static Mutex tree;
+        return &tree.value;
+    }
+    HeapTreeLock() { OSLockMutex(mutex()); }
+    ~HeapTreeLock() { OSUnlockMutex(mutex()); }
+};
+}
 #endif
 
 #if PLATFORM_WII || PLATFORM_SHIELD
@@ -68,6 +83,11 @@ DUSK_GAME_DATA JKRErrorHandler JKRHeap::mErrorHandler;
 static bool data_80451380;
 
 JKRHeap::JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag)
+#if defined(DUSK_TARGET_3DS)
+    : JKRHeap(data, size, parent, errorFlag, false) {}
+
+JKRHeap::JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag, bool deferPublication)
+#endif
     : JKRDisposer(), mChildTree(this), mDisposerList() {
     OSInitMutex(&mMutex);
     mSize = size;
@@ -79,19 +99,13 @@ JKRHeap::JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag)
         becomeCurrentHeap();
     } else {
 #if defined(DUSK_TARGET_3DS)
-        // The second-core worker walks the heap tree (live array bounds):
-        // the tree changes only with nothing of the last picture still drawn.
-        dusk::native::syncGxOverlap(1);
+        if (!deferPublication) {
+            dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::attach, this, data, __builtin_return_address(0)});
+            publishChildHeap(parent);
+        }
+#else
+        publishChildHeap(parent);
 #endif
-        parent->mChildTree.appendChild(&mChildTree);
-
-        if (sSystemHeap == sRootHeap) {
-            becomeSystemHeap();
-        }
-
-        if (sCurrentHeap == sRootHeap) {
-            becomeCurrentHeap();
-        }
     }
 
     mErrorFlag = errorFlag;
@@ -108,9 +122,23 @@ JKRHeap::JKRHeap(void* data, u32 size, JKRHeap* parent, bool errorFlag)
 #endif
 }
 
+void JKRHeap::publishChildHeap(JKRHeap* parent) {
+#if defined(DUSK_TARGET_3DS)
+    HeapTreeLock tree;
+#endif
+    parent->mChildTree.appendChild(&mChildTree);
+    if (sSystemHeap == sRootHeap) {
+        becomeSystemHeap();
+    }
+    if (sCurrentHeap == sRootHeap) {
+        becomeCurrentHeap();
+    }
+}
+
 JKRHeap::~JKRHeap() {
 #if defined(DUSK_TARGET_3DS)
-    dusk::native::syncGxOverlap(1); // as in the constructor
+    dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::detach, this, nullptr, __builtin_return_address(0)});
+    HeapTreeLock tree;
 #endif
     mChildTree.getParent()->removeChild(&mChildTree);
     JSUTree<JKRHeap>* nextRootHeap = sRootHeap->mChildTree.getFirstChild();
@@ -239,8 +267,8 @@ extern "C" { std::uint32_t duskNativeHeapEpoch = 1; }
 // may still draw the last picture's shapes while the next logic tick runs;
 // an allocation ending or a heap joining the tree first has them drawn (on
 // the game thread only; a no-op elsewhere and when nothing is pending).
-#define DUSK_HEAP_MUTATION() do { (void)__atomic_fetch_add(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED); \
-    dusk::native::syncGxOverlap(1); } while (0)
+#define DUSK_HEAP_MUTATION(operation, block) do { (void)__atomic_fetch_add(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED); \
+    dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::operation, this, block, __builtin_return_address(0)}); } while (0)
 // logic.txt anmheap (include/d/d_native_logic.h): a heap whose memory no
 // queued shape reads, named by the game thread for the one freeAll it makes
 // (the player's animation heaps in daPy_anmHeap_c::loadData). Its freeAll
@@ -248,11 +276,11 @@ extern "C" { std::uint32_t duskNativeHeapEpoch = 1; }
 // shapes. Game thread only: set and cleared around that call.
 extern "C" { JKRHeap* duskNativeWorkerBlindHeap = NULL; }
 #else
-#define DUSK_HEAP_MUTATION() ((void)0)
+#define DUSK_HEAP_MUTATION(operation, block) ((void)0)
 #endif
 
 void JKRHeap::destroy() {
-    DUSK_HEAP_MUTATION();
+    DUSK_HEAP_MUTATION(destroy, nullptr);
     do_destroy();
 }
 
@@ -311,7 +339,7 @@ void JKRHeap::free(void* ptr) {
         sFreeCallback(ptr, this);
     }
 #endif
-    DUSK_HEAP_MUTATION();
+    DUSK_HEAP_MUTATION(free, ptr);
     do_free(ptr);
 }
 
@@ -334,7 +362,7 @@ void JKRHeap::freeAll() {
         return;
     }
 #endif
-    DUSK_HEAP_MUTATION();
+    DUSK_HEAP_MUTATION(freeAll, nullptr);
     do_freeAll();
 }
 
@@ -342,7 +370,7 @@ void JKRHeap::freeTail() {
     if (mInitFlag) {
         JUT_WARN(507, "freeTail in heap %x", this);
     }
-    DUSK_HEAP_MUTATION();
+    DUSK_HEAP_MUTATION(freeTail, nullptr);
     do_freeTail();
 }
 
@@ -361,7 +389,7 @@ s32 JKRHeap::resize(void* ptr, u32 size, JKRHeap* heap) {
 }
 
 s32 JKRHeap::resize(void* ptr, u32 size) {
-    DUSK_HEAP_MUTATION();
+    DUSK_HEAP_MUTATION(resize, ptr);
     if (mInitFlag) {
         JUT_WARN(567, "resize block %x into %x in heap %x", ptr, size, this);
     }
@@ -412,28 +440,38 @@ u32 JKRHeap::getMaxAllocatableSize(int alignment) {
 }
 
 JKRHeap* JKRHeap::findFromRoot(void* ptr) {
+#if defined(DUSK_TARGET_3DS)
+    HeapTreeLock tree;
+#endif
     if (sRootHeap == NULL) {
         return NULL;
     }
 
     if (sRootHeap->mStart <= ptr && ptr < sRootHeap->mEnd) {
-        return sRootHeap->find(ptr);
+        return sRootHeap->findInHeapTree(ptr);
     }
 #if PLATFORM_WII || PLATFORM_SHIELD
     if (sRootHeap2->mStart <= ptr && ptr < sRootHeap2->mEnd) {
-        return sRootHeap2->find(ptr);
+        return sRootHeap2->findInHeapTree(ptr);
     }
 #endif
-    return sRootHeap->findAllHeap(ptr);
+    return sRootHeap->findInAllHeaps(ptr);
 }
 
 JKRHeap* JKRHeap::find(void* memory) const {
+#if defined(DUSK_TARGET_3DS)
+    HeapTreeLock tree;
+#endif
+    return findInHeapTree(memory);
+}
+
+JKRHeap* JKRHeap::findInHeapTree(void* memory) const {
     if (mStart <= memory && memory < mEnd) {
         if (mChildTree.getNumChildren() != 0) {
             for (JSUTreeIterator<JKRHeap> iterator(mChildTree.getFirstChild());
                  iterator != mChildTree.getEndChild(); ++iterator)
             {
-                JKRHeap* result = iterator->find(memory);
+                JKRHeap* result = iterator->findInHeapTree(memory);
                 if (result) {
                     return result;
                 }
@@ -447,11 +485,18 @@ JKRHeap* JKRHeap::find(void* memory) const {
 }
 
 JKRHeap* JKRHeap::findAllHeap(void* ptr) const {
+#if defined(DUSK_TARGET_3DS)
+    HeapTreeLock tree;
+#endif
+    return findInAllHeaps(ptr);
+}
+
+JKRHeap* JKRHeap::findInAllHeaps(void* ptr) const {
     if (mChildTree.getNumChildren() != 0) {
         for (JSUTreeIterator<JKRHeap> iterator(mChildTree.getFirstChild());
              iterator != mChildTree.getEndChild(); ++iterator)
         {
-            JKRHeap* result = iterator->findAllHeap(ptr);
+            JKRHeap* result = iterator->findInAllHeaps(ptr);
 
             if (result) {
                 return result;

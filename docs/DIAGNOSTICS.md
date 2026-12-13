@@ -10,7 +10,7 @@ crash-upload service and this publication does not distribute captures.
 | --- | --- |
 | Diagnostic display and counters | `Source/platforms/3ds/diagnostics.*` |
 | Bottom-screen developer console and automatic test | `runtime/dev_console.*`, `runtime/zone_table.inc` |
-| Public Beta bottom screen | `runtime/beta_screen.*`, `native/beta_face.zst` |
+| Lower screen (crest, title prompt) | `runtime/beta_screen.*`, `runtime/title_screen.*`, `native/lower_screen.zst` (`Tools/3ds/make_lower_screen_art.py`) |
 | Story steps and chapter checks of the automatic test | `runtime/story_*`, `Tools/3ds/analyze_story.py` |
 | Picture cadence of a test (`cadence.bin`) | `runtime/tour_cadence.*`, `Tools/3ds/analyze_cadence.py` |
 | Frame telemetry (`frames.csv`, `perf-summary.csv`) | `runtime/frame_telemetry.*` |
@@ -284,6 +284,55 @@ in-frame transfer jobs, and a second stop also skips offscreen targets
 unexplained stop in a batched list runs every draw alone for one start only.
 Entries learned by another build are moved to `gpu-skip-old.txt`.
 
+## Freeze guard and its last resort
+
+A thread on core 3 (else 2) watches the game thread's tick counter
+(`runtime/freeze_guard_ctru.cpp`). A game thread that completes no tick for
+20 s (30 s once the exit has begun) is a freeze: the guard writes the bottom
+screen, `freeze.txt` in `/3ds/DuskLight/` (FS calls only, no heap) and the log,
+and in a forge.test run writes the run's result and goes back to the receiver
+(`0x000400000F7E5100`).
+
+That report can itself wait for good: on stdout's lock, the log's lock,
+newlib's allocator and stream locks inside forge.test's `ft_abort`, or
+libctru's APT lock and event thread inside `aptExit`. Since P65 a forge.test
+run (`ft_abort` linked and `sdmc:/3ds/forge.test/out` present) also has a
+**last resort**. Two threads are made at start: the last resort at priority
+0x18 on the guard's core and a result writer at 0x19. On a stall they use
+kernel and service IPC calls only: `svcWaitSynchronization`,
+`svcSignalEvent`, `svcSendSyncRequest` to srv, FS and APT, and
+`svcExitProcess`. They never take a lock, call the C library or allocate. They
+are armed:
+
+| When | Bound | Result text |
+| --- | --- | --- |
+| The report begins | 25 s | `Freeze: no tick for N s; <stage>; <process> profile P; section S; the report did not end the run (guard last resort)` |
+| The exit begins (`freezeGuardExitBegin`, first statement after the frame loop) | 50 s | `Freeze guard last resort: the game's exit (shutdown after the frame loop) did not end within 50 s` |
+| At start, from forge.test's `active` file | the job's limit + 30 s | `Freeze guard last resort: the job's limit of N s passed and the game was still running` |
+| A shutdown that cannot finish (`containShutdownFailure`), or a report whose SD or heap is stuck | at once | the report's summary or `Shutdown failure (guard last resort): <reason>` |
+
+When a bound expires, the writer creates `result.txt` in
+`sdmc:/3ds/forge.test/out` with `<run> fail <text>`. It writes through
+`result-guard.tmp` and then a rename, and keeps a `result.txt` that the report
+already wrote. The writer gets 3 s. The last resort then jumps to the receiver
+with the four APT commands libctru's `aptExit` sends. If no APT service handle
+can be had, or the jump is refused, it ends the process (HOME menu). Outside
+forge.test runs nothing changes: no thread is made and the report behaves as
+before.
+
+Proof on the host: `Tools/3ds/test_freeze_last_resort.py` (a model with real
+threads, a stall injected at every step of the report and of the exit path,
+today's code as the negative control) and the source gate
+`Tools/3ds/check_freeze_last_resort.py` (allowed calls only, `--self-test`
+plants refused calls). Invariant I-TEST-18.
+
+Planted stall for the console check (test builds with
+`DUSK_GAME_DIAGNOSTICS` only; a public beta ignores the file):
+
+| File | Effect |
+| --- | --- |
+| `stall-test.txt` | `<mode> <seconds>`, read once at start and renamed to `stall-test-used.txt` (one run only; put it back for the next). After `<seconds>`: `game` the game thread stops inside a tick holding stdout's lock (the report blocks at its first line; only the last resort can leave); `game-free` the same without the lock (the report's own path); `loader` the first loader thread that reads the disc stops for good (the load gives up at 150 s and the exit cannot join it); `exit` the game thread stops at the start of the exit holding stdout's lock. The log says `Native stall test: ...` when read and when planted. A test CIA can carry the text instead: `-DDUSK_STALL_TEST="\"game 30\""`. |
+
 ## SD switches
 
 Empty files in `/3ds/DuskLight/` that change runtime behavior for comparison.
@@ -293,6 +342,7 @@ They are developer controls, not settings; remove them for normal play.
 | --- | --- |
 | `features.txt` names added in Alpha 26 | `calls` (packet register lists in one pass), `records` (compact worker-queue records), `join` (joined packets; needs `zelda.lod` format 2), `matcolor` (J2D memo without animated colours), `settle` (quiet retained children replayed within 40 draws): on. `paint2` (second painter, also `gx-front.txt`) and `pictape` (retained direct pictures): off, and `all` leaves them as they are. |
 | `logic.txt` words added in Alpha 26 | `anmcache`, `anmheap`, `calcwait`, `rdjoints` (`=0` off, `=1` on, `=2` verify); all on. |
+| `logic.txt` word `nodrawtick` (P63) | The actors' "not drawn" condition on logic ticks that draw nothing: `=1` makes `fopAc_Draw`'s frustum test there too (no drawing), so each tick's logic reads the condition of the tick before, as on the GameCube; `=2` makes the test and only counts where it differs (`Native logic nodrawtick` line, also turned on by `verify`); `=0` (default) as before. A/B in one run: `ab=logic:nodrawtick`. Its cost is the named timer `tick.notDrawn`. |
 | `screen-walk.txt` | Times the extra pane-tree walk of retained screens in profiled pictures (Alpha 26). |
 | `paint-ab.txt` | `<name>`: the STATS button toggles that one improvement and logs a numbered record hash per picture (Alpha 26). |
 | `real-speed-off.txt` | One logic step per picture (the game slows down with the frame rate). |
@@ -392,7 +442,7 @@ Alpha 21 switches.
 | `gpu-present-flush-off.txt` | Alpha 25 emits the framebuffer flush, invalidate and early-depth clear before the picture's present when the picture's last draws were raw replays (HUD tape, retained screens), which bypass the Citro3D bit that makes it emit them. The file restores the order of Alpha 24, for comparing. |
 | `one-draw-everywhere.txt` | Keeps the measurement stage with one draw per command list in `F_SP117` room 3 too (left out there since Alpha 25: two console stops). |
 | `lod-read-sync.txt` | Model level records of `zelda.lod` are read on the game thread as up to Alpha 24 (since Alpha 25 a reader thread does it and the model is drawn whole until its record is in). |
-| `tick-pace.txt` | `fixed=N` (N logic ticks for every picture, for comparisons) or `cap=N debt=M` (at most N ticks a picture, the rest carried over M pictures). Off by default: the game keeps real time. A cap of two would make the slowest zones run 11 to 16 % slower than real time (replay of the Alpha 24 console pictures). |
+| `tick-pace.txt` | `fixed=N` (N logic ticks for every picture, for comparisons) or `cap=N debt=M` (at most N ticks a picture, the rest carried over M pictures). Off by default: the game keeps real time. A cap of two would make the slowest zones run 11 to 16 % slower than real time (replay of the Alpha 24 console pictures). `wait=0` lets a picture start before its tick, as up to Alpha 27: the game then runs ahead of real time in light scenes (101-102 % measured in round 1). By default the loop waits for the tick, and the 300-picture pace line counts the waits. |
 | `logic.txt` words `drawcalc=0/1/2`, `crowd=0/1/2` | Alpha 25: Midna's demo face calculated once per picture instead of once per logic tick (`drawcalc`, exact), Castle Town's walkers making their joints only when drawn (`crowd`, also a `features` switch); `2` is the verify mode (both ways, compared, counted in the log). |
 | `disc-readahead-off.txt` | Loading reads the card as up to Alpha 21: one stdio read per game read (about three FS calls each), without the two 256 KiB read-ahead windows. For comparing loading times; the log lines `Native disc reads`, `Native SD file reads` (by size) and `Native disc read-ahead` count calls, bytes and time either way. |
 | `disc-readahead.txt` | `windows= window= first=` in KiB: the shape of the read-ahead (default 2 windows of 256 KiB, a first fill of 128 KiB). |
@@ -406,7 +456,8 @@ as a hang), `gpu-transfer-test.txt` (`frame=N`: report the next texture
 copy as a stopped transfer), `gpu-lost-list-test.txt` (`frame=N`: drop one
 list's completion event, which the probe must recover), `disc-trace.txt`
 (every delivered disc read with a checksum) and `gx-worker-test.txt`
-(`fatal=N`: a fatal error on the Nth shape the worker draws). Further investigation switches are
+(`fatal=N`: a fatal error on the Nth shape the worker draws). `stall-test.txt` (console and
+emulator, test builds) is in [Freeze guard and its last resort](#freeze-guard-and-its-last-resort). Further investigation switches are
 read where they are implemented; search the runtime for `sdmc:/3ds/`.
 
 PCM receipts describe pre-device mixer output, range validity, queue submissions

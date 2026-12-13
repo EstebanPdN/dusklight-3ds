@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compile/run native contracts and backend with SDK substitutes; never Azahar."""
+import sys
 import argparse
 import hashlib
 import json
@@ -9,6 +10,9 @@ import subprocess
 import shutil
 
 ROOT=Path(__file__).resolve().parents[2]
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))  # sibling modules, also under -I
+
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -102,7 +106,7 @@ def main():
                       ('game-ignore-reentry','game_draw.cpp','if(submitting){invalidated=true;return reject(Error::protocol);}','if(submitting)return reject(Error::protocol);'),
                       ('game-partial-success','game_draw.cpp','failure=result.error;return result;','failure=result.error;return {count,Error::none};'),
                       ('game-source-dispatch','native_game_packet_fixture.hpp','        drawNativeGameShape(*packet);','        (void)packet;'),
-                      ('game-source-state-handoff','native_game_packet_fixture.hpp','    dusk::native::invalidatePicaCommandState();','    (void)0;'),
+                      ('game-source-state-handoff','native_game_packet_fixture.hpp','    duskNativeGameDrawEnd();','    (void)0;'),
                       ('source-extent','game_source.cpp','if(declared!=original.size())return false;','(void)declared;'),
                       ('asset-source-identity','asset_pack.cpp','std::memcmp(b.data()+24,expected.sha256.data(),32)','false'),
                       ('asset-input-admission','game_assets.cpp','const auto bindings=pack.plan.bindings(inputs);','const auto bindings=pack.plan.bindings(63);'),

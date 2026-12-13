@@ -3,6 +3,7 @@
 #include "../runtime/texture_gx.hpp"
 #include "../runtime/gx_pica_math.hpp"
 #include "../runtime/alpha_interval_target.hpp"
+#include "../runtime/gx_worker_sync.hpp"
 #include "../gx_pica.hpp"
 #include "gx_copy_reference.hpp"
 #include <cassert>
@@ -11,13 +12,89 @@
 #include <cstdio>
 #include <cstring>
 using namespace dusk::native;
-namespace {unsigned created{},binds{},clears{};bool failBind{},failClear{};}
+namespace {
+unsigned created{},binds{},clears{};
+bool failBind{},failClear{};
+#if defined(__3DS__)
+FramebufferHandle bound{};
+unsigned compositions{};
+bool failScaleAllocation{};
+bool consuming{},compositeQueued{};
+#endif
+}
 // Isolated framebuffer/pixel mock: no alpha interval or GPU owner is linked.
 // Production interval/ownership safety is exercised by its separate host suite.
 bool dusk::native::alphaIntervalCopySafe(){assert(!alphaIntervalTargets.enabled&&!alphaIntervalTargets.owner);return true;}
 FramebufferHandle dusk::native::platformCreateFramebuffer(unsigned w,unsigned h){assert(!(w&7)&&!(h&7));return reinterpret_cast<void*>(uintptr_t(++created+1));}
-bool dusk::native::platformBindFramebuffer(FramebufferHandle h){assert(h);++binds;return !failBind;}
+bool dusk::native::platformBindFramebuffer(FramebufferHandle h){
+    assert(h);++binds;
+    if(failBind)return false;
+#if defined(__3DS__)
+    bound=h;
+#endif
+    return true;
+}
 bool dusk::native::platformClearFramebuffer(FramebufferHandle h,uint32_t,uint32_t){assert(h);++clears;return !failClear;}
+#if defined(__3DS__)
+// The fixture only uses the 3DS framebuffer branches. No clock or TLS cache
+// is required by the pixel encoder's optional profiling scopes.
+extern "C" { unsigned char dusk_native_tls_cache=0; }
+namespace dusk::native { std::uint64_t gxProfileTick(){return 0;} }
+namespace dusk::native { [[noreturn]] void fatal(const char*){std::abort();} }
+bool dusk::native::prepareSceneScaleCopy(){return !failScaleAllocation;}
+bool dusk::native::compositeSceneScale(void* source,void* destination){
+    assert(source==bound&&source!=destination);
+    ++compositions;
+    return platformBindFramebuffer(destination);
+}
+void scaleTransitions(){
+    auto native=reinterpret_cast<void*>(1);
+    assert(initializeFramebuffers(native,400,240));
+    assert(configureMainFramebuffer(608,448));
+    requestReducedScene(true);
+    assert(beginFramebufferFrame()&&activeFramebuffer()==native);
+    assert(selectFramebufferScene(true));
+    const auto reduced=activeFramebuffer();
+    assert(reduced!=native&&reduced==mainFramebuffer());
+    assert(gx::currentTargetExtent.pixelWidth==320&&gx::currentTargetExtent.pixelHeight==192);
+    assert(gx::currentTargetExtent.logicalWidth==608&&gx::currentTargetExtent.logicalHeight==448);
+    assert(beginOffscreenFramebuffer(64,32)&&restoreMainFramebuffer()&&activeFramebuffer()==reduced);
+    assert(composeFramebufferScene()&&compositions==1&&activeFramebuffer()==native&&lastSceneWasReduced());
+    assert(gx::currentTargetExtent.pixelWidth==400&&gx::currentTargetExtent.pixelHeight==240);
+    assert(endFramebufferFrame());
+    assert(beginFramebufferFrame()&&activeFramebuffer()==reduced);
+    assert(endFramebufferFrame()&&compositions==1&&mainFramebuffer()==native);
+    gxWorkerJobHook=+[](unsigned job,const void*,std::size_t bytes){
+        assert(job==gxJobSceneComposite&&bytes==sizeof(unsigned));
+        compositeQueued=true;
+        return true;
+    };
+    gxWorkerConsumingHook=+[]{return consuming;};
+    assert(beginFramebufferFrame()&&selectFramebufferScene(true));
+    assert(composeFramebufferScene()&&compositeQueued&&compositions==1&&activeFramebuffer()==native);
+    consuming=true;
+    assert(mainFramebuffer()==reduced&&activeFramebuffer()==reduced);
+    runFramebufferSceneComposite();
+    assert(mainFramebuffer()==native&&activeFramebuffer()==native&&compositions==2);
+    consuming=false;
+    gxWorkerConsumingHook=nullptr;
+    gxWorkerJobHook=nullptr;
+    assert(endFramebufferFrame());
+    requestReducedScene(false);
+    assert(beginFramebufferFrame()&&activeFramebuffer()==reduced); // queued depth peeks
+    assert(selectFramebufferScene(false)&&activeFramebuffer()==native&&!lastSceneWasReduced());
+    assert(composeFramebufferScene()&&compositions==2&&endFramebufferFrame());
+    releaseFramebufferRecords();
+
+    assert(initializeFramebuffers(native,400,240)&&beginFramebufferFrame());
+    failScaleAllocation=true;
+    requestReducedScene(true);
+    assert(selectFramebufferScene(true)&&activeFramebuffer()==native&&!reducedSceneRequested());
+    assert(composeFramebufferScene()&&endFramebufferFrame());
+    releaseFramebufferRecords();
+    std::puts("Scaled scene: depth retention, shadow target restore, native HUD, empty frame and allocation fallback passed");
+}
+#endif
 unsigned morton(unsigned x,unsigned y){unsigned out=0;for(unsigned i=0;i<3;++i){out|=((x>>i)&1)<<(2*i);out|=((y>>i)&1)<<(2*i+1);}return out;}
 void depthCopies(){
     // Nonsquare target, cropped source and asymmetric values independently
@@ -96,6 +173,9 @@ int main(){
     assert(beginFramebufferRender()&&clears==3);assert(endFramebufferFrame());
     assert(beginFramebufferFrame());assert(!beginOffscreenFramebuffer(1024,1024));assert(endFramebufferFrame());
     releaseFramebufferRecords();assert(offscreenFramebufferBytes()==0);
+#if defined(__3DS__)
+    scaleTransitions();
+#endif
     gx::TargetExtent extent{8,8,8,8};
     std::vector<std::byte> rgba(256);
     for(unsigned y=0;y<8;++y)for(unsigned x=0;x<8;++x){const unsigned at=(x*8+7-y)*4;rgba[at]=std::byte(64+x*16);rgba[at+1]=std::byte(32+y*16);rgba[at+2]=std::byte(16+x*16);rgba[at+3]=std::byte(32+y*16);}
