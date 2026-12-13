@@ -2733,7 +2733,7 @@ int runOriginalGame(){
             reportGxWorker(false);reportGxFront(false);gxFrontPictureEnd();reportGxCulling();reportGxFade();reportVertexPlans();
             if((frame+1)%300==0)logicPace.report([](const char* format,auto... values){OSReport(format,values...);});
             if((frame+1)%300==0)reportPicturePace();
-            if((frame+1)%300==0)reportResidentRigidStrips();
+            if((frame+1)%300==0){reportResidentRigidStrips();reportOrderedResidentIndices();}
             if((frame+1)%300==0)reportGxHeapLifetimes();
             if((frame+1)%300==0){
                 const auto transfers=aram_scratch::stackTransfers.exchange(0,std::memory_order_relaxed);

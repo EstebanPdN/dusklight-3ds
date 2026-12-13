@@ -73,6 +73,12 @@ struct NativeRigidLevels {
 };
 bool submitNativeRigid(const gx::RasterPlan&,const gx::PicaMaterialPlan&,const gx::RigidVertexPlan&,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained=false,
                        const NativeRigidLevels* levels=nullptr,bool verifyStableUniformRows=false);
+// vertexOrder (perf_features.hpp): the list submitNativeRigid sends for a
+// resident list under this raster plan: its ordered twin
+// (gx_geometry_pica.hpp orderedResidentIndices) where the picture is free of
+// the order of the triangles, else `indices`. Whoever prepares a draw apart
+// (Native Link PICA, the levels of detail) asks this for the same answer.
+const std::uint16_t* nativeOrderedIndices(const gx::RasterPlan&,const std::uint16_t* indices,unsigned indexCount);
 // Off-screen culling of resident rigid draws (Alpha 16): submitNativeRigid
 // leaves out the blocks of 64 triangles of a resident index list whose
 // bounding box lies wholly outside one plane of the clip volume, under the

@@ -4902,7 +4902,8 @@ std::uint32_t linkSwitches(const CommandDrawContext& context){
         (std::uint32_t(features::applies(Id::affineShadeMips))<<10)|(std::uint32_t(features::on(Id::affineShadeMips))<<11)|
         (std::uint32_t(baseOptions())<<12)| // wide palette, normal texgen, lit alpha, constant fog ramp
         (std::uint32_t(features::on(features::More::keyTrim))<<16)|
-        (std::uint32_t(features::on(features::More::mipEven))<<17)|(std::uint32_t(features::on(features::More::farLights))<<18);
+        (std::uint32_t(features::on(features::More::mipEven))<<17)|(std::uint32_t(features::on(features::More::farLights))<<18)|
+        (std::uint32_t(features::on(features::More::vertexOrder))<<19); // the list a prepared draw holds (nativeOrderedIndices)
 }
 std::uint32_t linkMipBias(){return std::bit_cast<std::uint32_t>(gxWorldMipBias());}
 // A capture that was not kept: counted, and the shape's slot holds no words.
@@ -5342,11 +5343,13 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     if(plan.farLights!=rigid.farLights)return refuse(linkpica::Refusal::rows);
     // The draws: exactly the runs the production draw sends under these rows
     // (linkPicaRuns, the cull of submitLinkPica), at the addresses it writes.
+    // vertexOrder: the list today's submit sent (submitNativeRigid asks the same).
+    const auto* const drawn=nativeOrderedIndices(rec.raster,rec.indices,rec.indexCount);
     std::uint32_t address{};
-    if(!gxIndexBufferWord(rec.indices,address))return refuse(linkpica::Refusal::kick);
+    if(!gxIndexBufferWord(drawn,address))return refuse(linkpica::Refusal::kick);
     {
         auto& list=w.list;
-        if(!linkPicaList(rec.vertices,rec.indices,rec.indexCount,address,plan,q.hasLevels?&q.levels:nullptr,0,list))
+        if(!linkPicaList(rec.vertices,drawn,rec.indexCount,address,plan,q.hasLevels?&q.levels:nullptr,0,list))
             return refuse(linkpica::Refusal::kick);
         const bool bounded=list.bounded;
         if(bounded&&!list.runs.size)return refuse(linkpica::Refusal::kick); // today drew what the native cull leaves out
@@ -5421,7 +5424,7 @@ void keepLinkCapture(const NativeShapeRecord& rec,const gx::CommandRegisters& r,
     n.registration=gx::textureRegistrationSerial();n.storage=gxTextureStorageSerial;
     n.switches=linkSwitches(context);n.mipBias=linkMipBias();
     n.cacheEpoch=gx::staticCompactCache()->epoch;n.indexEpoch=residentIndexEpoch();
-    n.vertices=rec.vertices;n.indices=rec.indices;n.indexCount=rec.indexCount;n.vertexCount=rec.vertexCount;n.indexAddress=address;
+    n.vertices=rec.vertices;n.indices=drawn;n.indexCount=rec.indexCount;n.vertexCount=rec.vertexCount;n.indexAddress=address;
     n.stateWords=stateWords;n.layout=layout;n.uniformBase=std::uint16_t(cap.uniformBase);
     n.palette=palette;n.paletteRows=paletteRows;n.rows=rows;n.firstMatrix=firstMatrix;n.fixedRows=fixed;
     n.color=model->shape;n.required=required;n.lights=std::uint8_t(model->lightCount);n.farLights=std::uint8_t(model->farLights);n.programLights=std::uint8_t(rigid.lights);n.programVariant=std::uint8_t(cap.variant);
@@ -5949,6 +5952,9 @@ NativeRigidLevels recordLevels(const void* rawGroup,unsigned selection,unsigned 
         if(shadow>scene)levels.caster=lodIndices(batch,shadow,rec,levels.casterCount,counted);
         if(caster&&!levels.caster){levels.caster=levels.scene;levels.casterCount=levels.sceneCount;}
     }
+    // vertexOrder: the levels' lists as the record's draw sends its own.
+    if(levels.scene)levels.scene=nativeOrderedIndices(rec.raster,levels.scene,levels.sceneCount);
+    if(levels.caster)levels.caster=nativeOrderedIndices(rec.raster,levels.caster,levels.casterCount);
     return levels;
 }
 // On a stock-key miss submit through the regular translator, then record the

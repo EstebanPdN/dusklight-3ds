@@ -134,6 +134,15 @@ bool stageFoliageGeometry(const void*& sceneVertices,const std::uint16_t*& scene
 const std::uint16_t* allocateResidentIndices(const std::uint16_t* source,unsigned count);
 std::uint32_t residentIndexEpoch();
 bool residentIndexRange(const std::uint16_t* indices,unsigned count);
+// The list a resident draw sends for `indices` when the order of its
+// triangles is free (perf_features.hpp vertexOrder): its twin, the same
+// triangles ordered for the PICA's vertex store, made at the first call and
+// kept until the resident pool is emptied; or `indices` itself (a list outside
+// the pool, under 16 triangles, no fewer misses, no room). The thread that draws.
+const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigned count);
+// One line of what the twins did since the start: lists seen, twins kept, their
+// misses of a store of 24 before and after, draws sent with a twin.
+void reportOrderedResidentIndices();
 // The resident index pool: the most it held since the start, and its size
 // ([memory peaks] resident_index_peak; ram_cuts.hpp indices).
 void residentIndexUsage(std::size_t& peakBytes,std::size_t& capacityBytes);

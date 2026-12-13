@@ -1740,6 +1740,19 @@ void reportGxCulling(){
         "draw calls %.1f; new lists %lu, cache full %lu\n",cullRefine?" (refined)":cullOn?"":" (off: SD switch)",unsigned(n),draws/n,whole/n,cut/n,seen/n,seen?100.0*cut/seen:0.0,runs/n,
         static_cast<unsigned long>(misses),static_cast<unsigned long>(full));
 }
+// vertexOrder (perf_features.hpp): whether the picture of a draw under `p` is
+// free of the order of its triangles, in a stage whose lists nothing
+// addresses by position: the spring room's batches are identified by their
+// lists (spring::identify, selectSpringFoliage) and the Mirror Chamber's
+// palette runs and strips follow the list's own order.
+bool nativeOrderFree(const gx::RasterPlan& p){
+    return features::on(features::More::vertexOrder)&&p.blend.mode==0&&!p.subtractBlend&&p.depth.enabled&&p.depth.write&&
+        !p.alphaUnion&&!p.alphaInterval.enabled&&!springGeometry&&features::ordonStage!=features::OrdonStage::spring&&
+        !features::mirrorChamber;
+}
+const std::uint16_t* nativeOrderedIndices(const gx::RasterPlan& p,const std::uint16_t* indices,unsigned indexCount){
+    return indices&&nativeOrderFree(p)?orderedResidentIndices(indices,indexCount):indices;
+}
 bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& material,const gx::RigidVertexPlan& rigid,const void* vertices,const std::uint16_t* indices,unsigned indexCount,unsigned caster,bool chained,
                        const NativeRigidLevels* levels,bool verifyStableUniformRows){
     const unsigned fullCount=indexCount;
@@ -1792,6 +1805,14 @@ bool submitNativeRigid(const gx::RasterPlan& p,const gx::PicaMaterialPlan& mater
             levels=nullptr;
         }
     }
+    // vertexOrder: from here on the list is its twin (the cull's blocks are
+    // then the twin's). A block capture keeps the whole plain list its replay
+    // draws; a capture that keeps the cull takes what the draw takes (the
+    // prepared draw asks nativeOrderedIndices for the same list); a foliage
+    // recipe addresses the plain list; the levels come ordered from
+    // recordLevels (gx_command_draw.cpp).
+    if(rigid.compact&&(!capturing||captureCulls)&&!verifyStableUniformRows&&!(levels&&levels->foliage))
+        indices=nativeOrderedIndices(p,indices,indexCount);
     residentCull::Runs exact;
     const std::uint16_t* compactIndices=nullptr;
     unsigned compactCount=0;

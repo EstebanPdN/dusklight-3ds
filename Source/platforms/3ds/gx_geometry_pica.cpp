@@ -146,6 +146,20 @@ unsigned residentStripCount{}, residentStripUsed{}, residentStripDraws{}, reside
 constexpr unsigned stripCapacity=32*1024;
 std::uint16_t* stripIndices{};
 #endif
+// Twins of resident lists (perf_features.hpp vertexOrder): the same triangles
+// in the order of runtime/vertex_order.hpp, in linear memory of their own so
+// that a full twin pool never empties the resident one. A slot whose twin is
+// its source is a list that keeps its own order (no fewer misses, or no room).
+// Drawing-side state, like the resident strips above.
+struct ResidentTwin {const std::uint16_t* source;const std::uint16_t* twin;std::uint32_t count;};
+std::array<ResidentTwin,2048> residentTwins;
+constexpr unsigned twinCapacity=128*1024; // indices: 256 KiB
+std::uint16_t* twinIndices{};
+struct TwinWork {vertex_order::Scratch order;std::uint32_t seen[2048];};
+TwinWork* twinWork{};
+bool twinUnavailable{};
+unsigned twinUsed{},twinPeak{},twinLists{},twinKept{},twinFull{};
+std::uint32_t twinMissesBefore{},twinMissesAfter{},twinDraws{};
 void resetResidentIndices(){
     residentIndexLists.fill({});
     residentIndexReuses=residentIndexBytesSaved=0;
@@ -155,6 +169,7 @@ void resetResidentIndices(){
 #if defined(__3DS__)
     residentStripUsed=residentStripCount=0;
 #endif
+    if(twinLists){residentTwins.fill({});twinUsed=twinLists=0;}
 }
 // 1 MiB since Alpha 12 (512 KiB before). A full arena mid-picture waits for
 // the whole GPU queue before reuse: console Alpha 11, F_SP104 r1, 6 waits per
@@ -365,6 +380,9 @@ void destroyGxGeometry(){
     if(stripIndices)linearFree(stripIndices);
     stripIndices=nullptr;residentStripDraws=residentStripSaved=0;
 #endif
+    if(twinIndices)linearFree(twinIndices);
+    twinIndices=nullptr;
+    twinLists=1; // empties the table below: its twins are gone
     resetResidentIndices();
     attributeContext=nullptr;bufferContext=nullptr;resendAttributes=resendBuffers=true;
 }
@@ -1092,6 +1110,44 @@ bool residentIndexRange(const std::uint16_t* indices,unsigned count){
     const auto start=reinterpret_cast<std::uintptr_t>(indexPool),at=reinterpret_cast<std::uintptr_t>(indices);
     const auto usedBytes=indexPoolUsed*sizeof(*indices);
     return at>=start&&at-start<=usedBytes&&count<=(usedBytes-(at-start))/sizeof(*indices);
+}
+const std::uint16_t* orderedResidentIndices(const std::uint16_t* indices,unsigned count){
+    // Under 16 triangles a list can hardly lose a vertex it needs again.
+    if(count<48||count%3||twinUnavailable||!residentIndexRange(indices,count))return indices;
+    unsigned slot=unsigned((reinterpret_cast<std::uintptr_t>(indices)>>4)*2654435761u)%residentTwins.size();
+    for(unsigned probe=0;probe<8;++probe,slot=(slot+1)%residentTwins.size()){
+        auto& entry=residentTwins[slot];
+        if(entry.source==indices&&entry.count==count){twinDraws+=entry.twin!=indices;return entry.twin;}
+        if(entry.source)continue;
+        // The list's first draw of this fill of the pool.
+        if(!twinWork&&!(twinWork=new(std::nothrow) TwinWork{})){twinUnavailable=true;return indices;}
+        if(!twinIndices&&!(twinIndices=static_cast<std::uint16_t*>(linearMemAlign(twinCapacity*sizeof(std::uint16_t),32)))){
+            twinUnavailable=true;return indices;
+        }
+        const unsigned aligned=(count+7u)&~7u;
+        const std::uint16_t* twin=indices;
+        if(aligned<=twinCapacity-twinUsed){
+            auto* out=twinIndices+twinUsed;
+            vertex_order::order(indices,out,count,twinWork->order);
+            const unsigned before=vertex_store::count(indices,count,twinWork->seen).misses24;
+            const unsigned after=vertex_store::count(out,count,twinWork->seen).misses24;
+            // A twin must save one vertex program run in sixteen to be worth its memory.
+            if(after+before/16<=before&&R_SUCCEEDED(GSPGPU_FlushDataCache(out,count*sizeof(*out)))){
+                twin=out;twinUsed+=aligned;if(twinUsed>twinPeak)twinPeak=twinUsed;
+                ++twinKept;twinMissesBefore+=before;twinMissesAfter+=after;
+            }
+        }else ++twinFull;
+        entry={indices,twin,count};++twinLists;
+        twinDraws+=twin!=indices;
+        return twin;
+    }
+    return indices;
+}
+void reportOrderedResidentIndices(){
+    if(!twinLists&&!twinKept)return;
+    OSReport("Native ordered lists: seen=%u twins=%u misses %u -> %u draws=%u bytes=%u peak=%u/%u full=%u\n",twinLists,twinKept,
+        unsigned(twinMissesBefore),unsigned(twinMissesAfter),unsigned(twinDraws),unsigned(twinUsed*sizeof(std::uint16_t)),
+        unsigned(twinPeak*sizeof(std::uint16_t)),unsigned(twinCapacity*sizeof(std::uint16_t)),twinFull);
 }
 bool attachResidentStaticGeometry(gx::StaticCompactCache& cache,std::size_t bytes){
     // Keep a stable base for common scenes. Larger scenes can grow to the

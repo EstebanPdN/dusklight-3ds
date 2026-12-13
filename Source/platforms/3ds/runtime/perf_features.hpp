@@ -635,9 +635,23 @@ inline void setStage(const char* stage,bool everywhere){
 // - mirrorPackets: prepare resident material records for the mirror and the room.
 // - mirrorLod: select the mirror mechanism's lower scene mesh without changing its caster.
 // - linkBodyLod: use the current Link body's smaller scene mesh within its pixel budget.
-enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, heapPublish, archiveRetire, mirrorClipReuse, mirrorGatePack, markRetire, mirrorPackets, mirrorLod, linkBodyLod, count };
-inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes","heappublish","archiveretire","mirrorclipreuse","mirrorgatepack","markretire","mirrorpackets","mirrorlod","linkbodylod"};
-inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
+// - vertexOrder (`vorder`; runtime/vertex_order.hpp, gx_geometry_pica.cpp
+//   orderedResidentIndices, gx_pica.cpp nativeOrderedIndices): a resident
+//   rigid draw sends the twin of its index list, the same triangles in an
+//   order that keeps the PICA's store of computed vertices warm (the last 24
+//   to 31 by index, console 2026-12-13: a miss runs the vertex program, a hit
+//   costs a quarter). The plain list stays what records, hashes, levels and
+//   recipes read; the twin is made at the list's first draw and dies with the
+//   resident pool's epoch. Only draws whose picture cannot depend on the
+//   order of their triangles: depth test and write, no blending, no alpha
+//   union; not the spring room's lists, the Mirror Chamber's, foliage recipes
+//   or a block capture's whole list. Same pixels except where two triangles
+//   of ONE draw lie at the same depth. Count before (run 1f0c0656): 18-26 %
+//   of all misses removed in 7 rooms. Counter: `Native ordered lists:`. Off
+//   until a console A/B (features.txt vorder=1, then ab=vorder).
+enum class More : unsigned { packetSkip, selectorSkin, keyTrim, recordStore, linkNative, linkPica, weatherBatch, nativeAll, mantQueue, bgResident, mipEven, farLights, rangeFlush, sceneScale, beastPrepared, aramScratch, beastStrips, workerFinish, beastBodyLod, beastCasters, mirrorPlanes, heapPublish, archiveRetire, mirrorClipReuse, mirrorGatePack, markRetire, mirrorPackets, mirrorLod, linkBodyLod, vertexOrder, count };
+inline constexpr const char* moreNames[unsigned(More::count)]{"pktskip","selskin","keytrim","recstore","linknative","linkpica","weatherbatch","nativeall","mantqueue","bgresident","mipeven","farlights","rangeflush","scenescale","beastprepared","aramscratch","beaststrips","workerfinish","beastbodylod","beastcasters","mirrorplanes","heappublish","archiveretire","mirrorclipreuse","mirrorgatepack","markretire","mirrorpackets","mirrorlod","linkbodylod","vorder"};
+inline auto moreChosen=std::to_array<bool>({false,false,false,false,true,true,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false}); // Alpha 32: native Link on (console verify 0 different, 2026-12-09)
 static_assert(moreChosen.size()==unsigned(More::count));
 inline unsigned moreWithout{}; // bit n: improvement n of `More` is off (paint-ab.txt)
 // The session's choice in this stage: what is built or kept for an
