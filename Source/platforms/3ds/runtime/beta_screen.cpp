@@ -12,7 +12,7 @@
 
 // Lower screen of the release build: the crest picture (Tools/3ds/make_lower_screen_art.py).
 // Boot logos and health warning: black. Title: the picture 15 % darker with a breathing
-// "Press Any Button" in the game's own font. File select and play: 45 % darker.
+// "Press any button" in the game's own font. File select and play: 45 % darker.
 // The picture fades with the upper screen (title_screen.hpp, lowerScreenFade).
 extern const unsigned char lower_screen[];
 extern const unsigned int lower_screen_size;

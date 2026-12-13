@@ -41,7 +41,7 @@ namespace {
 // 3DS dual-screen title. Upper screen: the logo, its copyright and the port
 // credit as one centred block; the credit uses the game's message font like
 // the copyright. Lower screen (runtime/beta_screen.cpp): the crest with
-// "Press Any Button" in the same font; any button or a tap starts the game.
+// "Press any button" in the same font; any button or a tap starts the game.
 // Measured in the emulator: the logo sits a little below the centre, the
 // copyright and the credit under it. The logo model's own copyright (joint
 // "_07_nintendo") is hidden; both lines are drawn with the same font instead.
@@ -54,7 +54,7 @@ const f32 l_creditSize = 19.0f;
 const f32 l_creditOutline = 1.75f; // one-pixel black outline
 const char l_copyright[] = "\xA9" "2006 Nintendo"; // 0xA9 is the font's copyright sign
 const char l_credit[] = "Ported by EstebanPdN";
-const char l_prompt[] = "Press Any Button";
+const char l_prompt[] = "Press any button";
 
 // One glyph cell of a resident font's I4 sheets.
 struct FontCell {
@@ -526,13 +526,7 @@ void daTitle_c::logoDispWaitInit() {
 
 void daTitle_c::logoDispWait() {
     if (TITLE_START_PRESSED()) {
-#if defined(DUSK_TARGET_3DS)
-        // The lower prompt is already available during the ride. One
-        // press starts the black scene transition even before the logo.
-        nextScene_init();
-#else
         fastLogoDispInit();
-#endif
     } else if (getDemoPrm() == 1) {
         logoDispAnmInit();
     }
@@ -548,12 +542,6 @@ void daTitle_c::logoDispAnmInit() {
 }
 
 void daTitle_c::logoDispAnm() {
-#if defined(DUSK_TARGET_3DS)
-    if (TITLE_START_PRESSED()) {
-        nextScene_init();
-        return;
-    }
-#endif
     mBck.play();
     mBpk.play();
     mBrk.play();
@@ -574,12 +562,12 @@ void daTitle_c::keyWaitInit() {
 
 void daTitle_c::keyWait() {
     if (TITLE_START_PRESSED()) {
+        mDoAud_seStart(Z2SE_TITLE_ENTER, NULL, 0, 0);
         nextScene_init();
     }
 }
 
 void daTitle_c::nextScene_init() {
-    mDoAud_seStart(Z2SE_TITLE_ENTER, NULL, 0, 0);
     mProcID = 4;
 }
 
