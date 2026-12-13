@@ -1209,6 +1209,10 @@ bool abApply(unsigned sw,bool flipped){
     if(!std::strcmp(name,"novert")){platformSetGpuAblation(flipped?2u:0u);return true;}
     if(!std::strcmp(name,"bare")){platformSetGpuAblation(flipped?3u:0u);return true;}
     if(!std::strcmp(name,"degen")){platformSetGpuAblation(flipped?4u:0u);return true;}
+    if(!std::strcmp(name,"flat")){platformSetGpuAblation(flipped?9u:0u);return true;}
+    if(!std::strcmp(name,"tiny")){platformSetGpuAblation(flipped?17u:0u);return true;}
+    if(!std::strcmp(name,"cycle")){platformSetGpuAblation(flipped?41u:0u);return true;}
+    if(!std::strcmp(name,"notex")){platformSetGpuAblation(flipped?64u:0u);return true;}
     // The lower-screen companion: flipped, it is held off (lower screen to the
     // console, the whole HUD back on the top screen with its minimap).
     if(!std::strcmp(name,"companion")){dusk::companion::setCompanionHeldOff(flipped);return true;}
