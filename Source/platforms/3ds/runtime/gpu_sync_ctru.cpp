@@ -452,12 +452,17 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
 namespace {
 std::atomic<unsigned> gpuAblation{0};
 std::atomic<unsigned> gpuAblationSent{0};
-u32 gpuAblationZeros{}; // a block of zero indices, as an offset from the buffer base (set once, before the mode)
-u32 gpuAblationCycle{}; // the same with the indices 0, 1, 2 repeated
+// Index blocks of the probes, as offsets from the buffer base (each set once,
+// before its mode): the indices count up and start again after `period`.
+struct GpuAblationBlock { unsigned bit,period; };
+constexpr GpuAblationBlock gpuAblationPatterns[]{{4u,1u},{32u,3u},{256u,16u},{512u,64u},{1024u,65536u}};
+u32 gpuAblationBlocks[std::size(gpuAblationPatterns)]{};
 // platformSetGpuAblation: rewrite the values of one finished command list.
 // Words come in pairs (value, header); a header names the register, how many
 // more values follow and whether they go to consecutive registers.
 void ablateGpuList(u32* list,u32 bytes,unsigned mode){
+    u32 indexBlock=0;
+    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i)if(mode&gpuAblationPatterns[i].bit)indexBlock=gpuAblationBlocks[i];
     u32* p=list;u32* const end=list+bytes/4;
     while(p+1<end){
         const u32 header=p[1];
@@ -471,9 +476,11 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
                 else if(target==GPUREG_SCISSORTEST_POS||target==GPUREG_SCISSORTEST_DIM)value=0;
             }
             if((mode&2u)&&target==GPUREG_NUMVERTICES&&value>3)value=3;
-            // Every index reads vertex 0: the vertex program still runs once an
-            // index, and no triangle has an area.
-            if((mode&4u)&&target==GPUREG_INDEXBUFFER_CONFIG&&gpuAblationZeros)value=(value&0x80000000u)|gpuAblationZeros;
+            // The indices of a block instead of the draw's own: with period 1
+            // every index reads vertex 0 (the vertex program still runs once an
+            // index, and no triangle has an area), with period 3 the draw's
+            // first triangle is repeated, and so on.
+            if(indexBlock&&target==GPUREG_INDEXBUFFER_CONFIG)value=(value&0x80000000u)|indexBlock;
             // A viewport without size: every vertex is fetched, computed and
             // clipped as usual, and every triangle lands on one point.
             if((mode&8u)&&(target==GPUREG_VIEWPORT_WIDTH||target==GPUREG_VIEWPORT_HEIGHT))value=0;
@@ -482,10 +489,11 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
                 if(target==GPUREG_VIEWPORT_WIDTH||target==GPUREG_VIEWPORT_HEIGHT)value=f32tof24(0.5f);
                 else if(target==GPUREG_VIEWPORT_INVW||target==GPUREG_VIEWPORT_INVH)value=f32tof31(2.0f)<<1;
             }
-            // Three vertices over and over: the first triangle of the draw, repeated.
-            if((mode&32u)&&target==GPUREG_INDEXBUFFER_CONFIG&&gpuAblationCycle)value=(value&0x80000000u)|gpuAblationCycle;
             // No texture unit is read.
             if((mode&64u)&&target==GPUREG_TEXUNIT_CONFIG)value&=~7u;
+            // A vertex buffer without a step: every index reads the bytes of vertex 0.
+            if((mode&128u)&&target>=GPUREG_ATTRIBBUFFER0_CONFIG2&&target<=GPUREG_ATTRIBBUFFER0_CONFIG2+33u&&
+               (target-GPUREG_ATTRIBBUFFER0_CONFIG2)%3u==0)value&=~0x00ff0000u;
         }
         p=next;
     }
@@ -493,21 +501,16 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
 }
 namespace dusk::native {
 void platformSetGpuAblation(unsigned mask){
-    if((mask&4u)&&!gpuAblationZeros){
-        // 64 KiB of 16-bit zero indices cover any draw; published once.
-        if(void* zeros=linearAlloc(131072)){
-            std::memset(zeros,0,131072);GSPGPU_FlushDataCache(zeros,131072);
-            gpuAblationZeros=osConvertVirtToPhys(zeros)-0x18000000u;
+    for(unsigned i=0;i<std::size(gpuAblationPatterns);++i){
+        const auto& pattern=gpuAblationPatterns[i];
+        if(!(mask&pattern.bit)||gpuAblationBlocks[i])continue;
+        // 65,536 16-bit indices cover any draw; published once.
+        if(auto* block=static_cast<u16*>(linearAlloc(131072))){
+            for(unsigned k=0;k<65536;++k)block[k]=u16(k%pattern.period);
+            GSPGPU_FlushDataCache(block,131072);
+            gpuAblationBlocks[i]=osConvertVirtToPhys(block)-0x18000000u;
         }
-        else mask&=~4u;
-    }
-    if((mask&32u)&&!gpuAblationCycle){
-        if(auto* cycle=static_cast<u16*>(linearAlloc(131072))){
-            for(unsigned i=0;i<65536;++i)cycle[i]=u16(i%3u);
-            GSPGPU_FlushDataCache(cycle,131072);
-            gpuAblationCycle=osConvertVirtToPhys(cycle)-0x18000000u;
-        }
-        else mask&=~32u;
+        else mask&=~pattern.bit;
     }
     gpuAblation.store(mask,std::memory_order_relaxed);
 }
@@ -515,9 +518,10 @@ void platformSetGpuAblation(unsigned mask){
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
     if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{
-        // A change of mode: Citro3D sends its viewport, its scissor rectangle and
-        // its texture units again (C3DiF_Viewport, C3DiF_Scissor, C3DiF_TexStatus).
-        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
+        // A change of mode: Citro3D sends its vertex buffers, its viewport, its
+        // scissor rectangle and its texture units again (C3DiF_BufInfo,
+        // C3DiF_Viewport, C3DiF_Scissor, C3DiF_TexStatus).
+        if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(3)|BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
         if(mode)ablateGpuList(list,bytes,mode);
     }
     if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){

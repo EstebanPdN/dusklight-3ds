@@ -1213,6 +1213,12 @@ bool abApply(unsigned sw,bool flipped){
     if(!std::strcmp(name,"tiny")){platformSetGpuAblation(flipped?17u:0u);return true;}
     if(!std::strcmp(name,"cycle")){platformSetGpuAblation(flipped?41u:0u);return true;}
     if(!std::strcmp(name,"notex")){platformSetGpuAblation(flipped?64u:0u);return true;}
+    // Distinct vertices under `flat`: the same bytes for every index, the
+    // indices 0, 1, 2... in order, and 16 or 64 vertices over and over.
+    if(!std::strcmp(name,"same")){platformSetGpuAblation(flipped?137u:0u);return true;}
+    if(!std::strcmp(name,"seq")){platformSetGpuAblation(flipped?1033u:0u);return true;}
+    if(!std::strcmp(name,"ring16")){platformSetGpuAblation(flipped?265u:0u);return true;}
+    if(!std::strcmp(name,"ring64")){platformSetGpuAblation(flipped?521u:0u);return true;}
     // The lower-screen companion: flipped, it is held off (lower screen to the
     // console, the whole HUD back on the top screen with its minimap).
     if(!std::strcmp(name,"companion")){dusk::companion::setCompanionHeldOff(flipped);return true;}
