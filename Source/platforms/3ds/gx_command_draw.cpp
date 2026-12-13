@@ -932,20 +932,30 @@ unsigned linkMissDetail{};
 // (at most N): owner, key, closest record, which parts differ, why the list
 // has no record, whether the trimmed key (keytrim) would have found the last
 // recording, and the first differing key words. Counts in the census report.
+// Alpha 33: the line of a list waits for its twelfth miss (missDetailAfter).
+// The first miss of a list is its first sight, before the draw it falls back
+// to has noted an outcome, and every list has one; the lists worth reading
+// are the ones that miss in every picture.
 unsigned keyMissDetail{};
 struct MissDetail {
     const void* list{};std::uint32_t generation{};
     std::uint8_t outcome{0xff},outcomeBatch{};bool words{},reported{},palette{};
+    std::uint16_t misses{};
     unsigned vertices{};
     gx::TrimmedKey trimmed{};std::uint32_t tluts{},matrix0{},matrix1{},target{};
     std::array<std::uint32_t,256> bp{},cp{};std::array<std::uint32_t,0x58> xf{};
 };
-constexpr unsigned missDetailSlots=32;
+// Every static list of the picture takes an entry (the recorded ones too),
+// so the table is as wide as a busy room: 1024 entries, 2.5 MB of the heap
+// while the diagnostic file is on the card.
+constexpr unsigned missDetailSlots=1024,missDetailProbes=8,missDetailAfter=12;
 MissDetail* missDetails{};
 // Misses since the last census line: no record for the list, the record of
 // batch 1 found but not a later batch's, a key part differs; of those, the
 // trimmed key equals the last recording's.
 std::array<unsigned,4> missDetailKinds{};
+// The same misses by the list's last record outcome (14 unknown) and by owner (room, Link, actor).
+std::array<std::array<unsigned,15>,3> missDetailOutcomes{};
 // Records made by the display-list call in progress.
 const void* nativePendingList{};unsigned nativePendingCount{};
 unsigned nativeHome(const void* list,unsigned batch){
@@ -979,13 +989,22 @@ NativeShapeRecord& nativeClaim(const void* list,PreparedKey key,unsigned batch){
 [[gnu::noinline]] gx::TrimmedKey trimmedKey(const gx::CommandRegisters& r){return gx::trimmedKeyParts(r);}
 // key-miss-detail.txt (MissDetail): the entry of a list, and what a miss
 // compares beside the key parts (the TLUT loads, the target as the key mixes it).
+// A list's own entry, else an empty one near its home, else the home itself.
 MissDetail* missDetailOf(const void* list){
-    return missDetails&&list?&missDetails[unsigned(reinterpret_cast<std::uintptr_t>(list)>>4)%missDetailSlots]:nullptr;
+    if(!missDetails||!list)return nullptr;
+    const unsigned home=unsigned(reinterpret_cast<std::uintptr_t>(list)>>4)%missDetailSlots;
+    MissDetail* empty=nullptr;
+    for(unsigned n=0;n<missDetailProbes;++n){
+        auto* e=&missDetails[(home+n)%missDetailSlots];
+        if(e->list==list)return e;
+        if(!e->list&&!empty)empty=e;
+    }
+    return empty?empty:&missDetails[home];
 }
 // The entry of `list`, taken over from another list (a shared slot) when needed.
 MissDetail* missDetailTake(const void* list){
     auto* e=missDetailOf(list);
-    if(e&&e->list!=list){e->list=list;e->outcome=0xff;e->outcomeBatch=0;e->words=e->reported=e->palette=false;e->vertices=0;}
+    if(e&&e->list!=list){e->list=list;e->outcome=0xff;e->outcomeBatch=0;e->words=e->reported=e->palette=false;e->misses=0;e->vertices=0;}
     return e;
 }
 std::uint32_t missDetailTluts(const gx::CommandRegisters& r){
@@ -1056,7 +1075,11 @@ bool missDetailWord(const gx::CommandRegisters& r,const MissDetail* e,unsigned n
         for(unsigned n=256;trimSame&&n<256+256+0x58+3&&missDetailWord(r,e,n,bank,index,was);++n){missDetailWord(r,nullptr,n,bank,index,now);trimSame=was==now;}
     }
     missDetailKinds[3]+=trimSame;
+    {constexpr unsigned roomOwner=0x2dc+1; // fpcNm_BG_e (f_pc_name.h) plus one
+     const unsigned who=gxReplaying?gxReplayOwner:0;
+     ++missDetailOutcomes[who==roomOwner?0:who==linkShapeOwner?1:2][known&&e->outcome<=13?e->outcome:14];}
     if(!keyMissDetail||(known&&e->reported)||!(e=missDetailTake(list)))return;
+    if(++e->misses<missDetailAfter)return;
     --keyMissDetail;e->reported=true;
 #if defined(__3DS__)
     static constexpr const char* outcomes[14]{"recorded","batch-limit","not-compact","not-resident","projected","carrier-fallback","indirect",
@@ -1067,12 +1090,16 @@ bool missDetailWord(const gx::CommandRegisters& r,const MissDetail* e,unsigned n
     // Differing parts against the closest record: b bp, t texture, c cp, x xf, m matrix indices, s target.
     char differ[7]{};
     for(unsigned c=0,at=0;c<6;++c)if(closest&&closest->parts[c]!=parts[c])differ[at++]="btcxms"[c];
-    OSReport("Native key miss: owner=%u %s list=%p gen=%lu kind=%s parts=%s outcome=%s batch=%u vertices=%u palette=%d pool=%lu/%lu KiB trim=%s\n",
+    // clip: XF 0x1005 (GX clipping off); ortho: XF 0x1026; texgens: XF 0x103f; frame: the picture of this miss.
+    OSReport("Native key miss: owner=%u %s list=%p gen=%lu kind=%s parts=%s outcome=%s batch=%u vertices=%u palette=%d pool=%lu/%lu KiB trim=%s "
+        "misses=%u clip=%lu ortho=%lu texgens=%lu frame=%lu\n",
         owner,owner==room?"room":owner==linkShapeOwner?"Link":owner?"actor":"nobody",list,static_cast<unsigned long>(generation),
         kind==0?"unrecorded":kind==1?"batch":"key",differ[0]?differ:"-",
         !known||e->outcome>13?"unknown":outcomes[e->outcome],known?unsigned(e->outcomeBatch):0u,known?e->vertices:0u,known&&e->palette,
         static_cast<unsigned long>(cache?cache->bytesUsed()/1024:0),static_cast<unsigned long>(cache?cache->capacity()/1024:0),
-        !words?"no-recording":trimSame?"would-hit":"differs");
+        !words?"no-recording":trimSame?"would-hit":"differs",unsigned(e->misses),
+        static_cast<unsigned long>(r.xf[0x1005]),static_cast<unsigned long>(r.xf[0x1026]),static_cast<unsigned long>(r.xf[0x103f]),
+        static_cast<unsigned long>(gx::textureFrameCounter));
     if(!words)return;
     // The first key words that differ from the list's last recording
     // (b BP, c CP, x XF; o0/o1 matrix indices, o2 target and BP mask, o3 TLUT loads).
@@ -6334,6 +6361,14 @@ void reportReplayCensus(){
         const auto& k=missDetailKinds;
         OSReport("Native key misses (key-miss-detail.txt, %u pictures): unrecorded=%u batch=%u key=%u trimmed-key-would-hit=%u keytrim=%d\n",
             c.pictures,k[0],k[1],k[2],k[3],int(features::on(features::More::keyTrim)));
+        static constexpr const char* outcomes[15]{"recorded","batch-limit","not-compact","not-resident","projected","carrier-fallback","indirect",
+            "special-route","clip-disabled","fog-substituted","expanded","pool","cpu-vertex","palette-split","unknown"};
+        for(unsigned who=0;who<3;++who){
+            char text[230];unsigned at=0;
+            for(unsigned o=0;o<15&&at+32<sizeof(text);++o)if(missDetailOutcomes[who][o])
+                at+=unsigned(std::snprintf(text+at,sizeof(text)-at," %s=%u",outcomes[o],missDetailOutcomes[who][o]));
+            if(at)OSReport("Native key misses by outcome, %s:%s\n",who==0?"room":who==1?"Link":"actor",text);
+        }
     }
     if(features::on(features::More::recordStore)){
         const auto& s=recStore;
@@ -6351,7 +6386,7 @@ void reportReplayCensus(){
     c={};
     linkShapeReplacements={};
     linkShapeMissParts={};
-    missDetailKinds={};
+    missDetailKinds={};missDetailOutcomes={};
 }
 void forgetQueuedScratchBank(const gx::CommandRegisters* scratch) {
     if (nativeChain.bank == scratch) nativeChain.valid = false;
