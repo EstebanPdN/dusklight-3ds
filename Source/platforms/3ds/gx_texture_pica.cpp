@@ -831,6 +831,12 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     // The BG actor owns the room. Keep level zero and trilinear filtering;
     // select coarser levels sooner on large, repeating opaque terrain only.
     constexpr unsigned roomModelOwner=0x2dc+1;
+    // Small openings in distant foliage flash sky-coloured pixels during
+    // camera motion. Filter generated room cutouts one level earlier. A
+    // texture reused with a different alpha test needs a distinct sampler.
+    const bool cutout=sampleLevels&&gxDrawOwnerNow()==roomModelOwner&&input.immutablePixels&&
+        mipUse.thresholdKnown&&mipUse.reference>0&&entry->extent.mipAlphaReference==mipUse.reference&&
+        entry->extent.originalMipCount==1;
     const bool springMinify=features::ordonStage==features::OrdonStage::spring&&features::on(features::Id::ordon)&&
         gxDrawOwnerNow()==roomModelOwner&&mipUse.opaqueDepth&&input.immutablePixels&&input.wrapS&&input.wrapT&&
         unsigned(input.width)*input.height>=128u*128u&&(sampleLevels||
@@ -847,7 +853,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
     const bool keep=retainedDraw::compiled&&input.immutablePixels&&!entry->captureAttachment&&features::on(features::Id::retainedShapes);
     const u32 sampling=input.wrapS|(input.wrapT<<2)|(input.minFilter<<4)|(input.magFilter<<7)|
         (u32(input.minLod)<<8)|(u32(input.maxLod)<<16)|(u32(sampleLevels)<<24)|(u32(sharp)<<25)|
-        (u32(springMinify)<<26)|(u32(diababaDiffuseMip)<<27)|(u32(even)<<28);
+        (u32(springMinify)<<26)|(u32(diababaDiffuseMip)<<27)|(u32(even)<<28)|(u32(cutout)<<29);
     auto& kept=entry->sampler;
     C3D_Tex sampler;
     if(keep&&kept.desc.data==entry->texture.data&&kept.storage==gxTextureStorageSerial&&kept.sampling==sampling&&kept.bias==input.lodBias){
@@ -882,7 +888,7 @@ bool bindGxTexture(const gx::Texture& input, float& scaleU, float& scaleV,unsign
             // Halving the GPU dimensions already changes derivative-based lambda by
             // -1. Keep bias unchanged; rebase only explicit min/max LOD by sourceMip.
         }
-        C3D_TexSetLodBias(&sampler,worldMipSamplerBias(input.lodBias,sampleLevels,authoredChain,sharp,springMinify,even?0.0f:worldMipLodBias));
+        C3D_TexSetLodBias(&sampler,worldMipSamplerBias(input.lodBias,sampleLevels,authoredChain,sharp,springMinify,even?0.0f:worldMipLodBias,cutout));
         const GPU_TEXTURE_WRAP_PARAM wraps[]{GPU_CLAMP_TO_EDGE,GPU_REPEAT,GPU_MIRRORED_REPEAT};
         C3D_TexSetWrap(&sampler,wraps[input.wrapS],wraps[input.wrapT]);
         scaleU=float(entry->extent.width)/entry->extent.paddedWidth;

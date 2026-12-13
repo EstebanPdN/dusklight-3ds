@@ -259,6 +259,10 @@ struct {
     dDlst_list_c drawlist;
 } g_dComIfG_gameInfo;
 
+// Exercise the top-screen gauge draw as well as its animation counters.
+namespace dusk::companion {
+inline bool hudOnLowerScreen() { return false; }
+}
 namespace dusk::game_clock {
 static float s_presentationFrames = 1.0f;
 static float s_pictureFrames = 1.0f;

@@ -24,9 +24,12 @@ constexpr float clampWorldMipBias(float levels){return std::clamp(levels,worldMi
 // generated levels; `authoredChain`: the image has the game's own levels and
 // a mipmap filter; `worldBias`: the session's world bias.
 constexpr float worldMipSamplerBias(float gameBias,bool sampleLevels,bool authoredChain,bool sharp,bool springMinify,
-                                    float worldBias){
+                                    float worldBias,bool cutout=false){
     float lodBias=gameBias;
-    if(sampleLevels&&!authoredChain)lodBias+=worldBias+(sharp?worldMipSharpBias:0.0f);
+    if(sampleLevels&&!authoredChain){
+        const float bias=cutout?clampWorldMipBias(worldBias+1.0f):worldBias;
+        lodBias+=bias+(sharp?worldMipSharpBias:0.0f);
+    }
     return lodBias+(springMinify?0.5f:0.0f);
 }
 }

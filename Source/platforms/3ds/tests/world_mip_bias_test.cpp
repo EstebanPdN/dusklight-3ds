@@ -141,3 +141,9 @@ int main() {
                 cases, worlds.size(), fileCases, sharpOld, sharpFixed, failures);
     return failures ? 1 : 0;
 }
+
+// Cutout filtering cannot affect authored chains or binds without generated levels.
+static_assert(dusk::native::worldMipSamplerBias(0,true,false,false,false,-0.5f,true)==0.5f);
+static_assert(dusk::native::worldMipSamplerBias(0,true,false,false,false,1.5f,true)==2.0f);
+static_assert(dusk::native::worldMipSamplerBias(0,true,true,false,false,-0.5f,true)==0.0f);
+static_assert(dusk::native::worldMipSamplerBias(0,false,false,false,false,-0.5f,true)==0.0f);
