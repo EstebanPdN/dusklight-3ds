@@ -8,6 +8,7 @@
 #include "application_dump_ctru.hpp"
 #include "measured_dump.hpp"
 #include "memory_budget.hpp"
+#include "page_probe.hpp"
 #include "memory_peaks.hpp"
 #include "ram_cuts.hpp"
 #include "logic_pace.hpp"
@@ -1941,6 +1942,11 @@ int runOriginalGame(){
         if(const int refused=ramcuts::parse(words))OSReport("Native ram-cuts.txt: %d words not understood\n",refused);
     }
     OSReport("Native RAM cuts: %s%s\n",ramcuts::text(),hasRamOptions?" (SD switch ram-cuts.txt)":" (none: no ram-cuts.txt)");
+    {
+        // Alpha 33: how the kernel maps the heaps and the code (page_probe.hpp), before the game takes the memory.
+        static char probe[512];dusk::native::page_probe::run(probe,sizeof(probe));
+        OSReport("Native page probe: %s\n",probe);
+    }
     OSReport("Original native startup: machine\n");
     const auto machineBegin = svcGetSystemTick();
     if(!mDoMch_Create())fatal("Original machine initialization failed");
