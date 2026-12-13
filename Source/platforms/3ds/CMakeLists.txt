@@ -786,8 +786,23 @@ if(DUSK_PGO)
                 # -fprofile-partial-training: code the console run never
                 # reached is compiled as without a profile, not for size.
                 # -fprofile-correction: two threads count without atomics.
-                target_compile_options(${pgo_target} PRIVATE -fprofile-use -fprofile-correction
-                    -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+                # The actor files counted nothing (see generate below) and
+                # -fprofile-use alone made them 9 % longer: they are compiled
+                # as in a normal build.
+                set(pgo_use_options -fprofile-use -fprofile-correction -fprofile-partial-training
+                    -Wno-missing-profile -Wno-coverage-mismatch)
+                if(pgo_target STREQUAL "dusk_original_gameplay")
+                    get_target_property(pgo_gameplay_sources dusk_original_gameplay SOURCES)
+                    foreach(pgo_source IN LISTS pgo_gameplay_sources)
+                        if(NOT pgo_source MATCHES "/src/d/actor/")
+                            set_property(SOURCE "${pgo_source}" APPEND PROPERTY COMPILE_OPTIONS ${pgo_use_options})
+                        endif()
+                    endforeach()
+                else()
+                    target_compile_options(${pgo_target} PRIVATE ${pgo_use_options})
+                endif()
+                # memory_budget.hpp: the longer image is paid by the libc heap.
+                target_compile_definitions(${pgo_target} PRIVATE DUSK_PGO_USE=1)
             endif()
         endif()
     endforeach()

@@ -42,8 +42,12 @@ inline constexpr std::uint32_t gameArenaBytes = 38 * MiB + j2dExtraBytes;
 // load image is about 8 MiB larger (counters, their tables, longer code); it
 // takes 2 MiB here and 6 from the linear heap below, which the rooms of a
 // counting run leave free (never claimed 4.5 MB, linear free 14 MB there).
+// DUSK_PGO=use: the profile-guided image is about 1.3 MB longer (hot loops
+// unrolled and peeled, hot calls inlined); 1 MiB of it comes from here.
 #if defined(DUSK_PGO_GENERATE)
 inline constexpr std::uint32_t libcHeapBytes = 73 * MiB;
+#elif defined(DUSK_PGO_USE)
+inline constexpr std::uint32_t libcHeapBytes = 74 * MiB;
 #else
 inline constexpr std::uint32_t libcHeapBytes = 75 * MiB;
 #endif
