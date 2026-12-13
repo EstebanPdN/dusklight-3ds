@@ -42,8 +42,6 @@ Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (
 Source/libs/JSystem/src/JUtility/JUTException.cpp	block	#ifndef TARGET_PC | if (!sConsole) {	GameCube exception screen (PPC registers, FPU context, map); the port has its own fatal and hang records
 Source/libs/JSystem/src/JUtility/JUTProcBar.cpp	block	#if !TARGET_PC | drawProcessBar();	JUTProcBar debug overlay (process and heap bars); the port has its own bottom-screen statistics
 Source/libs/JSystem/src/JUtility/JUTVideo.cpp	block	#ifndef TARGET_PC | if (frameBuffer) {	direct-print frame buffer switch of the exception screen; no port frame buffer for it
-Source/libs/dolphin/include/dolphin/gx/GXGeometry.h	block	#ifndef TARGET_PC | static inline void GXEnd(void) {	GameCube no-op GXEnd; the port GX layer provides GXEnd (GXVert.h)
-Source/libs/dolphin/include/dolphin/os.h	block	#if !DEBUG && !defined(TARGET_PC) | #define OSPhysicalToCached(paddr) ((void*) ((u32)(OS_BASE_CACHED + (u32)(paddr))))	GameCube physical/cached address macros; the port has no such address spaces (os.h declares the functions)
 Source/src/DynamicLink.cpp	block	#if !TARGET_PC | DynamicModuleControlBase* DynamicModuleControlBase::mFirst;	REL module loading; the port links every actor statically (no RELs)
 Source/src/DynamicLink.cpp	block	#if !TARGET_PC | bool DynamicModuleControl::callback(void* moduleControlPtr) {	REL module loading; the port links every actor statically (no RELs)
 Source/src/c/c_dylink.cpp	block	#if !TARGET_PC | {fpcNm_ALLDIE_e, "d_a_alldie"},	REL name table and its DMC heap; the port links every actor statically

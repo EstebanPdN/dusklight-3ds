@@ -25,3 +25,4 @@ Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	^flushNativeLog\(\);$ @after Na
 Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	GPU hang recorded	fatal	gpuHang: the final session record of a GPU stop
 Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	void gpuCanarySessionEnd\(\)	shutdown	main.cpp shutdown, after gfxExit: "ended"
 Source/platforms/3ds/runtime/gpu_canary_ctru.cpp	^if\(!finalSessionWrite\(record\)\)return;$	fatal	gpuCanarySessionFatal: from fatal(), the exception handler, abort/exit and containShutdownFailure
+Source/platforms/3ds/main.cpp	^flushNativeLog\(\);$ @after Native assertion: 	fatal	__wrap___assert_func: newlib assertion; __real___assert_func (abort) follows, the process ends

@@ -10,7 +10,10 @@ string literals removed):
      C3D_TexInitWithParams with onVram true;
   2. every C3D_TexInitWithParams call with onVram not literally false has a
      format that is a literal of 8 bits or more, or `entry->texture.fmt` in a
-     function that refuses every extent but rgba8;
+     function that refuses every extent but rgba8, or `texture.fmt` in
+     placeWorldTexture when every call passes the cache's `gpu`
+     (`auto& gpu = entry->texture`) and every allocation of the cache's
+     texture takes its format from gpuFormat (rule 4);
   3. a cache entry's borrowed VRAM pixels (gpuCaptureCommit with an
      attachment) only follow gpuCaptureTexture, which takes rgba8 only;
   4. gpuFormat (the texture cache) maps rgba8 to GPU_RGBA8 and names no 4-bit
@@ -86,6 +89,33 @@ def params_of(code, name, before):
     return code[brace + 1:matching(code, brace, '{', '}')], writes
 
 
+def cache_formats_only(code):
+    """placeWorldTexture moves only cache textures: each call passes `gpu`, bound to
+    entry->texture in the calling function, and each allocation of entry->texture or
+    gpu names gpuFormat(...) as its format (literal list or a parameter variable)."""
+    calls = [m for m in re.finditer(r'\bplaceWorldTexture\s*\(', code) if not code[:m.start()].rstrip().endswith('bool')]
+    if not calls:
+        return False
+    for m in calls:
+        close = matching(code, m.end() - 1, '(', ')')
+        if split_arguments(code[m.end():close])[0] != 'gpu':
+            return False
+        if not re.search(r'auto\s*&\s*gpu\s*=\s*entry\s*->\s*texture\s*;', enclosing_body(code, m.start())):
+            return False
+    for m in re.finditer(r'\bC3D_TexInitWithParams\s*\(\s*&\s*(?:entry\s*->\s*texture|gpu)\s*,', code):
+        open_ = code.index('(', m.start())
+        params = split_arguments(code[open_ + 1:matching(code, open_, '(', ')')])[2]
+        if not params.startswith('{'):
+            listed, writes = params_of(code, params, m.start())
+            if listed is None or writes:
+                return False
+            params = '{' + listed + '}'
+        fields = split_arguments(params[1:-1])
+        if len(fields) != 6 or not fields[3].startswith('gpuFormat('):
+            return False
+    return True
+
+
 def findings_for(files, sites=None):
     """Findings; `sites` (a list) collects every VRAM allocation the rules accepted."""
     found = []
@@ -111,7 +141,10 @@ def findings_for(files, sites=None):
             fmt, on_vram = fields[3], fields[5]
             if on_vram == 'false':
                 continue
-            if fmt in WIDE_FORMATS or (fmt == 'entry->texture.fmt' and RGBA8_ONLY in enclosing_body(code, m.start()).replace(' ', '')):
+            body = enclosing_body(code, m.start())
+            world = fmt == 'texture.fmt' and re.match(r'\{\s*constexpr', body) is not None and 'placeWorldTexture' in function_bodies(code) \
+                and function_bodies(code)['placeWorldTexture'] == body and cache_formats_only(code)
+            if fmt in WIDE_FORMATS or world or (fmt == 'entry->texture.fmt' and RGBA8_ONLY in body.replace(' ', '')):
                 if sites is not None:
                     sites.append(f'{label}:{line(m.start())} {fmt}')
                 continue
@@ -166,6 +199,11 @@ def main():
         ('the rgba8 guard removed from gpuCaptureTexture', {texture: files[texture].replace(
             '||entry->extent.format!=NativeTextureFormat::rgba8||\n       entry->extent.sourceMip', '||\n       entry->extent.sourceMip', 1)}, True),
         ('an attachment without gpuCaptureTexture', {gx: files[gx] + '\nvoid planted(unsigned long long h,void* p){gpuCaptureCommit(h,p);}\n'}, True),
+        ('a cache allocation with a literal 4-bit format', {texture: files[texture].replace(
+            'const C3D_TexInitParams params{u16(e.paddedWidth),u16(e.paddedHeight),u8(e.mipCount-1),gpuFormat(e.format),GPU_TEX_2D,false};',
+            'const C3D_TexInitParams params{u16(e.paddedWidth),u16(e.paddedHeight),u8(e.mipCount-1),GPU_ETC1,GPU_TEX_2D,false};', 1)}, True),
+        ('placeWorldTexture given another texture', {texture: files[texture].replace(
+            'placeWorldTexture(gpu,e.outputBytes)', 'placeWorldTexture(otherTexture,e.outputBytes)', 1)}, True),
         ('the same texts in comments', {gx: files[gx] + '\n// C3D_TexInitWithParams(&t,nullptr,{8,8,0,GPU_L4,GPU_TEX_2D,true}); vramAlloc(64);\n'}, False),
         ('a wide VRAM texture', {gx: files[gx] + planted % 'C3D_TexInitWithParams(&t,nullptr,{8,8,0,GPU_RGBA8,GPU_TEX_2D,true});'}, False))
     for label, change, must_find in controls:
