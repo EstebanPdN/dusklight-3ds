@@ -225,6 +225,7 @@ bool devConsoleWantsTourTicks();
 // P64): the tick sample carries what arrival reads.
 bool devConsoleWantsArrival();
 bool devConsoleWantsEnemy();
+unsigned devConsoleProfileCase();
 void devConsoleTourTick(const TourTick&);
 // The test's labels of the picture being submitted (play-frames.csv
 // trailing columns through FrameTelemetryInput::harness): A/B block and

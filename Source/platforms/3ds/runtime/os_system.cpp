@@ -1,4 +1,5 @@
 #include "os_system.hpp"
+#include "profile.hpp"
 #include <dolphin/os.h>
 #include <dolphin/os/OSAlarm.h>
 #include <dolphin/os/OSRtc.h>
@@ -43,6 +44,7 @@ void OSResetSystem(int mode,u32 code,BOOL forceMenu){
     if(mode<0||mode>2)OSPanic(__FILE__,__LINE__,"Invalid native reset mode");
     // Unwind to the native entry owner for controlled shutdown/restart. This
     // must not return into the original GCN reset's infinite retrace loop.
+    dusk::native::profile::beforeUnwind();
     throw dusk::native::ResetSignal{mode,code,forceMenu!=0};
 }
 void OSCancelAlarm(OSAlarm* alarm){

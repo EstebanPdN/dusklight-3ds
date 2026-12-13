@@ -1,4 +1,5 @@
 #include "gx_worker_runtime.hpp"
+#include "profile.hpp"
 #include "gx_worker_sync.hpp"
 #include "gx_heap_overlap.hpp"
 #include "aram_scratch.hpp"
@@ -288,6 +289,7 @@ void syncGxWorkerForDraw(){
 namespace {
 void gpuToGame(){platformLendGpu(gameRecord,threadRunning?&workerRecord:nullptr,false,wanted);}
 void* run(void*){
+    profile::startThread("worker");
     // The game thread's rounding mode, flush-to-zero and default-NaN bits:
     // the replay computes the same floats on either thread.
     writeFpscr((readFpscr()&0xf80000ffu)|(gameFpscr&~0xf80000ffu));
@@ -328,6 +330,7 @@ bool startGxWorker(gxworker::Mode mode,bool verify,const gxworker::Adapter& give
         std::fclose(file);
     }
     gameRecord=gameThread=OSGetCurrentThread();gameFpscr=readFpscr();gameCore=svcGetProcessorID();
+    profile::startThread("game");
     gameStackTop=static_cast<const std::uintptr_t*>(__builtin_frame_address(0));
     // Deferred mode has no worker, but the GPU functions still draw what is
     // queued before they go on (the same order as with the worker).

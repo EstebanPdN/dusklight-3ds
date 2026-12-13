@@ -741,3 +741,16 @@ if(DUSK_GAME_STARTUP AND DUSK_PICA_GAME_DRAW)
     endforeach()
     target_link_libraries(dusklight-native PRIVATE dusk_pica_engine citro3d ctru m)
 endif()
+# Function profiler for the console (runtime/profile.hpp): every game function
+# calls the profiler at entry. Never in a build that is played.
+option(DUSK_PROFILE "Compile the game with -pg for the console function profiler" OFF)
+if(DUSK_PROFILE)
+    foreach(profiled_target IN ITEMS dusklight-native dusk_native_kernel dusk_native_math
+            dusk_native_display_list dusk_original_gameplay dusk_original_environment)
+        if(TARGET ${profiled_target})
+            target_compile_options(${profiled_target} PRIVATE -pg)
+            target_compile_definitions(${profiled_target} PRIVATE DUSK_PROFILE=1)
+        endif()
+    endforeach()
+    target_sources(dusk_native_kernel PRIVATE runtime/profile_sampler.cpp)
+endif()
