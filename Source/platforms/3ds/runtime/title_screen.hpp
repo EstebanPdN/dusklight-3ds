@@ -11,7 +11,7 @@ bool titleScreenActive();
 void titleScreenTapped();
 bool takeTitleScreenTap();
 
-// "Press any button", drawn by the title actor with the game's own font:
+// "Press Any Button", drawn by the title actor with the game's own font:
 // an 8-bit coverage mask, centred on the lower screen.
 struct TitlePrompt {
     const std::uint8_t* mask;

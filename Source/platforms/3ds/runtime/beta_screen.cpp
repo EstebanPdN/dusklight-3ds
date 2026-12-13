@@ -12,7 +12,7 @@
 
 // Lower screen of the release build: the crest picture (Tools/3ds/make_lower_screen_art.py).
 // Boot logos and health warning: black. Title: the picture 15 % darker with a breathing
-// "Press any button" in the game's own font. File select and play: 45 % darker.
+// "Press Any Button" in the game's own font. File select and play: 45 % darker.
 // The picture fades with the upper screen (title_screen.hpp, lowerScreenFade).
 extern const unsigned char lower_screen[];
 extern const unsigned int lower_screen_size;
@@ -50,7 +50,7 @@ u16& at(u16* fb,int x,int y){return fb[x*H+(H-1-y)];}
 
 // Compress contrast around the crest's own mean, before applying the normal
 // fade. The small top-to-bottom light gradient has zero mean. Keep this
-// separate from the text, the file screen and the in-game dashboard.
+// separate from the text and the in-game dashboard.
 struct TitleTone {
     int red, green, blue;
     void measure(const u16* image) {
@@ -90,16 +90,16 @@ void takePrompt(){
     shownLevel=-1;  // clear the old band even if the replacement is narrower
     promptW=w;promptH=h;promptX=(W-w)/2;promptY=(H-h)/2;
 }
-// The prompt breathes between 80 % and 100 % every 2.4 s.
+// The menu retains the title artwork, but never the prompt.
 int promptOpacity(){
-    const double t=double(svcGetSystemTick()-titleStart)/SYSCLOCK_ARM11;
-    return int(255*(0.90+0.10*std::cos(t*2*M_PI/2.4)));
+    if(!titleStart)return 0;
+    return title_prompt::opacity(double(svcGetSystemTick()-titleStart)/SYSCLOCK_ARM11);
 }
 void paintRows(u16* fb,int y0,int y1,int level,int prompt){
     const u16 ink=pack(255,252,241);
     for(int x=0;x<W;++x)for(int y=y0;y<y1;++y){
         const u16 raw=background[y*W+x];
-        u16 p=scale(shown==Mode::title?titleTone.apply(raw,y):raw,level);
+        u16 p=scale(titleTone.apply(raw,y),level);
         const int px=x-promptX,py=y-promptY;
         if(prompt>0&&promptText&&px>=0&&py>=0&&px<promptW&&py<promptH){
             if(const int a=promptShadow[py*promptW+px])p=mix(p,0,a*prompt/255);
@@ -152,15 +152,18 @@ void updateBetaScreen(float,int){
     const Mode wanted=titleScreenActive()?Mode::title:shown==Mode::black?Mode::black:Mode::play;
     const int level=levelFor(wanted);
     const u64 now=svcGetSystemTick();
-    if(wanted==Mode::title&&shown!=Mode::title)titleStart=now;
+    if(wanted!=Mode::title)titleStart=0;
+    else if(!titleStart&&level>0)titleStart=now;
     if(wanted!=shown||level!=shownLevel){
         shown=wanted;shownLevel=level;paint(shown,level);lastPrompt=now;
         return;
     }
     // On a steady title only the prompt band changes.
     if(shown==Mode::title&&level>0&&promptText&&now-lastPrompt>=SYSCLOCK_ARM11/20){
+        const int opacity=promptOpacity();
+        if(!opacity)return;
         if(u16* fb=framebuffer()){
-            paintRows(fb,promptY,promptY+promptH,level,promptOpacity()*level/titleBrightness);
+            paintRows(fb,promptY,promptY+promptH,level,opacity*level/titleBrightness);
             GSPGPU_FlushDataCache(fb,W*H*2);
         }
         lastPrompt=now;

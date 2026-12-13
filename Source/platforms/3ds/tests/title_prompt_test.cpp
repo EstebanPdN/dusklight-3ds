@@ -4,6 +4,13 @@
 
 int main() {
     using namespace dusk::native::title_prompt;
+    for(int ms=0;ms<=3000;++ms)assert(opacity(ms/1000.0)==0);
+    for(int ms=3001;ms<=3650;++ms)assert(opacity(ms/1000.0)>=opacity((ms-1)/1000.0));
+    assert(opacity(3.325)==128 && opacity(3.65)==255);
+    for(int cycle=0;cycle<10;++cycle) {
+        const double t=delay+fadeDuration+period*cycle;
+        assert(opacity(t)==255 && opacity(t+period/2)==158);
+    }
     for (int sw : {1, 100, 120, 121, 198, 1024}) {
         for (int sh : {1, 16, 24, 236}) {
             const int w=widthFor(sw), h=heightFor(sw,sh), pitch=w+2*pad;
