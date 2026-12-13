@@ -323,9 +323,15 @@ foreach(target dusk_native_kernel dusk_native_math dusk_native_display_list dusk
 endforeach()
 # The native GX translation runs per draw and per vertex; small fixed loops
 # must unroll on the ARM11. Original game sources keep their -O2 build.
-foreach(target dusk_native_math dusk_native_display_list dusklight-native)
-    target_compile_options(${target} PRIVATE -O3 -fno-math-errno)
-endforeach()
+# DUSK_NATIVE_O2 (a trial, off): the same targets at the game's -O2; with a
+# console profile GCC knows the hot loops, and two sample files are 15 %
+# shorter (alpha33-host/pgo_size_probe.py).
+option(DUSK_NATIVE_O2 "Compile the native translation at -O2 instead of -O3" OFF)
+if(NOT DUSK_NATIVE_O2)
+    foreach(target dusk_native_math dusk_native_display_list dusklight-native)
+        target_compile_options(${target} PRIVATE -O3 -fno-math-errno)
+    endforeach()
+endif()
 target_link_directories(dusklight-native PRIVATE "${DEVKITPRO}/libctru/lib")
 set(dusk_3dsx_specs 3dsx.specs)
 if(DUSK_EXPERIMENT_HOT_ORDER OR DUSK_PGO STREQUAL "use")
