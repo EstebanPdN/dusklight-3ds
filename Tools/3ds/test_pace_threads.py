@@ -86,7 +86,8 @@ def main():
     env = {**os.environ, 'ASAN_OPTIONS': 'halt_on_error=1:abort_on_error=1', 'UBSAN_OPTIONS': 'halt_on_error=1:print_stacktrace=1'}
     prop = BUILD / 'pace-threads-property-test'
     subprocess.run(['clang++', *common, '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
-                    str(NATIVE / 'tests/pace_threads_property_test.cpp'), '-o', str(prop)], cwd=ROOT, check=True)
+                    str(NATIVE / 'tests/pace_threads_property_test.cpp'), str(ROOT / 'Tools/3ds/host_runtime_stubs.cpp'),
+                    '-o', str(prop)], cwd=ROOT, check=True)
     properties = subprocess.run([str(prop), '200'], cwd=ROOT, env=env, capture_output=True, text=True)
     if properties.returncode:
         print(properties.stdout + properties.stderr, end='')

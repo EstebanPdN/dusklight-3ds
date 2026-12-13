@@ -19,7 +19,10 @@ in the judged lists below (add it there with the reason after reading it).
   I-LOAD-12  the hold's decision is CurtainLoadHold (host-tested); the overlap
              asks only in its fade-out wait.
   I-THR-4    the heap's mutators, process deletion and creation and vertex
-             rewrites sync the worker; the picture's close syncs always.
+             rewrites sync the worker, or (Alpha 33 heappublish, archiveretire,
+             markretire) leave the memory untouched until the worker cannot
+             read it; the picture's close syncs always. Negative controls:
+             THR4_MUTANTS.
   I-THR-14   no wait or join result is judged with R_SUCCEEDED/R_FAILED (the
              kernel's timeout 0x09401BFE passes them); no join through
              libctru's finished flag before a threadFree.
@@ -33,6 +36,7 @@ in the judged lists below (add it there with the reason after reading it).
              checks the flag under the lock and writes a final record published
              during its own write again; the GPU guard uses it for every record.
 """
+import functools
 from pathlib import Path
 import re
 import sys
@@ -43,8 +47,9 @@ failures = []
 passed = []
 
 
+@functools.lru_cache(maxsize=None)
 def read(rel):
-    return (SRC / rel).read_text()
+    return (SRC / rel).read_text(errors='replace')
 
 
 def check(row, ok, what):
@@ -73,9 +78,241 @@ def ordered(text, needles):
     return True
 
 
+@functools.lru_cache(maxsize=None)
 def strip_comments(text):
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.S)
     return re.sub(r'//[^\n]*', '', text)
+
+
+@functools.lru_cache(maxsize=None)
+def runtime_paths():
+    """Every 3DS runtime, game and JSystem source outside the host tests, relative to Source/."""
+    files = [p for p in (SRC / 'platforms/3ds').rglob('*') if p.suffix in ('.cpp', '.hpp', '.h', '.c') and 'tests' not in p.parts]
+    files += [p for base in ('src', 'libs/JSystem/src', 'libs/JSystem/include', 'include') for p in (SRC / base).rglob('*')
+              if p.suffix in ('.cpp', '.h', '.hpp')]
+    return tuple(sorted({str(p.relative_to(SRC)) for p in files}))
+
+
+@functools.lru_cache(maxsize=None)
+def matches(pattern, text):
+    return len(re.findall(pattern, strip_comments(text)))
+
+
+def sites(read_rel, pattern):
+    """Relative paths (one entry per match) of `pattern` in the runtime sources, comments stripped."""
+    found = []
+    for rel in runtime_paths():
+        found += [rel] * matches(pattern, read_rel(rel))
+    return found
+
+
+def thr4_checks(read_rel):
+    """I-THR-4 (docs/INVARIANTS.md): the GX worker never reads memory the game thread is changing.
+
+    Since Alpha 33 a site either syncs the worker first (as before), or, behind a
+    More switch, leaves the memory untouched until a point where the worker
+    provably reads nothing of it: a fresh child heap joins the tree under the
+    tree lock the worker's walk takes; archive blocks and due ground marks are
+    released at the next picture's start, after the previous picture's close
+    drained the queue and before the next painter can begin an overlap."""
+    out = []
+
+    def check(ok, what):
+        out.append((bool(ok), what))
+
+    heap = read_rel('libs/JSystem/src/JKernel/JKRHeap.cpp')
+    overlap_hpp = read_rel('platforms/3ds/runtime/gx_heap_overlap.hpp')
+    worker = read_rel('platforms/3ds/runtime/gx_worker_ctru.cpp')
+    worker_hpp = read_rel('platforms/3ds/runtime/gx_worker.hpp')
+    startup = read_rel('platforms/3ds/runtime/game_startup.cpp')
+    exp_heap = read_rel('libs/JSystem/src/JKernel/JKRExpHeap.cpp')
+    archive = read_rel('libs/JSystem/src/JKernel/JKRArchivePub.cpp')
+    manager = read_rel('src/f_pc/f_pc_manager.cpp')
+    deletor = read_rel('src/f_pc/f_pc_deletor.cpp')
+    model = read_rel('libs/JSystem/src/J3DGraphAnimator/J3DModel.cpp')
+    management = body(manager, r'void fpcM_Management\(fpcM_ManagementFunc i_preExecuteFn, fpcM_ManagementFunc i_postExecuteFn\) \{')
+
+    # The heap's sync: every DUSK_HEAP_MUTATION reaches gxOverlapSync(1) (the worker's hook, traced or not) or
+    # syncGxOverlap(1) (no hook: the same call the macro made before Alpha 33).
+    check(re.search(r'#define DUSK_HEAP_MUTATION\(operation, block\) do \{ \(void\)__atomic_fetch_add\(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED\); \\\n'
+                    r'\s*dusk::native::syncGxHeapOverlap\(\{dusk::native::HeapMutation::operation, this, block, __builtin_return_address\(0\)\}\); \} while \(0\)', heap)
+          is not None, 'DUSK_HEAP_MUTATION(operation, block) ends the array proofs (epoch) and syncs through syncGxHeapOverlap')
+    sync_heap = body(overlap_hpp, r'inline void syncGxHeapOverlap\(const HeapOverlapSite& site\)\{')
+    check(sync_heap is not None and re.fullmatch(r'\{\s*if\(const auto hook=gxHeapOverlapHook\)hook\(site\);\s*else syncGxOverlap\(1\);\s*\}',
+                                                 strip_comments(sync_heap)) is not None,
+          'syncGxHeapOverlap calls the heap hook, else syncGxOverlap(1)')
+    report = body(worker, r'void reportHeapOverlap\(const HeapOverlapSite& site\)\{')
+    report_code = strip_comments(report or '')
+    check(report is not None and 'if(!trace){gxOverlapSync(1);return;}' in report_code and report_code.count('gxOverlapSync(1);') == 2
+          and report_code.count('return') == 1 and ordered(report_code, ['if(!trace){gxOverlapSync(1);return;}', 'gxOverlapSync(1);', 'OSReport(']),
+          'the heap hook (reportHeapOverlap) syncs with reason 1 on its traced and untraced paths')
+    check(sites(read_rel, r'\bgxHeapOverlapHook\s*=(?!=)') == ['platforms/3ds/runtime/gx_worker_ctru.cpp']
+          and 'gxHeapOverlapHook=reportHeapOverlap;' in worker, 'the heap hook is set only to reportHeapOverlap')
+
+    # The mutators.
+    for sig, name, op, first in ((r'void JKRHeap::free\(void\* ptr\) \{', 'free', 'free, ptr', 'do_free(ptr);'),
+                                 (r'void JKRHeap::freeTail\(\) \{', 'freeTail', 'freeTail, nullptr', 'do_freeTail();'),
+                                 (r's32 JKRHeap::resize\(void\* ptr, u32 size\) \{', 'resize', 'resize, ptr', 'do_resize(ptr, size);'),
+                                 (r'void JKRHeap::destroy\(\) \{', 'destroy', 'destroy, nullptr', 'do_destroy();')):
+        b = strip_comments(body(heap, sig) or '')
+        mark = f'DUSK_HEAP_MUTATION({op});'
+        check(b.count(mark) == 1 and b.count('do_') == 1 and ordered(b, [mark, first]),
+              f'JKRHeap::{name} syncs the worker before the memory changes')
+    b = strip_comments(body(heap, r'void JKRHeap::freeAll\(\) \{') or '')
+    check(re.search(r'#if defined\(DUSK_TARGET_3DS\)\s*if \(this == duskNativeWorkerBlindHeap\) \{\s*'
+                    r'\(void\)__atomic_fetch_add\(&duskNativeHeapEpoch, 1, __ATOMIC_RELAXED\);\s*do_freeAll\(\);\s*return;\s*\}\s*#endif\s*'
+                    r'DUSK_HEAP_MUTATION\(freeAll, nullptr\);\s*do_freeAll\(\);\s*\}$', b) is not None,
+          'JKRHeap::freeAll syncs the worker before the memory changes (except the named worker-blind heap, by design)')
+    dtor = strip_comments(body(heap, r'JKRHeap::~JKRHeap\(\) \{') or '')
+    check(ordered(dtor, ['syncGxHeapOverlap({dusk::native::HeapMutation::detach, this, nullptr, __builtin_return_address(0)});',
+                         'HeapTreeLock tree;', 'mChildTree.getParent()->removeChild(&mChildTree);']),
+          'JKRHeap::~JKRHeap syncs the worker, then leaves the tree under the tree lock')
+
+    # A heap joins the tree: after a sync, or (heappublish) fully built, under the tree lock the worker's walk takes.
+    ctor = strip_comments(body(heap, r'JKRHeap::JKRHeap\(void\* data, u32 size, JKRHeap\* parent, bool errorFlag, bool deferPublication\)[^{]*\{') or '')
+    check(re.search(r'#if defined\(DUSK_TARGET_3DS\)\s*if \(!deferPublication\) \{\s*dusk::native::syncGxHeapOverlap\(\{dusk::native::HeapMutation::attach, this, data, '
+                    r'__builtin_return_address\(0\)\}\);\s*publishChildHeap\(parent\);\s*\}\s*#else', ctor) is not None
+          and 'appendChild(' not in ctor and ctor.count('publishChildHeap(parent);') == 2,
+          'a heap joins the tree after a sync unless its publication is deferred')
+    publish = strip_comments(body(heap, r'void JKRHeap::publishChildHeap\(JKRHeap\* parent\) \{') or '')
+    check(ordered(publish, ['#if defined(DUSK_TARGET_3DS)', 'HeapTreeLock tree;', '#endif', 'parent->mChildTree.appendChild(&mChildTree);']),
+          'publishChildHeap appends the heap under the tree lock')
+    check(sites(read_rel, r'\bappendChild\(&mChildTree\)') == ['libs/JSystem/src/JKernel/JKRHeap.cpp'],
+          'publishChildHeap is the only place a heap joins the tree')
+    readers_locked = all(re.search(r'^\{\s*#if defined\(DUSK_TARGET_3DS\)\s*HeapTreeLock tree;\s*#endif', strip_comments(body(heap, sig) or '')) is not None
+                         for sig in (r'JKRHeap\* JKRHeap::findFromRoot\(void\* ptr\) \{', r'JKRHeap\* JKRHeap::find\(void\* memory\) const \{',
+                                     r'JKRHeap\* JKRHeap::findAllHeap\(void\* ptr\) const \{'))
+    recursion = strip_comments(body(heap, r'JKRHeap\* JKRHeap::findInHeapTree\(void\* memory\) const \{') or '') + \
+        strip_comments(body(heap, r'JKRHeap\* JKRHeap::findInAllHeaps\(void\* ptr\) const \{') or '')
+    check(readers_locked and recursion and 'HeapTreeLock' not in recursion and not re.search(r'->find(?:AllHeap)?\(', recursion),
+          'the tree walks (findFromRoot, find, findAllHeap: the worker\'s array proofs) hold the tree lock for the whole walk')
+    create = strip_comments(body(exp_heap, r'JKRExpHeap\* JKRExpHeap::create\(u32 size, JKRHeap\* parent, bool errorFlag\) \{') or '')
+    check(ordered(create, ['u8* memory = (u8*)JKRAllocFromHeap(parent, alignedSize, 0x10);',
+                           'const bool deferPublication = dusk::native::publishFreshHeapWithoutGxDrain();',
+                           'JKRExpHeap(dataPtr, alignedSize - expHeapSize, parent, errorFlag, deferPublication);',
+                           'newHeap->field_0x6e = false;', 'if (deferPublication) newHeap->publishChildHeap(parent);', 'return newHeap;'])
+          and sites(read_rel, r'publishFreshHeapWithoutGxDrain\(\)') == ['libs/JSystem/src/JKernel/JKRExpHeap.cpp', 'platforms/3ds/runtime/gx_heap_overlap.hpp']
+          and sites(read_rel, r'errorFlag, deferPublication\)') == ['libs/JSystem/src/JKernel/JKRExpHeap.cpp'] * 2
+          and sites(read_rel, r'\bpublishChildHeap\(') == ['libs/JSystem/include/JSystem/JKernel/JKRHeap.h', 'libs/JSystem/src/JKernel/JKRExpHeap.cpp']
+          + ['libs/JSystem/src/JKernel/JKRHeap.cpp'] * 3,
+          'a deferred heap is published only by JKRExpHeap::create, from a fresh block, once its allocator is built')
+    admit = strip_comments(body(worker, r'bool admitFreshHeapPublication\(\)\{') or '')
+    check(admit.startswith('{\n    if(!onOverlappingGameThread()||!features::on(features::More::heapPublish))return false;')
+          and sites(read_rel, r'\bgxFreshHeapPublicationHook\s*=(?!=)') == ['platforms/3ds/runtime/gx_worker_ctru.cpp']
+          and 'gxFreshHeapPublicationHook=admitFreshHeapPublication;' in worker,
+          'publication without a sync only on the overlapping game thread, behind heappublish')
+
+    # Archive blocks (archiveretire): a cleared entry is either freed (JKRHeap::free syncs) or kept alive, unchanged,
+    # until collectGxArchiveRetirements frees it through JKRHeap::free.
+    check(re.search(r'#if defined\(DUSK_TARGET_3DS\)\s*if \(!dusk::native::retireArchiveBlock\(mHeap, JKAR_DATA\(fileEntry\)\)\)\s*#endif\s*'
+                    r'JKRFreeToHeap\(mHeap, JKAR_DATA\(fileEntry\)\);', archive) is not None
+          and sites(read_rel, r'\bretireArchiveBlock\(') == ['libs/JSystem/src/JKernel/JKRArchivePub.cpp', 'platforms/3ds/runtime/gx_heap_overlap.hpp'],
+          'an archive block is freed unless it is retired (removeResourceAll, the only retirement site)')
+    queue_retire = strip_comments(body(startup, r'bool queueArchiveRetirement\(JKRHeap\* heap,void\* block\)\{') or '')
+    collect = strip_comments(body(startup, r'void collectGxArchiveRetirements\(\)\{') or '')
+    check(queue_retire.startswith('{\n    if(!gxGameThreadOverlap()||!features::on(features::More::archiveRetire)||!heap||!block)return false;')
+          and 'free(' not in queue_retire and 'retiredArchiveBlocks[retiredArchiveCount++]={heap,block};' in queue_retire
+          and sites(read_rel, r'\bgxArchiveRetirementHook\s*=(?!=)') == ['platforms/3ds/runtime/game_startup.cpp']
+          and 'gxArchiveRetirementHook=queueArchiveRetirement;' in startup
+          and 'heap->free(block);' in collect and collect.count('free(') == 1,
+          'a retired archive block is only recorded, and released later through JKRHeap::free')
+
+    # Process deletion and creation.
+    check(management is not None
+          and re.search(r'#if defined\(DUSK_TARGET_3DS\)\s*fpcDt_HandleWithNativeGx\(\);\s*#else\s*fpcDt_Handler\(\);\s*#endif', management) is not None
+          and re.search(r'if \(g_fpcCtTg_Queue\.mSize != 0\) dusk::native::syncGxOverlap\(3\);\s*#endif\s*if \(!fpcCt_Handler\(\)\)', management) is not None,
+          'process deletion goes through fpcDt_HandleWithNativeGx; creation syncs first when one is pending')
+    handle = strip_comments(body(deletor, r'void fpcDt_HandleWithNativeGx\(\)\{') or '')
+    tail = re.search(r'\n    if\(g_fpcDtTg_Queue\.mSize\)dusk::native::syncGxOverlap\(2\);\n    fpcDt_Handler\(\);\n\}$', handle)
+    early = handle[:tail.start()] if tail else ''
+    check(tail is not None and early.startswith('{\n    using namespace dusk::native;\n    if(g_fpcDtTg_Queue.mSize&&features::on(features::More::markRetire)&&gxGameThreadOverlap()){')
+          and not re.search(r'\b(?:fpcDt_Handler|fpcDtTg_Do|fpcDt_deleteMethod|fpcBs_Delete|JKRFree\w*|free|delete)\b', early)
+          and early.count('return;') == 1 and 'while(node&&isMark(deleteTag(node)))node=node->mpNextNode;' in early
+          and 'else {timer=gxRetiredMark;hasRetiredMarks=true;}' in early,
+          'process deletion syncs first when one is pending; only a queue of ground marks is left undeleted (markretire)')
+    check(sites(read_rel, r'(?<!void )\bfpcDt_Handler\(\)') == ['src/f_pc/f_pc_deletor.cpp', 'src/f_pc/f_pc_manager.cpp']
+          and sites(read_rel, r'\bfpcDtTg_Do\b') == ['include/f_pc/f_pc_delete_tag.h', 'src/f_pc/f_pc_delete_tag.cpp', 'src/f_pc/f_pc_deletor.cpp',
+                                                     'src/f_pc/f_pc_deletor.cpp'],
+          'deletions run only in fpcDt_Handler and fpcDt_CollectMarksAfterGpu')
+
+    # Released past the fence: the collectors run at the picture's start (after the previous close drained the
+    # queue, before this picture's painter can begin an overlap) and at shutdown after the worker stopped.
+    loop_order = ['previousTicks=ticks;', 'gxworker::queue().sync(gxworker::SyncCause::frameEnd,workerFinishBudget);']
+    check(re.search(r'\n\s*gxworker::queue\(\)\.sync\(gxworker::SyncCause::frameEnd,workerFinishBudget\);', startup) is not None
+          and ordered(startup, loop_order),
+          "the picture's close syncs unconditionally after its ticks")
+    sync_at = worker_hpp.find('    void sync(SyncCause cause=SyncCause::other,unsigned finishBudgetMicroseconds=0){')
+    sync = strip_comments(worker_hpp[sync_at:worker_hpp.find('\n    }', sync_at) + 6]) if sync_at >= 0 else ''
+    check(re.search(r'if\(owned_\.load\(std::memory_order_relaxed\)&&!consuming\(\)\)\[\[unlikely\]\]\{\s*'
+                    r'if\(cause==SyncCause::frameEnd&&finishBudgetMicroseconds\)waitForPictureWorker\(finishBudgetMicroseconds\);\s*drain\(cause\);\s*\}', sync)
+          is not None and sync.count('return') == 0,
+          "the close's finish budget only waits for the worker before the drain (Queue::sync drains every time)")
+    check(ordered(startup, ['const bool lockPicture=', 'if(!platformBeginGpuFrame(', 'collectGxArchiveRetirements();', 'fpcDt_CollectMarksAfterGpu();',
+                            'for(unsigned tick=0;tick<ticks;++tick){', 'fapGm_Execute();', *loop_order])
+          and ordered(startup, ['reportGxWorker(true);stopGxWorker();', 'platformCompleteGpu(', 'collectGxArchiveRetirements();', 'fpcDt_CollectMarksAfterGpu();'])
+          and sites(read_rel, r'(?<!void )\bcollectGxArchiveRetirements\(\);') == ['platforms/3ds/runtime/game_startup.cpp'] * 2
+          and sites(read_rel, r'(?<!void )\bfpcDt_CollectMarksAfterGpu\(\);') == ['platforms/3ds/runtime/game_startup.cpp'] * 2,
+          'retired blocks and marks are released only at the picture start before its ticks, and at shutdown after the worker stopped')
+    check(sites(read_rel, r'\.beginOverlap\(\)') == ['platforms/3ds/runtime/game_startup.cpp']
+          and 'overlap=queue.beginOverlap();' in (body(startup, r'void painterDoneBody\(\)\{') or ''),
+          'an overlap begins only at the painter\'s end (painterDoneBody, inside a tick)')
+
+    # Vertex rewrites and the hook's pass-through rule (unchanged since Alpha 15).
+    check(re.search(r'if \(calcWaitMode != dNativeLogic::On \|\| !first\) \{\s*dusk::native::syncGxOverlap\(4\);', model) is not None,
+          'a model calc that rewrites vertex arrays syncs (except its first calc after the painter in calcwait=on: the other array of the pair)')
+    check('if(!queue.overlapping()||!threadRunning||OSGetCurrentThread()!=gameRecord||gxworker::Queue::consuming())return;' in worker,
+          'gxOverlapSync passes through only off the game thread, without overlap, or while drawing a queued shape')
+    return out
+
+
+# Negative controls: each mutant breaks one statement the I-THR-4 proof rests on and must fail a check.
+THR4_MUTANTS = (
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    DUSK_HEAP_MUTATION(free, ptr);\n    do_free(ptr);', '    do_free(ptr);\n    DUSK_HEAP_MUTATION(free, ptr);'),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    DUSK_HEAP_MUTATION(freeTail, nullptr);\n', ''),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    DUSK_HEAP_MUTATION(freeAll, nullptr);\n', ''),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    if (this == duskNativeWorkerBlindHeap) {', '    if (this != nullptr) {'),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    DUSK_HEAP_MUTATION(resize, ptr);\n', ''),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::operation', '    (void)({dusk::native::HeapMutation::operation'),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '            dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::attach, this, data, __builtin_return_address(0)});\n', ''),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', '    dusk::native::syncGxHeapOverlap({dusk::native::HeapMutation::detach, this, nullptr, __builtin_return_address(0)});\n', ''),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', 'void JKRHeap::publishChildHeap(JKRHeap* parent) {\n#if defined(DUSK_TARGET_3DS)\n    HeapTreeLock tree;\n',
+     'void JKRHeap::publishChildHeap(JKRHeap* parent) {\n#if defined(DUSK_TARGET_3DS)\n'),
+    ('libs/JSystem/src/JKernel/JKRHeap.cpp', 'JKRHeap* JKRHeap::find(void* memory) const {\n#if defined(DUSK_TARGET_3DS)\n    HeapTreeLock tree;\n',
+     'JKRHeap* JKRHeap::find(void* memory) const {\n#if defined(DUSK_TARGET_3DS)\n'),
+    ('libs/JSystem/src/JKernel/JKRExpHeap.cpp', '    newHeap->field_0x6e = false;\n#if defined(DUSK_TARGET_3DS)\n    if (deferPublication) newHeap->publishChildHeap(parent);\n#endif\n',
+     '#if defined(DUSK_TARGET_3DS)\n    if (deferPublication) newHeap->publishChildHeap(parent);\n#endif\n    newHeap->field_0x6e = false;\n'),
+    ('platforms/3ds/runtime/gx_heap_overlap.hpp', '    else syncGxOverlap(1);', ''),
+    ('platforms/3ds/runtime/gx_worker_ctru.cpp', '    if(!trace){gxOverlapSync(1);return;}', '    if(!trace)return;'),
+    ('platforms/3ds/runtime/gx_worker_ctru.cpp', '    if(!onOverlappingGameThread()||!features::on(features::More::heapPublish))return false;',
+     '    if(!features::on(features::More::heapPublish))return false;'),
+    ('libs/JSystem/src/JKernel/JKRArchivePub.cpp', '                if (!dusk::native::retireArchiveBlock(mHeap, JKAR_DATA(fileEntry)))\n',
+     '                dusk::native::retireArchiveBlock(mHeap, JKAR_DATA(fileEntry));\n'),
+    ('platforms/3ds/runtime/game_startup.cpp', '    retiredArchiveBlocks[retiredArchiveCount++]={heap,block};', '    heap->free(block);retiredArchiveBlocks[retiredArchiveCount++]={heap,block};'),
+    ('src/f_pc/f_pc_deletor.cpp', '    if(g_fpcDtTg_Queue.mSize)dusk::native::syncGxOverlap(2);\n', ''),
+    ('src/f_pc/f_pc_deletor.cpp', '                else {timer=gxRetiredMark;hasRetiredMarks=true;}', '                else {fpcDt_Handler();}'),
+    ('src/f_pc/f_pc_deletor.cpp', '        while(node&&isMark(deleteTag(node)))node=node->mpNextNode;\n', ''),
+    ('src/f_pc/f_pc_manager.cpp', '                fpcDt_HandleWithNativeGx();', '                fpcDt_Handler();'),
+    ('src/f_pc/f_pc_manager.cpp', '            if (g_fpcCtTg_Queue.mSize != 0) dusk::native::syncGxOverlap(3);\n', ''),
+    ('platforms/3ds/runtime/game_startup.cpp', '            collectGxArchiveRetirements();\n            fpcDt_CollectMarksAfterGpu();\n', ''),
+    ('platforms/3ds/runtime/game_startup.cpp', '            previousTicks=ticks;\n', '            previousTicks=ticks;\n            fpcDt_CollectMarksAfterGpu();\n'),
+    ('platforms/3ds/runtime/game_startup.cpp', '            gxworker::queue().sync(gxworker::SyncCause::frameEnd,workerFinishBudget);\n',
+     '            if(workerFinishBudget)gxworker::queue().sync(gxworker::SyncCause::frameEnd,workerFinishBudget);\n'),
+    ('platforms/3ds/runtime/gx_worker.hpp', 'waitForPictureWorker(finishBudgetMicroseconds);\n            drain(cause);',
+     'waitForPictureWorker(finishBudgetMicroseconds);\n            else drain(cause);'),
+)
+
+
+def thr4_controls(read_rel):
+    """The mutants of THR4_MUTANTS that pass every I-THR-4 check (empty: all caught)."""
+    missed = []
+    for n, (rel, before, after) in enumerate(THR4_MUTANTS):
+        if read_rel(rel).count(before) != 1:
+            missed.append(f'#{n} {rel}: anchor not found once')
+            continue
+        mutated = lambda r, rel=rel, before=before, after=after: read_rel(r).replace(before, after) if r == rel else read_rel(r)
+        if all(ok for ok, _ in thr4_checks(mutated)):
+            missed.append(f'#{n} {rel}')
+    return missed
 
 
 def main():
@@ -179,31 +416,11 @@ def main():
           "the hold is asked only by the overlap's fade-out wait")
 
     # ---- I-THR-4 ----
-    heap = read('libs/JSystem/src/JKernel/JKRHeap.cpp')
-    for sig, name in ((r'void JKRHeap::free\(void\* ptr\) \{', 'free'), (r'void JKRHeap::freeAll\(\) \{', 'freeAll'),
-                      (r'void JKRHeap::freeTail\(\) \{', 'freeTail'), (r's32 JKRHeap::resize\(void\* ptr, u32 size\) \{', 'resize'),
-                      (r'void JKRHeap::destroy\(\) \{', 'destroy'), (r'JKRHeap::~JKRHeap\(\) \{', '~JKRHeap')):
-        b = body(heap, sig)
-        ok = b is not None and ('DUSK_HEAP_MUTATION();' in b or 'syncGxOverlap(1)' in b)
-        if name in ('free', 'freeTail', 'resize', 'destroy') and b is not None:
-            ok = ok and b.index('DUSK_HEAP_MUTATION();') < b.index('do_' + (name if name != 'destroy' else 'destroy'))
-        check('I-THR-4', ok, f'JKRHeap::{name} syncs the worker before the memory changes')
-    ctor = body(heap, r'JKRHeap::JKRHeap\(void\* data, u32 size, JKRHeap\* parent, bool errorFlag\)[^{]*\{')
-    check('I-THR-4', ctor is not None and ordered(ctor, ['syncGxOverlap(1);', 'appendChild(']), 'a heap joins the tree after a sync')
-    check('I-THR-4', re.search(r'#define DUSK_HEAP_MUTATION\(\) do \{[^\n]*\\\n\s*dusk::native::syncGxOverlap\(1\); \} while \(0\)', heap) is not None,
-          'DUSK_HEAP_MUTATION syncs (reason 1)')
-    check('I-THR-4', management is not None and re.search(r'if \(g_fpcDtTg_Queue\.mSize != 0\) dusk::native::syncGxOverlap\(2\);\s*#endif\s*fpcDt_Handler\(\);', management) is not None
-          and re.search(r'if \(g_fpcCtTg_Queue\.mSize != 0\) dusk::native::syncGxOverlap\(3\);\s*#endif\s*if \(!fpcCt_Handler\(\)\)', management) is not None,
-          'process deletion and creation sync first when one is pending')
-    model = read('libs/JSystem/src/J3DGraphAnimator/J3DModel.cpp')
-    check('I-THR-4', re.search(r'if \(calcWaitMode != dNativeLogic::On \|\| !first\) \{\s*dusk::native::syncGxOverlap\(4\);', model) is not None,
-          'a model calc that rewrites vertex arrays syncs (except its first calc after the painter in calcwait=on: the other array of the pair)')
-    check('I-THR-4', re.search(r'\n\s*gxworker::sync\(gxworker::SyncCause::frameEnd\);', startup) is not None
-          and ordered(startup, ['previousTicks=ticks;', 'gxworker::sync(gxworker::SyncCause::frameEnd);']),
-          "the picture's close syncs unconditionally after its ticks")
-    worker = read('platforms/3ds/runtime/gx_worker_ctru.cpp')
-    check('I-THR-4', 'if(!queue.overlapping()||!threadRunning||OSGetCurrentThread()!=gameRecord||gxworker::Queue::consuming())return;' in worker,
-          'gxOverlapSync passes through only off the game thread, without overlap, or while drawing a queued shape')
+    for ok, what in thr4_checks(read):
+        check('I-THR-4', ok, what)
+    missed = thr4_controls(read)
+    check('I-THR-4', not missed, f'every I-THR-4 negative control ({len(THR4_MUTANTS)} mutants) fails a check' +
+          (f' (missed: {missed})' if missed else ''))
 
     # ---- I-THR-14 and I-THR-19 ----
     runtime_files = [p for p in (SRC / 'platforms/3ds').rglob('*') if p.suffix in ('.cpp', '.hpp', '.h', '.c')

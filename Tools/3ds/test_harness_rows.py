@@ -276,7 +276,9 @@ MUTANTS = (
 def build(test, include, out, flags):
     common = ['-std=c++20', '-Wall', '-Wextra', '-Werror', '-DTARGET_PC=1', '-DDUSK_TARGET_3DS=1',
               '-I' + str(include), '-I' + str(SRC / 'extern/aurora/include'), '-I' + str(RUNTIME)]
-    run = subprocess.run(['clang++', *common, *flags, str(test), '-o', str(out)], capture_output=True, text=True)
+    # host_runtime_stubs.cpp: runtime symbols measured_dump.hpp calls that the test does not stand in for itself.
+    run = subprocess.run(['clang++', *common, *flags, str(test), str(ROOT / 'Tools/3ds/host_runtime_stubs.cpp'), '-o', str(out)],
+                         capture_output=True, text=True)
     if run.returncode:
         print(run.stdout + run.stderr[-6000:])
         fail(f'compiling {test.name} failed')
