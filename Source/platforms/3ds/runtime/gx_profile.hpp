@@ -149,14 +149,24 @@ inline unsigned gxDrawOwnerNow(){return gxReplaying?gxReplayOwner:gxPaintOwner;}
 inline bool gxCasterPassNow{};
 inline std::uint32_t gxCasterIndices{};
 // With gxVertexStoreCounting too (only the gpu stage of a measurement: the
-// count reads every index again, about fifty steps each): of those indices,
-// the ones that miss the PICA's store of computed vertices if it holds 16 and
-// if it holds 32 (vertex_store.hpp), and the distinct vertices of each draw
-// summed: the vertex work of an owner and the least any order of its
-// triangles could leave. gxOwnerCounting alone stays cheap: a test tour keeps
-// it on for every picture.
+// count reads every index again, about sixty steps each): of the indices it
+// saw (`counted`: the owner counters above are emptied by a test tour at
+// every picture, these are not), the ones that miss the PICA's store of
+// computed vertices if it holds 24 and if it holds 31 (vertex_store.hpp), and
+// the distinct vertices of each draw summed: the vertex work of an owner and
+// the least any order of its triangles could leave. gxOwnerCounting alone
+// stays cheap.
+// For the draws of resident rigid records (gxCountResidentDraw, with the
+// vertex records at hand) also what could be had: the misses (24 places)
+// after ordering the draw's triangles (vertex_order.hpp), its distinct
+// vertices after welding equal records (vertex_weld.hpp), and the misses
+// after both. A measurement: no draw is changed.
+struct GxVertexStoreOwner {
+    std::uint32_t counted,misses24,misses31,distinct;
+    std::uint32_t resident,residentMisses24,residentDistinct,ordered24,welded,weldedOrdered24;
+};
 inline std::atomic<bool> gxVertexStoreCounting{};
-inline std::array<std::uint32_t,gxProcessProfileCapacity> gxOwnerMisses16{},gxOwnerMisses32{},gxOwnerDistinct{};
+inline std::array<GxVertexStoreOwner,gxProcessProfileCapacity> gxOwnerVertexStore{};
 inline std::array<std::uint32_t,2048> gxVertexStoreSeen{}; // count()'s bits, zero between draws
 // `data`: the draw's indices, 16-bit or (`bytes`) 8-bit.
 inline void gxCountOwnerDraw(int indices,const void* data,bool bytes){
@@ -168,8 +178,12 @@ inline void gxCountOwnerDraw(int indices,const void* data,bool bytes){
     if(indices<=0||!data||!gxVertexStoreCounting.load(std::memory_order_relaxed))return;
     const auto store=bytes?vertex_store::count(static_cast<const std::uint8_t*>(data),unsigned(indices),gxVertexStoreSeen.data())
                           :vertex_store::count(static_cast<const std::uint16_t*>(data),unsigned(indices),gxVertexStoreSeen.data());
-    gxOwnerMisses16[owner]+=store.misses16;gxOwnerMisses32[owner]+=store.misses32;gxOwnerDistinct[owner]+=store.distinct;
+    auto& sum=gxOwnerVertexStore[owner];
+    sum.counted+=std::uint32_t(indices);sum.misses24+=store.misses24;sum.misses31+=store.misses31;sum.distinct+=store.distinct;
 }
+// A resident rigid draw about to be issued (the thread that owns the GPU):
+// `stride` bytes a vertex record. gx_geometry_pica.cpp.
+void gxCountResidentDraw(const void* vertices,unsigned stride,const std::uint16_t* indices,unsigned count);
 // Tick sections by process (sections stage): the game-thread sections
 // (collision, model calc and entry, camera...) are also summed by the process
 // whose execute or draw method they run in, to see where a heavy method's

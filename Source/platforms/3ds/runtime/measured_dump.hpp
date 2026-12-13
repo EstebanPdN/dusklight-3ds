@@ -125,8 +125,8 @@ struct State {
     // The gpu stage: command-list time, lists, draws and indices by owner
     // (index 0: nobody's model; n: profile n-1) and by painter phase.
     std::array<std::uint32_t,gxProcessProfileCapacity> ownerTicks{},ownerIndices{};
-    // Vertex store misses (16 and 32 places) and distinct vertices of those indices.
-    std::array<std::uint32_t,gxProcessProfileCapacity> ownerMisses16{},ownerMisses32{},ownerDistinct{};
+    // The vertex store counts of those draws (gx_profile.hpp GxVertexStoreOwner).
+    std::array<GxVertexStoreOwner,gxProcessProfileCapacity> ownerVertexStore{};
     std::uint32_t casterIndices{}; // of the shadow caster pass, inside ownerIndices
     std::array<std::uint16_t,gxProcessProfileCapacity> ownerLists{},ownerDraws{};
     std::array<std::uint32_t,gpuPhases> phaseTicks{};
@@ -212,14 +212,14 @@ inline void enter(Stage stage){
         std::array<std::uint32_t,gpuTextureClasses> textureTicks;std::array<std::uint16_t,gpuTextureClasses> textureLists;
         duskGxTextureTimesTake(textureTicks.data(),textureLists.data());
         gxOwnerIndices={};gxOwnerDraws={};gxCasterIndices=0;
-        gxOwnerMisses16={};gxOwnerMisses32={};gxOwnerDistinct={};
+        gxOwnerVertexStore={};
         duskGxOwnerTiming=1;gxOwnerCounting=true;gxVertexStoreCounting=true;
         platformSetGpuDiagnostics(basePhases,true);
     }
     if(stage==Stage::settle){
         duskGxOwnerTiming=0;gxOwnerCounting=false;gxVertexStoreCounting=false;
         state.ownerIndices=gxOwnerIndices;state.ownerDraws=gxOwnerDraws;state.casterIndices=gxCasterIndices;
-        state.ownerMisses16=gxOwnerMisses16;state.ownerMisses32=gxOwnerMisses32;state.ownerDistinct=gxOwnerDistinct;
+        state.ownerVertexStore=gxOwnerVertexStore;
         // A dump keeps one draw per list for this last picture too: its
         // command lists are the ones still in RAM when the dump is written,
         // so every job of the ring can be decoded draw by draw
@@ -241,7 +241,7 @@ inline void begin(const Plan& plan,bool forDump,const char* label){
     holdGxWorkerTrials(true);
     state.sums={};state.named={};state.parts={};
     state.ownerTicks={};state.ownerIndices={};state.ownerLists={};state.ownerDraws={};state.phaseTicks={};state.phaseLists={};
-    state.ownerMisses16={};state.ownerMisses32={};state.ownerDistinct={};
+    state.ownerVertexStore={};
     state.textureTicks={};state.textureLists={};
     state.casterIndices=0;
     std::snprintf(state.label,sizeof(state.label),"%s",label?label:"");
@@ -355,7 +355,7 @@ inline bool advance(const FrameTelemetryInput& picture,std::uint64_t audioTicks,
         state.oneDrawCut=false;
         state.sums[unsigned(Stage::gpu)-1]={};state.sums[unsigned(Stage::settle)-1]={};
         state.ownerIndices={};state.ownerDraws={};state.casterIndices=0;
-        state.ownerMisses16={};state.ownerMisses32={};state.ownerDistinct={};
+        state.ownerVertexStore={};
         state.stage=Stage::settle;state.left=1;
     }
     if(--state.left){flagPicture();return false;}
@@ -516,20 +516,38 @@ inline void write(std::FILE* file){
     }
     if(const unsigned count=state.sums[unsigned(Stage::gpu)-1].pictures){
         const double per=scale/count;
-        // misses16, misses32: indices that miss a vertex store of 16 and of
-        // 32 places; distinct: the draws' distinct vertices (vertex_store.hpp).
-        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices misses16 misses32 distinct (per picture; profile -1: nobody's model)\n");
-        std::uint64_t ticks=0,indices=0,misses16=0,misses32=0,distinct=0;unsigned draws=0;
+        // After `indices` (which a test tour empties at every picture): the
+        // vertex store counts of gx_profile.hpp GxVertexStoreOwner, per picture.
+        // counted: indices seen; misses24, misses31: of them, the ones that
+        // miss a store of 24 and of 31 vertices; distinct: the draws' distinct
+        // vertices. Then the resident rigid draws alone: their indices, their
+        // misses24 and distinct vertices, and what could be had: misses24
+        // with the triangles ordered, distinct vertices with equal records
+        // welded, misses24 with both.
+        std::fprintf(file,"\n[measure gpu owners] profile ms lists draws indices counted misses24 misses31 distinct resident resident_misses24 "
+                          "resident_distinct ordered24 welded welded_ordered24 (per picture; profile -1: nobody's model)\n");
+        std::uint64_t ticks=0,indices=0;unsigned draws=0;
+        GxVertexStoreOwner all{};
+        static constexpr std::uint32_t GxVertexStoreOwner::* fields[]{&GxVertexStoreOwner::counted,&GxVertexStoreOwner::misses24,
+            &GxVertexStoreOwner::misses31,&GxVertexStoreOwner::distinct,&GxVertexStoreOwner::resident,&GxVertexStoreOwner::residentMisses24,
+            &GxVertexStoreOwner::residentDistinct,&GxVertexStoreOwner::ordered24,&GxVertexStoreOwner::welded,&GxVertexStoreOwner::weldedOrdered24};
+        static constexpr const char* fieldNames[]{"counted","misses24","misses31","distinct","resident","resident_misses24","resident_distinct",
+                                                  "ordered24","welded","welded_ordered24"};
         for(unsigned owner=0;owner<gxProcessProfileCapacity;++owner){
-            if(!state.ownerLists[owner]&&!state.ownerDraws[owner])continue;
+            if(!state.ownerLists[owner]&&!state.ownerDraws[owner]&&!state.ownerVertexStore[owner].counted)continue;
             ticks+=state.ownerTicks[owner];indices+=state.ownerIndices[owner];draws+=state.ownerDraws[owner];
-            misses16+=state.ownerMisses16[owner];misses32+=state.ownerMisses32[owner];distinct+=state.ownerDistinct[owner];
-            std::fprintf(file,"%d %.3f %.1f %.1f %.0f %.0f %.0f %.0f\n",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
-                double(state.ownerDraws[owner])/count,double(state.ownerIndices[owner])/count,double(state.ownerMisses16[owner])/count,
-                double(state.ownerMisses32[owner])/count,double(state.ownerDistinct[owner])/count);
+            std::fprintf(file,"%d %.3f %.1f %.1f %.0f",int(owner)-1,state.ownerTicks[owner]*per,double(state.ownerLists[owner])/count,
+                double(state.ownerDraws[owner])/count,double(state.ownerIndices[owner])/count);
+            for(const auto field:fields){
+                all.*field+=state.ownerVertexStore[owner].*field;
+                std::fprintf(file," %.0f",double(state.ownerVertexStore[owner].*field)/count);
+            }
+            std::fprintf(file,"\n");
         }
-        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f misses16=%.0f misses32=%.0f distinct=%.0f\n",ticks*per,double(draws)/count,
-                     double(indices)/count,double(state.casterIndices)/count,double(misses16)/count,double(misses32)/count,double(distinct)/count);
+        std::fprintf(file,"sum ms=%.3f draws=%.1f indices=%.0f casters=%.0f",ticks*per,double(draws)/count,double(indices)/count,
+                     double(state.casterIndices)/count);
+        for(unsigned n=0;n<std::size(fields);++n)std::fprintf(file," %s=%.0f",fieldNames[n],double(all.*fields[n])/count);
+        std::fprintf(file,"\n");
         std::fprintf(file,"\n[measure gpu phases] phase ms lists (per picture)\n");
         for(unsigned phase=0;phase<gpuPhases;++phase)if(state.phaseLists[phase])
             std::fprintf(file,"%u %.3f %.1f\n",phase,state.phaseTicks[phase]*per,double(state.phaseLists[phase])/count);
