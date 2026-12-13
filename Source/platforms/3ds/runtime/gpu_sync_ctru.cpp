@@ -452,6 +452,7 @@ extern "C" void __wrap_GX_BindQueue(gxCmdQueue_s* input) {
 namespace {
 std::atomic<unsigned> gpuAblation{0};
 std::atomic<unsigned> gpuAblationSent{0};
+u32 gpuAblationZeros{}; // a block of zero indices, as an offset from the buffer base (set once, before the mode)
 // platformSetGpuAblation: rewrite the values of one finished command list.
 // Words come in pairs (value, header); a header names the register, how many
 // more values follow and whether they go to consecutive registers.
@@ -469,12 +470,27 @@ void ablateGpuList(u32* list,u32 bytes,unsigned mode){
                 else if(target==GPUREG_SCISSORTEST_POS||target==GPUREG_SCISSORTEST_DIM)value=0;
             }
             if((mode&2u)&&target==GPUREG_NUMVERTICES&&value>3)value=3;
+            // Every index reads vertex 0: the vertex program still runs once an
+            // index, and no triangle has an area.
+            if((mode&4u)&&target==GPUREG_INDEXBUFFER_CONFIG&&gpuAblationZeros)value=(value&0x80000000u)|gpuAblationZeros;
         }
         p=next;
     }
 }
 }
-namespace dusk::native {void platformSetGpuAblation(unsigned mask){gpuAblation.store(mask,std::memory_order_relaxed);}}
+namespace dusk::native {
+void platformSetGpuAblation(unsigned mask){
+    if((mask&4u)&&!gpuAblationZeros){
+        // 64 KiB of 16-bit zero indices cover any draw; published once.
+        if(void* zeros=linearAlloc(131072)){
+            std::memset(zeros,0,131072);GSPGPU_FlushDataCache(zeros,131072);
+            gpuAblationZeros=osConvertVirtToPhys(zeros)-0x18000000u;
+        }
+        else mask&=~4u;
+    }
+    gpuAblation.store(mask,std::memory_order_relaxed);
+}
+}
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
     if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{

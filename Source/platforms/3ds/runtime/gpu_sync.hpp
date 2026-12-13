@@ -46,7 +46,8 @@ void platformSetGpuShadowTag(unsigned tag);
 // Test harness only (ab=nofill, novert, bare): what the PICA is given less of
 // from the next command list on. Bit 0: every scissor rectangle becomes the
 // one pixel at the origin (no fill). Bit 1: every draw keeps three vertices
-// (no vertex work). The picture is lost while a bit is set; the CPU side and
+// (no vertex work). Bit 2: every index reads vertex 0 (the vertex program
+// runs as often, no triangle is set up). The picture is lost while a bit is set; the CPU side and
 // the state words of each draw are unchanged, so the GPU time that remains is
 // what the commands themselves cost. Any thread.
 void platformSetGpuAblation(unsigned mask);
