@@ -1,5 +1,6 @@
 #include "beta_screen.hpp"
 #include "title_screen.hpp"
+#include "title_prompt.hpp"
 #include "companion_game.hpp"
 #include <3ds.h>
 #include <zstd.h>
@@ -51,33 +52,25 @@ u16& at(u16* fb,int x,int y){return fb[x*H+(H-1-y)];}
 void takePrompt(){
     const TitlePrompt p=titlePrompt();
     if(!p.mask||p.version==promptVersion)return;
-    promptVersion=p.version;
-    constexpr int pad=4;
-    const int w=std::min(W,p.width+2*pad),h=std::min(H,p.height+2*pad);
+    if(p.width<=0||p.height<=0||p.width>1024||p.height>H-2*title_prompt::pad)return;
+    const int w=title_prompt::widthFor(p.width)+2*title_prompt::pad;
+    const int h=title_prompt::heightFor(p.width,p.height)+2*title_prompt::pad;
+    auto* ink=static_cast<u8*>(std::calloc(w*h,1));
+    auto* shadow=static_cast<u8*>(std::calloc(w*h,1));
+    if(!ink||!shadow){std::free(ink);std::free(shadow);return;}
+    title_prompt::render(p.mask,p.width,p.height,ink,shadow);
     std::free(promptText);std::free(promptShadow);
-    promptText=static_cast<u8*>(std::calloc(w*h,1));
-    promptShadow=static_cast<u8*>(std::calloc(w*h,1));
-    if(!promptText||!promptShadow){std::free(promptText);std::free(promptShadow);promptText=promptShadow=nullptr;return;}
-    for(int y=0;y<p.height&&y+pad<h;++y)for(int x=0;x<p.width&&x+pad<w;++x)
-        promptText[(y+pad)*w+x+pad]=p.mask[y*p.width+x];
-    // Shadow: the letters moved one pixel down-right, widened and blurred over a 5x5 box.
-    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
-        int sum=0;
-        for(int dy=-2;dy<=2;++dy)for(int dx=-2;dx<=2;++dx){
-            const int sx=x-1+dx,sy=y-1+dy;
-            if(sx>=0&&sy>=0&&sx<w&&sy<h)sum+=promptText[sy*w+sx];
-        }
-        promptShadow[y*w+x]=u8(std::min(255,sum*2/25));
-    }
+    promptText=ink;promptShadow=shadow;promptVersion=p.version;
+    shownLevel=-1;  // clear the old band even if the replacement is narrower
     promptW=w;promptH=h;promptX=(W-w)/2;promptY=(H-h)/2;
 }
-// The prompt breathes between 55 % and 100 % every 1.8 s.
+// The prompt breathes between 80 % and 100 % every 2.4 s.
 int promptOpacity(){
     const double t=double(svcGetSystemTick()-titleStart)/SYSCLOCK_ARM11;
-    return int(255*(0.775+0.225*std::cos(t*2*M_PI/1.8)));
+    return int(255*(0.90+0.10*std::cos(t*2*M_PI/2.4)));
 }
 void paintRows(u16* fb,int y0,int y1,int level,int prompt){
-    const u16 ink=pack(255,246,222);
+    const u16 ink=pack(255,252,241);
     for(int x=0;x<W;++x)for(int y=y0;y<y1;++y){
         u16 p=scale(background[y*W+x],level);
         const int px=x-promptX,py=y-promptY;
