@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     a.mottle = bti("tt_yakushima");
     a.flourish = bti("tt_kazari_2nd_okan_64");
     a.cell = bti("tt_spot_square3");
-    a.buttonBase = bti("tt_zelda_button_ab_maru");
+
     a.faceLink = bti("im_dungeon_map_icon_rink_ci8_44x45_04");
     a.faceWolf = bti("im_dungeon_map_icon_wolf_ci8_48x45_ind_06");
     a.heartBase = bti("zelda_heart_parts_iwasawa_ver2_base_00");

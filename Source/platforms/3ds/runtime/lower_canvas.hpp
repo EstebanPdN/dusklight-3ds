@@ -117,6 +117,10 @@ void present(int level, bool full = true);
 struct PixelRect {
     int x0, y0, x1, y1;
 };
+// Painter only, outside a tile pass. Sample at most one missing image per
+// pass without changing the canvas or its tile hashes. True if more remain.
+void beginImageWarm();
+bool endImageWarm();
 void beginDryPass();
 // Returns how many dirty rectangles there are (dirtyRects); `everything`
 // marks every tile dirty.

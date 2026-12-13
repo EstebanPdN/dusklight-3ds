@@ -1211,18 +1211,6 @@ static J2DPicture* companionBestPicture(CPaneMgr* i_mgr) {
     return pic;
 }
 
-const ResTIMG* dMeter2Draw_c::getButtonBaseTimg() {
-    J2DPicture* circle = companionBestPicture(mpButtonA);
-    if (circle == NULL || circle->getTexture(0) == NULL) {
-        return NULL;
-    }
-    const ResTIMG* timg = circle->getTexture(0)->getTexInfo();
-    if (timg == NULL || timg->width == 0 || timg->height == 0) {
-        return NULL;
-    }
-    return timg;
-}
-
 const ResTIMG* dMeter2Draw_c::getMidnaIconTimg() {
     J2DPicture* face = companionBestPicture(mpButtonMidona);
     if (face == NULL || face->getTexture(0) == NULL) {
@@ -1235,21 +1223,6 @@ const ResTIMG* dMeter2Draw_c::getMidnaIconTimg() {
     return timg;
 }
 
-bool dMeter2Draw_c::getXYButtonColors(int i_xy, u32 o_out[6]) {
-    if (i_xy < 0 || i_xy > 1 || o_out == NULL) {
-        return false;
-    }
-    J2DPicture* tint = companionBestPicture(mpButtonXY[i_xy]);
-    if (tint == NULL) {
-        return false;
-    }
-    o_out[0] = tint->getBlack().toUInt32();
-    o_out[1] = tint->getWhite().toUInt32();
-    for (int i = 0; i < 4; i++) {
-        o_out[2 + i] = tint->corner(i).toUInt32();
-    }
-    return true;
-}
 #endif
 
 void dMeter2Draw_c::initLife() {

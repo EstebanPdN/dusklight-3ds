@@ -15,9 +15,6 @@ struct Assets {
     lower::Image flourish;    // clctres TT_KAZARI_2ND_OKAN_64
     lower::Image cell;        // clctres TT_SPOT_SQUARE3: item cell plate
     lower::Image digits[10];  // Main2D HUD digits
-    lower::Image buttonBase;  // Main2D A-button base, for the X/Y faces
-    lower::Rgba xyBlack[2], xyWhite[2];
-    bool xyTint = false;
     lower::Image faceLink, faceWolf;  // transform corner portraits
     lower::Image heartBase, heartPart[4];
     // Item icons by item number (one composited image per item).

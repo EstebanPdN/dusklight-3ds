@@ -22,7 +22,6 @@ inline constexpr Rgba RIM_GOLD = rgba(198, 166, 104), RIM_GREY = rgba(104, 99, 8
 inline constexpr Rgba CELL_SEL = rgba(236, 208, 84);
 inline constexpr Rgba CHIP = rgba(10, 9, 7, 210);
 inline constexpr Rgba RING_HOT = rgba(235, 200, 90);
-inline constexpr Rgba RING_XY[2] = {rgba(110, 145, 210), rgba(105, 190, 130)};
 inline constexpr Rgba SLOT_FRAME = rgba(110, 145, 210, 235);
 inline constexpr Rgba TRANSPARENT = rgba(0, 0, 0, 0);
 

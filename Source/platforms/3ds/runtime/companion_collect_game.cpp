@@ -344,15 +344,19 @@ void warmOverview(CollectSnapshot& c) {
     if (warmIndex >= 12 || !dComIfGp_getItemIconArchive() || !dComIfGp_getCollectResArchive()) return;
     const int slot = int(warmIndex++);
     if (slot < 7) {
-        companionWantIcon(gearItemFor(slot));
+        c.gearItem[slot] = gearItemFor(slot);
+        companionWantIcon(c.gearItem[slot]);
     } else if (slot < 10) {
         needArt(c, ART_FISH + slot - 7);
     } else if (slot == 10) {
         u8 item = 0;
-        needArt(c, ART_SCENT + std::max(0, scentSlot(dComIfGs_getCollectSmell(), item)));
+        const int scent = scentSlot(dComIfGs_getCollectSmell(), item);
+        c.scent = scent >= 0 ? std::uint8_t(scent) : 0xFF;
+        needArt(c, ART_SCENT + std::max(0, scent));
     } else {
         const int arrows = dComIfGs_getArrowMax();
-        needArt(c, ART_QUIVER + (arrows >= 100 ? 2 : arrows >= 60 ? 1 : 0));
+        c.quiver = arrows >= 100 ? 2 : arrows >= 60 ? 1 : 0;
+        needArt(c, ART_QUIVER + c.quiver);
     }
 }
 
@@ -671,6 +675,7 @@ void readCollection(Snapshot& s) {
     const bool shown = s.ui.page == Page::collection || (s.ui.prevPage == Page::collection && s.ui.pageT < 1);
     if (!shown) {
         warmOverview(c);
+        s.overviewReady = warmIndex == 12;
         return;
     }
     const char* player = dComIfGs_getPlayerName();
@@ -806,6 +811,7 @@ void collectLeaveGameplay(Snapshot& s) {
     gReaderFetch = {-1, -1, {}};
     gPrevLife = -1;
     warmIndex = 0;
+    s.overviewReady = false;
 }
 
 }  // namespace dusk::companion

@@ -202,14 +202,8 @@ public:
     bool isButtonClusterVisible();
     // Midna's Z button prompt is lit (its pane alpha is not zero).
     bool isMidnaButtonLit();
-    // The A button's circular base texture, used for the companion X/Y faces.
-    const ResTIMG* getButtonBaseTimg();
     // Midna's portrait on the Z button (the first colour picture of midona_n).
     const ResTIMG* getMidnaIconTimg();
-    // Tint of the X (0) / Y (1) button picture as RGBA8 (0xRRGGBBAA):
-    // o_out[0] black, o_out[1] white, o_out[2..5] the four corner colours.
-    bool getXYButtonColors(int i_xy, u32 o_out[6]);
-
     // draw() helper: the top-screen half of the HUD partition.
     void drawScreenWithCompanionPartition(J2DGrafContext* i_graf);
     // The A/B cluster's corner offset (d_meter2_draw.cpp sCornerDX).

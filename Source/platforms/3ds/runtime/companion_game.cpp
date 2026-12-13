@@ -69,6 +69,7 @@ u64 sectionClock() { return svcGetSystemTick(); }
 
 void painterMain(void*) {
     gSectionClock = sectionClock;
+    unsigned warmPasses = 0;
     for (;;) {
         LightEvent_Wait(&gWake);
         bool repaint = false;
@@ -111,6 +112,20 @@ void painterMain(void*) {
             }
             LightLock_Unlock(&gPresentLock);
             gShownLevel = level;
+        }
+        // Do the expensive downsampling before the first Collection tap.
+        // Service pending input and presentation between images. Bound the
+        // work even if memory pressure evicts one of the prepared samples.
+        if (!gPaint.overviewReady || !gOwns) {
+            warmPasses = 0;
+        } else if (warmPasses < 48 && gPaint.ui.page != Page::collection &&
+                   gPaint.collect.view == COLLECT_OVERVIEW && lower::canvasReady()) {
+            lower::beginImageWarm();
+            lower::setClip(WX0, WY0, WX1, WY1);
+            drawCollectionPage(gPaint);
+            lower::clearClip();
+            if (lower::endImageWarm() && ++warmPasses < 48) LightEvent_Signal(&gWake);
+            else warmPasses = 48;
         }
     }
 }
@@ -341,24 +356,10 @@ void loadAssets() {
         a.faceWolf = decodeNamed(dmap, "im_dungeon_map_icon_wolf_ci8_48x45_ind_06.bti");
     }
     if (dMeter2Draw_c* md = meterDraw()) {
-        if (const ResTIMG* base = md->getButtonBaseTimg()) {
-            a.buttonBase = lower::decodeTimg(base);
-        }
         if (const ResTIMG* face = md->getMidnaIconTimg()) {
             gIcons[ICON_MIDNA].image = lower::decodeTimg(face);
             gIcons[ICON_MIDNA].tried = true;
         }
-        bool tint = true;
-        for (int xy = 0; xy < 2; ++xy) {
-            u32 c[6];
-            if (!md->getXYButtonColors(xy, c)) {
-                tint = false;
-                break;
-            }
-            a.xyBlack[xy] = lower::hex(c[0]);
-            a.xyWhite[xy] = lower::hex(c[1]);
-        }
-        a.xyTint = tint;
     }
     a.icon = iconFor;
     releaseScratch();

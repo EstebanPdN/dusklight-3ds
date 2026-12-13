@@ -107,6 +107,7 @@ struct Snapshot {
     char readerName[48] = "";
     char readerBody[1024] = "";
     MapSnapshot map;
+    bool overviewReady = false;  // the painter can now sample the overview icons
     CollectSnapshot collect;
     Snapshot() {
         for (int& i : inventory) i = NO_ITEM;

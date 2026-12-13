@@ -24,20 +24,33 @@ Rgba lift(Rgba c, int add, int a) {
 }
 
 // ------------------------------------------------------------ primitives
+namespace {
+struct ButtonFinish {
+    Rgba rim, top, bottom;
+};
+constexpr ButtonFinish buttonFinish(bool lit) {
+    return lit ? ButtonFinish{RIM_GOLD, rgba(80, 75, 65), rgba(37, 35, 30)}
+               : ButtonFinish{RIM_GREY, rgba(52, 50, 46), rgba(31, 30, 27)};
+}
+constexpr float rimWidth = 2.5f;
+constexpr Rgba bevelLight = rgba(112, 105, 92, 130), bevelShade = rgba(0, 0, 0, 90);
+constexpr Rgba buttonShadow = rgba(0, 0, 0, 150);
+}  // namespace
+
 float bevelChamfer(float x0, float y0, float x1, float y1) { return std::min(14.0f, 0.16f * std::min(x1 - x0, y1 - y0)); }
 void bevelInnerFrames(float x0, float y0, float x1, float y1, float ch, unsigned m) {
-    const float r = 2.5f, fch = std::max(0.0f, ch - r * 0.6f);
-    drawChamferFrame(x0 + r, y0 + r, x1 - r - 1, y1 - r - 1, fch, 1.2f, rgba(112, 105, 92, 130), m);
-    drawChamferFrame(x0 + r + 1, y0 + r + 1, x1 - r, y1 - r, fch, 1.2f, rgba(0, 0, 0, 90), m);
+    const float r = rimWidth, fch = std::max(0.0f, ch - r * 0.6f);
+    drawChamferFrame(x0 + r, y0 + r, x1 - r - 1, y1 - r - 1, fch, 1.2f, bevelLight, m);
+    drawChamferFrame(x0 + r + 1, y0 + r + 1, x1 - r, y1 - r, fch, 1.2f, bevelShade, m);
 }
 // companion_gfx.cpp:349
 void beveledButton(float x0, float y0, float x1, float y1, bool enabled, unsigned m) {
     const float ch = bevelChamfer(x0, y0, x1, y1);
-    fillChamfer(x0 - 1, y0 - 1, x1 + 1, y1 + 1, ch + 1, rgba(0, 0, 0, 150), m);
-    fillChamfer(x0, y0, x1, y1, ch, enabled ? RIM_GOLD : RIM_GREY, m);
-    const float r = 2.5f, fch = std::max(0.0f, ch - r * 0.6f);
-    fillChamferVGrad(x0 + r, y0 + r, x1 - r, y1 - r, fch, enabled ? rgba(80, 75, 65) : rgba(52, 50, 46),
-                     enabled ? rgba(37, 35, 30) : rgba(31, 30, 27), m);
+    const ButtonFinish face = buttonFinish(enabled);
+    fillChamfer(x0 - 1, y0 - 1, x1 + 1, y1 + 1, ch + 1, buttonShadow, m);
+    fillChamfer(x0, y0, x1, y1, ch, face.rim, m);
+    const float r = rimWidth, fch = std::max(0.0f, ch - r * 0.6f);
+    fillChamferVGrad(x0 + r, y0 + r, x1 - r, y1 - r, fch, face.top, face.bottom, m);
     if (enabled) {
         bevelInnerFrames(x0, y0, x1, y1, ch, m);
     }
@@ -319,36 +332,34 @@ void zCorner(const Snapshot& s) {
 void xyButton(const Snapshot& s, int xy) {
     const float bx = XY_X[xy], by = XY_Y[xy];
     const float pin = BTN * (0.07f * s.ui.press[xy] - 0.05f * s.ui.pop[xy]);
-    const float psz = BTN - pin, pbx = bx + pin * 0.5f, pby = by + pin * 0.5f;
     const float cx = bx + BTN * 0.5f, cy = by + BTN * 0.5f;
-    if (gAssets.buttonBase.valid()) {
-        const Rgba black = gAssets.xyTint ? gAssets.xyBlack[xy] : rgba(0, 0, 0, 0);
-        const Rgba white = gAssets.xyTint ? gAssets.xyWhite[xy] : rgba(255, 255, 255);
-        for (int stamp = 0; stamp < 2; ++stamp) {
-            drawImage(gAssets.buttonBase, pbx, pby, pbx + psz, pby + psz, black, white);
-        }
-    } else {
-        // Procedural face until the HUD art is read: a dark disc in a gold rim.
-        fillDisc(cx, cy, psz * 0.5f + 1, rgba(0, 0, 0, 150));
-        fillDisc(cx, cy, psz * 0.5f, RIM_GOLD);
-        fillDiscVGrad(cx, cy, psz * 0.5f - 2.5f, rgba(80, 75, 65), rgba(37, 35, 30));
-    }
     const ButtonState& b = s.button[xy];
+    const bool lit = b.bound && !s.xyHidden && !s.wolf;
+    const ButtonFinish face = buttonFinish(lit);
+    // Like I/II, keep the frame fixed when the icon pulses on press or assignment.
+    const float radius = BTN * 0.5f;
+    fillDisc(cx, cy, radius + 1, buttonShadow);
+    fillDisc(cx, cy, radius, face.rim);
+    fillDiscVGrad(cx, cy, radius - rimWidth, face.top, face.bottom);
+    if (lit) {
+        drawRing(cx - 0.5f, cy - 0.5f, radius - rimWidth - 0.5f, 1.2f, bevelLight);
+        drawRing(cx + 0.5f, cy + 0.5f, radius - rimWidth - 0.5f, 1.2f, bevelShade);
+    }
     const int item = (s.wolf || s.xyHidden) ? NO_ITEM : b.item;
     if (item != NO_ITEM) {
-        const float sz = psz * 0.74f;
+        const float sz = BTN * 0.74f - pin;
         icon(item, cx - sz * 0.5f, cy - sz * 0.5f, sz, b.usable ? 1.0f : 0.5f);
-        ammoChip(b.ammo, cx, pby + psz - 8, 12);
+        ammoChip(b.ammo, cx, by + BTN - 8, 12);
     }
     if (s.wolf && !s.menuOpen && s.actionText[xy][0]) {
         drawTextOutlined(s.actionText[xy], cx, cy + 5, TEXT_S, rgba(255, 255, 255), rgba(0, 0, 0, 192), 1, alignCenter);
     }
-    drawText(xy == 0 ? "X" : "Y", bx + 7, by + 19, TEXT_S, TEXT_MAIN, alignCenter);
+    drawText(xy == 0 ? "X" : "Y", bx + 6, by + 13, TEXT_S, lit ? TEXT_MAIN : TEXT_DIM, alignCenter);
     if (equipMode(s)) {
-        drawRing(cx, cy, 35, 5, s.ui.hotTarget == xy ? RING_HOT : RING_XY[xy]);
+        drawRing(cx, cy, radius, 3, s.ui.hotTarget == xy ? RING_HOT : SLOT_FRAME);
     }
     if (s.ui.deny[xy] > 0) {
-        drawRing(cx, cy, 35, 5, rgba(225, 62, 50, int(denyAlpha(s.ui.deny[xy]))));
+        drawRing(cx, cy, radius, 3, rgba(225, 62, 50, int(denyAlpha(s.ui.deny[xy]))));
     }
 }
 

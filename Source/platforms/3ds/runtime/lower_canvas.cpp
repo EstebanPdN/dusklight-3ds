@@ -30,6 +30,7 @@ void applyClip() {
 }
 constexpr int TILE_W = 32, TILE_H = 30, TILES_X = W / TILE_W, TILES_Y = H / TILE_H, TILES = TILES_X * TILES_Y;
 bool dry = false, allDirty = true;
+bool warming = false, sampledOne = false, moreSamples = false;
 std::uint64_t tileSum[TILES], tilePrev[TILES];
 bool tileDirty[TILES], tileUnpresented[TILES];
 PixelRect dirty[TILES];
@@ -61,6 +62,7 @@ struct Mix {
 // In the dry pass: mixes one draw (its pixel box, unclipped, and everything
 // it reads) into every tile it can touch, and returns true (nothing drawn).
 bool noteDraw(int x0, int y0, int x1, int y1, Mix m) {
+    if (warming) return true;
     if (!dry) {
         return false;
     }
@@ -423,6 +425,15 @@ bool noteDirect(int x0, int y0, int x1, int y1, std::uint64_t hash) {
     Mix m;
     m.u(std::uint32_t(hash)).u(std::uint32_t(hash >> 32));
     return noteDraw(x0, y0, x1, y1, m);
+}
+void beginImageWarm() {
+    clearTileClip();
+    dry = warming = true;
+    sampledOne = moreSamples = false;
+}
+bool endImageWarm() {
+    dry = warming = false;
+    return moreSamples;
 }
 void beginDryPass() {
     if (imageFreesSeen != imageFrees) {
@@ -818,7 +829,7 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, Rgba bla
     if (flags & mirrorY) {
         std::swap(v0, v1);
     }
-    if (noteDraw(floorPx(px0), floorPx(py0), ceilPx(px1), ceilPx(py1),
+    if (!warming && noteDraw(floorPx(px0), floorPx(py0), ceilPx(px1), ceilPx(py1),
                  Mix().u(4).p(im.pixels).u(std::uint32_t(im.width)).u(std::uint32_t(im.height)).f(px0).f(py0).f(px1).f(py1)
                      .c(black).c(white).f(opacity).u(flags).f(u0).f(v0).f(u1).f(v1))) {
         return;
@@ -831,12 +842,23 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, Rgba bla
         return;
     }
     {
+        // A Collection counter stretches the centre tenth of a plate across
+        // its box. Only sample that slice, not the huge off-clip rectangle.
+        // Use the logical clip, independent of which dirty tile repaints it.
+        const int bx0 = std::max(userX0, floorPx(px0)), bx1 = std::min(userX1, ceilPx(px1));
+        const int by0 = std::max(userY0, floorPx(py0)), by1 = std::min(userY1, ceilPx(py1));
         const std::uint64_t key = Mix().u(4).p(im.pixels).u(std::uint32_t(im.width)).u(std::uint32_t(im.height))
-                                      .f(px0).f(py0).f(px1).f(py1).u(flags).f(u0).f(v0).f(u1).f(v1).h;
+                                      .f(px0).f(py0).f(px1).f(py1).u(flags).f(u0).f(v0).f(u1).f(v1)
+                                      .u(bx0).u(bx1).u(by0).u(by1).h;
         Sampled* e = findSampled(key);
+        if (warming) {
+            if (e) return;
+            if (sampledOne) {
+                moreSamples = true;
+                return;
+            }
+        }
         if (!e) {
-            const int bx0 = std::max(0, int(std::floor(px0))), bx1 = std::min(W, int(std::ceil(px1)));
-            const int by0 = std::max(0, int(std::floor(py0))), by1 = std::min(H, int(std::ceil(py1)));
             if ((e = newSampled(key, bx0, by0, bx1 - bx0, by1 - by0, 5)) != nullptr) {
                 for (int y = by0; y < by1; ++y) {
                     const float cy = std::min(float(y + 1), py1) - std::max(float(y), py0);
@@ -854,6 +876,10 @@ void drawImage(const Image& im, float x0, float y0, float x1, float y1, Rgba bla
                     }
                 }
             }
+        }
+        if (warming) {
+            sampledOne = e != nullptr;
+            return;
         }
         if (e) {
             const float scaleA = op / 255.0f;  // A is alpha times 255
