@@ -789,7 +789,13 @@ if(DUSK_PGO)
                 # The actor files counted nothing (see generate below) and
                 # -fprofile-use alone made them 9 % longer: they are compiled
                 # as in a normal build.
+                # -fno-unroll-loops -fno-tracer: -fprofile-use turns both on,
+                # and they are over half of what the profile adds to the code
+                # (ten sample files: +30 % with them, +13 % without;
+                # alpha33-host/pgo_size_probe.py). Loop peeling, which -O3
+                # has without a profile too, stays.
                 set(pgo_use_options -fprofile-use -fprofile-correction -fprofile-partial-training
+                    -fno-unroll-loops -fno-tracer
                     -Wno-missing-profile -Wno-coverage-mismatch)
                 if(pgo_target STREQUAL "dusk_original_gameplay")
                     get_target_property(pgo_gameplay_sources dusk_original_gameplay SOURCES)
