@@ -774,6 +774,7 @@ endif()
 # to pgo.gcfn at its end; never in a build that is played.
 # use: compile from the .gcda files that `arm-none-eabi-gcov-tool merge-stream`
 # wrote beside this build folder's objects (the same folder that counted).
+option(DUSK_PGO_WHOLE_TRAINING "Profile-guided build: compile code the training runs never reached for size" OFF)
 if(DUSK_PGO)
     foreach(pgo_target IN ITEMS dusklight-native dusk_native_kernel dusk_native_math
             dusk_native_display_list dusk_original_gameplay dusk_original_environment)
@@ -794,9 +795,17 @@ if(DUSK_PGO)
                 # (ten sample files: +30 % with them, +13 % without;
                 # alpha33-host/pgo_size_probe.py). Loop peeling, which -O3
                 # has without a profile too, stays.
-                set(pgo_use_options -fprofile-use -fprofile-correction -fprofile-partial-training
+                set(pgo_use_options -fprofile-use -fprofile-correction
                     -fno-unroll-loops -fno-tracer
                     -Wno-missing-profile -Wno-coverage-mismatch)
+                # DUSK_PGO_WHOLE_TRAINING (a trial, off): without
+                # -fprofile-partial-training GCC compiles what the console
+                # runs never reached for size (ten sample files: 9 % less
+                # code), which is only right if the runs reached every
+                # path that matters.
+                if(NOT DUSK_PGO_WHOLE_TRAINING)
+                    list(APPEND pgo_use_options -fprofile-partial-training)
+                endif()
                 if(pgo_target STREQUAL "dusk_original_gameplay")
                     get_target_property(pgo_gameplay_sources dusk_original_gameplay SOURCES)
                     foreach(pgo_source IN LISTS pgo_gameplay_sources)
