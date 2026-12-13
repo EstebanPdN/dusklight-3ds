@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import forge_common as fc
@@ -48,7 +49,27 @@ class CommonTest(unittest.TestCase):
             self.assertEqual(fc.case_figures(run, '1')['coverage'], 0.8)
 
 
+REAL_CHECK_RUN = fe.fg.check_run
+
+
+def guards_with(failures):
+    """The real guard facts of a run, with the given failures in place of the real ones."""
+    return lambda run, registry: dict(REAL_CHECK_RUN(run, registry), failures=list(failures))
+
+
 class EvaluateTest(unittest.TestCase):
+    # Guards R1-R5 have their own test (test_forge_guards.py); here they pass so the figures are judged alone.
+    def setUp(self):
+        patcher = mock.patch.object(fe.fg, 'check_run', side_effect=guards_with([]))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_invalid_run_never_passes(self):
+        with mock.patch.object(fe.fg, 'check_run', side_effect=guards_with(['R1: second_core=missing'])):
+            result = self.evaluate([good(60, 30.0), good(40, 33.0, phase='camera')])
+        self.assertFalse(result['valid'])
+        self.assertFalse(result['passed'])
+
     def evaluate(self, segments, **kw):
         with tempfile.TemporaryDirectory() as d:
             run = fc.Run(make_run(Path(d) / 'r', segments, **kw))
