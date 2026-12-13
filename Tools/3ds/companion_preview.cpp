@@ -10,6 +10,7 @@
 //   ./preview <assets-dir> <out-dir>     (writes one .ppm per scene)
 #include "companion_view.hpp"
 #include "companion_preview.hpp"
+#include "release.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -106,7 +107,7 @@ int main(int argc, char** argv) {
 
     Snapshot s;
     s.fps = 30;
-    std::snprintf(s.release, sizeof(s.release), "Public Beta 02");
+    std::snprintf(s.release, sizeof(s.release), DUSKLIGHT_RELEASE_UPPER "  F_SP103 R0");
     s.clusterVisible = true;
     s.button[0] = {0x48, -1, true, true, false};
     s.button[1] = {0x43, 30, true, true, false};

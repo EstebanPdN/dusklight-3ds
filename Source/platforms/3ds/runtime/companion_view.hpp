@@ -36,7 +36,7 @@ constexpr float TAB_W = (WX1 - WX0 - 6) / 3, TAB_TOP = H - TABS_H;
 constexpr float CORNER_X[4] = {GAP, W - GAP - CORNER, GAP, W - GAP - CORNER};
 constexpr float CORNER_Y[4] = {TOPBAR_H + GAP, TOPBAR_H + GAP, H - GAP - CORNER, H - GAP - CORNER};
 // Both faces occupy the same 41-pixel square on the physical screen.
-constexpr float PIXEL = CANVAS_H / 240;
+constexpr float PIXEL = 1.0f / (320.0f / CANVAS_W);
 constexpr float BTN = 41 * PIXEL;
 constexpr float XY_X[2] = {274 * PIXEL, 274 * PIXEL};
 constexpr float XY_Y[2] = {78 * PIXEL, 136 * PIXEL};
