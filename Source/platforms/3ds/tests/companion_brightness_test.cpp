@@ -27,6 +27,16 @@ int main() {
     resume();
     // An ordinary pause menu can stay lit.
     assert(b.update(false, false, 0, false, true) == Light::bright);
+    for (int repeat=0; repeat<4; ++repeat) {
+        for (int a=0; a<=255; ++a) assert(b.update(false, false, a, false, true)==Light::bright);
+        for (int a=255; a>=0; --a) assert(b.update(false, false, a, true, true)==Light::bright);
+        for (int a=0; a<=255; ++a) assert(b.update(false, false, a, false, true)==Light::bright);
+        // The game releases pause at full black, then reveals the world.
+        for (int a=255; a>=0; --a) assert(b.update(false, false, a, a<255, false)==Light::bright);
+    }
+    assert(b.update(false, false, 255, false, true)==Light::bright);
+    assert(b.update(true, false, 255, false, false)==Light::dim);
+    resume();
     for (int i=0; i<10; ++i) b.update(false, true, 0, false, false);
     assert(b.level == Light::dim);
     for (unsigned gap=0; gap<Light::confirmFrames; ++gap) {
