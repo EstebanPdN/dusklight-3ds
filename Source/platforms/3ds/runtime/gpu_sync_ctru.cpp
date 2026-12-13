@@ -555,6 +555,10 @@ void platformSetGpuAblation(unsigned mask){
 }
 extern "C" Result __real_GX_ProcessCommandList(u32*,u32,u8);
 extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
+    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
+        const unsigned n=dusk::native::unflushedGxLists();
+        if(n<=8||n%1000==0)OSReport("Native GPU: list %u sent with geometry the cache flush refused (K-CACHE-1)\n",n);
+    }
     if(const unsigned mode=gpuAblation.load(std::memory_order_relaxed),sent=gpuAblationSent.load(std::memory_order_relaxed);mode||sent)[[unlikely]]{
         // A change of mode: Citro3D sends its viewport, its scissor rectangle
         // and its texture units again (C3DiF_Viewport, C3DiF_Scissor,
@@ -564,10 +568,6 @@ extern "C" Result __wrap_GX_ProcessCommandList(u32* list,u32 bytes,u8 flags) {
         // of mode in two runs (83e8e9f4 and a2d06d54, 2026-12-13).
         if(mode!=sent&&renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()){__C3D_Context.flags|=BIT(6)|BIT(7)|BIT(14);gpuAblationSent.store(mode,std::memory_order_relaxed);}
         if(mode)ablateGpuList(list,bytes,mode);
-    }
-    if(renderOwner.load(std::memory_order_acquire)==OSGetCurrentThread()&&!dusk::native::flushGxGeometryForList()){
-        const unsigned n=dusk::native::unflushedGxLists();
-        if(n<=8||n%1000==0)OSReport("Native GPU: list %u sent with geometry the cache flush refused (K-CACHE-1)\n",n);
     }
     dusk::native::gpuCanaryListSubmitted(list,bytes);
     dusk::native::recordSubmittedGpuList(list,bytes);

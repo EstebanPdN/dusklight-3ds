@@ -37,11 +37,11 @@ extern "C" {
 #include "runtime/guarded_draw_ctru.hpp"
 #include "runtime/pica_indexed_packet.hpp"
 #include "runtime/gx_profile.hpp"
-#include "runtime/vertex_order.hpp"
 #include "runtime/vertex_weld.hpp"
 extern "C" void C3Di_UpdateContext();
 extern "C" void __real_C3D_DrawElements(GPU_Primitive_t,int,int,const void*);
 #endif
+#include "runtime/vertex_order.hpp"
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -930,6 +930,7 @@ bool gxIndexBufferWord(const void* indices,std::uint32_t& word){
     return false;
 #endif
 }
+#ifdef __3DS__
 // What ordering and welding a resident draw would leave of its vertex store
 // misses (gx_profile.hpp GxVertexStoreOwner). The measured gpu stage only: the
 // work memory (about 130 KiB) is taken at the first counted draw and kept.
@@ -954,10 +955,13 @@ void gxCountResidentDraw(const void* vertices,unsigned stride,const std::uint16_
     vertex_order::order(work->welded,work->ordered,count,work->order);
     sum.weldedOrdered24+=vertex_store::count(work->ordered,count,gxVertexStoreSeen.data()).misses24;
 }
+#endif
 // Native engine: draw persistent resident vertices/indices (no frame arena).
 bool drawResidentRigid(const void* vertices,const std::uint16_t* indices,unsigned indexCount,bool multiTexture,bool retained){
     if(!vertices||!indices||!indexCount||indexCount%3)return reject("GX resident rigid draw invalid");
+#ifdef __3DS__
     gxCountResidentDraw(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex),indices,indexCount);
+#endif
     if(!setVertexLayout(1))return reject("GX attribute state unavailable");
     if(!setVertexBuffer(vertices,multiTexture?sizeof(gx::CompactRigidVertexMT):sizeof(gx::CompactRigidVertex)))
         return reject("GX resident rigid address invalid");
